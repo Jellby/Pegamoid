@@ -8,7 +8,7 @@ __name__ = 'Pegamoid'
 __author__ = u'Ignacio Fdez. Galván'
 __copyright__ = u'Copyright © 2018–2020,2022–2026'
 __license__ = 'GPL v3.0'
-__version__ = '2.13.0'
+__version__ = '2.14.0'
 
 import traceback
 import sys
@@ -1558,11 +1558,11 @@ class Orbitals(object):
               # there is a mixture of types among shells
               if ((l, s) in c['cart']):
                 if (cart is False):
-                  ang = None
+                  ao_ang = None
                 cart = True
               else:
                 if (cart is True):
-                  ang = None
+                  ao_ang = None
                 cart = False
                 if (m > l):
                   continue
@@ -3362,7 +3362,7 @@ class MainWindow(QMainWindow):
     self.signButton.addItem(u'+ & −', [True, True])
     self.signButton.setCurrentIndex(2)
     self.nodesBox.setLayoutDirection(Qt.RightToLeft)
-    self.moleculeButton.addItems([u'Balls&Sticks', u'Nuclei', u'None'])
+    self.moleculeButton.addItems([u'Balls&Sticks', u'Sticks', u'Nuclei', u'None'])
     self.moleculeButton.setCurrentIndex(0)
     self.namesBox.setLayoutDirection(Qt.RightToLeft)
     self.boxBox.setLayoutDirection(Qt.RightToLeft)
@@ -3462,7 +3462,7 @@ class MainWindow(QMainWindow):
     self.nodesBox.setToolTip('Show/hide the nodal surfaces')
     self.nodesBox.setWhatsThis('If checked, the nodal surfaces (value=0) of the current orbital or density are displayed.<br>Key: <b>Ctrl+N</b>')
     self.moleculeButton.setToolTip('Set molecule representation')
-    self.moleculeButton.setWhatsThis('Select the type of representation used for the molecule: balls and sticks, smaller nuclei, or none.<br>Key: <b>Ctrl+A</b>')
+    self.moleculeButton.setWhatsThis('Select the type of representation used for the molecule: balls and sticks, sticks only, smaller nuclei, or none.<br>Key: <b>Ctrl+A</b>')
     self.namesBox.setToolTip('Show/hide the atom names')
     self.namesBox.setWhatsThis('If checked, text labels with the available names are shown at the nucleus or center positions.<br>Key: <b>Ctrl+M</b>')
     self.boxBox.setToolTip('Show/hide the grid box')
@@ -5039,8 +5039,6 @@ class MainWindow(QMainWindow):
       r = np.power(r, 1.0/3)
     r[r<0.5] = 0.5
     # Create VTK objects
-    vtkr = numpy_support.numpy_to_vtk(0.1*r, 1, vtk.VTK_DOUBLE)
-    vtkr.SetName('radii')
     vtkl = vtk.vtkStringArray()
     for c in self.orbitals.centers:
       vtkl.InsertNextValue(c['name'])
@@ -5054,18 +5052,19 @@ class MainWindow(QMainWindow):
     # Add actor for molecule (nb = no basis)
     mol = vtk.vtkMolecule()
     mol_nb = vtk.vtkMolecule()
+    vtkr = vtk.vtkDoubleArray()
+    vtkr.SetName('radii')
     vtkr_nb = vtk.vtkDoubleArray()
     vtkr_nb.SetName('radii')
     # Change coordinates to angstrom for setting bonds
     for i,c in enumerate(self.orbitals.centers):
       xyz = c['xyz']
       if (isEmpty(c.get('basis', [0]))):
-        mol.AppendAtom(0, *xyz/angstrom)
         mol_nb.AppendAtom(c['Z'], *xyz)
-        vtkr_nb.InsertNextValue(vtkr.GetValue(i))
-        vtkr.SetValue(i, 0)
+        vtkr_nb.InsertNextValue(0.1*r[i])
       else:
         mol.AppendAtom(c['Z'], *xyz/angstrom)
+        vtkr.InsertNextValue(0.1*r[i])
     bp = vtk.vtkSimpleBondPerceiver()
     bp.SetInputData(mol)
     bp.Update()
@@ -5873,7 +5872,7 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def set_representation(self, rep):
-    if (rep == 2):
+    if (rep == 3):
       self.mol.VisibilityOff()
       self.mol_nb.VisibilityOff()
     else:
@@ -5883,9 +5882,15 @@ class MainWindow(QMainWindow):
       mm_nb = self.mol_nb.GetMapper()
       if (rep == 0):
         mm.SetAtomicRadiusTypeToVDWRadius()
+        mm.SetAtomicRadiusScaleFactor(0.3)
         mm.SetRenderBonds(True)
         mm_nb.SetAtomicRadiusTypeToVDWRadius()
       elif (rep == 1):
+        mm.SetAtomicRadiusTypeToUnitRadius()
+        mm.SetAtomicRadiusScaleFactor(0.075)
+        mm.SetRenderBonds(True)
+        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+      elif (rep == 2):
         mm.SetAtomicRadiusTypeToCustomArrayRadius()
         mm.SetRenderBonds(False)
         mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
@@ -6598,7 +6603,7 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def toggleMM(self, value):
-    if (value or (self.moleculeButton.currentIndex() == 2)):
+    if (value or (self.moleculeButton.currentIndex() == 3)):
       self.mol_nb.VisibilityOff()
     else:
       self.mol_nb.VisibilityOn()
