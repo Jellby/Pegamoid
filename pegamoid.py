@@ -1447,7 +1447,7 @@ class Orbitals(object):
 
   # Compute the angular component with quantum numbers l,m in an x,y,z grid
   # If cart=True, this is for a Cartesian shell
-  def ang(self, x, y, z, l, m, cart=False):
+  def ang(self, x, y, z, l, m, cart=False, der=0):
     if (cart):
       # For Cartesian shells, m does not actually contain m, but:
       # m = T(ly+lz)-(lx+ly), where T(n) = n*(n+1)/2 is the nth triangular number
@@ -1456,20 +1456,57 @@ class Orbitals(object):
       lx = l-ly
       ly -= lz
       assert (lx >= 0) and (ly >= 0) and (lz >= 0)
-      c = np.sqrt(2**l)
-      ang = c * x**lx * y**ly * z**lz
+      terms = [[np.sqrt(2**l), [lx, ly, lz]]]
     else:
-      ang = 0
-      # Once sph_c has been computed, this is trivial
-      for c in self.sph_c[l][m]:
-        ang += c[0] * (x**c[1][0] * y**c[1][1] * z**c[1][2])
-    return ang
+      terms = self.sph_c[l][m]
+    xp = [1, x]
+    yp = [1, y]
+    zp = [1, z]
+    for k in range(2, l+1):
+      xp.append(xp[-1]*x)
+      yp.append(yp[-1]*y)
+      zp.append(zp[-1]*z)
+    ang = 0
+    if (der > 0):
+      ang_dx = 0
+      ang_dy = 0
+      ang_dz = 0
+      if (der > 1):
+        ang_lap = 0
+    for c, (lx, ly, lz) in terms:
+      yz = yp[ly] * zp[lz]
+      ang += (c * xp[lx]) * yz
+      if (der > 0):
+        if (lx > 0):
+          ang_dx += (c * lx * xp[lx-1]) * yz
+        if (ly > 0):
+          ang_dy += (c * ly * xp[lx]) * (yp[ly-1] * zp[lz])
+        if (lz > 0):
+          ang_dz += (c * lz * xp[lx]) * (yp[ly] * zp[lz-1])
+        # Real solid harmonics have zero Laplacian; only Cartesian shells can have non-zero ang_lap
+        if ((der > 1) and cart):
+          if (lx > 1):
+            ang_lap += (c * lx * (lx-1) * xp[lx-2]) * yz
+          if (ly > 1):
+            ang_lap += (c * ly * (ly-1) * xp[lx]) * (yp[ly-2] * zp[lz])
+          if (lz > 1):
+            ang_lap += (c * lz * (lz-1) * xp[lx]) * (yp[ly] * zp[lz-2])
+    if (der == 0):
+      return ang
+    elif (der == 1):
+      return (ang, ang_dx, ang_dy, ang_dz)
+    else:
+      return (ang, ang_dx, ang_dy, ang_dz, ang_lap)
 
   # Compute the radial component, with quantum number l, given the values of r**2 (as r2),
   # for a list of primitive Gaussians (exponents and coefficients, as ec)
   # and an optional power of r**2 (for contaminants)
-  def rad(self, r2, l, ec, p=0, cache=None):
+  def rad(self, r2, l, ec, p=0, cache=None, der=0):
     rad = 0
+    if (der > 0):
+      rad_d1 = 0
+      if (der > 1):
+        rad_d2 = 0
     # For contaminants, the radial part is multiplied by r**(2*p)
     # and the normalization must be corrected, noting that the
     # angular part already includes a factor r**l
@@ -1478,36 +1515,171 @@ class Orbitals(object):
       for i in range(2*l+1, 2*l+4*p, 2):
         m /= i
       m = np.sqrt(float(m))
-      prad = np.power(r2, p)
     for e,c in ec:
       if (c != 0.0):
         if ((cache is None) or ((e,p) not in cache)):
           N = np.power((2*e)**(3+2*l)/np.pi**3, 0.25)
           if (p > 0):
             N *= m*np.power(4*e, p)
-            cch = N * np.exp(-e*r2)*prad
-          else:
-            cch = N * np.exp(-e*r2)
+          cch = N * np.exp(-e*r2)
           if (cache is not None):
-            cache[(e,p)] = np.copy(cch)
+            cache[(e,p)] = cch
         else:
           cch = cache[(e,p)]
         rad += c*cch
-    return rad
+        if (der > 0):
+          rad_d1 -= c*e*cch
+          if (der > 1):
+            rad_d2 += c*e**2*cch
+    if (p > 0):
+      prad = np.power(r2, p)
+      if (der > 0):
+        prad1 = p*np.power(r2, p-1)
+        if (der > 1):
+          prad2 = p*(p-1)*np.power(r2, p-2) if (p > 1) else 0
+          rad_d2 = prad2*rad + 2*prad1*rad_d1 + prad*rad_d2
+        rad_d1 = prad1*rad + prad*rad_d1
+      rad = prad*rad
+    if (der == 0):
+      return rad
+    elif (der == 1):
+      return (rad, 2*rad_d1)
+    else:
+      return (rad, 2*rad_d1, 2*(2*l+3)*rad_d1 + 4*r2*rad_d2)
 
   # Compute an atomic orbital as product of angular and radial components
-  def ao(self, x, y, z, ec, l, m, p=0):
-    ang = self.ang(x, y, z, l, m)
+  def ao(self, x, y, z, ec, l, m, p=0, cart=False, der=0):
+    ang = self.ang(x, y, z, l, m, cart=cart, der=der)
     r2 = x**2+y**2+z**2
-    rad = self.rad(r2, l, ec, p)
-    return ang*rad
+    rad = self.rad(r2, l, ec, p, der=der)
+    if (der == 0):
+      return ang*rad
+    ncomp = 4 if (der == 1) else 5
+    ao = np.empty((ncomp,) + x.shape)
+    r0 = rad[0]
+    ar1 = ang[0]*rad[1]
+    ao[0] = ang[0]*r0
+    ao[1] = x*ar1 if (type(ang[1]) is int) else (ang[1]*r0 + x*ar1)
+    ao[2] = y*ar1 if (type(ang[2]) is int) else (ang[2]*r0 + y*ar1)
+    ao[3] = z*ar1 if (type(ang[3]) is int) else (ang[3]*r0 + z*ar1)
+    if (der > 1):
+      ao[4] = ang[0]*rad[2] if (type(ang[4]) is int) else (ang[4]*r0 + ang[0]*rad[2])
+    return ao
+
+  # Evaluate needed atomic orbitals (and optional derivatives) on a grid
+  def _eval_ao(self, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callback=None, interrupt=False, der=0, chunk_info=None):
+    npoints = x.size
+    ncomp = 1 if (der == 0) else (4 if (der == 1) else 5)
+    nbas = sum(self.N_bas)
+    if (cache is not None):
+      if (cache.ndim == 2):
+        cache = cache[np.newaxis, :, :]
+      cache_arr = np.asarray(cache)
+      use_cache = (offset + npoints <= cache.shape[2])
+      use_dcache = use_cache and (cache.shape[0] >= ncomp)
+    else:
+      use_cache = False
+      use_dcache = False
+
+    if (use_dcache):
+      ao = cache_arr[0:ncomp, :, offset:offset+npoints]
+      todo_bf = active_bf & np.isnan(ao[ncomp-1, :, 0])
+      if (not np.any(todo_bf)):
+        return ao
+    else:
+      ao = np.empty((ncomp, nbas, npoints), dtype=x.dtype)
+      todo_bf = active_bf
+      if (use_cache and (fill_c0 is None)):
+        fill_c0 = active_bf & np.isnan(cache_arr[0, :, 0])
+
+    total = int(np.sum(todo_bf))
+    num = 0
+    dirty = False
+    f = 0
+    # For each center, the relative x,y,z and r**2 are different
+    for c in self.centers:
+      x0, y0, z0 = [None]*3
+      r2 = None
+      # For each center, l and shell we have different radial parts
+      for l,ll in enumerate(c['basis']):
+        # Since all shells are computed for each m value, but the radial
+        # part does not depend on m, we will save the radial part for
+        # each shell to reuse it. This is a dict and not a list because
+        # some shells could be skipped altogether
+        rad_l = {}
+        prim_cache = {}
+        # For each center, l and m we have different angular parts
+        # (the range includes both spherical and Cartesian indices)
+        #for m in range(-l, l*(l+1)+1):
+        for m in range(-l, l*(l+1)//2+1):
+          ao_ang = None
+          cart = None
+          # Now each shell is an atomic orbital (basis function)
+          for s,p in enumerate(ll):
+            if (interrupt):
+              return None
+            # Skip when out of range for spherical shells
+            # Also invalidate the angular part if for some reason
+            # there is a mixture of types among shells
+            if ((l, s) in c['cart']):
+              if (cart is False):
+                ao_ang = None
+              cart = True
+            else:
+              if (cart is True):
+                ao_ang = None
+              cart = False
+              if (m > l):
+                continue
+            # Only compute if needed
+            if (todo_bf[f]):
+              if (callback is not None):
+                num += 1
+                if (chunk_info is not None):
+                  callback('Computing: {0}/{1} (chunk {2}/{3}) ...'.format(num, total, chunk_info[0], chunk_info[1]))
+                else:
+                  callback('Computing: {0}/{1} ...'.format(num, total))
+              # Compute relative coordinates if not done yet
+              if (x0 is None):
+                x0, y0, z0 = [x, y, z] - c['xyz'][:, np.newaxis]
+                r2 = x0**2 + y0**2 + z0**2
+              # Compute angular part if not done yet
+              if (ao_ang is None):
+                ao_ang = self.ang(x0, y0, z0, l, m, cart=cart, der=der)
+              # Compute radial part if not done yet
+              if (s not in rad_l):
+                rad_l[s] = self.rad(r2, l, p[1], p[0], cache=prim_cache, der=der)
+              if (der == 0):
+                ao[0, f, :] = ao_ang*rad_l[s]
+              else:
+                r0 = rad_l[s][0]
+                ar1 = ao_ang[0]*rad_l[s][1]
+                ao[0, f, :] = ao_ang[0]*r0
+                ao[1, f, :] = x0*ar1 if (type(ao_ang[1]) is int) else (ao_ang[1]*r0 + x0*ar1)
+                ao[2, f, :] = y0*ar1 if (type(ao_ang[2]) is int) else (ao_ang[2]*r0 + y0*ar1)
+                ao[3, f, :] = z0*ar1 if (type(ao_ang[3]) is int) else (ao_ang[3]*r0 + z0*ar1)
+                if (der > 1):
+                  ao[4, f, :] = ao_ang[0]*rad_l[s][2] if (type(ao_ang[4]) is int) else (ao_ang[4]*r0 + ao_ang[0]*rad_l[s][2])
+              if (use_dcache):
+                dirty = True
+              elif (use_cache and fill_c0[f]):
+                cache_arr[0, f, offset:offset+npoints] = ao[0, f, :]
+                dirty = True
+            f += 1
+    if (dirty and (offset + npoints == cache.shape[2]) and hasattr(cache, 'flush')):
+      cache.flush()
+    return ao
 
   # Compute a molecular orbital, as linear combination of atomic orbitals
   # at different centers. It can use a cache of atomic orbitals to avoid
   # recomputing them. "spin" specifies if the coefficients will be taken
   # from self.MO_a (alpha) or self.MO_b (beta)
-  def mo(self, n, x, y, z, spin='n', cache=None, callback=None, interrupt=False):
-    mo = np.zeros_like(x)
+  def mo(self, n, x, y, z, spin='n', cache=None, callback=None, interrupt=False, der=0):
+    ncomp = 1 if (der == 0) else (4 if (der == 1) else 5)
+    if (der == 0):
+      mo = np.zeros_like(x)
+    else:
+      mo = np.zeros((ncomp,) + x.shape)
     # Reorder MO coefficients
     if (spin == 'b'):
       MO = self.MO_b[n]
@@ -1516,110 +1688,36 @@ class Orbitals(object):
     else:
       MO = self.MO[n]
     MO = MO['coeff'][self.bf_sort]
-
-    if (callback is None):
-      actions = [True]
+    active_bf = np.abs(MO) > self.eps
+    if (not np.any(active_bf)):
+      return mo
+    ao = self._eval_ao(x.ravel(), y.ravel(), z.ravel(), active_bf, cache=cache, callback=callback, interrupt=interrupt, der=der)
+    if (ao is None):
+      return mo
+    nz = np.flatnonzero(active_bf)
+    if (der == 0):
+      mo_flat = mo.ravel()
+      for f in nz:
+        mo_flat += MO[f]*ao[0, f, :]
     else:
-      num = 0
-      total = 0
-      actions = [False, True]
-
-    npoints = x.size
-    if (cache is not None):
-      chunk_size = cache.shape[1]
-    use_cache = (cache is not None) and (chunk_size >= npoints)
-
-    for compute in actions:
-      f = 0
-      # For each center, the relative x,y,z and r**2 are different
-      for c in self.centers:
-        x0, y0, z0 = [None]*3
-        r2 = None
-        # For each center, l and shell we have different radial parts
-        for l,ll in enumerate(c['basis']):
-          # Since all shells are computed for each m value, but the radial
-          # part does not depend on m, we will save the radial part for
-          # each shell to reuse it. This is a dict and not a list because
-          # some shells could be skipped altogether
-          rad_l = {}
-          prim_cache = {}
-          # For each center, l and m we have different angular parts
-          # (the range includes both spherical and Cartesian indices)
-          #for m in range(-l, l*(l+1)+1):
-          for m in range(-l, l*(l+1)//2+1):
-            ao_ang = None
-            cart = None
-            # Now each shell is an atomic orbital (basis function)
-            for s,p in enumerate(ll):
-              if (interrupt):
-                return mo
-              # Skip when out of range for spherical shells
-              # Also invalidate the angular part if for some reason
-              # there is a mixture of types among shells
-              if ((l, s) in c['cart']):
-                if (cart is False):
-                  ao_ang = None
-                cart = True
-              else:
-                if (cart is True):
-                  ao_ang = None
-                cart = False
-                if (m > l):
-                  continue
-              # Only compute if above threshold
-              if (abs(MO[f]) > self.eps):
-                if (compute):
-                  if (callback is not None):
-                    num += 1
-                    callback('Computing: {0}/{1} ...'.format(num, total))
-                  # The AO contribution is either in the cache
-                  # or we compute it now
-                  if (not use_cache or np.isnan(cache[f,0])):
-                    # Compute relative coordinates if not done yet
-                    if (x0 is None):
-                      x0, y0, z0 = [x, y, z] - c['xyz'][:, np.newaxis]
-                      r2 = x0**2 + y0**2 + z0**2
-                    # Compute angular part if not done yet
-                    if (ao_ang is None):
-                      ao_ang = self.ang(x0, y0, z0, l, m, cart=cart)
-                    # Compute radial part if not done yet
-                    if (s not in rad_l):
-                      rad_l[s] = self.rad(r2, l, p[1], p[0], cache=prim_cache)
-                    cch = ao_ang*rad_l[s]
-                    # Save in the cache if enabled
-                    if (use_cache):
-                      cache[f][0:cch.size] = np.copy(cch)
-                  elif (use_cache):
-                    cch = cache[f][0:x.size]
-                  # Add the AO contribution to the MO
-                  mo += MO[f]*cch
-                else:
-                  total += 1
-              f += 1
-    if (use_cache):
-      cache.flush()
+      mo_flat = mo.reshape(ncomp, -1)
+      for f in nz:
+        mo_flat += MO[f]*ao[:, f, :]
     return mo
 
   # Compute electron density as sum of square of (natural) orbitals times occupation.
   # It can use a cache for MO evaluation and a mask to select only some orbitals.
-  def dens(self, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, callback=None, interrupt=False):
+  def dens(self, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False, callback=None, interrupt=False):
     dens = np.zeros_like(x)
     if (self.MO_b):
       MO_list = [j for i in zip_longest(self.MO_a, self.MO_b) for j in i]
     else:
       MO_list = self.MO
-    # If there is a callback function, we take two passes,
-    # one to count the orbitals and another to actually compute them
-    if (callback is None):
-      actions = [True]
-    else:
-      total = 0
-      actions = [False, True]
 
     # Try to build a unique identifier for this density
     # and see if has already been computed (and stored)
     if (precomp is not None):
-      denshash = hash(repr([[(o['coeff'], o['occup']) for o in MO_list], mask, spin, trans]))
+      denshash = hash(repr([[(o['coeff'], o['occup']) for o in MO_list], mask, spin, trans, lapl]))
       denslist = precomp[0]
       try:
         idx = [i[0] for i in denslist].index(denshash)
@@ -1633,68 +1731,136 @@ class Orbitals(object):
         denslist.append(pos)
         return dens
 
-    npoints = x.size
-    if (cache is not None):
-      chunk_size = cache.shape[1]
+    occups = []
+    coeffs = []
+    if (trans):
+      coeffs_b = []
+    j = 0
+    for i,orb in enumerate(MO_list):
+      if (orb is None):
+        continue
+      f = 1.0
+      if (MO_list is self.MO):
+        # Natural orbitals
+        ii = i
+        s = 'n'
+      else:
+        # Add alternated alpha and beta orbitals
+        ii = i//2
+        if (i%2 == 0):
+          s = 'a'
+        else:
+          s = 'b'
+          if (spin):
+            f = -1.0
+      if (trans and (s == 'b')):
+        continue
+      if ((mask is None) or (len(mask) < j+1) or mask[j]):
+        occup = f*orb['occup']
+        if (abs(occup) > self.eps):
+          occups.append(occup)
+          if (trans):
+            ca = self.MO_a[ii]['coeff'][self.bf_sort].copy()
+            cb = self.MO_b[ii]['coeff'][self.bf_sort].copy()
+            ca[np.abs(ca) <= self.eps] = 0.0
+            cb[np.abs(cb) <= self.eps] = 0.0
+            coeffs.append(ca)
+            coeffs_b.append(cb)
+          else:
+            c = orb['coeff'][self.bf_sort].copy()
+            c[np.abs(c) <= self.eps] = 0.0
+            coeffs.append(c)
+      j += 1
+    self.total_occup = sum(occups)
+    if (len(occups) == 0):
+      if (precomp is not None):
+        denslist = precomp[0]
+        denscache = precomp[1]
+        if (denscache.shape[0] > 0):
+          pos = denslist.pop(0)
+          denscache[pos[1],0] = self.total_occup
+          denscache[pos[1],1:] = dens
+          denslist.append((denshash, pos[1]))
+      return dens
+
+    occups = np.array(occups)
+    coeffs = np.array(coeffs)
+    if (trans):
+      coeffs_b = np.array(coeffs_b)
+      active_bf = np.any(coeffs != 0.0, axis=0) | np.any(coeffs_b != 0.0, axis=0)
     else:
-      chunk_size = npoints
+      active_bf = np.any(coeffs != 0.0, axis=0)
+    active_idx = np.flatnonzero(active_bf)
+    all_active = (active_idx.size == sum(self.N_bas))
+    if (not all_active):
+      coeffs = np.ascontiguousarray(coeffs[:, active_idx])
+      if (trans):
+        coeffs_b = np.ascontiguousarray(coeffs_b[:, active_idx])
+
+    der = 2 if lapl else 0
+    ncomp = 5 if lapl else 1
+    npoints = x.size
+    nbas = sum(self.N_bas)
+    fill_c0 = None
+    if (cache is not None):
+      if (cache.ndim == 2):
+        cache = cache[np.newaxis, :, :]
+      cache_chunk = cache.shape[2]
+      use_dcache = (cache.shape[0] >= ncomp) and (cache_chunk >= npoints)
+      if (use_dcache):
+        chunk_size = cache_chunk
+      else:
+        chunk_size = max(1, (cache_chunk + ncomp - 1) // ncomp) if (der > 0) else cache_chunk
+        if (cache_chunk >= npoints):
+          fill_c0 = active_bf & np.isnan(cache[0, :, 0])
+    else:
+      cache_chunk = npoints
+      use_dcache = False
+      max_pts = (32 * 2**20) // max(1, ncomp * nbas * x.dtype.itemsize)
+      chunk_size = max(1, min(npoints, max_pts)) if (der > 0) else npoints
     chunk_list = list(range(0, npoints, chunk_size))
 
-    for compute in actions:
-      if (compute):
-        do_list = chunk_list
-        tot = 0
+    x_flat = x.ravel()
+    y_flat = y.ravel()
+    z_flat = z.ravel()
+    dens_flat = dens.ravel()
+
+    for chunk,start in enumerate(chunk_list):
+      if (interrupt):
+        if ((fill_c0 is not None) and np.any(fill_c0)):
+          cache[0, fill_c0, 0] = np.nan
+        return dens
+      if ((cache is not None) and (len(chunk_list) > 1) and (cache_chunk < npoints)):
+        cache[...,0] = np.nan
+      end = min(start+chunk_size, npoints)
+      offset = start if ((cache is not None) and (cache_chunk >= npoints)) else 0
+      chunk_info = (chunk+1, len(chunk_list)) if (len(chunk_list) > 1) else None
+      ao = self._eval_ao(x_flat[start:end], y_flat[start:end], z_flat[start:end], active_bf,
+                         cache=cache, offset=offset, fill_c0=fill_c0,
+                         callback=callback, interrupt=interrupt, der=der, chunk_info=chunk_info)
+      if (ao is None):
+        if ((fill_c0 is not None) and np.any(fill_c0)):
+          cache[0, fill_c0, 0] = np.nan
+        return dens
+      if (trans):
+        ao0 = ao[0] if all_active else ao[0, active_idx, :]
+        mo_a = np.dot(coeffs, ao0)
+        mo_b = np.dot(coeffs_b, ao0)
+        dens_flat[start:end] = np.einsum('i,ip,ip->p', occups, mo_a, mo_b)
+      elif (lapl):
+        w = 2 * occups
+        npts = end - start
+        ao_act = ao if all_active else ao[:, active_idx, :]
+        ao_2d = np.ascontiguousarray(ao_act.swapaxes(0, 1)).reshape(coeffs.shape[1], 5 * npts)
+        mo = np.dot(coeffs, ao_2d).reshape(coeffs.shape[0], 5, npts)
+        dens_chunk = np.einsum('i,ip,ip->p', w, mo[:, 0, :], mo[:, 4, :])
+        dens_chunk += np.einsum('i,ikp,ikp->p', w, mo[:, 1:4, :], mo[:, 1:4, :])
+        dens_flat[start:end] = dens_chunk
       else:
-        do_list = [0]
-      for chunk,start in enumerate(do_list):
-        if ((cache is not None) and (len(do_list) > 1)):
-          cache[:,0] = np.nan
-        x_ = x[start:start+chunk_size]
-        y_ = y[start:start+chunk_size]
-        z_ = z[start:start+chunk_size]
-        num = 0
-        j = 0
-        for i,orb in enumerate(MO_list):
-          if (interrupt):
-            return dens
-          if (orb is None):
-            continue
-          f = 1.0
-          if (MO_list is self.MO):
-            # Natural orbitals
-            ii = i
-            s = 'n'
-          else:
-            # Add alternated alpha and beta orbitals
-            ii = i//2
-            if (i%2 == 0):
-              s = 'a'
-            else:
-              s = 'b'
-              if (spin):
-                f = -1.0
-          if (trans and (s == 'b')):
-            continue
-          if ((mask is None) or (len(mask) < j+1) or mask[j]):
-            occup = f*orb['occup']
-            if (abs(occup) > self.eps):
-              if (compute):
-                if (callback is not None):
-                  num += 1
-                  if (len(do_list) > 1):
-                    callback('Computing: {0}/{1} (chunk {2}/{3}) ...'.format(num, total, chunk+1, len(do_list)))
-                  else:
-                    callback('Computing: {0}/{1} ...'.format(num, total))
-                if (trans):
-                  dens[start:start+chunk_size] += occup*(self.mo(ii, x_, y_, z_, 'a', cache, interrupt=interrupt)*
-                                                         self.mo(ii, x_, y_, z_, 'b', cache, interrupt=interrupt))
-                else:
-                  dens[start:start+chunk_size] += occup*self.mo(ii, x_, y_, z_, s, cache, interrupt=interrupt)**2
-                tot += occup
-              else:
-                total += 1
-          j += 1
-    self.total_occup = tot
+        ao0 = ao[0] if all_active else ao[0, active_idx, :]
+        mo0 = np.dot(coeffs, ao0)
+        dens_flat[start:end] = np.einsum('i,ip,ip->p', occups, mo0, mo0)
+
     # Save the computed density in the oldest slot
     if (precomp is not None):
       denslist = precomp[0]
@@ -2570,21 +2736,25 @@ class ComputeVolume(Worker):
       self.data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
                                               mask=mask, spin=a_and_b, trans=trans, callback=print_func, interrupt=self.parent().interrupt)
     elif (orb == -2):
-      ngrid = [0, 0, 0]
-      self.parent().xyz.GetInput().GetDimensions(ngrid)
-      data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
-                                         mask=mask, callback=print_func, interrupt=self.parent().interrupt).reshape(ngrid[::-1])
-      # Get the actual lengths of the possibly transformed axes
-      c0 = np.array([x[0], y[0], z[0]])
-      n = ngrid[0]-1
-      c1 = np.array([x[n], y[n], z[n]])-c0
-      n = ngrid[0]*(ngrid[1]-1)
-      c2 = np.array([x[n], y[n], z[n]])-c0
-      n = ngrid[0]*ngrid[1]*(ngrid[2]-1)
-      c3 = np.array([x[n], y[n], z[n]])-c0
-      matrix = np.vstack((c3[::-1], c2[::-1], c1[::-1])).T
-      data = self.parent().orbitals.laplacian(matrix, data).T
-      self.data = data
+      if (self.parent().num_laplacian):
+        ngrid = [0, 0, 0]
+        self.parent().xyz.GetInput().GetDimensions(ngrid)
+        data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
+                                           mask=mask, callback=print_func, interrupt=self.parent().interrupt).reshape(ngrid[::-1])
+        # Get the actual lengths of the possibly transformed axes
+        c0 = np.array([x[0], y[0], z[0]])
+        n = ngrid[0]-1
+        c1 = np.array([x[n], y[n], z[n]])-c0
+        n = ngrid[0]*(ngrid[1]-1)
+        c2 = np.array([x[n], y[n], z[n]])-c0
+        n = ngrid[0]*ngrid[1]*(ngrid[2]-1)
+        c3 = np.array([x[n], y[n], z[n]])-c0
+        matrix = np.vstack((c3[::-1], c2[::-1], c1[::-1])).T
+        data = self.parent().orbitals.laplacian(matrix, data).T
+        self.data = data
+      else:
+        self.data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
+                                                mask=mask, lapl=True, callback=print_func, interrupt=self.parent().interrupt)
     else:
       self.data = self.parent().orbitals.mo(orb-1, x, y, z, spin, self.cache, callback=print_func, interrupt=self.parent().interrupt)
 
@@ -2652,6 +2822,7 @@ class ScrollMessageBox(QDialog):
                    <p><b>Ctrl+T</b>: Show/hide grid box transform editor</p>
                    <p><b>Ctrl+F</b>: Fit the box to the molecule (aling and resize)</p>
                    <p><b>Alt+G</b>: Set focus to grid points</p>
+                   <p><b>Ctrl+Shift+L</b>: Toggle between analytical and numerical Laplacian</p>
                    <p><b>Ctrl+G</b>: Toggle gradient lines display</p>
                    <p><b>Ctrl+Shift+G</b>: Show/hide gradient lines options</p>
                    <p><b>Alt+L</b>: Set focus to line density</p>
@@ -3202,6 +3373,7 @@ class MainWindow(QMainWindow):
     self.bothButton.setChecked(True)
 
     self.interrupt = MutableBool()
+    self.num_laplacian = False
     self.use_scratch = True
     self.scratchsize = {'max':parse_size(os.environ.get('PEGAMOID_MAXSCRATCH')), 'rec':None}
     if (self.scratchsize['max'] is None):
@@ -3696,6 +3868,8 @@ class MainWindow(QMainWindow):
     self.betaShortcut.activated.connect(self.select_beta)
     self.naturalShortcut = QShortcut(QKeySequence('E'), self)
     self.naturalShortcut.activated.connect(self.select_natural)
+    self.laplacianShortcut = QShortcut(QKeySequence('Ctrl+Shift+L'), self)
+    self.laplacianShortcut.activated.connect(self.toggle_laplacian)
     self.sortedBox.setShortcut('Shift+S')
     self.frozenButton.setShortcut('F')
     self.inactiveButton.setShortcut('I')
@@ -4634,6 +4808,7 @@ class MainWindow(QMainWindow):
     self.settings.setValue('box', self.boxBox.isChecked())
     self.settings.setValue('grid_points', str(self.gridPoints))
     self.settings.setValue('sorted', self.sortedBox.isChecked())
+    self.settings.setValue('numerical_laplacian', self.num_laplacian)
     self.settings.beginGroup('Texture')
     self.settings.setValue('ambient', self.textureDock.ambient)
     self.settings.setValue('diffuse', self.textureDock.diffuse)
@@ -4696,6 +4871,7 @@ class MainWindow(QMainWindow):
     self.gridPointsBox.setText(qt_to_py(self.settings.value('grid_points', '30'), str))
     self.gridPointsBox.editingFinished.emit()
     self.sortedBox.setChecked(qt_to_bool(self.settings.value('sorted', 'false')))
+    self.num_laplacian = qt_to_bool(self.settings.value('numerical_laplacian', 'false'))
     self.settings.beginGroup('Texture')
     self.textureDock.ambient = qt_to_py(self.settings.value('ambient', '0.0'), float)
     self.textureDock.diffuse = qt_to_py(self.settings.value('diffuse', '0.7'), float)
@@ -4928,7 +5104,10 @@ class MainWindow(QMainWindow):
         if (self.dens == 'State'):
           if (not is_it_spin):
             orblist[0] = 'Density'
-            orblist[-2] = 'Laplacian (numerical)'
+            if (self.num_laplacian):
+              orblist[-2] = 'Laplacian (numerical)'
+            else:
+              orblist[-2] = 'Laplacian'
           if (is_it_spin or ('beta' in self.spinlist)):
             orblist[-1] = 'Spin density'
         elif (self.dens == 'Spin'):
@@ -5349,14 +5528,20 @@ class MainWindow(QMainWindow):
         self._cache_file = None
         if (npoints < 100):
           return
-      self._cache_file = np.memmap(os.path.join(self._tmpdir, '{0}.cache'.format(__name__.lower())), dtype=dtype, mode='w+', shape=(sum(self.orbitals.N_bas), npoints))
-      self._cache_file[:,0] = np.nan
-      # Use remaining space for density cache
-      npoints = np.prod(ngrid)
-      maxdens = (self.scratchsize['max'] - self._cache_file.nbytes)//int(npoints*np.dtype(dtype).itemsize)
+      itemsize = np.dtype(dtype).itemsize
+      full_npoints = np.prod(ngrid)
+      maxdens = (self.scratchsize['max'] - nbas*npoints*itemsize)//int(full_npoints*itemsize)
       maxdens = min(10, maxdens)
+      dens_bytes = maxdens*int((full_npoints+1)*itemsize) if (maxdens > 0) else 0
+      if ((npoints == full_npoints) and (5*nbas*npoints*itemsize + dens_bytes <= self.scratchsize['max'])):
+        ncomp = 5
+      else:
+        ncomp = 1
+      self._cache_file = np.memmap(os.path.join(self._tmpdir, '{0}.cache'.format(__name__.lower())), dtype=dtype, mode='w+', shape=(ncomp, nbas, npoints))
+      self._cache_file[:,:,0] = np.nan
+      # Use remaining space for density cache
       if (maxdens > 0):
-        self._dens_cache = np.memmap(os.path.join(self._tmpdir, '{0}.dens_cache'.format(__name__.lower())), dtype=dtype, mode='w+', shape=(maxdens, npoints+1))
+        self._dens_cache = np.memmap(os.path.join(self._tmpdir, '{0}.dens_cache'.format(__name__.lower())), dtype=dtype, mode='w+', shape=(maxdens, full_npoints+1))
         self._dens_cache[:,0] = np.nan
         self._dens_list = [['', i] for i in range(maxdens)]
       else:
@@ -5655,7 +5840,7 @@ class MainWindow(QMainWindow):
       self.gradient.SetMapper(slm)
       set_opacity_wrapper(self.gradient, 0.1)
       self.gradient.GetProperty().SetLineWidth(3)
-    if (self.orbital == -2):
+    if ((self.orbital == -2) and self.num_laplacian):
       # Remove outer points from Laplacian
       e = vtk.vtkExtractVOI()
       try:
@@ -6444,6 +6629,19 @@ class MainWindow(QMainWindow):
     if (index >= 0):
       self.spinButton.setCurrentIndex(index)
 
+  def toggle_laplacian(self):
+    if (not self.orbitalButton.isEnabled()):
+      return
+    self.num_laplacian = not self.num_laplacian
+    item = self.orbitalButton.findData(-2)
+    if (item >= 0):
+      if (self.num_laplacian):
+        self.orbitalButton.setItemText(item, 'Laplacian (numerical)')
+      else:
+        self.orbitalButton.setItemText(item, 'Laplacian')
+    if (self.orbital == -2):
+      self.build_surface()
+
   def increase_isovalue(self, more=False):
     if (not self.isovalueSlider.isEnabled()):
       return
@@ -6522,7 +6720,7 @@ class MainWindow(QMainWindow):
     python_version = sys.version
     vtk_version = vtk.vtkVersion.GetVTKVersion()
     env = []
-    for var in ['PEGAMOID_NO_QGL', 'PEGAMOID_MAXSCRATCH', 'PEGAMOID_DISABLE_OPACITY']:
+    for var in ['PEGAMOID_NO_QGL', 'PEGAMOID_MAXSCRATCH', 'PEGAMOID_DISABLE_OPACITY', 'PEGAMOID_NUMERICAL_LAPLACIAN']:
       val = os.environ.get(var, None)
       if val:
         env.append('{0}={1}'.format(var, val))
@@ -7067,7 +7265,7 @@ class TextureDock(QDockWidget):
     self.IBV3Button = QPushButton('IboView 3')
     self.interpolationLabel = QLabel('Interpolation:')
     self.interpolationButton = QComboBox()
-    self.interpolationButton.addItems([u'Flat', u'Gouraud', u'Phong'])
+    self.interpolationButton.addItems([u'Flat', u'Smooth'])
     self.representationLabel = QLabel('Representation:')
     self.representationButton = QComboBox()
     self.representationButton.addItems([u'Points', u'Wireframe', u'Surface'])
@@ -7239,7 +7437,7 @@ class TextureDock(QDockWidget):
     self.IBV3Button.setToolTip('IboView\'s "sooooo shiny" preset')
     self.IBV3Button.setWhatsThis('Loads the IboView3 texture.')
     self.interpolationButton.setToolTip('Choose interpolation method for the surface normals')
-    self.interpolationButton.setWhatsThis('Selects between different types on interpolation for the surface normal: flat (no interpolation), Gouraud and Phong (both give the same smooth result).')
+    self.interpolationButton.setWhatsThis('Selects between different types on interpolation for the surface normal: flat (no interpolation), smooth (interpolated normals).')
     self.representationButton.setToolTip('Choose the type of representation for the isosurface')
     self.representationButton.setWhatsThis('Selects between different types of representation: points, wireframe or surface.')
     self.sizeBox.setToolTip('Point or line width for points and wireframe representations')
@@ -7309,7 +7507,7 @@ class TextureDock(QDockWidget):
     self.RGBButton.clicked.connect(partial(self.color_preset, 'RGB'))
     self.CMYButton.clicked.connect(partial(self.color_preset, 'CMY'))
 
-    self.interpolationButton.setCurrentIndex(1) # Gouraud
+    self.interpolationButton.setCurrentIndex(1) # Smooth
     self.representationButton.setCurrentIndex(2) # Surface
     self.sizeBox.setValue(1)
     self.preset('metal')

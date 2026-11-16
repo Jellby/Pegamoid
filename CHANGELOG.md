@@ -1,10 +1,14 @@
 **2.14.0** (2026-11-xx)
 
-New feature:
-* Support sticks-only representation (a.k.a. licorice) for the molecule
+New features:
+* Sticks-only representation (a.k.a. licorice) for the molecule
+* Analytical Laplacian (Ctrl+Shift+L to toggle with numerical)
 
-Bug fix:
-* Mixture of Cartesian and spherical shells
+Performance improvement:
+* Faster evaluation of atomic orbitals and electron densities
+
+Bug fix: 
+* Invalidate angular component when mixing spherical and Cartesian shells 
 
 **2.13.0** (2026-07-07)
 

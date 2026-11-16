@@ -67,6 +67,10 @@ For any orbital or density, gradient lines can be computed and displayed
 for reduced subsets of orbitals (for instance, only for the active orbitals),
 and the user can write arbitrary notes for each orbital.
 
+The Laplacian of the electron density is computed analytically by default.
+If this is too slow, it can be switched to numerical with the Ctrl+Shift+L
+keyboard shortcut.
+
 The value, opacity, colors and texture properties used to display isurfaces can
 be adjusted and the display of the following elements can be toggled:
 
