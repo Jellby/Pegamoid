@@ -1,4 +1,4 @@
-**2.14.0** (2026-11-xx)
+**2.14.0** (2026-11-18)
 
 New features:
 * Sticks-only representation (a.k.a. licorice) for the molecule
@@ -7,8 +7,10 @@ New features:
 Performance improvement:
 * Faster evaluation of atomic orbitals and electron densities
 
-Bug fix: 
+Bug fixes: 
 * Invalidate angular component when mixing spherical and Cartesian shells 
+* Support for VTK 9.7
+* Fix missing surfaces (at least in some cases)
 
 **2.13.0** (2026-07-07)
 

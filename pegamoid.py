@@ -3986,10 +3986,13 @@ class MainWindow(QMainWindow):
     framelayout.setContentsMargins(0, 0, 0, 0)
     self.frame.setLayout(framelayout)
 
+    rw = self.vtkWidget.GetRenderWindow()
+    rw.SetAlphaBitPlanes(1)
+    rw.SetMultiSamples(0)
     self.ren = vtk.vtkRenderer()
     self.ren.UseDepthPeelingOn()
     self.ren.SetMaximumNumberOfPeels(20)
-    self.vtkWidget.GetRenderWindow().AddRenderer(self.ren)
+    rw.AddRenderer(self.ren)
     self.iren = self.vtkWidget.GetRenderWindow().GetInteractor()
     self.iren.SetInteractorStyle(vtk.vtkInteractorStyleTrackballCamera())
     #self.iren.Initialize()
@@ -4413,10 +4416,10 @@ class MainWindow(QMainWindow):
   @panel.setter
   def panel(self, value):
     if (self._panel_actor is not None):
-      self.ren.RemoveActor2D(self._panel_actor)
+      self.ren.RemoveViewProp(self._panel_actor)
     self._panel_actor = value
     if (self._panel_actor is not None):
-      self.ren.AddActor2D(self._panel_actor)
+      self.ren.AddViewProp(self._panel_actor)
     self._panel_changed(value)
 
   def _panel_changed(self, new):
