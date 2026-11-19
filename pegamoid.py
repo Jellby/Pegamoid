@@ -2783,6 +2783,7 @@ class ScrollMessageBox(QDialog):
                    <p><b>Shift+M</b>: Toggle visibility of atoms without basis functions</p>
                    <p><b>Shift+A</b>: Toggle antialiasing to reduce image pixelation</p>
                    <p><b>Shift+B</b>: Configure background colors</p>
+                   <p><b>Shift+X</b>: Toggle axis orientation widget</p>
                    <p><b>{0}</b>: Load file</p>
                    <p><b>Ctrl+R</b>: Overwrite file</p>
                    <p><b>Ctrl+H</b>: Save HDF5 file</p>
@@ -2942,6 +2943,10 @@ class TakeScreenshot(QDialog):
       if (self.parent().panel is not None):
         self.parent().panel.VisibilityOff()
         panel_changed = True
+    axes_changed = False
+    if ((self.parent().axisWidget is not None) and self.parent().axisWidget.GetEnabled()):
+      self.parent().axisWidget.Off()
+      axes_changed = True
 
     wti = vtk.vtkWindowToImageFilter()
     wti.SetInput(renwin)
@@ -2972,6 +2977,9 @@ class TakeScreenshot(QDialog):
       w.SetInputData(wti.GetOutput())
     if (panel_changed):
       self.parent().panel.VisibilityOn()
+    if (axes_changed):
+      self.parent().axisWidget.On()
+    if (panel_changed or axes_changed):
       self.parent().vtk_update()
     w.Write()
 
@@ -3422,6 +3430,8 @@ class MainWindow(QMainWindow):
     self.BGColorAction = self.viewMenu.addAction('&Background color...')
     self.antialiasAction = self.viewMenu.addAction('&Antialiasing')
     self.antialiasAction.setCheckable(True)
+    self.axisWidgetAction = self.viewMenu.addAction('A&xis widget')
+    self.axisWidgetAction.setCheckable(True)
     self.helpMenu = MenuTT('&Help')
     self.mainMenu.addMenu(self.helpMenu)
     self.keysAction = self.helpMenu.addAction('&Keys')
@@ -3574,6 +3584,7 @@ class MainWindow(QMainWindow):
     self.hideMMAction.setToolTip('Toggle hiding atoms without basis functions (e.g. MM atoms)')
     self.BGColorAction.setToolTip('Configure the background color')
     self.antialiasAction.setToolTip('Toggle antialiasing (reduce pixelation)')
+    self.axisWidgetAction.setToolTip('Toggle axis orientation widget')
     self.keysAction.setToolTip('Show list of hotkeys')
     self.widgetHelpAction.setToolTip('Show more help about some particular interface item')
     self.aboutAction.setToolTip('Show information about {0} and environment'.format(__name__))
@@ -3842,6 +3853,7 @@ class MainWindow(QMainWindow):
     self.hideMMAction.setShortcut(QKeySequence('Shift+M'))
     self.BGColorAction.setShortcut(QKeySequence('Shift+B'))
     self.antialiasAction.setShortcut(QKeySequence('Shift+A'))
+    self.axisWidgetAction.setShortcut(QKeySequence('Shift+X'))
     self.collapseButton.setShortcut(QKeySequence('Ctrl+_'))
     self.listButton.setShortcut('Ctrl+L')
     self.prevDensShortcut = QShortcut(QKeySequence('Alt+PgUp'), self)
@@ -3937,6 +3949,7 @@ class MainWindow(QMainWindow):
     self.hideMMAction.triggered.connect(self.toggleMM)
     self.BGColorAction.triggered.connect(self.config_bgcolor)
     self.antialiasAction.triggered.connect(self.toggleAA)
+    self.axisWidgetAction.triggered.connect(self.toggle_axis_widget)
     self.fileButton.clicked.connect(self.load_file)
     self.collapseButton.toggled.connect(self.collapse_options)
     self.densityTypeButton.currentIndexChanged.connect(self.densityTypeButton_changed)
@@ -3998,6 +4011,23 @@ class MainWindow(QMainWindow):
     #self.iren.Initialize()
     t = Initializer(self)
     t.wait()
+
+    try:
+      self.axisWidget = vtk.vtkCameraOrientationWidget()
+      self.axisWidget.SetParentRenderer(self.ren)
+      rep = self.axisWidget.GetRepresentation()
+      col = vtk.vtkPropCollection()
+      rep.GetActors(col)
+      if (col.GetNumberOfItems() > 0):
+        container = col.GetItemAsObject(0)
+        container.ForceOpaqueOn()
+        container.SetPosition(0.0, 0.0, -1.5)
+    except AttributeError:
+      axes = vtk.vtkAxesActor()
+      self.axisWidget = vtk.vtkOrientationMarkerWidget()
+      self.axisWidget.SetOrientationMarker(axes)
+      self.axisWidget.SetInteractor(self.iren)
+      self.axisWidget.SetViewport(0.8, 0.8, 1.0, 1.0)
 
     self.lut = vtk.vtkLookupTable()
     self.lut.SetNumberOfTableValues(3)
@@ -4802,6 +4832,7 @@ class MainWindow(QMainWindow):
     self.settings.setValue('auto_align', self.autoAlignAction.isChecked())
     self.settings.setValue('orthographic', self.orthographicAction.isChecked())
     self.settings.setValue('antialiasing', self.antialiasAction.isChecked())
+    self.settings.setValue('axis_widget', self.axisWidgetAction.isChecked())
     self.settings.setValue('use_scratch', self.use_scratch)
     self.settings.setValue('scratch_size', str(self.scratchsize['max']))
     self.settings.setValue('molecule_type', self.moleculeButton.currentText())
@@ -4858,6 +4889,8 @@ class MainWindow(QMainWindow):
     self.orthographic(self.orthographicAction.isChecked())
     self.antialiasAction.setChecked(qt_to_bool(self.settings.value('antialiasing', 'false')))
     self.toggleAA(self.antialiasAction.isChecked())
+    self.axisWidgetAction.setChecked(qt_to_bool(self.settings.value('axis_widget', 'true')))
+    self.toggle_axis_widget(self.axisWidgetAction.isChecked())
     self.use_scratch = qt_to_bool(self.settings.value('use_scratch', 'true'))
     self.scratchsize['max'] = qt_to_py(self.settings.value('scratch_size', '1073741824'), int) # 1GiB
     maxscratch = parse_size(os.environ.get('PEGAMOID_MAXSCRATCH'))
@@ -5231,6 +5264,7 @@ class MainWindow(QMainWindow):
     pd = vtk.vtkPolyData()
     pd.SetPoints(pts)
     pd.GetPointData().AddArray(vtkl)
+    not_reset = (self.orbitals.type == 'hdf5') and (type(self.orbitals.inporb) is int)
     # Add actor for molecule (nb = no basis)
     mol = vtk.vtkMolecule()
     mol_nb = vtk.vtkMolecule()
@@ -6085,7 +6119,7 @@ class MainWindow(QMainWindow):
 
   def toggle_names(self):
     if (self.names is None):
-      return
+       return
     if (self.namesBox.isChecked()):
       self.names.VisibilityOn()
     else:
@@ -6812,6 +6846,15 @@ class MainWindow(QMainWindow):
 
   def toggleAA(self, value):
     self.ren.SetUseFXAA(value)
+    self.vtk_update()
+
+  def toggle_axis_widget(self, value):
+    self.axisWidget.SetEnabled(value)
+    if (value):
+      try:
+        self.axisWidget.InteractiveOff()
+      except AttributeError:
+        pass
     self.vtk_update()
 
   def vtk_update(self):

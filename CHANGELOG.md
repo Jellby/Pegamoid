@@ -1,3 +1,8 @@
+**x.xx.x** (xxxx-xx-xx)
+
+New features:
+* Axis orientation widget (Shift+X to toggle)
+
 **2.14.0** (2026-11-18)
 
 New features:
