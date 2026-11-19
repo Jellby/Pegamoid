@@ -2772,7 +2772,7 @@ class ScrollMessageBox(QDialog):
     scroll.setMinimumWidth(400)
     scroll.setHtml('''
                    <p>In the render window:<br>
-                   &nbsp;&nbsp;<b>Left button</b>: Rotate<br>
+                   &nbsp;&nbsp;<b>Left button</b>: Rotate (click on an atom to toggle its name)<br>
                    &nbsp;&nbsp;<b>Right button</b>, <b>Ctrl+Shift+Left button</b>, <b>Wheel</b>: Zoom<br>
                    &nbsp;&nbsp;<b>Middle button</b>, <b>Shift+Left button</b>: Translate<br>
                    &nbsp;&nbsp;<b>Ctrl+Left button</b>: Rotate in the screen plane</p>
@@ -3311,6 +3311,12 @@ class MainWindow(QMainWindow):
     self._mol_actor = None
     self._mol_nb_actor = None
     self._names_actor = None
+    self._show_names = []
+    self._atom_xyz = None
+    self._atom_r_vdw = None
+    self._atom_r_nuc = None
+    self._atom_has_basis = None
+    self._click_pos = None
     self._box_actor = None
     self._axes_actor = None
     self._gradient_actor = None
@@ -3647,7 +3653,7 @@ class MainWindow(QMainWindow):
     self.moleculeButton.setToolTip('Set molecule representation')
     self.moleculeButton.setWhatsThis('Select the type of representation used for the molecule: balls and sticks, sticks only, smaller nuclei, or none.<br>Key: <b>Ctrl+A</b>')
     self.namesBox.setToolTip('Show/hide the atom names')
-    self.namesBox.setWhatsThis('If checked, text labels with the available names are shown at the nucleus or center positions.<br>Key: <b>Ctrl+M</b>')
+    self.namesBox.setWhatsThis('If checked, text labels with the available names are shown at the nucleus or center positions. Individual atom names can also be toggled by clicking on the atoms.<br>Key: <b>Ctrl+M</b>')
     self.boxBox.setToolTip('Show/hide the grid box')
     self.boxBox.setWhatsThis('If checked, the outline of the current grid box is displayed.<br>Key: <b>Ctrl+B</b>')
     self.boxSizeBox.setToolTip('Set the box size in x, y, z (in bohr)')
@@ -3994,7 +4000,7 @@ class MainWindow(QMainWindow):
       self.vtkWidget = SimpleVTK(self.frame, stereo=1)
     except:
       self.vtkWidget = SimpleVTK(self.frame, Qt.WindowFlags(), stereo=1)
-    self.vtkWidget.setWhatsThis('Render window where the orbitals are displayed. Click and drag with the primary (left) mouse button to rotate; use the secondary (right) button, the wheel, or Ctrl+Shift+primary to zoom; the tertiary (middle) button or Shift+primary to translate; Ctrl+primary to rotate in the screen plane.')
+    self.vtkWidget.setWhatsThis('Render window where the orbitals are displayed. Click on an atom to toggle its name label; click and drag with the primary (left) mouse button to rotate; use the secondary (right) button, the wheel, or Ctrl+Shift+primary to zoom; the tertiary (middle) button or Shift+primary to translate; Ctrl+primary to rotate in the screen plane.')
     framelayout.addWidget(self.vtkWidget)
     framelayout.setContentsMargins(0, 0, 0, 0)
     self.frame.setLayout(framelayout)
@@ -4007,7 +4013,10 @@ class MainWindow(QMainWindow):
     self.ren.SetMaximumNumberOfPeels(20)
     rw.AddRenderer(self.ren)
     self.iren = self.vtkWidget.GetRenderWindow().GetInteractor()
-    self.iren.SetInteractorStyle(vtk.vtkInteractorStyleTrackballCamera())
+    style = vtk.vtkInteractorStyleTrackballCamera()
+    style.AddObserver(vtk.vtkCommand.LeftButtonPressEvent, self.left_button_press)
+    style.AddObserver(vtk.vtkCommand.LeftButtonReleaseEvent, self.left_button_release)
+    self.iren.SetInteractorStyle(style)
     #self.iren.Initialize()
     t = Initializer(self)
     t.wait()
@@ -4836,7 +4845,7 @@ class MainWindow(QMainWindow):
     self.settings.setValue('use_scratch', self.use_scratch)
     self.settings.setValue('scratch_size', str(self.scratchsize['max']))
     self.settings.setValue('molecule_type', self.moleculeButton.currentText())
-    self.settings.setValue('names', self.namesBox.isChecked())
+    self.settings.setValue('names', self.namesBox.checkState() == Qt.Checked)
     self.settings.setValue('opacity', self.opacity)
     self.settings.setValue('nodal_surface', self.nodesBox.isChecked())
     self.settings.setValue('box', self.boxBox.isChecked())
@@ -5254,17 +5263,14 @@ class MainWindow(QMainWindow):
       r = np.power(r, 1.0/3)
     r[r<0.5] = 0.5
     # Create VTK objects
-    vtkl = vtk.vtkStringArray()
-    for c in self.orbitals.centers:
-      vtkl.InsertNextValue(c['name'])
-    vtkl.SetName('labels')
-    pts = vtk.vtkPoints()
-    for c in self.orbitals.centers:
-      pts.InsertNextPoint(*c['xyz'])
-    pd = vtk.vtkPolyData()
-    pd.SetPoints(pts)
-    pd.GetPointData().AddArray(vtkl)
     not_reset = (self.orbitals.type == 'hdf5') and (type(self.orbitals.inporb) is int)
+    if ((not not_reset) or (len(self._show_names) != len(self.orbitals.centers))):
+      if (self.namesBox.checkState() == Qt.PartiallyChecked):
+        self.namesBox.blockSignals(True)
+        self.namesBox.setCheckState(Qt.Unchecked)
+        self.namesBox.setTristate(False)
+        self.namesBox.blockSignals(False)
+      self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
     # Add actor for molecule (nb = no basis)
     mol = vtk.vtkMolecule()
     mol_nb = vtk.vtkMolecule()
@@ -5287,6 +5293,10 @@ class MainWindow(QMainWindow):
     molb = vtk.vtkMolecule()
     molb.DeepCopy(bp.GetOutput())
     pt = vtk.vtkPeriodicTable()
+    self._atom_xyz = np.array([c['xyz'] for c in self.orbitals.centers])
+    self._atom_r_vdw = np.array([0.3*pt.GetVDWRadius(c['Z']) for c in self.orbitals.centers])
+    self._atom_r_nuc = 0.1*r
+    self._atom_has_basis = np.array([not isEmpty(c.get('basis', [0])) for c in self.orbitals.centers], dtype=bool)
     # Fix default bonds
     for i in range(molb.GetNumberOfBonds()):
       bond = molb.GetBond(i)
@@ -5328,10 +5338,6 @@ class MainWindow(QMainWindow):
     self.set_representation(self.moleculeButton.currentIndex())
     # Add actor for names
     l = vtk.vtkLabeledDataMapper()
-    try:
-      l.SetInputData(pd)
-    except AttributeError:
-      l.SetInput(pd)
     l.SetLabelModeToLabelFieldData()
     l.SetFieldDataName('labels')
     l.GetLabelTextProperty().SetColor(0, 0, 0)
@@ -5346,6 +5352,7 @@ class MainWindow(QMainWindow):
     l.GetLabelTextProperty().SetVerticalJustificationToCentered()
     self.names = vtk.vtkActor2D()
     self.names.SetMapper(l)
+    self.update_names()
 
   def new_box(self, align=False):
     if (align or self.autoAlignAction.isChecked()):
@@ -6117,14 +6124,119 @@ class MainWindow(QMainWindow):
         mm.SetRenderBonds(False)
         mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
 
-  def toggle_names(self):
-    if (self.names is None):
-       return
-    if (self.namesBox.isChecked()):
+  def update_names(self):
+    if ((self.names is None) or (self.orbitals is None)):
+      return
+    hide_mm = self.hideMMAction.isChecked()
+    pts = vtk.vtkPoints()
+    vtkl = vtk.vtkStringArray()
+    vtkl.SetName('labels')
+    shown_active = []
+    for c, show, has_b in zip(self.orbitals.centers, self._show_names, self._atom_has_basis):
+      if (has_b or (not hide_mm)):
+        shown_active.append(show)
+        if (show):
+          pts.InsertNextPoint(*c['xyz'])
+          vtkl.InsertNextValue(c['name'])
+    pd = vtk.vtkPolyData()
+    pd.SetPoints(pts)
+    pd.GetPointData().AddArray(vtkl)
+    l = self.names.GetMapper()
+    try:
+      l.SetInputData(pd)
+    except AttributeError:
+      l.SetInput(pd)
+    self.namesBox.blockSignals(True)
+    if (shown_active and all(shown_active)):
+      self.namesBox.setCheckState(Qt.Checked)
+      self.namesBox.setTristate(False)
+    elif (any(shown_active)):
+      self.namesBox.setCheckState(Qt.PartiallyChecked)
+    else:
+      self.namesBox.setCheckState(Qt.Unchecked)
+      self.namesBox.setTristate(False)
+    self.namesBox.blockSignals(False)
+    if (any(shown_active)):
       self.names.VisibilityOn()
     else:
       self.names.VisibilityOff()
     self.vtk_update()
+
+  def toggle_names(self, state=None):
+    if (self.names is None):
+      return
+    if (state is not None):
+      if (state == Qt.PartiallyChecked):
+        self.namesBox.blockSignals(True)
+        self.namesBox.setCheckState(Qt.Checked)
+        self.namesBox.setTristate(False)
+        self.namesBox.blockSignals(False)
+      else:
+        self.namesBox.setTristate(False)
+      self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
+    elif (self.namesBox.checkState() != Qt.PartiallyChecked):
+      self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
+    self.update_names()
+
+  def left_button_press(self, obj, event):
+    if (self.iren.GetShiftKey() or self.iren.GetControlKey() or self.iren.GetAltKey()):
+      self._click_pos = None
+    else:
+      self._click_pos = self.iren.GetEventPosition()
+    obj.OnLeftButtonDown()
+
+  def left_button_release(self, obj, event):
+    obj.OnLeftButtonUp()
+    if (self._click_pos is None):
+      return
+    pos = self.iren.GetEventPosition()
+    click_pos = self._click_pos
+    self._click_pos = None
+    if ((pos[0] - click_pos[0])**2 + (pos[1] - click_pos[1])**2 <= 9):
+      self.pick_atom(*pos)
+
+  def pick_atom(self, x, y):
+    if ((self.orbitals is None) or (self.mol is None) or (self.names is None)):
+      return
+    rep = self.moleculeButton.currentIndex()
+    hide_mm = self.hideMMAction.isChecked()
+    shown = np.array(self._show_names, dtype=bool)
+    if (rep == 0):
+      radii = np.where(shown & (self._atom_r_vdw == 0.0), self._atom_r_nuc, self._atom_r_vdw)
+    elif (rep == 1):
+      radii = np.where(self._atom_has_basis, 0.075, self._atom_r_nuc)
+    elif (rep == 2):
+      radii = self._atom_r_nuc.copy()
+    else:
+      radii = np.where(shown, self._atom_r_nuc, 0.0)
+    if (hide_mm):
+      radii = np.where(self._atom_has_basis, radii, 0.0)
+    if (not np.any(radii > 0.0)):
+      return
+    self.ren.SetDisplayPoint(x, y, 0.0)
+    self.ren.DisplayToWorld()
+    p0 = np.array(self.ren.GetWorldPoint())
+    p0 = p0[:3] / p0[3]
+    self.ren.SetDisplayPoint(x, y, 1.0)
+    self.ren.DisplayToWorld()
+    p1 = np.array(self.ren.GetWorldPoint())
+    p1 = p1[:3] / p1[3]
+    d = p1 - p0
+    norm = np.linalg.norm(d)
+    if (norm == 0.0):
+      return
+    d /= norm
+    v = self._atom_xyz - p0
+    t_proj = np.dot(v, d)
+    b2 = np.einsum('ij,ij->i', v, v) - t_proj**2
+    r2 = radii**2
+    hit = (radii > 0.0) & (b2 <= r2) & (t_proj >= 0.0)
+    if (not np.any(hit)):
+      return
+    t_hit = np.where(hit, t_proj - np.sqrt(np.maximum(0.0, r2 - b2)), np.inf)
+    idx = int(np.argmin(t_hit))
+    self._show_names[idx] = not self._show_names[idx]
+    self.update_names()
 
   def toggle_box(self):
     if (self.box is None):
@@ -6842,6 +6954,7 @@ class MainWindow(QMainWindow):
       self.mol_nb.VisibilityOff()
     else:
       self.mol_nb.VisibilityOn()
+    self.update_names()
     self.vtk_update()
 
   def toggleAA(self, value):

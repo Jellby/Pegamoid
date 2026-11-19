@@ -2,6 +2,7 @@
 
 New features:
 * Axis orientation widget (Shift+X to toggle)
+* Click on atoms to toggle their label
 
 **2.14.0** (2026-11-18)
 
