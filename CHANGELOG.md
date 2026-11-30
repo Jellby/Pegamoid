@@ -1,8 +1,9 @@
 **x.xx.x** (xxxx-xx-xx)
 
 New features:
-* Axis orientation widget (Shift+X to toggle)
 * Click on atoms to toggle their label
+* Axis orientation widget (Shift+X to toggle)
+* Specify image size when saving as PNG
 
 **2.14.0** (2026-11-18)
 

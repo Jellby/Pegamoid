@@ -14,7 +14,7 @@ import traceback
 import sys
 tb = ''
 try:
-  from qtpy.QtCore import Qt, QObject, QThread, QEvent, QSettings
+  from qtpy.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer
   from qtpy.QtWidgets import *
   from qtpy.QtGui import QPixmap, QIcon, QKeySequence, QColor, QPalette, QScreen, QCursor
   import qtpy
@@ -28,14 +28,14 @@ try:
 except:
   tb += traceback.format_exc()
   try:
-    from PyQt5.QtCore import Qt, QObject, QThread, QEvent, QSettings, PYQT_VERSION_STR, QT_VERSION_STR
+    from PyQt5.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, PYQT_VERSION_STR, QT_VERSION_STR
     from PyQt5.QtWidgets import *
     from PyQt5.QtGui import QPixmap, QIcon, QKeySequence, QColor, QPalette, QScreen, QCursor
     QtVersion = 'PyQt5 {0} (Qt {1})'.format(PYQT_VERSION_STR, QT_VERSION_STR)
   except ImportError:
     tb += traceback.format_exc()
     try:
-      from PyQt4.QtCore import Qt, QObject, QThread, QEvent, QSettings, PYQT_VERSION_STR, QT_VERSION_STR
+      from PyQt4.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, PYQT_VERSION_STR, QT_VERSION_STR
       from PyQt4.QtGui import *
       QtVersion = 'PyQt4 {0} (Qt {1})'.format(PYQT_VERSION_STR, QT_VERSION_STR)
     except ImportError:
@@ -2864,6 +2864,11 @@ class LineEditWithButton(QLineEdit):
     self.button.move(self.rect().right() - frameWidth - sz.width(), (self.rect().bottom() + 1 - sz.height())//2)
   def setButton(self, text):
     self.button.setText(text)
+    sz = self.button.sizeHint()
+    frameWidth = self.style().pixelMetric(QStyle.PM_DefaultFrameWidth)
+    self.setStyleSheet('QLineEdit {{padding-right: {0}px;}}'.format((sz.width() if text else 0) + frameWidth + 1))
+    self.button.resize(sz)
+    self.button.move(self.rect().right() - frameWidth - sz.width(), (self.rect().bottom() + 1 - sz.height())//2)
     self.button.setVisible(bool(text))
 
 
@@ -2873,11 +2878,23 @@ class TakeScreenshot(QDialog):
     super().__init__(*args, **kwargs)
     self.setWindowTitle('Save PNG image')
     self.setSizeGripEnabled(True)
+    self._custom_width = None
+    self._custom_height = None
     self.fileLabel = QLabel('&Filename:')
     self.fileBox = QLineEdit()
     self.fileBox.setMinimumWidth(200)
     self.fileLabel.setBuddy(self.fileBox)
     self.fileButton = QPushButton('...')
+    self.widthLabel = QLabel('&Width:')
+    self.widthBox = LineEditWithButton()
+    self.widthBox.setFixedWidth(80)
+    self.widthBox.setButton(u'↺')
+    self.widthLabel.setBuddy(self.widthBox)
+    self.heightLabel = QLabel('&Height:')
+    self.heightBox = LineEditWithButton()
+    self.heightBox.setFixedWidth(80)
+    self.heightBox.setButton(u'↺')
+    self.heightLabel.setBuddy(self.heightBox)
     self.transparentBox = QCheckBox('&Transparent background:')
     self.transparentBox.setLayoutDirection(Qt.RightToLeft)
     self.transparentBox.setChecked(True)
@@ -2886,37 +2903,198 @@ class TakeScreenshot(QDialog):
     bbox = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
     self.saveButton = bbox.button(QDialogButtonBox.Save)
     self.saveButton.setEnabled(False)
+    self.statusLabel = QLabel('')
+    self._status_timer = QTimer(self)
+    self._status_timer.setSingleShot(True)
+    self._status_timer.timeout.connect(self.clear_status)
     hbox1 = QHBoxLayout()
     hbox1.addWidget(self.fileLabel)
     hbox1.addWidget(self.fileBox)
     hbox1.addWidget(self.fileButton)
+    hbox_sz = QHBoxLayout()
+    hbox_sz.addWidget(self.widthLabel)
+    hbox_sz.addWidget(self.widthBox)
+    hbox_sz.addSpacing(10)
+    hbox_sz.addWidget(self.heightLabel)
+    hbox_sz.addWidget(self.heightBox)
+    hbox_sz.addStretch(1)
     hbox2 = QHBoxLayout()
     hbox2.addWidget(self.transparentBox)
     hbox2.addStretch(1)
     hbox3 = QHBoxLayout()
     hbox3.addWidget(self.panelBox)
     hbox3.addStretch(1)
+    hbox4 = QHBoxLayout()
+    hbox4.addWidget(self.statusLabel)
+    hbox4.addStretch(1)
+    hbox4.addWidget(bbox)
     vbox = QVBoxLayout()
     vbox.addLayout(hbox1)
+    vbox.addLayout(hbox_sz)
     vbox.addLayout(hbox2)
     vbox.addLayout(hbox3)
     vbox.addStretch(1)
-    vbox.addWidget(bbox)
+    vbox.addLayout(hbox4)
     self.setLayout(vbox)
     self.fileBox.textChanged.connect(self.toggle_state)
+    self.widthBox.textChanged.connect(lambda _: self.clear_status())
+    self.widthBox.editingFinished.connect(self.widthBox_changed)
+    self.widthBox.button.clicked.connect(self.reset_width)
+    self.heightBox.textChanged.connect(lambda _: self.clear_status())
+    self.heightBox.editingFinished.connect(self.heightBox_changed)
+    self.heightBox.button.clicked.connect(self.reset_height)
+    self.transparentBox.toggled.connect(lambda _: self.clear_status())
+    self.panelBox.toggled.connect(lambda _: self.clear_status())
     self.fileButton.clicked.connect(self.select_file)
     bbox.accepted.connect(self.save_screenshot)
     bbox.rejected.connect(self.close)
     self.fileBox.setToolTip('Filename for the saved image')
-    self.fileBox.setWhatsThis('Type the filename for the saved image, or select it using the button to the right. The file. The file will be overwritten.')
+    self.fileBox.setWhatsThis('Type the filename for the saved image, or select it using the button to the right. The file will be overwritten.')
     self.fileButton.setToolTip('Select saved file')
-    self.fileButton.setWhatsThis('Select the file to save the image in, or type the filename in the box to the left. The file. The file will be overwritten.')
+    self.fileButton.setWhatsThis('Select the file to save the image in, or type the filename in the box to the left. The file will be overwritten.')
+    self.widthBox.setToolTip('Width (in pixels) of the saved image')
+    self.widthBox.setWhatsThis('Specify the width in pixels of the exported PNG image. This affects only the saved image, not the main window.')
+    self.heightBox.setToolTip('Height (in pixels) of the saved image')
+    self.heightBox.setWhatsThis('Specify the height in pixels of the exported PNG image. This affects only the saved image, not the main window.')
     self.transparentBox.setToolTip('Make the background transparent, or show its current color')
     self.transparentBox.setWhatsThis('If checked, the saved image will have transparent background.')
     self.panelBox.setToolTip('Show or hide the text panel')
     self.panelBox.setWhatsThis('If checked, the text panel with orbital information will be included in the saved image.')
+    self.sync_default_size(force=True)
+
+  @property
+  def custom_width(self):
+    return self._custom_width
+
+  @property
+  def custom_height(self):
+    return self._custom_height
+
+  def default_size(self):
+    try:
+      w, h = self.parent().vtkWidget.GetRenderWindow().GetSize()
+      if ((w > 0) and (h > 0)):
+        return (int(w), int(h))
+    except:
+      pass
+    return (max(1, self.parent().vtkWidget.width()), max(1, self.parent().vtkWidget.height()))
+
+  def image_size(self):
+    def_w, def_h = self.default_size()
+    w = self._custom_width if (self._custom_width is not None) else def_w
+    h = self._custom_height if (self._custom_height is not None) else def_h
+    return (w, h)
+
+  def sync_default_size(self, force=False):
+    def_w, def_h = self.default_size()
+    self.widthBox.button.setToolTip('Reset image width to current window width ({0} px)'.format(def_w))
+    self.widthBox.button.setWhatsThis('Reset the exported image width back to the current render window width ({0} pixels).'.format(def_w))
+    self.heightBox.button.setToolTip('Reset image height to current window height ({0} px)'.format(def_h))
+    self.heightBox.button.setWhatsThis('Reset the exported image height back to the current render window height ({0} pixels).'.format(def_h))
+    if ((self._custom_width is None) and (force or (not self.widthBox.hasFocus()))):
+      self.widthBox.blockSignals(True)
+      self.widthBox.setText('{0}'.format(def_w))
+      self.widthBox.blockSignals(False)
+    if ((self._custom_height is None) and (force or (not self.heightBox.hasFocus()))):
+      self.heightBox.blockSignals(True)
+      self.heightBox.setText('{0}'.format(def_h))
+      self.heightBox.blockSignals(False)
+
+  def showEvent(self, event):
+    super().showEvent(event)
+    self.sync_default_size(force=True)
+
+  def set_custom_width(self, value):
+    if ((value is None) or (str(value).strip() == '')):
+      self._custom_width = None
+    else:
+      try:
+        v = int(value)
+        assert 32 <= v <= 16384
+        self._custom_width = v
+      except:
+        self._custom_width = None
+    w, _ = self.image_size()
+    self.widthBox.blockSignals(True)
+    self.widthBox.setText('{0}'.format(w))
+    self.widthBox.blockSignals(False)
+
+  def set_custom_height(self, value):
+    if ((value is None) or (str(value).strip() == '')):
+      self._custom_height = None
+    else:
+      try:
+        v = int(value)
+        assert 32 <= v <= 16384
+        self._custom_height = v
+      except:
+        self._custom_height = None
+    _, h = self.image_size()
+    self.heightBox.blockSignals(True)
+    self.heightBox.setText('{0}'.format(h))
+    self.heightBox.blockSignals(False)
+
+  def reset_width(self):
+    self.clear_status()
+    self.set_custom_width(None)
+    self.sync_default_size(force=True)
+
+  def reset_height(self):
+    self.clear_status()
+    self.set_custom_height(None)
+    self.sync_default_size(force=True)
+
+  def widthBox_changed(self):
+    txt = str(self.widthBox.text()).strip().lower()
+    if (txt in ('', 'def')):
+      self.set_custom_width(None)
+      return
+    def_w, _ = self.default_size()
+    try:
+      value = int(txt)
+      assert 32 <= value <= 16384
+      if ((self._custom_width is not None) or (value != def_w)):
+        self._custom_width = value
+    except:
+      pass
+    w, _ = self.image_size()
+    self.widthBox.blockSignals(True)
+    self.widthBox.setText('{0}'.format(w))
+    self.widthBox.blockSignals(False)
+
+  def heightBox_changed(self):
+    txt = str(self.heightBox.text()).strip().lower()
+    if (txt in ('', 'def')):
+      self.set_custom_height(None)
+      return
+    _, def_h = self.default_size()
+    try:
+      value = int(txt)
+      assert 32 <= value <= 16384
+      if ((self._custom_height is not None) or (value != def_h)):
+        self._custom_height = value
+    except:
+      pass
+    _, h = self.image_size()
+    self.heightBox.blockSignals(True)
+    self.heightBox.setText('{0}'.format(h))
+    self.heightBox.blockSignals(False)
+
+  def clear_status(self):
+    self._status_timer.stop()
+    self.statusLabel.setText('')
+
+  def show_saving_status(self):
+    self._status_timer.stop()
+    self.statusLabel.setText('Saving image...')
+    QApplication.processEvents()
+
+  def show_saved_status(self):
+    self.statusLabel.setText('Image saved.')
+    self._status_timer.start(2500)
 
   def toggle_state(self, text):
+    self.clear_status()
     self.saveButton.setEnabled(bool(text))
 
   def select_file(self):
@@ -2930,58 +3108,148 @@ class TakeScreenshot(QDialog):
     self.fileBox.setText(filename)
 
   def save_screenshot(self):
+    self.widthBox_changed()
+    self.heightBox_changed()
+    main = self.parent()
     filename = str(self.fileBox.text())
     if (filename == ''):
-      self.parent().show_error('Filename not specified')
+      main.show_error('Filename not specified')
       return
 
-    ren = self.parent().ren
-    renwin = self.parent().vtkWidget.GetRenderWindow()
+    ren = main.ren
+    renwin = main.vtkWidget.GetRenderWindow()
+    orig_w, orig_h = renwin.GetSize()
+    if ((orig_w <= 0) or (orig_h <= 0)):
+      orig_w, orig_h = self.default_size()
+    target_w, target_h = self.image_size()
+    custom_size = ((target_w != orig_w) or (target_h != orig_h))
+    use_offscreen = hasattr(renwin, 'SetUseOffScreenBuffers')
+    orig_offscreen = bool(renwin.GetUseOffScreenBuffers()) if use_offscreen else False
+    prev_syncing = getattr(main, '_syncing', False)
+
+    self.saveButton.setEnabled(False)
+    self.show_saving_status()
+    main.setStatus('Saving image...', force=True)
 
     panel_changed = False
-    if (not self.panelBox.isChecked()):
-      if (self.parent().panel is not None):
-        self.parent().panel.VisibilityOff()
-        panel_changed = True
     axes_changed = False
-    if ((self.parent().axisWidget is not None) and self.parent().axisWidget.GetEnabled()):
-      self.parent().axisWidget.Off()
-      axes_changed = True
+    orig_panel_fs = None
+    orig_panel_pos = None
+    orig_names_fs = None
+    orig_surf_lw = None
+    orig_surf_ps = None
+    orig_grad_lw = None
+    orig_box_lw = None
 
-    wti = vtk.vtkWindowToImageFilter()
-    wti.SetInput(renwin)
-    wti.SetInputBufferTypeToRGB()
     w = vtk.vtkPNGWriter()
     w.SetFileName(filename)
     w.SetCompressionLevel(9)
-    if (self.transparentBox.isChecked()):
-      # Use the workaround of black and white backgrounds
-      c = ren.GetBackground()
-      ren.SetBackground(0,0,0)
-      wti.Update()
-      black = vtk.vtkImageData()
-      black.ShallowCopy(wti.GetOutput())
-      ren.SetBackground(1,1,1)
-      wti = vtk.vtkWindowToImageFilter()
-      wti.SetInput(renwin)
-      wti.SetInputBufferTypeToRGB()
-      wti.Update()
-      white = vtk.vtkImageData()
-      white.ShallowCopy(wti.GetOutput())
-      ren.SetBackground(c)
-      self.parent().vtk_update()
-      trans = self.set_transparency(white, black)
-      w.SetInputData(trans)
-    else:
-      wti.Update()
-      w.SetInputData(wti.GetOutput())
-    if (panel_changed):
-      self.parent().panel.VisibilityOn()
-    if (axes_changed):
-      self.parent().axisWidget.On()
-    if (panel_changed or axes_changed):
-      self.parent().vtk_update()
+
+    try:
+      main._syncing = True
+      if (not self.panelBox.isChecked()):
+        if (main.panel is not None):
+          main.panel.VisibilityOff()
+          panel_changed = True
+      if ((main.axisWidget is not None) and main.axisWidget.GetEnabled()):
+        main.axisWidget.Off()
+        axes_changed = True
+
+      if (custom_size):
+        scale = min(float(target_w) / float(max(1, orig_w)), float(target_h) / float(max(1, orig_h)))
+        if (self.panelBox.isChecked() and (main.panel is not None)):
+          orig_panel_fs = main.panel.GetTextProperty().GetFontSize()
+          orig_panel_pos = main.panel.GetPosition()
+          main.panel.GetTextProperty().SetFontSize(max(6, int(round(orig_panel_fs * scale))))
+          main.panel.SetPosition(int(round(orig_panel_pos[0] * scale)), int(round(orig_panel_pos[1] * scale)))
+        if (main.names is not None):
+          orig_names_fs = main.names.GetMapper().GetLabelTextProperty().GetFontSize()
+          main.names.GetMapper().GetLabelTextProperty().SetFontSize(max(6, int(round(orig_names_fs * scale))))
+        if (main.surface is not None):
+          orig_surf_lw = main.surface.GetProperty().GetLineWidth()
+          orig_surf_ps = main.surface.GetProperty().GetPointSize()
+          main.surface.GetProperty().SetLineWidth(max(1.0, orig_surf_lw * scale))
+          main.surface.GetProperty().SetPointSize(max(1.0, orig_surf_ps * scale))
+        if (main.gradient is not None):
+          orig_grad_lw = main.gradient.GetProperty().GetLineWidth()
+          main.gradient.GetProperty().SetLineWidth(max(1.0, orig_grad_lw * scale))
+        if (main.box is not None):
+          orig_box_lw = main.box.GetProperty().GetLineWidth()
+          main.box.GetProperty().SetLineWidth(max(1.0, orig_box_lw * scale))
+
+      if (use_offscreen):
+        renwin.SetUseOffScreenBuffers(True)
+        if (custom_size):
+          vtk.vtkRenderWindow.SetSize(renwin, target_w, target_h)
+      elif (custom_size):
+        renwin.SetSize(target_w, target_h)
+      ren.ResetCameraClippingRange()
+
+      if (self.transparentBox.isChecked()):
+        # Use the workaround of black and white backgrounds
+        c = ren.GetBackground()
+        try:
+          ren.SetBackground(0, 0, 0)
+          wti = vtk.vtkWindowToImageFilter()
+          wti.SetInput(renwin)
+          wti.SetInputBufferTypeToRGB()
+          wti.Update()
+          black = vtk.vtkImageData()
+          black.ShallowCopy(wti.GetOutput())
+          ren.SetBackground(1, 1, 1)
+          wti = vtk.vtkWindowToImageFilter()
+          wti.SetInput(renwin)
+          wti.SetInputBufferTypeToRGB()
+          wti.Update()
+          white = vtk.vtkImageData()
+          white.ShallowCopy(wti.GetOutput())
+        finally:
+          ren.SetBackground(c)
+        trans = self.set_transparency(white, black)
+        w.SetInputData(trans)
+      else:
+        wti = vtk.vtkWindowToImageFilter()
+        wti.SetInput(renwin)
+        wti.SetInputBufferTypeToRGB()
+        wti.Update()
+        img = vtk.vtkImageData()
+        img.ShallowCopy(wti.GetOutput())
+        w.SetInputData(img)
+    finally:
+      if (orig_panel_fs is not None):
+        main.panel.GetTextProperty().SetFontSize(orig_panel_fs)
+        main.panel.SetPosition(*orig_panel_pos)
+      if (orig_names_fs is not None):
+        main.names.GetMapper().GetLabelTextProperty().SetFontSize(orig_names_fs)
+      if (orig_surf_lw is not None):
+        main.surface.GetProperty().SetLineWidth(orig_surf_lw)
+        main.surface.GetProperty().SetPointSize(orig_surf_ps)
+      if (orig_grad_lw is not None):
+        main.gradient.GetProperty().SetLineWidth(orig_grad_lw)
+      if (orig_box_lw is not None):
+        main.box.GetProperty().SetLineWidth(orig_box_lw)
+      if (panel_changed):
+        main.panel.VisibilityOn()
+      if (axes_changed):
+        main.axisWidget.On()
+      if (use_offscreen):
+        if (custom_size):
+          vtk.vtkRenderWindow.SetSize(renwin, orig_w, orig_h)
+        renwin.SetUseOffScreenBuffers(orig_offscreen)
+      elif (custom_size):
+        renwin.SetSize(orig_w, orig_h)
+      main._syncing = prev_syncing
+      if ((not use_offscreen) or custom_size or panel_changed or axes_changed):
+        main.vtk_update()
+      main.setStatus('Ready.', force=True)
+      self.saveButton.setEnabled(bool(self.fileBox.text()))
+
     w.Write()
+    if (w.GetErrorCode() != 0):
+      self.clear_status()
+      main.show_error('Error saving image to {0}'.format(filename))
+    else:
+      self.show_saved_status()
 
   # Getting an image with transparent background may not work within Qt, so we
   # have to use a trick similar to that used in ParaView: get images with black
@@ -3006,6 +3274,12 @@ class TakeScreenshot(QDialog):
 class SimpleVTK(QVTKRenderWindowInteractor):
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
+  def resizeEvent(self, event):
+    super().resizeEvent(event)
+    win = self.window()
+    sc = getattr(win, 'screenshot', None)
+    if ((sc is not None) and hasattr(sc, 'sync_default_size')):
+      sc.sync_default_size()
   def keyPressEvent(self, event):
     pass
   def keyReleaseEvent(self, event):
@@ -4895,6 +5169,8 @@ class MainWindow(QMainWindow):
       self.settings.beginGroup('Screenshots')
       self.settings.setValue('transparent', self.screenshot.transparentBox.isChecked())
       self.settings.setValue('panel', self.screenshot.panelBox.isChecked())
+      self.settings.setValue('width', '' if (self.screenshot.custom_width is None) else self.screenshot.custom_width)
+      self.settings.setValue('height', '' if (self.screenshot.custom_height is None) else self.screenshot.custom_height)
       self.settings.endGroup()
 
   def restore_settings(self):
@@ -6916,9 +7192,13 @@ class MainWindow(QMainWindow):
   def show_screenshot(self):
     if (self.screenshot is None):
       self.screenshot = TakeScreenshot(self)
+      self.screenshot.set_custom_width(qt_to_py(self.settings.value('Screenshots/width', ''), str))
+      self.screenshot.set_custom_height(qt_to_py(self.settings.value('Screenshots/height', ''), str))
       self.screenshot.transparentBox.setChecked(qt_to_bool(self.settings.value('Screenshots/transparent', 'true')))
       self.screenshot.panelBox.setChecked(qt_to_bool(self.settings.value('Screenshots/panel', 'false')))
+    self.screenshot.sync_default_size(force=True)
     self.screenshot.show()
+    self.screenshot.raise_()
     self.screenshot.activateWindow()
 
   def show_error(self, error):
