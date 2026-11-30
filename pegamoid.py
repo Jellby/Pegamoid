@@ -14,9 +14,9 @@ import traceback
 import sys
 tb = ''
 try:
-  from qtpy.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer
+  from qtpy.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF
   from qtpy.QtWidgets import *
-  from qtpy.QtGui import QPixmap, QIcon, QKeySequence, QColor, QPalette, QScreen, QCursor
+  from qtpy.QtGui import QPixmap, QImage, QIcon, QKeySequence, QColor, QPalette, QScreen, QCursor, QPainter, QPen, QFont
   import qtpy
   v = qtpy.PYQT_VERSION
   if (v is None):
@@ -28,14 +28,14 @@ try:
 except:
   tb += traceback.format_exc()
   try:
-    from PyQt5.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, PYQT_VERSION_STR, QT_VERSION_STR
+    from PyQt5.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, PYQT_VERSION_STR, QT_VERSION_STR
     from PyQt5.QtWidgets import *
-    from PyQt5.QtGui import QPixmap, QIcon, QKeySequence, QColor, QPalette, QScreen, QCursor
+    from PyQt5.QtGui import QPixmap, QImage, QIcon, QKeySequence, QColor, QPalette, QScreen, QCursor, QPainter, QPen, QFont
     QtVersion = 'PyQt5 {0} (Qt {1})'.format(PYQT_VERSION_STR, QT_VERSION_STR)
   except ImportError:
     tb += traceback.format_exc()
     try:
-      from PyQt4.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, PYQT_VERSION_STR, QT_VERSION_STR
+      from PyQt4.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, PYQT_VERSION_STR, QT_VERSION_STR
       from PyQt4.QtGui import *
       QtVersion = 'PyQt4 {0} (Qt {1})'.format(PYQT_VERSION_STR, QT_VERSION_STR)
     except ImportError:
@@ -2408,6 +2408,65 @@ class Grid(object):
       vol = np.reshape(data, tuple(self.ngrid))
     return vol
 
+  # Read and return multiple precomputed MO grids in a single pass
+  def mos(self, indices, interrupt=False):
+    indices = list(indices)
+    if (len(indices) == 0):
+      return []
+    if (self.type == 'luscus'):
+      vols = []
+      for n in indices:
+        vols.append(self.mo(n, None, None, None, interrupt=interrupt))
+        if (interrupt):
+          break
+      return vols
+    elif (self.type == 'cube'):
+      vols = [np.empty(tuple(self.ngrid)) for _ in indices]
+      with open(self.file, 'rb') as f:
+        f.seek(self.head)
+        data = []
+        for i in range(self.ngrid[0]):
+          for j in range(self.ngrid[1]):
+            while len(data) < self.lrec:
+              if (interrupt):
+                return vols
+              data.extend(f.readline().split())
+            rec = data[:self.lrec]
+            data = data[self.lrec:]
+            for m, n in enumerate(indices):
+              vols[m][i,j,:] = [fortran_float(k) for k in rec[n:self.lrec:self.nMO]]
+      return vols
+    elif (self.type == 'grid'):
+      norb_to_slots = {}
+      for m, n in enumerate(indices):
+        norb_to_slots.setdefault(self.MO[n]['idx'], []).append(m)
+      datas = [[] for _ in indices]
+      num = np.prod(self.ngrid)
+      read_pts = 0
+      with open(self.file, 'rb') as f:
+        f.seek(self.head)
+        while (read_pts < num):
+          lb = min(self.bsize, num - read_pts)
+          for o in range(self.nMO):
+            f.readline()
+            slots = norb_to_slots.get(o)
+            if (slots is not None):
+              blk = []
+              for i in range(lb):
+                if (interrupt):
+                  return [np.reshape(np.resize(d, num), tuple(self.ngrid)) for d in datas]
+                blk.append(fortran_float(f.readline()))
+              for m in slots:
+                datas[m].extend(blk)
+            else:
+              for i in range(lb):
+                if (interrupt):
+                  return [np.reshape(np.resize(d, num), tuple(self.ngrid)) for d in datas]
+                f.readline()
+          read_pts += lb
+      return [np.reshape(d, tuple(self.ngrid)) for d in datas]
+    return [self.mo(n, None, None, None, interrupt=interrupt) for n in indices]
+
 #===============================================================================
 
 # Create an index section from alpha and beta orbitals
@@ -2801,6 +2860,7 @@ class ScrollMessageBox(QDialog):
                    <p><b>A</b>/<b>B</b>/<b>E</b>: Switch to alpha/hole, beta/particle or natural orbitals, respectively</p>
                    <p><b>Shift+S</b>: Toggle sorting of orbital list by occupation &amp; energy</p>
                    <p><b>Ctrl+L</b>: Show/hide full list of orbitals</p>
+                   <p><b>Shift+L</b>: Show/hide mosaic of orbitals</p>
                    <p><b>F</b>: Change orbital type to frozen</p>
                    <p><b>I</b>: Change orbital type to inactive</p>
                    <p><b>1</b>: Change orbital type to RAS1 (active)</p>
@@ -3125,7 +3185,7 @@ class TakeScreenshot(QDialog):
     custom_size = ((target_w != orig_w) or (target_h != orig_h))
     use_offscreen = hasattr(renwin, 'SetUseOffScreenBuffers')
     orig_offscreen = bool(renwin.GetUseOffScreenBuffers()) if use_offscreen else False
-    prev_syncing = getattr(main, '_syncing', False)
+    prev_syncing = main._syncing
 
     self.saveButton.setEnabled(False)
     self.show_saving_status()
@@ -3578,7 +3638,28 @@ class MainWindow(QMainWindow):
         else:
           # This should never happen (make it closable so that the menu action is enabled)
           self.optionsDock.setFeatures(self.optionsDock.features() | QDockWidget.DockWidgetClosable)
+    mosaic_action = QAction('Mosaic', menu)
+    mosaic_action.setCheckable(True)
+    mosaic_action.setChecked((self.mosaicWindow is not None) and self.mosaicWindow.isVisible())
+    mosaic_action.setEnabled(self.mosaicButton.isEnabled())
+    mosaic_action.triggered.connect(self.toggle_mosaic_from_menu)
+    actions = menu.actions()
+    inserted = False
+    for idx, act in enumerate(actions):
+      if (act.text() == self.listDock.windowTitle()):
+        if (idx + 1 < len(actions)):
+          menu.insertAction(actions[idx + 1], mosaic_action)
+        else:
+          menu.addAction(mosaic_action)
+        inserted = True
+        break
+    if (not inserted):
+      menu.addAction(mosaic_action)
     menu.exec_(event.globalPos())
+
+  def toggle_mosaic_from_menu(self, checked):
+    self.mosaicButton.setChecked(checked)
+    self.show_mosaic()
 
   def init_priv_properties(self):
     self._filename = None
@@ -3632,6 +3713,8 @@ class MainWindow(QMainWindow):
     self._dens_cache = None
     self._dens_list = None
     self._timestamp = time.time()
+    self._syncing = False
+    self._mosaic_sync_pending = False
 
   def init_properties(self):
     self.otherfile = None
@@ -3742,6 +3825,7 @@ class MainWindow(QMainWindow):
     self.spinButton = QComboBox()
     self.sortedBox = QCheckBox('Sort:')
     self.listButton = QPushButton('List')
+    self.mosaicButton = QPushButton('Mosaic')
     self.typeLabel = QLabel('Type:')
     self.typeButtonGroup = QButtonGroup()
     activeFrame = QFrame()
@@ -3810,6 +3894,8 @@ class MainWindow(QMainWindow):
     self.collapseButton.setCheckable(True)
     self.collapseButton.setAutoRaise(True)
     self.listButton.setCheckable(True)
+    self.mosaicButton.setCheckable(True)
+    self.mosaicButton.setEnabled(False)
     self.densityTypeButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
@@ -3895,6 +3981,8 @@ class MainWindow(QMainWindow):
     self.sortedBox.setWhatsThis('Sort the list of orbitals according to the occupation and energy values. The index still refers to the original order.<br>Key: <b>Shift+S</b>')
     self.listButton.setToolTip('Show/hide full list of orbitals')
     self.listButton.setWhatsThis('Open or close a window showing the list of all orbitals (no restrictions), where custom notes can be added.<br>Key: <b>Ctrl+L</b>')
+    self.mosaicButton.setToolTip('Show/hide mosaic of orbitals')
+    self.mosaicButton.setWhatsThis('Open or close a window showing a mosaic preview of orbitals.<br>Key: <b>Shift+L</b>')
     activeFrame.setWhatsThis('RAS1, RAS2 and RAS3 orbitals count as "active"')
     self.frozenButton.setToolTip('Set orbital as frozen')
     self.frozenButton.setWhatsThis('Set the type of the current orbital to "Frozen". This type will be saved in HDF5 or InpOrb files.<br>Key: <b>F</b>')
@@ -4001,8 +4089,9 @@ class MainWindow(QMainWindow):
     hbox3.addWidget(self.orbitalGroup)
     hbox3.addWidget(self.sortedBox)
     hbox3.addSpacing(10)
-    hbox3.addWidget(self.listButton)
     hbox3.addStretch(1)
+    hbox3.addWidget(self.mosaicButton)
+    hbox3.addWidget(self.listButton)
 
     hbox4 = QHBoxLayout()
     hbox4.addWidget(self.typeLabel)
@@ -4114,6 +4203,7 @@ class MainWindow(QMainWindow):
 
     self.screenshot = None
     self.keymess = None
+    self.mosaicWindow = None
 
     self.setCentralWidget(self.frame)
     self.statusBar().addWidget(self.statusLabel)
@@ -4143,6 +4233,7 @@ class MainWindow(QMainWindow):
     self.axisWidgetAction.setShortcut(QKeySequence('Shift+X'))
     self.collapseButton.setShortcut(QKeySequence('Ctrl+_'))
     self.listButton.setShortcut('Ctrl+L')
+    self.mosaicButton.setShortcut('Shift+L')
     self.prevDensShortcut = QShortcut(QKeySequence('Alt+PgUp'), self)
     self.prevDensShortcut.activated.connect(self.prev_dens)
     self.nextDensShortcut = QShortcut(QKeySequence('Alt+PgDown'), self)
@@ -4246,6 +4337,7 @@ class MainWindow(QMainWindow):
     self.spinButton.currentIndexChanged.connect(self.spinButton_changed)
     self.sortedBox.stateChanged.connect(self.populate_orbitals)
     self.listButton.clicked.connect(self.show_list)
+    self.mosaicButton.clicked.connect(self.show_mosaic)
     self.typeButtonGroup.buttonClicked.connect(self.typeButtonGroup_changed)
     self.resetButton.clicked.connect(self.reset_type)
     self.isovalueSlider.valueChanged.connect(self.isovalueSlider_changed)
@@ -4301,6 +4393,7 @@ class MainWindow(QMainWindow):
     #self.iren.Initialize()
     t = Initializer(self)
     t.wait()
+    rw.AddObserver(vtk.vtkCommand.EndEvent, self.sync_mosaic_camera)
 
     try:
       self.axisWidget = vtk.vtkCameraOrientationWidget()
@@ -4486,6 +4579,11 @@ class MainWindow(QMainWindow):
       self.spinlist = ['']
       self.type_setEnabled(False)
       self.set_typeButtonGroup()
+      self.update_mosaic_button()
+      if (self.mosaicWindow is not None):
+        self.mosaicWindow.clear_cache()
+        if (self.mosaicWindow.isVisible()):
+          self.mosaicWindow.sync()
       return
     self.haveBasis = isinstance(new, Orbitals)
     self.haveInpOrb = new.inporb is not None
@@ -5172,6 +5270,13 @@ class MainWindow(QMainWindow):
       self.settings.setValue('width', '' if (self.screenshot.custom_width is None) else self.screenshot.custom_width)
       self.settings.setValue('height', '' if (self.screenshot.custom_height is None) else self.screenshot.custom_height)
       self.settings.endGroup()
+    if ((self.mosaicWindow is not None) and (self.mosaicWindow.screenshot is not None)):
+      self.settings.beginGroup('Screenshots')
+      if (not self.screenshot):
+        self.settings.setValue('transparent', self.mosaicWindow.screenshot.transparentBox.isChecked())
+        self.settings.setValue('panel', self.mosaicWindow.screenshot.panelBox.isChecked())
+      self.settings.setValue('mosaic_tile_height', self.mosaicWindow.screenshot.tile_height)
+      self.settings.endGroup()
 
   def restore_settings(self):
     # PySide does not support the "type" option for QSettings.value()
@@ -5481,7 +5586,10 @@ class MainWindow(QMainWindow):
       new = 0
     self.orbitalButton.setCurrentIndex(new)
     self.orbitalButton.blockSignals(False)
+    self.update_mosaic_button()
     self.orbitalButton.currentIndexChanged.emit(new)
+    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+      self.mosaicWindow.sync()
 
   def build_notes(self):
     notes = []
@@ -5729,6 +5837,8 @@ class MainWindow(QMainWindow):
     self.gridPointsBox.setText('{0}'.format(np.max(ngrid)))
     self.gridPointsBox.blockSignals(False)
     self.update_cache(ngrid)
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.clear_cache()
     grid = vtk.vtkImageData()
     grid.SetOrigin(lims[0,:])
     grid.SetSpacing([b/(n-1) for b,n in zip(boxSize, ngrid)])
@@ -6047,7 +6157,7 @@ class MainWindow(QMainWindow):
     elif (dt == 'Detachment density'):
       dens_type = 'detachment'
     self._computeVolumeThread = ComputeVolume(self, cache=self._cache_file, dens_type=dens_type)
-    self._computeVolumeThread.disable_list = [self.setScratchAction, self.densityTypeGroup, self.rootGroup, self.irrepGroup, self.orbitalGroup, self.boxSizeGroup, self.gridPointsGroup, self.fitBoxAction, self.gradientBox, self.gradientGroup, self.transformDock]
+    self._computeVolumeThread.disable_list = [self.setScratchAction, self.densityTypeGroup, self.rootGroup, self.irrepGroup, self.orbitalGroup, self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.fitBoxAction, self.gradientBox, self.gradientGroup, self.transformDock]
     self._computeVolumeThread.finished.connect(self.volume_computed)
     self._computeVolumeThread.start()
 
@@ -6362,6 +6472,24 @@ class MainWindow(QMainWindow):
     else:
       self.listDock.hide()
 
+  def show_mosaic(self):
+    if (self.mosaicButton.isChecked()):
+      if (self.mosaicWindow is None):
+        self.mosaicWindow = MosaicWindow(self)
+      if (not self.mosaicWindow.prepare_to_open()):
+        self.mosaicButton.setChecked(False)
+        return
+      self.mosaicWindow.set_pos()
+      self.mosaicWindow.show()
+      self.mosaicWindow.activateWindow()
+      self.mosaicWindow.sync()
+    elif (self.mosaicWindow is not None):
+      self.mosaicWindow.hide()
+
+  def update_mosaic_button(self):
+    has_orbs = (self.MO is not None) and any([not o.get('hide') for o in self.MO])
+    self.mosaicButton.setEnabled(has_orbs)
+
   def show_texture(self):
     if (self.textureButton.isChecked()):
       self.textureDock.set_pos()
@@ -6491,9 +6619,11 @@ class MainWindow(QMainWindow):
     if ((pos[0] - click_pos[0])**2 + (pos[1] - click_pos[1])**2 <= 9):
       self.pick_atom(*pos)
 
-  def pick_atom(self, x, y):
+  def pick_atom(self, x, y, ren=None):
     if ((self.orbitals is None) or (self.mol is None) or (self.names is None)):
       return
+    if (ren is None):
+      ren = self.ren
     rep = self.moleculeButton.currentIndex()
     hide_mm = self.hideMMAction.isChecked()
     shown = np.array(self._show_names, dtype=bool)
@@ -6509,13 +6639,13 @@ class MainWindow(QMainWindow):
       radii = np.where(self._atom_has_basis, radii, 0.0)
     if (not np.any(radii > 0.0)):
       return
-    self.ren.SetDisplayPoint(x, y, 0.0)
-    self.ren.DisplayToWorld()
-    p0 = np.array(self.ren.GetWorldPoint())
+    ren.SetDisplayPoint(x, y, 0.0)
+    ren.DisplayToWorld()
+    p0 = np.array(ren.GetWorldPoint())
     p0 = p0[:3] / p0[3]
-    self.ren.SetDisplayPoint(x, y, 1.0)
-    self.ren.DisplayToWorld()
-    p1 = np.array(self.ren.GetWorldPoint())
+    ren.SetDisplayPoint(x, y, 1.0)
+    ren.DisplayToWorld()
+    p1 = np.array(ren.GetWorldPoint())
     p1 = p1[:3] / p1[3]
     d = p1 - p0
     norm = np.linalg.norm(d)
@@ -6583,6 +6713,7 @@ class MainWindow(QMainWindow):
       else:
         orb['newtype'] = tp
       self.orbitalButton.setItemText(item, self.orb_to_list(self.orbital, orb))
+    self.update_mosaic_button()
     self.ren.SetBackground(*background_color[tp if self.bgcolorbytype else '?'])
     self.vtk_update()
     self.set_panel()
@@ -6810,6 +6941,8 @@ class MainWindow(QMainWindow):
 
   def cancel(self):
     if ((self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning()):
+      self.interrupt.put(True)
+    elif ((self.mosaicWindow is not None) and self.mosaicWindow._computing):
       self.interrupt.put(True)
 
   def write_hdf5(self, *args):
@@ -7270,10 +7403,32 @@ class MainWindow(QMainWindow):
         pass
     self.vtk_update()
 
+  def sync_mosaic_camera(self, obj=None, event=None):
+    if (self._syncing):
+      return
+    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+      if (not self._mosaic_sync_pending):
+        self._mosaic_sync_pending = True
+        QTimer.singleShot(0, self._do_sync_mosaic_camera)
+
+  def _do_sync_mosaic_camera(self):
+    self._mosaic_sync_pending = False
+    if (self._syncing):
+      return
+    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+      self._syncing = True
+      try:
+        self.mosaicWindow.render_live_views()
+        self.vtkWidget.GetRenderWindow().MakeCurrent()
+      finally:
+        self._syncing = False
+
   def vtk_update(self):
     if (self.ready):
       self.ren.ResetCameraClippingRange()
       self.vtkWidget.GetRenderWindow().Render()
+      if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+        self.mosaicWindow.sync(live_only=True)
 
 
 class ListDock(QDockWidget):
@@ -7435,6 +7590,2803 @@ class ListDock(QDockWidget):
 
   def closeEvent(self, *args):
     self.parent().listButton.setChecked(False)
+    super().closeEvent(*args)
+
+
+class MosaicActionButton(QToolButton):
+
+  def __init__(self, kind, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self.kind = kind
+    self.active_color = QColor('#d00000')
+    self.normal_color = QColor('#333333')
+    self.is_active = False
+    self.setFixedSize(20, 20)
+    self.setCursor(Qt.ArrowCursor)
+    self.setStyleSheet('QToolButton { border: none; background: transparent; padding: 0px; margin: 0px; }')
+
+  def paintEvent(self, event):
+    painter = QPainter(self)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+    if (self.underMouse()):
+      painter.setPen(Qt.NoPen)
+      painter.setBrush(QColor(0, 0, 0, 28))
+      painter.drawRoundedRect(rect.adjusted(1.0, 1.0, -1.0, -1.0), 3.0, 3.0)
+    cx = rect.center().x()
+    cy = rect.center().y()
+    if (self.kind == 'live'):
+      color = self.active_color if self.is_active else self.normal_color
+      painter.setPen(Qt.NoPen)
+      painter.setBrush(color)
+      r = 4.2
+      painter.drawEllipse(QRectF(cx - r, cy - r, 2.0 * r, 2.0 * r))
+    elif (self.kind == 'remove'):
+      pen = QPen(self.normal_color, 1.8, Qt.SolidLine, Qt.RoundCap)
+      painter.setPen(pen)
+      d = 4.0
+      painter.drawLine(QRectF(cx - d, cy - d, 2.0 * d, 2.0 * d).topLeft(), QRectF(cx - d, cy - d, 2.0 * d, 2.0 * d).bottomRight())
+      painter.drawLine(QRectF(cx - d, cy - d, 2.0 * d, 2.0 * d).bottomLeft(), QRectF(cx - d, cy - d, 2.0 * d, 2.0 * d).topRight())
+    painter.end()
+
+
+class MosaicTile(QFrame):
+
+  def __init__(self, mosaic, idx, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self.mosaic = mosaic
+    self.idx = idx
+    self.paired = bool(self.mosaic.is_transition())
+    self.is_live = False
+    self.selected = False
+    self.pixmap = None
+    self.pixmap2 = None
+    self.vtkWidget = None
+    self.vtkWidget2 = None
+    self.ren = None
+    self.ren2 = None
+    self.live_data = None
+    self.live_data2 = None
+    self._overlay_actor = None
+    self._overlay_img = None
+    self._overlay_actor2 = None
+    self._overlay_img2 = None
+    self._hover_btn = None
+    self._left_press_pos = None
+    self._left_modifiers = Qt.NoModifier
+    self._left_dragging = False
+    self._right_dragging = False
+    self._style_state = None
+    self.setObjectName('MosaicTile')
+    self.margin = 3
+    self.inner_size = self.mosaic.tile_size
+    self.arrow_width = 24 if self.paired else 0
+    self.inner_w = (2 * self.inner_size + self.arrow_width) if self.paired else self.inner_size
+    self.inner_h = self.inner_size
+    self.outer_w = self.inner_w + 2 * self.margin
+    self.outer_h = self.inner_h + 2 * self.margin
+    self.setFixedSize(self.outer_w, self.outer_h)
+
+    self.tileBody = QFrame(self)
+    self.tileBody.setObjectName('MosaicTileBody')
+    self.tileBody.setGeometry(self.margin, self.margin, self.inner_w, self.inner_h)
+
+    self.viewContainer = QWidget(self.tileBody)
+    self.viewContainer.setGeometry(0, 0, self.inner_size, self.inner_size)
+    self.viewLayout = QVBoxLayout(self.viewContainer)
+    self.viewLayout.setContentsMargins(0, 0, 0, 0)
+    self.viewLayout.setSpacing(0)
+
+    self.imageLabel = QLabel(self.viewContainer)
+    self.imageLabel.setFixedSize(self.inner_size, self.inner_size)
+    self.imageLabel.setAlignment(Qt.AlignCenter)
+    self.imageLabel.setStyleSheet('background: transparent; border: none;')
+    self.viewLayout.addWidget(self.imageLabel)
+
+    if (self.paired):
+      self.arrowLabel = QLabel(u'→', self.tileBody)
+      self.arrowLabel.setGeometry(self.inner_size, 0, self.arrow_width, self.inner_size)
+      self.arrowLabel.setAlignment(Qt.AlignCenter)
+      self.arrowLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+      self.arrowLabel.setStyleSheet('background: transparent; border: none; color: black; font-family: sans-serif; font-size: 14pt; font-weight: bold;')
+
+      self.viewContainer2 = QWidget(self.tileBody)
+      self.viewContainer2.setGeometry(self.inner_size + self.arrow_width, 0, self.inner_size, self.inner_size)
+      self.viewLayout2 = QVBoxLayout(self.viewContainer2)
+      self.viewLayout2.setContentsMargins(0, 0, 0, 0)
+      self.viewLayout2.setSpacing(0)
+
+      self.imageLabel2 = QLabel(self.viewContainer2)
+      self.imageLabel2.setFixedSize(self.inner_size, self.inner_size)
+      self.imageLabel2.setAlignment(Qt.AlignCenter)
+      self.imageLabel2.setStyleSheet('background: transparent; border: none;')
+      self.viewLayout2.addWidget(self.imageLabel2)
+    else:
+      self.arrowLabel = None
+      self.viewContainer2 = None
+      self.viewLayout2 = None
+      self.imageLabel2 = None
+
+    self.liveButton = MosaicActionButton('live', self.tileBody)
+    self.liveButton.setCheckable(True)
+    self.liveButton.move(self.inner_w - 42, 2)
+    self.liveButton.setToolTip('Toggle live 3D view (Ctrl+Click)')
+    self.liveButton.setWhatsThis('Switch this orbital tile between a static snapshot and a live 3D view synchronized with the main window.')
+
+    self.removeButton = MosaicActionButton('remove', self.tileBody)
+    self.removeButton.move(self.inner_w - 22, 2)
+    self.removeButton.setToolTip('Remove orbital from mosaic')
+    self.removeButton.setWhatsThis('Hide this orbital from the mosaic view. It can be added back using the toolbar at the bottom.')
+
+    self.textLabel = QLabel(self.tileBody)
+    self.textLabel.setGeometry(4, self.inner_h - 20, self.inner_w - 8, 18)
+    self.textLabel.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    self.textLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+    self.textLabel.setStyleSheet('background: transparent; border: none; color: black; font-family: monospace; font-size: 9pt;')
+
+    if (self.arrowLabel is not None):
+      self.arrowLabel.raise_()
+    self.liveButton.raise_()
+    self.removeButton.raise_()
+    self.textLabel.raise_()
+
+    self.liveButton.toggled.connect(self.set_live)
+    self.removeButton.clicked.connect(partial(self.mosaic.remove_tile, self.idx))
+    self.update_style()
+
+  def is_complete_static(self):
+    if (self.paired):
+      return (self.pixmap is not None) and (self.pixmap2 is not None)
+    return (self.pixmap is not None)
+
+  def set_pixmap(self, pixmap, pixmap2=None):
+    self.pixmap = pixmap
+    if (pixmap is not None):
+      self.imageLabel.setPixmap(pixmap)
+    else:
+      self.imageLabel.clear()
+    if (self.paired and (self.imageLabel2 is not None)):
+      self.pixmap2 = pixmap2
+      if (pixmap2 is not None):
+        self.imageLabel2.setPixmap(pixmap2)
+      else:
+        self.imageLabel2.clear()
+
+  def get_tile_bg(self):
+    main = self.mosaic.parent()
+    if (self.paired):
+      mo_list = main.orbitals.MO_b if (main.orbitals is not None) else None
+    else:
+      mo_list = main.MO
+    if ((mo_list is None) or (self.idx > len(mo_list))):
+      bg = background_color['?']
+    else:
+      orb = mo_list[self.idx - 1]
+      tp = orb.get('newtype', orb['type'])
+      bg = background_color[tp if main.bgcolorbytype else '?']
+    rgb = (int(round(bg[0] * 255)), int(round(bg[1] * 255)), int(round(bg[2] * 255)))
+    return (bg, rgb)
+
+  def set_selected(self, selected):
+    selected = bool(selected)
+    if (self.selected != selected):
+      self.selected = selected
+      self.update_style()
+      if (self.is_live):
+        self.render_live()
+
+  def _upload_overlay_image(self, qimg, ren, actor_attr, img_attr):
+    s = self.inner_size
+    ptr = qimg.bits()
+    ptr.setsize(s * s * 4)
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape((s, s, 4))[::-1, :, :].copy()
+    vtk_arr = numpy_support.numpy_to_vtk(arr.reshape(-1, 4), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
+    actor = getattr(self, actor_attr)
+    img = getattr(self, img_attr)
+    if (actor is None):
+      img = vtk.vtkImageData()
+      img.SetDimensions(s, s, 1)
+      img.GetPointData().SetScalars(vtk_arr)
+      mapper = vtk.vtkImageMapper()
+      try:
+        mapper.SetInputData(img)
+      except AttributeError:
+        mapper.SetInput(img)
+      mapper.SetColorWindow(255.0)
+      mapper.SetColorLevel(127.5)
+      actor = vtk.vtkActor2D()
+      actor.SetMapper(mapper)
+      actor.SetPosition(0, 0)
+      ren.AddActor2D(actor)
+      setattr(self, actor_attr, actor)
+      setattr(self, img_attr, img)
+    else:
+      img.GetPointData().SetScalars(vtk_arr)
+      img.Modified()
+
+  def _draw_buttons_on_painter(self, painter, s):
+    live_rect = QRectF(float(s - 42), 2.0, 20.0, 20.0)
+    if (self._hover_btn == 'live'):
+      painter.setPen(Qt.NoPen)
+      painter.setBrush(QColor(0, 0, 0, 28))
+      painter.drawRoundedRect(live_rect.adjusted(1.0, 1.0, -1.0, -1.0), 3.0, 3.0)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor('#d00000') if self.is_live else QColor('#333333'))
+    r = 4.2
+    painter.drawEllipse(QRectF(live_rect.center().x() - r, live_rect.center().y() - r, 2.0 * r, 2.0 * r))
+
+    rem_rect = QRectF(float(s - 22), 2.0, 20.0, 20.0)
+    if (self._hover_btn == 'remove'):
+      painter.setPen(Qt.NoPen)
+      painter.setBrush(QColor(0, 0, 0, 28))
+      painter.drawRoundedRect(rem_rect.adjusted(1.0, 1.0, -1.0, -1.0), 3.0, 3.0)
+    pen = QPen(QColor('#333333'), 1.8, Qt.SolidLine, Qt.RoundCap)
+    painter.setPen(pen)
+    d = 4.0
+    cx = rem_rect.center().x()
+    cy = rem_rect.center().y()
+    box = QRectF(cx - d, cy - d, 2.0 * d, 2.0 * d)
+    painter.drawLine(box.topLeft(), box.bottomRight())
+    painter.drawLine(box.bottomLeft(), box.topRight())
+
+  def _update_vtk_overlay(self):
+    if ((not self.is_live) or (self.ren is None)):
+      return
+    s = self.inner_size
+    w = self.inner_w
+    h = self.inner_h
+    full_img = QImage(w, h, QImage.Format_RGBA8888)
+    full_img.fill(Qt.transparent)
+    painter = QPainter(full_img)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setRenderHint(QPainter.TextAntialiasing, True)
+
+    self._draw_buttons_on_painter(painter, w)
+
+    if (self.paired):
+      afont = QFont('sans-serif', 14)
+      afont.setBold(True)
+      painter.setFont(afont)
+      painter.setPen(QColor('black'))
+      painter.drawText(QRectF(float(s), 0.0, float(self.arrow_width), float(s)), Qt.AlignCenter, u'→')
+
+    font = QFont('monospace', 9)
+    painter.setFont(font)
+    painter.setPen(QColor('black'))
+    painter.drawText(QRectF(4.0, float(h - 20), float(w - 8), 18.0), Qt.AlignLeft | Qt.AlignVCenter, self.textLabel.text())
+
+    if (not self.selected):
+      painter.setPen(QPen(QColor(0, 0, 0, 50), 1.0))
+      painter.setBrush(Qt.NoBrush)
+      painter.drawRect(QRectF(0.5, 0.5, float(w - 1), float(h - 1)))
+    painter.end()
+
+    if (not self.paired):
+      self._upload_overlay_image(full_img, self.ren, '_overlay_actor', '_overlay_img')
+    else:
+      qimg1 = full_img.copy(0, 0, s, s)
+      self._upload_overlay_image(qimg1, self.ren, '_overlay_actor', '_overlay_img')
+      if (self.arrowLabel is not None):
+        self.arrowLabel.setPixmap(QPixmap.fromImage(full_img.copy(s, 0, self.arrow_width, s)))
+      if (self.ren2 is not None):
+        qimg2 = full_img.copy(s + self.arrow_width, 0, s, s)
+        self._upload_overlay_image(qimg2, self.ren2, '_overlay_actor2', '_overlay_img2')
+
+  def update_style(self, force=False):
+    mo_list = self.mosaic.get_primary_mo_list()
+    if ((mo_list is None) or (self.idx > len(mo_list))):
+      return
+    bg, rgb = self.get_tile_bg()
+    label_text = self.mosaic.format_label(self.idx)
+    state = (rgb, self.selected, self.is_live, label_text, self.paired)
+    if ((not force) and (state == self._style_state)):
+      return
+    self._style_state = state
+    if (self.selected):
+      outer_bg = '#111111'
+      inner_border = 'none'
+    else:
+      outer_bg = 'transparent'
+      inner_border = '1px solid rgba(0, 0, 0, 50)'
+    self.setStyleSheet('#MosaicTile {{ background-color: {0}; border: none; }}'.format(outer_bg))
+    self.tileBody.setStyleSheet('#MosaicTileBody {{ background-color: rgb({0}, {1}, {2}); border: {3}; }}'.format(rgb[0], rgb[1], rgb[2], inner_border))
+    self.textLabel.setText(label_text)
+    self.liveButton.is_active = self.is_live
+    self.liveButton.update()
+    if (self.is_live):
+      if (self.ren is not None):
+        self.ren.SetBackground(*bg)
+      if (self.ren2 is not None):
+        self.ren2.SetBackground(*bg)
+      self._update_vtk_overlay()
+
+  def _create_live_vtk_widget(self, container, layout, vtkmo):
+    try:
+      w = SimpleVTK(container, stereo=1)
+    except:
+      w = SimpleVTK(container, Qt.WindowFlags(), stereo=1)
+    w.setFixedSize(self.inner_size, self.inner_size)
+    layout.addWidget(w)
+    w.show()
+    rw = w.GetRenderWindow()
+    rw.SetAlphaBitPlanes(1)
+    rw.SetMultiSamples(0)
+    ren = vtk.vtkRenderer()
+    ren.UseDepthPeelingOn()
+    ren.SetMaximumNumberOfPeels(20)
+    rw.AddRenderer(ren)
+    iren = rw.GetInteractor()
+    style = vtk.vtkInteractorStyleUser()
+    style.AddObserver(vtk.vtkCommand.LeftButtonPressEvent, self._vtk_left_press)
+    style.AddObserver(vtk.vtkCommand.LeftButtonReleaseEvent, self._vtk_left_release)
+    style.AddObserver(vtk.vtkCommand.RightButtonPressEvent, self._vtk_right_press)
+    style.AddObserver(vtk.vtkCommand.RightButtonReleaseEvent, self._vtk_right_release)
+    style.AddObserver(vtk.vtkCommand.MouseMoveEvent, self._vtk_mouse_move)
+    iren.SetInteractorStyle(style)
+    w.Initialize()
+    data = self.mosaic.populate_renderer(ren, vtkmo)
+    return (w, ren, data)
+
+  def set_live(self, live):
+    if (live == self.is_live):
+      return
+    if (live):
+      self.is_live = True
+      self._hover_btn = None
+      self.imageLabel.hide()
+      if (self.imageLabel2 is not None):
+        self.imageLabel2.hide()
+      self.liveButton.hide()
+      self.removeButton.hide()
+      self.textLabel.hide()
+      if (self.paired):
+        vtkmo_h, vtkmo_p = self.mosaic.compute_pair_orbital(self.idx)
+        self.vtkWidget, self.ren, self.live_data = self._create_live_vtk_widget(self.viewContainer, self.viewLayout, vtkmo_h)
+        self.vtkWidget2, self.ren2, self.live_data2 = self._create_live_vtk_widget(self.viewContainer2, self.viewLayout2, vtkmo_p)
+      else:
+        vtkmo = self.mosaic.compute_single_orbital(self.idx)
+        self.vtkWidget, self.ren, self.live_data = self._create_live_vtk_widget(self.viewContainer, self.viewLayout, vtkmo)
+      self.update_style(force=True)
+      self.mosaic.sync_tile_live_properties(self)
+      self.render_live()
+      try:
+        self.mosaic.parent().vtkWidget.GetRenderWindow().MakeCurrent()
+      except:
+        pass
+    else:
+      pix1 = None
+      pix2 = None
+      if ((self.ren is not None) and (self.vtkWidget is not None)):
+        if (self._overlay_actor is not None):
+          self._overlay_actor.VisibilityOff()
+        pix1 = self.mosaic.capture_from_renderer(self.ren, self.vtkWidget.GetRenderWindow())
+      if (self.paired and (self.ren2 is not None) and (self.vtkWidget2 is not None)):
+        if (self._overlay_actor2 is not None):
+          self._overlay_actor2.VisibilityOff()
+        pix2 = self.mosaic.capture_from_renderer(self.ren2, self.vtkWidget2.GetRenderWindow())
+      self.set_pixmap(pix1, pix2)
+      self.is_live = False
+      self.destroy_live_vtk()
+      try:
+        self.mosaic.parent().vtkWidget.GetRenderWindow().MakeCurrent()
+      except:
+        pass
+      self.imageLabel.show()
+      if (self.imageLabel2 is not None):
+        self.imageLabel2.show()
+      if (self.arrowLabel is not None):
+        self.arrowLabel.clear()
+        self.arrowLabel.setText(u'→')
+      self.liveButton.show()
+      self.removeButton.show()
+      self.textLabel.show()
+      if (self.arrowLabel is not None):
+        self.arrowLabel.raise_()
+      self.liveButton.raise_()
+      self.removeButton.raise_()
+      self.textLabel.raise_()
+      self.update_style(force=True)
+
+  def destroy_live_vtk(self):
+    self._overlay_actor = None
+    self._overlay_img = None
+    self._overlay_actor2 = None
+    self._overlay_img2 = None
+    self._hover_btn = None
+    self.live_data = None
+    self.live_data2 = None
+    for ren_attr, w_attr, layout in [('ren', 'vtkWidget', self.viewLayout), ('ren2', 'vtkWidget2', self.viewLayout2)]:
+      ren = getattr(self, ren_attr)
+      if (ren is not None):
+        ren.RemoveAllViewProps()
+        ren.RemoveAllLights()
+      setattr(self, ren_attr, None)
+      w = getattr(self, w_attr)
+      if (w is not None):
+        try:
+          rw = w.GetRenderWindow()
+          iren = rw.GetInteractor()
+          if (iren is not None):
+            iren.SetInteractorStyle(None)
+          rw.Finalize()
+        except:
+          pass
+        w.hide()
+        if (layout is not None):
+          layout.removeWidget(w)
+        w.deleteLater()
+        setattr(self, w_attr, None)
+
+  def _vtk_button_at(self, global_pos):
+    target_w = self.vtkWidget2 if self.paired else self.vtkWidget
+    if (target_w is None):
+      return None
+    local = target_w.mapFromGlobal(global_pos)
+    x = local.x()
+    y = local.y()
+    s = self.inner_size
+    if (2 <= y <= 22):
+      if (s - 42 <= x < s - 22):
+        return 'live'
+      elif (s - 22 <= x <= s - 2):
+        return 'remove'
+    return None
+
+  def _grab_vtk_qimage(self, w):
+    rw = w.GetRenderWindow()
+    wti = vtk.vtkWindowToImageFilter()
+    wti.SetInput(rw)
+    wti.SetInputBufferTypeToRGB()
+    wti.Update()
+    vimg = wti.GetOutput()
+    dims = vimg.GetDimensions()
+    arr = numpy_support.vtk_to_numpy(vimg.GetPointData().GetScalars()).reshape((dims[1], dims[0], 3))[::-1, :, :].copy()
+    return QImage(arr.data, dims[0], dims[1], dims[0] * 3, QImage.Format_RGB888).copy()
+
+  def get_thumbnail_pixmap(self, size=96):
+    main = self.mosaic.parent()
+    _, rgb = self.get_tile_bg()
+    s = self.inner_size
+    w = self.inner_w
+    h = self.inner_h
+    base = QImage(w, h, QImage.Format_RGBA8888)
+    base.fill(QColor(rgb[0], rgb[1], rgb[2], 235))
+    painter = QPainter(base)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    painter.setRenderHint(QPainter.TextAntialiasing, True)
+    if (self.is_live and (self.vtkWidget is not None)):
+      try:
+        qimg1 = self._grab_vtk_qimage(self.vtkWidget)
+        painter.setOpacity(0.9)
+        painter.drawImage(0, 0, qimg1)
+        if (self.paired and (self.vtkWidget2 is not None)):
+          qimg2 = self._grab_vtk_qimage(self.vtkWidget2)
+          painter.drawImage(s + self.arrow_width, 0, qimg2)
+        painter.setOpacity(1.0)
+        main.vtkWidget.GetRenderWindow().MakeCurrent()
+      except:
+        pass
+    else:
+      if (self.pixmap is not None):
+        painter.drawPixmap(0, 0, self.pixmap)
+      if (self.paired and (self.pixmap2 is not None)):
+        painter.drawPixmap(s + self.arrow_width, 0, self.pixmap2)
+      font = QFont('monospace', 9)
+      painter.setFont(font)
+      painter.setPen(QColor('black'))
+      painter.drawText(QRectF(4.0, float(h - 20), float(w - 8), 18.0), Qt.AlignLeft | Qt.AlignVCenter, self.textLabel.text())
+    if (self.paired):
+      afont = QFont('sans-serif', 14)
+      afont.setBold(True)
+      painter.setFont(afont)
+      painter.setPen(QColor('black'))
+      painter.drawText(QRectF(float(s), 0.0, float(self.arrow_width), float(s)), Qt.AlignCenter, u'→')
+    painter.end()
+
+    if (self.paired):
+      tw = int(round(size * float(w) / float(h)))
+      th = size
+    else:
+      tw = size
+      th = size
+    scaled = base.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    thumb = QImage(tw, th, QImage.Format_RGBA8888)
+    thumb.fill(Qt.transparent)
+    tpainter = QPainter(thumb)
+    tpainter.setRenderHint(QPainter.Antialiasing, True)
+    tpainter.setOpacity(0.85)
+    tpainter.drawImage(0, 0, scaled)
+    tpainter.setOpacity(1.0)
+    border_pen = QPen(QColor('#111111'), 2.0)
+    tpainter.setPen(border_pen)
+    tpainter.setBrush(Qt.NoBrush)
+    tpainter.drawRect(QRectF(1.0, 1.0, float(tw - 2), float(th - 2)))
+    tpainter.end()
+    return QPixmap.fromImage(thumb)
+
+  def paint_to_image(self, painter, x0, y0, transparent=True, show_text=True, tile_size=None, custom_pixmaps=None):
+    s = int(tile_size) if (tile_size is not None) else self.inner_size
+    scale = float(s) / float(self.inner_size)
+    arrow_w = int(round(24 * scale)) if self.paired else 0
+    w = (2 * s + arrow_w) if self.paired else s
+    h = s
+    if (not transparent):
+      _, rgb = self.get_tile_bg()
+      painter.fillRect(QRectF(float(x0), float(y0), float(w), float(h)), QColor(rgb[0], rgb[1], rgb[2], 255))
+    pix1 = None
+    pix2 = None
+    if (custom_pixmaps is not None):
+      pix1, pix2 = custom_pixmaps
+    elif (self.is_live and (self.ren is not None) and (self.vtkWidget is not None)):
+      if (self._overlay_actor is not None):
+        self._overlay_actor.VisibilityOff()
+      pix1 = self.mosaic.capture_from_renderer(self.ren, self.vtkWidget.GetRenderWindow())
+      if (self._overlay_actor is not None):
+        self._overlay_actor.VisibilityOn()
+      if (self.paired and (self.ren2 is not None) and (self.vtkWidget2 is not None)):
+        if (self._overlay_actor2 is not None):
+          self._overlay_actor2.VisibilityOff()
+        pix2 = self.mosaic.capture_from_renderer(self.ren2, self.vtkWidget2.GetRenderWindow())
+        if (self._overlay_actor2 is not None):
+          self._overlay_actor2.VisibilityOn()
+      self.render_live()
+    else:
+      pix1 = self.pixmap
+      pix2 = self.pixmap2
+    if (pix1 is not None):
+      painter.drawPixmap(int(x0), int(y0), pix1)
+    if (self.paired):
+      afont = QFont('sans-serif', max(6, int(round(14 * scale))))
+      afont.setBold(True)
+      painter.setFont(afont)
+      painter.setPen(QColor('black'))
+      painter.drawText(QRectF(float(x0 + s), float(y0), float(arrow_w), float(s)), Qt.AlignCenter, u'→')
+      if (pix2 is not None):
+        painter.drawPixmap(int(x0 + s + arrow_w), int(y0), pix2)
+    if (show_text):
+      font = QFont('monospace', max(5, int(round(9 * scale))))
+      painter.setFont(font)
+      painter.setPen(QColor('black'))
+      pad_x = max(2, int(round(4 * scale)))
+      lbl_h = max(10, int(round(18 * scale)))
+      lbl_off = max(12, int(round(20 * scale)))
+      painter.drawText(QRectF(float(x0 + pad_x), float(y0 + h - lbl_off), float(w - 2 * pad_x), float(lbl_h)), Qt.AlignLeft | Qt.AlignVCenter, self.textLabel.text())
+
+  def update_live_scalars(self, vtkmo, vtkmo2=None):
+    if (self.is_live and (self.live_data is not None)):
+      self.live_data['points'].GetPointData().SetScalars(vtkmo)
+      self.live_data['points'].Modified()
+    if (self.is_live and self.paired and (self.live_data2 is not None) and (vtkmo2 is not None)):
+      self.live_data2['points'].GetPointData().SetScalars(vtkmo2)
+      self.live_data2['points'].Modified()
+
+  def render_live(self):
+    if (not self.is_live):
+      return
+    main = self.mosaic.parent()
+    bounds = self.mosaic.get_scene_bounds()
+    for ren, w in [(self.ren, self.vtkWidget), (self.ren2, self.vtkWidget2)]:
+      if ((ren is not None) and (w is not None)):
+        if ((main is not None) and (main.ren is not None)):
+          ren.GetActiveCamera().DeepCopy(main.ren.GetActiveCamera())
+          src_lights = main.ren.GetLights()
+          dst_lights = ren.GetLights()
+          if (src_lights.GetNumberOfItems() == dst_lights.GetNumberOfItems()):
+            for i in range(src_lights.GetNumberOfItems()):
+              dst_lights.GetItemAsObject(i).DeepCopy(src_lights.GetItemAsObject(i))
+        if (bounds is not None):
+          ren.ResetCameraClippingRange(*bounds)
+        w.GetRenderWindow().Render()
+
+  def _handle_left_press(self, global_pos, ctrl=False, shift=False):
+    self._left_press_pos = global_pos
+    self._left_dragging = False
+    mods = Qt.NoModifier
+    if (ctrl):
+      mods |= Qt.ControlModifier
+    if (shift):
+      mods |= Qt.ShiftModifier
+    self._left_modifiers = mods
+
+  def _handle_left_move(self, global_pos):
+    if (self._left_press_pos is None):
+      return
+    if (not self._left_dragging):
+      if ((global_pos - self._left_press_pos).manhattanLength() > 6):
+        self._left_dragging = True
+        self.mosaic.begin_reorder_drag(self.idx)
+    if (self._left_dragging):
+      self.mosaic.update_reorder_drag(global_pos)
+
+  def _handle_left_release(self, global_pos):
+    if (self._left_press_pos is None):
+      return
+    was_dragging = self._left_dragging
+    mods = self._left_modifiers
+    self._left_press_pos = None
+    self._left_dragging = False
+    if (was_dragging):
+      self.mosaic.end_reorder_drag()
+    else:
+      if (mods & Qt.ControlModifier):
+        QTimer.singleShot(0, self.liveButton.toggle)
+      elif (mods & Qt.ShiftModifier):
+        self.mosaic.cycle_orbital_type(self.idx, -1)
+      else:
+        self.mosaic.cycle_orbital_type(self.idx, 1)
+
+  def _handle_right_press(self, global_pos):
+    self._right_dragging = True
+    self.mosaic.begin_select_drag(self.idx)
+
+  def _handle_right_move(self, global_pos):
+    if (self._right_dragging):
+      self.mosaic.update_select_drag(global_pos)
+
+  def _handle_right_release(self, global_pos):
+    if (self._right_dragging):
+      self._right_dragging = False
+      self.mosaic.end_select_drag()
+
+  def _vtk_left_press(self, obj, event):
+    pos = QCursor.pos()
+    btn = self._vtk_button_at(pos)
+    if (btn == 'live'):
+      self._left_press_pos = None
+      self._left_dragging = False
+      QTimer.singleShot(0, self.liveButton.toggle)
+      return
+    elif (btn == 'remove'):
+      self._left_press_pos = None
+      self._left_dragging = False
+      QTimer.singleShot(0, partial(self.mosaic.remove_tile, self.idx))
+      return
+    target_w = self.vtkWidget2 if (self.paired and (self.vtkWidget2 is not None)) else self.vtkWidget
+    iren = target_w.GetRenderWindow().GetInteractor()
+    self._handle_left_press(pos, ctrl=bool(iren.GetControlKey()), shift=bool(iren.GetShiftKey()))
+
+  def _vtk_left_release(self, obj, event):
+    self._handle_left_release(QCursor.pos())
+
+  def _vtk_right_press(self, obj, event):
+    self._handle_right_press(QCursor.pos())
+
+  def _vtk_right_release(self, obj, event):
+    self._handle_right_release(QCursor.pos())
+
+  def _vtk_mouse_move(self, obj, event):
+    pos = QCursor.pos()
+    if (self._left_press_pos is not None):
+      self._handle_left_move(pos)
+    if (self._right_dragging):
+      self._handle_right_move(pos)
+    if ((self._left_press_pos is None) and (not self._right_dragging)):
+      btn = self._vtk_button_at(pos)
+      if (btn != self._hover_btn):
+        self._hover_btn = btn
+        self._update_vtk_overlay()
+        self.render_live()
+
+  def leaveEvent(self, event):
+    if (self.is_live and (self._hover_btn is not None)):
+      self._hover_btn = None
+      self._update_vtk_overlay()
+      self.render_live()
+    super().leaveEvent(event)
+
+  def mousePressEvent(self, event):
+    if (event.button() == Qt.RightButton):
+      self._handle_right_press(event.globalPos())
+    elif (event.button() == Qt.LeftButton):
+      self._handle_left_press(
+        event.globalPos(),
+        ctrl=bool(event.modifiers() & Qt.ControlModifier),
+        shift=bool(event.modifiers() & Qt.ShiftModifier),
+      )
+    else:
+      super().mousePressEvent(event)
+
+  def mouseMoveEvent(self, event):
+    if (event.buttons() & Qt.LeftButton):
+      self._handle_left_move(event.globalPos())
+    if (event.buttons() & Qt.RightButton):
+      self._handle_right_move(event.globalPos())
+    super().mouseMoveEvent(event)
+
+  def mouseReleaseEvent(self, event):
+    if (event.button() == Qt.RightButton):
+      self._handle_right_release(event.globalPos())
+    elif (event.button() == Qt.LeftButton):
+      self._handle_left_release(event.globalPos())
+    else:
+      super().mouseReleaseEvent(event)
+
+
+class MosaicScreenshot(QDialog):
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self.setWindowTitle('Save mosaic PNG image')
+    self.setSizeGripEnabled(True)
+    self._default_height = self.parent().tile_size
+    self._tile_height = self._default_height
+    self.fileLabel = QLabel('&Filename:')
+    self.fileBox = QLineEdit()
+    self.fileBox.setMinimumWidth(200)
+    self.fileLabel.setBuddy(self.fileBox)
+    self.fileButton = QPushButton('...')
+    self.heightLabel = QLabel('Tile &height:')
+    self.heightBox = LineEditWithButton()
+    self.heightBox.setFixedWidth(80)
+    self.heightBox.setText('{0}'.format(self._tile_height))
+    self.heightBox.setButton(u'↺')
+    self.heightLabel.setBuddy(self.heightBox)
+    self.transparentBox = QCheckBox('&Transparent background:')
+    self.transparentBox.setLayoutDirection(Qt.RightToLeft)
+    self.transparentBox.setChecked(True)
+    self.panelBox = QCheckBox('Show text &panel:')
+    self.panelBox.setLayoutDirection(Qt.RightToLeft)
+    bbox = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+    self.saveButton = bbox.button(QDialogButtonBox.Save)
+    self.saveButton.setEnabled(False)
+    self.statusLabel = QLabel('')
+    self._status_timer = QTimer(self)
+    self._status_timer.setSingleShot(True)
+    self._status_timer.timeout.connect(self.clear_status)
+    hbox1 = QHBoxLayout()
+    hbox1.addWidget(self.fileLabel)
+    hbox1.addWidget(self.fileBox)
+    hbox1.addWidget(self.fileButton)
+    hbox_h = QHBoxLayout()
+    hbox_h.addWidget(self.heightLabel)
+    hbox_h.addWidget(self.heightBox)
+    hbox_h.addStretch(1)
+    hbox2 = QHBoxLayout()
+    hbox2.addWidget(self.transparentBox)
+    hbox2.addStretch(1)
+    hbox3 = QHBoxLayout()
+    hbox3.addWidget(self.panelBox)
+    hbox3.addStretch(1)
+    hbox4 = QHBoxLayout()
+    hbox4.addWidget(self.statusLabel)
+    hbox4.addStretch(1)
+    hbox4.addWidget(bbox)
+    vbox = QVBoxLayout()
+    vbox.addLayout(hbox1)
+    vbox.addLayout(hbox_h)
+    vbox.addLayout(hbox2)
+    vbox.addLayout(hbox3)
+    vbox.addStretch(1)
+    vbox.addLayout(hbox4)
+    self.setLayout(vbox)
+    self.fileBox.textChanged.connect(self.toggle_state)
+    self.heightBox.textChanged.connect(lambda _: self.clear_status())
+    self.heightBox.editingFinished.connect(self.heightBox_changed)
+    self.heightBox.button.clicked.connect(self.reset_height)
+    self.transparentBox.toggled.connect(lambda _: self.clear_status())
+    self.panelBox.toggled.connect(lambda _: self.clear_status())
+    self.fileButton.clicked.connect(self.select_file)
+    bbox.accepted.connect(self.save_screenshot)
+    bbox.rejected.connect(self.close)
+    self.fileBox.setToolTip('Filename for the saved mosaic image')
+    self.fileBox.setWhatsThis('Type the filename for the saved mosaic image, or select it using the button to the right. The file will be overwritten.')
+    self.fileButton.setToolTip('Select saved file')
+    self.fileButton.setWhatsThis('Select the file to save the mosaic image in, or type the filename in the box to the left. The file will be overwritten.')
+    self.heightBox.setToolTip('Height (in pixels) of each tile in the saved image')
+    self.heightBox.setWhatsThis('Specify the height in pixels of each orbital tile in the exported PNG image. This affects only the saved image, not the mosaic window.')
+    self.heightBox.button.setToolTip('Reset tile height to default ({0} px)'.format(self._default_height))
+    self.heightBox.button.setWhatsThis('Reset the exported tile height back to the default mosaic tile height ({0} pixels).'.format(self._default_height))
+    self.transparentBox.setToolTip('Make the background transparent, or show orbital background colors')
+    self.transparentBox.setWhatsThis('If checked, the saved mosaic image will have a transparent background.')
+    self.panelBox.setToolTip('Show or hide the orbital text labels on each tile')
+    self.panelBox.setWhatsThis('If checked, the orbital label and occupation/weight will be included on each tile in the saved mosaic image.')
+
+  @property
+  def tile_height(self):
+    return self._tile_height
+
+  def set_height(self, value):
+    try:
+      v = int(value)
+      assert 32 <= v <= 4096
+    except:
+      v = self._default_height
+    self._tile_height = v
+    self.heightBox.blockSignals(True)
+    self.heightBox.setText('{0}'.format(self._tile_height))
+    self.heightBox.blockSignals(False)
+
+  def reset_height(self):
+    self.clear_status()
+    self.set_height(self._default_height)
+
+  def heightBox_changed(self):
+    txt = str(self.heightBox.text()).strip().lower()
+    if (txt == 'def'):
+      self.set_height(self._default_height)
+      return
+    try:
+      value = int(txt)
+      assert 32 <= value <= 4096
+      self._tile_height = value
+    except:
+      pass
+    self.heightBox.blockSignals(True)
+    self.heightBox.setText('{0}'.format(self._tile_height))
+    self.heightBox.blockSignals(False)
+
+  def clear_status(self):
+    self._status_timer.stop()
+    self.statusLabel.setText('')
+
+  def show_saving_status(self):
+    self._status_timer.stop()
+    self.statusLabel.setText('Saving image...')
+    QApplication.processEvents()
+
+  def show_saved_status(self):
+    self.statusLabel.setText('Image saved.')
+    self._status_timer.start(2500)
+
+  def toggle_state(self, text):
+    self.clear_status()
+    self.saveButton.setEnabled(bool(text))
+
+  def select_file(self):
+    result = QFileDialog.getSaveFileName(self, 'Save image')
+    try:
+      filename, _ = result
+    except ValueError:
+      filename = result
+    if (not filename):
+      return
+    self.fileBox.setText(filename)
+
+  def save_screenshot(self):
+    self.heightBox_changed()
+    filename = str(self.fileBox.text())
+    if (filename == ''):
+      self.parent().parent().show_error('Filename not specified')
+      return
+    self.saveButton.setEnabled(False)
+    self.show_saving_status()
+    try:
+      ok = self.parent().save_mosaic_image(filename, self.transparentBox.isChecked(), self.panelBox.isChecked(), self._tile_height)
+    finally:
+      self.saveButton.setEnabled(bool(self.fileBox.text()))
+    if (ok):
+      self.show_saved_status()
+    else:
+      self.clear_status()
+
+
+class MosaicWindow(QDialog):
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self.setWindowTitle('Orbitals mosaic')
+    self.setWindowFlags(Qt.Window)
+    self.setSizeGripEnabled(True)
+    self.resize(780, 640)
+    self.pos = False
+    self.tile_size = 220
+    self.max_initial_orbitals = 50
+    self.selected_n_orbitals = self.max_initial_orbitals
+    self._computing = False
+    self._mo_signature = None
+    self._prompted_mo_id = None
+    self._pending_hidden_orbs = None
+    self._orbitals_id = None
+    self._last_iso = None
+    self._cols = 0
+    self._layout_visible = None
+    self._sym_counts = {}
+    self._sym_counts_a = {}
+    self._sym_counts_b = {}
+    self._last_sorted = None
+    self._auto_generate = True
+    self.simple_cycle = True
+    self.tiles = {}
+    self.hidden_orbs = set()
+    self.selected_orbs = set()
+    self.tile_order = []
+    self._select_dragging = False
+    self._select_drag_target = True
+    self._select_drag_visited = set()
+    self._reorder_dragging_idx = None
+    self._drag_thumb = None
+    self.helpmess = None
+    self.screenshot = None
+
+    self.surface_prop = vtk.vtkProperty()
+    self._dummy_actor = vtk.vtkActor()
+    self._dummy_actor.SetProperty(self.surface_prop)
+    self.nodes_prop = vtk.vtkProperty()
+    self.nodes_prop.SetColor(1, 1, 1)
+    set_opacity_wrapper(self._make_prop_holder(self.nodes_prop), 0.5)
+    self.box_prop = vtk.vtkProperty()
+    self.box_prop.SetColor(1, 1, 1)
+    set_opacity_wrapper(self._make_prop_holder(self.box_prop), 0.5)
+    self.mol_nb_prop = vtk.vtkProperty()
+    set_opacity_wrapper(self._make_prop_holder(self.mol_nb_prop), 0.3)
+
+    self.cap_rw = None
+    self.cap_ren = None
+    self.cap_data = None
+    self.init_UI()
+
+  def _make_prop_holder(self, prop):
+    a = vtk.vtkActor()
+    a.SetProperty(prop)
+    return a
+
+  def init_UI(self):
+    self.gridWidget = QWidget()
+    self.grid = QGridLayout(self.gridWidget)
+    self.grid.setContentsMargins(8, 8, 8, 8)
+    self.grid.setSpacing(8)
+    self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+
+    self.scroll = QScrollArea()
+    self.scroll.setWidget(self.gridWidget)
+    self.scroll.setWidgetResizable(True)
+    self.scroll.setFrameShape(QFrame.Shape(QFrame.Panel | QFrame.Sunken))
+
+    self.allButton = QPushButton('All')
+    self.activeButton = QPushButton('Active')
+    self.selectSubsetsButton = QPushButton('Select...')
+    self.addLabel = QLabel('Add:')
+    self.addCombo = QComboBox()
+    self.addCombo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    self.addCombo.setMinimumWidth(160)
+    self.selectedButton = QPushButton('Selected')
+    self.selectedMenu = MenuTT(self)
+    self.generateSelectedAction = self.selectedMenu.addAction('&Generate/refresh snapshots')
+    self.toggleLiveSelectedAction = self.selectedMenu.addAction('Toggle &live')
+    self.keepSelectedAction = self.selectedMenu.addAction('&Keep only selected')
+    self.removeSelectedAction = self.selectedMenu.addAction('&Remove from mosaic')
+    self.selectedMenu.addSeparator()
+    self.selectAllAction = self.selectedMenu.addAction('Select &all visible')
+    self.clearSelectionAction = self.selectedMenu.addAction('&Clear selection')
+    self.selectedButton.setMenu(self.selectedMenu)
+    self.cycleLabel = QLabel('Cycle:')
+    self.cycleCombo = QComboBox()
+    self.cycleCombo.addItem('Simple (I, 2, S)', True)
+    self.cycleCombo.addItem('Full (F..D)', False)
+    self.cycleCombo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    self.progressBar = QProgressBar()
+    self.progressBar.setMinimumWidth(140)
+    self.progressBar.setMaximumHeight(22)
+    self.progressBar.hide()
+    self.cancelButton = QPushButton('Cancel')
+    self.cancelButton.setShortcut(QKeySequence(Qt.Key_Escape))
+    self.cancelButton.setEnabled(False)
+    self.cancelButton.hide()
+    self.refreshButton = QPushButton('Refresh')
+    self.saveImageButton = QPushButton('Save image')
+    self.helpButton = QPushButton('Help')
+
+    self.allButton.setToolTip('Show all orbitals in the mosaic')
+    self.allButton.setWhatsThis('Add all orbitals across all irreps to the mosaic view.')
+    self.activeButton.setToolTip('Show only active orbitals in the mosaic')
+    self.activeButton.setWhatsThis('Filter the mosaic view to show only active (RAS1, RAS2, RAS3) orbitals.')
+    self.selectSubsetsButton.setToolTip('Open the initial orbital selection dialog')
+    self.selectSubsetsButton.setWhatsThis('Re-open the orbital selection dialog to choose which subset of orbitals to display in the mosaic (active, occupied, lowest N, around zero energy / 1.0 occupation, energy range, or all).')
+    self.addCombo.setToolTip('Add a removed orbital back to the mosaic')
+    self.addCombo.setWhatsThis('Select an orbital that was removed from the mosaic to add it back.')
+    self.selectedButton.setToolTip('Actions on right-click selected orbitals')
+    self.selectedButton.setWhatsThis('Generate/refresh snapshots, toggle live 3D view, remove, or change selection for the currently selected orbital tiles.')
+    self.generateSelectedAction.setToolTip('Generate or refresh static snapshots only for the selected orbitals')
+    self.toggleLiveSelectedAction.setToolTip('Toggle live 3D view for all selected orbitals')
+    self.keepSelectedAction.setToolTip('Keep only the selected orbitals in the mosaic and remove all unselected ones')
+    self.removeSelectedAction.setToolTip('Remove all selected orbitals from the mosaic')
+    self.selectAllAction.setToolTip('Select all visible orbital tiles')
+    self.clearSelectionAction.setToolTip('Unselect all selected orbital tiles')
+    self.cycleCombo.setToolTip('Orbital type cycling mode when left-clicking tiles')
+    self.cycleCombo.setWhatsThis('Choose whether clicking a tile cycles only through Simple types (I, 2, S) or Full types (F, I, 1, 2, 3, S, D).')
+    self.progressBar.setToolTip('Progress of mosaic snapshot generation')
+    self.cancelButton.setToolTip('Cancel ongoing snapshot generation (Esc)')
+    self.cancelButton.setWhatsThis('Stop generating the remaining orbital snapshots. Already rendered tiles are kept, and unrendered tiles can be generated later by selecting them or clicking Refresh.')
+    self.refreshButton.setToolTip('Generate or refresh static snapshots (only selected tiles if any are selected, otherwise all visible tiles)')
+    self.refreshButton.setWhatsThis('Recapture static orbital snapshots using the main window\'s current camera orientation, zoom, isovalue, and texture settings. If any tiles are selected, only the selected tiles are refreshed.')
+    self.saveImageButton.setToolTip('Save the mosaic of displayed orbitals as a PNG image')
+    self.saveImageButton.setWhatsThis('Save all currently displayed orbitals in the mosaic (including rows scrolled out of view) to a PNG image file, with options for transparent background and orbital text labels.')
+    self.helpButton.setToolTip('Show help for the orbitals mosaic window')
+    self.helpButton.setWhatsThis('Open a help window explaining the mouse and toolbar controls in the orbitals mosaic.')
+
+    hbox = QHBoxLayout()
+    hbox.setContentsMargins(6, 4, 6, 4)
+    hbox.addWidget(self.allButton)
+    hbox.addWidget(self.activeButton)
+    hbox.addWidget(self.selectSubsetsButton)
+    hbox.addSpacing(8)
+    hbox.addWidget(self.addLabel)
+    hbox.addWidget(self.addCombo)
+    hbox.addSpacing(8)
+    hbox.addWidget(self.selectedButton)
+    hbox.addSpacing(8)
+    hbox.addWidget(self.cycleLabel)
+    hbox.addWidget(self.cycleCombo)
+    hbox.addStretch(1)
+    hbox.addWidget(self.progressBar)
+    hbox.addWidget(self.cancelButton)
+    hbox.addWidget(self.refreshButton)
+    hbox.addWidget(self.saveImageButton)
+    hbox.addWidget(self.helpButton)
+
+    vbox = QVBoxLayout(self)
+    vbox.setContentsMargins(4, 4, 4, 4)
+    vbox.setSpacing(4)
+    vbox.addWidget(self.scroll, stretch=1)
+    vbox.addLayout(hbox)
+
+    self.allButton.clicked.connect(self.show_all_orbitals)
+    self.activeButton.clicked.connect(self.show_active_orbitals)
+    self.selectSubsetsButton.clicked.connect(self.rerun_orbital_selection)
+    self.addCombo.currentIndexChanged.connect(self.add_orbital_from_combo)
+    self.generateSelectedAction.triggered.connect(self.refresh_selected_snapshots)
+    self.toggleLiveSelectedAction.triggered.connect(self.toggle_selected_live)
+    self.keepSelectedAction.triggered.connect(self.keep_selected_tiles)
+    self.removeSelectedAction.triggered.connect(self.remove_selected_tiles)
+    self.selectAllAction.triggered.connect(self.select_all_visible)
+    self.clearSelectionAction.triggered.connect(self.clear_selection)
+    self.cycleCombo.currentIndexChanged.connect(self.cycle_mode_changed)
+    self.cancelButton.clicked.connect(self.cancel_generation)
+    self.refreshButton.clicked.connect(self.refresh_snapshots)
+    self.saveImageButton.clicked.connect(self.show_screenshot)
+    self.helpButton.clicked.connect(self.show_help)
+    self.update_selected_actions()
+
+  def is_transition(self):
+    main = self.parent()
+    if ((main is None) or (main.orbitals is None) or (main.dens is None)):
+      return False
+    return (('hole' in main.spinlist) and
+            (len(main.orbitals.MO_a) > 0) and
+            (len(main.orbitals.MO_b) == len(main.orbitals.MO_a)))
+
+  def is_difference(self):
+    main = self.parent()
+    if ((main is None) or (main.orbitals is None) or (main.dens is None)):
+      return False
+    return ((main.dens == 'Difference') or
+            ((main.dens == 'WFA') and ('_NDO' in main.rootButton.currentText())))
+
+  def is_diff_or_trans(self):
+    main = self.parent()
+    if ((main is None) or (main.orbitals is None) or (main.dens is None)):
+      return False
+    return (self.is_transition() or
+            self.is_difference() or
+            ((main.dens == 'WFA') and ('_NTO' in main.rootButton.currentText())))
+
+  def get_primary_mo_list(self):
+    main = self.parent()
+    if ((main is None) or (main.orbitals is None)):
+      return None
+    if (self.is_transition()):
+      return main.orbitals.MO_b
+    return main.MO
+
+  def is_orbital_eligible(self, idx):
+    main = self.parent()
+    if ((main is None) or (main.orbitals is None)):
+      return False
+    if (self.is_transition()):
+      if ((idx < 1) or (idx > len(main.orbitals.MO_b)) or (idx > len(main.orbitals.MO_a))):
+        return False
+      oh = main.orbitals.MO_b[idx - 1]
+      op = main.orbitals.MO_a[idx - 1]
+      if (oh.get('hide') or op.get('hide')):
+        return False
+      return ((abs(oh.get('occup', 0.0)) >= 1e-6) or (abs(op.get('occup', 0.0)) >= 1e-6))
+    else:
+      mo_list = main.MO
+      if ((mo_list is None) or (idx < 1) or (idx > len(mo_list))):
+        return False
+      o = mo_list[idx - 1]
+      if (o.get('hide')):
+        return False
+      if (self.is_diff_or_trans()):
+        return (abs(o.get('occup', 0.0)) >= 1e-6)
+      return True
+
+  def get_eligible_indices(self):
+    mo_list = self.get_primary_mo_list()
+    if (mo_list is None):
+      return []
+    return [i + 1 for i in range(len(mo_list)) if self.is_orbital_eligible(i + 1)]
+
+  def _get_mo_signature(self):
+    main = self.parent()
+    if (self.is_transition()):
+      return ('trans', id(main.xyz), id(main.orbitals.MO_b), id(main.orbitals.MO_a), len(main.orbitals.MO_b))
+    return ('single', id(main.xyz), id(main.MO), len(main.MO), self.is_diff_or_trans())
+
+  def _ensure_capture_pipeline(self, render_size=None):
+    main = self.parent()
+    sz = int(render_size) if (render_size is not None) else self.tile_size
+    if (self.cap_rw is None):
+      self.cap_rw = vtk.vtkRenderWindow()
+      self.cap_rw.SetOffScreenRendering(1)
+      self.cap_rw.SetAlphaBitPlanes(1)
+      self.cap_rw.SetMultiSamples(0)
+      self.cap_ren = vtk.vtkRenderer()
+      self.cap_ren.UseDepthPeelingOn()
+      self.cap_ren.SetMaximumNumberOfPeels(20)
+      self.cap_rw.AddRenderer(self.cap_ren)
+    self.cap_rw.SetSize(sz, sz)
+    self.cap_ren.RemoveAllViewProps()
+    dummy_scalars = vtk.vtkDoubleArray()
+    dummy_scalars.SetName('Values')
+    dummy_scalars.SetNumberOfTuples(main.xyz.GetInput().GetNumberOfPoints())
+    dummy_scalars.FillComponent(0, 0.0)
+    self.cap_data = self.populate_renderer(self.cap_ren, dummy_scalars, scale=(float(sz) / float(self.tile_size)))
+    self._sync_renderer_data(self.cap_ren, self.cap_data, force_iso=True)
+
+  def populate_renderer(self, ren, vtkmo, scale=1.0):
+    main = self.parent()
+    cam = vtk.vtkCamera()
+    cam.DeepCopy(main.ren.GetActiveCamera())
+    ren.SetActiveCamera(cam)
+    ren.AutomaticLightCreationOff()
+    ren.RemoveAllLights()
+    lights = main.ren.GetLights()
+    for i in range(lights.GetNumberOfItems()):
+      l = vtk.vtkLight()
+      l.DeepCopy(lights.GetItemAsObject(i))
+      ren.AddLight(l)
+
+    points = vtk.vtkImageData()
+    points.CopyStructure(main.xyz.GetInput())
+    points.GetPointData().SetScalars(vtkmo)
+    transform = main.xyz.GetTransform()
+    rev_cells = (transform.GetMatrix().Determinant() < 0)
+
+    c = vtk.vtkContourFilter()
+    try:
+      c.SetInputData(points)
+    except AttributeError:
+      c.SetInput(points)
+    t = vtk.vtkTransformPolyDataFilter()
+    t.SetTransform(transform)
+    t.SetInputConnection(c.GetOutputPort())
+    pos = vtk.vtkClipPolyData()
+    pos.SetInputConnection(t.GetOutputPort())
+    neg = vtk.vtkClipPolyData()
+    neg.InsideOutOn()
+    neg.SetInputConnection(t.GetOutputPort())
+    rvneg = vtk.vtkReverseSense()
+    rvneg.SetInputConnection(neg.GetOutputPort())
+    rvneg.ReverseCellsOn()
+    rvneg.ReverseNormalsOn()
+    fix_normals = vtkRenameArrayFilter()
+    fix_normals.SetInputConnection(rvneg.GetOutputPort())
+    fix_normals.SetIndex(1)
+    fix_normals.SetName('Normals')
+    tot = vtk.vtkAppendPolyData()
+    tot.AddInputConnection(pos.GetOutputPort())
+    tot.AddInputConnection(fix_normals.GetOutputPort())
+    rv = vtk.vtkReverseSense()
+    rv.SetInputConnection(tot.GetOutputPort())
+    rv.SetReverseCells(rev_cells)
+
+    surf = vtk.vtkActor()
+    surf.SetProperty(self.surface_prop)
+    sh = AOIShader(texture=main.textureDock)
+    if (isinstance(sh, vtk.vtkOpenGLPolyDataMapper)):
+      m = sh
+    else:
+      m = vtk.vtkOpenGLPolyDataMapper()
+      surf.SetShaderProperty(sh)
+    m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
+    m.SetInputConnection(rv.GetOutputPort())
+    m.UseLookupTableScalarRangeOn()
+    m.SetLookupTable(main.lut)
+    surf.SetMapper(m)
+    ren.AddActor(surf)
+
+    cn = vtk.vtkContourFilter()
+    try:
+      cn.SetInputData(points)
+    except AttributeError:
+      cn.SetInput(points)
+    cn.SetNumberOfContours(1)
+    cn.SetValue(0, 0.0)
+    tn = vtk.vtkTransformPolyDataFilter()
+    tn.SetTransform(transform)
+    tn.SetInputConnection(cn.GetOutputPort())
+    rvn = vtk.vtkReverseSense()
+    rvn.SetInputConnection(tn.GetOutputPort())
+    rvn.SetReverseCells(rev_cells)
+    mn = vtk.vtkPolyDataMapper()
+    mn.SetInputConnection(rvn.GetOutputPort())
+    mn.ScalarVisibilityOff()
+    nodes = vtk.vtkActor()
+    nodes.SetMapper(mn)
+    nodes.SetProperty(self.nodes_prop)
+    ren.AddActor(nodes)
+
+    mm = vtk.vtkMoleculeMapper()
+    mm.SetInputData(main.mol.GetMapper().GetInput())
+    mm.SetBondRadius(0.075)
+    mol = vtk.vtkActor()
+    mol.SetMapper(mm)
+    ren.AddActor(mol)
+
+    mm_nb = vtk.vtkMoleculeMapper()
+    mm_nb.SetInputData(main.mol_nb.GetMapper().GetInput())
+    mm_nb.SetRenderAtoms(True)
+    mm_nb.SetAtomicRadiusScaleFactor(0.3)
+    mm_nb.SetRenderBonds(False)
+    mol_nb = vtk.vtkActor()
+    mol_nb.SetMapper(mm_nb)
+    mol_nb.SetProperty(self.mol_nb_prop)
+    ren.AddActor(mol_nb)
+
+    bm = vtk.vtkPolyDataMapper()
+    bm.SetInputConnection(main.box.GetMapper().GetInputConnection(0, 0))
+    box = vtk.vtkActor()
+    box.SetMapper(bm)
+    box.SetProperty(self.box_prop)
+    ren.AddActor(box)
+
+    lm = vtk.vtkLabeledDataMapper()
+    lm.SetLabelModeToLabelFieldData()
+    lm.SetFieldDataName('labels')
+    lm.GetLabelTextProperty().SetColor(0, 0, 0)
+    if (main.sansBoldFont is not None):
+      lm.GetLabelTextProperty().SetFontFamily(vtk.VTK_FONT_FILE)
+      lm.GetLabelTextProperty().SetFontFile(main.sansBoldFont)
+    else:
+      lm.GetLabelTextProperty().ItalicOff()
+      lm.GetLabelTextProperty().BoldOn()
+    lm.GetLabelTextProperty().ShadowOn()
+    lm.GetLabelTextProperty().SetFontSize(max(6, int(round(12 * scale))))
+    lm.GetLabelTextProperty().SetJustificationToCentered()
+    lm.GetLabelTextProperty().SetVerticalJustificationToCentered()
+    names = vtk.vtkActor2D()
+    names.SetMapper(lm)
+    ren.AddActor2D(names)
+
+    return {
+      'points': points,
+      'contour': c,
+      'surf': surf,
+      'nodes': nodes,
+      'mol': mol,
+      'mol_nb': mol_nb,
+      'box': box,
+      'names': names,
+    }
+
+  def capture_from_renderer(self, ren, rw):
+    main = self.parent()
+    if ((main is not None) and (main.ren is not None)):
+      ren.GetActiveCamera().DeepCopy(main.ren.GetActiveCamera())
+      src_lights = main.ren.GetLights()
+      dst_lights = ren.GetLights()
+      if (src_lights.GetNumberOfItems() == dst_lights.GetNumberOfItems()):
+        for i in range(src_lights.GetNumberOfItems()):
+          dst_lights.GetItemAsObject(i).DeepCopy(src_lights.GetItemAsObject(i))
+    bounds = self.get_scene_bounds()
+    if (bounds is not None):
+      ren.ResetCameraClippingRange(*bounds)
+    c = ren.GetBackground()
+    ren.SetBackground(0, 0, 0)
+    wti = vtk.vtkWindowToImageFilter()
+    wti.SetInput(rw)
+    wti.SetInputBufferTypeToRGB()
+    wti.Update()
+    black = vtk.vtkImageData()
+    black.ShallowCopy(wti.GetOutput())
+    ren.SetBackground(1, 1, 1)
+    wti = vtk.vtkWindowToImageFilter()
+    wti.SetInput(rw)
+    wti.SetInputBufferTypeToRGB()
+    wti.Update()
+    white = vtk.vtkImageData()
+    white.ShallowCopy(wti.GetOutput())
+    ren.SetBackground(c)
+
+    wdata = numpy_support.vtk_to_numpy(white.GetPointData().GetScalars()).astype(float)
+    bdata = numpy_support.vtk_to_numpy(black.GetPointData().GetScalars()).astype(float)
+    output = np.hstack((bdata, np.ones((bdata.shape[0], 1))))
+    alpha = 255 - (wdata[:, 0:3].max(1) - bdata[:, 0:3].max(1))
+    mask = alpha > 0
+    output[:, 0:3] *= 255 / np.where(mask[:, np.newaxis], alpha[:, np.newaxis], 255)
+    output[:, 3] = alpha
+    dims = black.GetDimensions()
+    rgba = np.clip(output, 0, 255).astype(np.uint8).reshape((dims[1], dims[0], 4))[::-1, :, :].copy()
+    qimg = QImage(rgba.data, dims[0], dims[1], dims[0] * 4, QImage.Format_RGBA8888).copy()
+    return QPixmap.fromImage(qimg)
+
+  def set_pos(self):
+    if (not self.pos):
+      self.move(self.parent().frameGeometry().topLeft() + self.parent().rect().center() - self.rect().center())
+      self.pos = True
+
+  def clear_cache(self):
+    self._mo_signature = None
+    self._prompted_mo_id = None
+    self._pending_hidden_orbs = None
+    self._last_iso = None
+    self._auto_generate = True
+    for tile in self.tiles.values():
+      tile.set_pixmap(None)
+
+  def get_active_indices(self, all_idx=None):
+    mo_list = self.get_primary_mo_list()
+    if (mo_list is None):
+      return []
+    if (all_idx is None):
+      all_idx = self.get_eligible_indices()
+    all_unknown = (len(all_idx) > 0) and all([
+      (mo_list[i - 1].get('type', '?') == '?') and
+      (mo_list[i - 1].get('newtype', mo_list[i - 1].get('type', '?')) == '?')
+      for i in all_idx
+    ])
+    if (all_unknown):
+      return [i for i in all_idx if (1e-6 < mo_list[i - 1].get('occup', 0.0) < 2.0 - 1e-6)]
+    return [i for i in all_idx
+            if ((mo_list[i - 1]['type'] in ['1', '2', '3']) or
+                (mo_list[i - 1].get('newtype', mo_list[i - 1]['type']) in ['1', '2', '3']))]
+
+  def _compute_initial_subsets(self, N=None):
+    if (N is None):
+      N = self.max_initial_orbitals
+    mo_list = self.get_primary_mo_list()
+    if (mo_list is None):
+      return {
+        'all': [],
+        'active': [],
+        'occupied': [],
+        'lowest_n': [],
+        'around_zero': [],
+        'valid_enes': [],
+        'all_zero_ene': True,
+      }
+    all_idx = self.get_eligible_indices()
+    active_idx = self.get_active_indices(all_idx)
+    occup_idx = [i for i in all_idx if (abs(mo_list[i - 1].get('occup', 0.0)) > 1e-6)]
+    valid_enes = [float(mo_list[i - 1]['ene']) for i in all_idx if np.isfinite(mo_list[i - 1].get('ene', np.nan))]
+    all_zero_ene = (len(valid_enes) == 0) or all([abs(e) <= 1e-6 for e in valid_enes])
+
+    def ene_key(i):
+      e = mo_list[i - 1].get('ene', np.nan)
+      return (-np.inf if (not np.isfinite(e)) else float(e), i)
+
+    sorted_by_ene = sorted(all_idx, key=ene_key)
+    sorted_by_occ = sorted(all_idx, key=lambda i: (-float(mo_list[i - 1].get('occup', 0.0)), i))
+
+    if (all_zero_ene):
+      lowest_n_idx = sorted_by_occ[:min(N, len(sorted_by_occ))]
+      below = [i for i in sorted_by_occ if (mo_list[i - 1].get('occup', 0.0) >= 1.0)]
+      above = [i for i in sorted_by_occ if (mo_list[i - 1].get('occup', 0.0) < 1.0)]
+    else:
+      lowest_n_idx = sorted_by_ene[:min(N, len(sorted_by_ene))]
+      below = [i for i in sorted_by_ene if np.isfinite(mo_list[i - 1].get('ene', np.nan)) and (mo_list[i - 1]['ene'] <= 0.0)]
+      above = [i for i in sorted_by_ene if np.isfinite(mo_list[i - 1].get('ene', np.nan)) and (mo_list[i - 1]['ene'] > 0.0)]
+    if (len(below) + len(above) > 0):
+      target = min(N, len(below) + len(above))
+      half_b = target // 2
+      half_a = target - half_b
+      if (len(below) < half_b):
+        take_b = len(below)
+        take_a = min(len(above), target - take_b)
+      elif (len(above) < half_a):
+        take_a = len(above)
+        take_b = min(len(below), target - take_a)
+      else:
+        take_b = half_b
+        take_a = half_a
+      around_zero_idx = (below[-take_b:] if (take_b > 0) else []) + (above[:take_a] if (take_a > 0) else [])
+    else:
+      around_zero_idx = list(lowest_n_idx)
+
+    return {
+      'all': all_idx,
+      'active': active_idx,
+      'occupied': occup_idx,
+      'lowest_n': lowest_n_idx,
+      'around_zero': around_zero_idx,
+      'valid_enes': valid_enes,
+      'all_zero_ene': all_zero_ene,
+    }
+
+  def prompt_orbital_selection(self, allow_cancel=True, force=False):
+    main = self.parent()
+    mo_list = self.get_primary_mo_list()
+    if ((main.orbitals is None) or (mo_list is None)):
+      return set()
+    threshold = self.max_initial_orbitals
+    init_n = max(1, int(getattr(self, 'selected_n_orbitals', threshold)))
+    subsets = self._compute_initial_subsets(init_n)
+    all_idx = subsets['all']
+    if ((not force) and (len(all_idx) <= threshold)):
+      return set()
+    init_n = min(init_n, max(1, len(all_idx)))
+    subsets = self._compute_initial_subsets(init_n)
+
+    active_idx = subsets['active']
+    occup_idx = subsets['occupied']
+    lowest_n_idx = subsets['lowest_n']
+    around_zero_idx = subsets['around_zero']
+    valid_enes = subsets['valid_enes']
+    all_zero_ene = subsets['all_zero_ene']
+
+    dialog = QDialog(main)
+    dialog.setWindowTitle('Select orbitals for mosaic')
+    dialog.setWindowFlags(dialog.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+    vbox = QVBoxLayout(dialog)
+    if (len(all_idx) > threshold):
+      info_txt = 'There are {0} orbitals (> {1}). Select which orbitals to display in the mosaic:'.format(len(all_idx), threshold)
+    else:
+      info_txt = 'There are {0} orbitals. Select which orbitals to display in the mosaic:'.format(len(all_idx))
+    info = QLabel(info_txt)
+    info.setWordWrap(True)
+    vbox.addWidget(info)
+
+    n_row = QHBoxLayout()
+    n_label = QLabel('Number of orbitals (N):')
+    n_slider = QSlider(Qt.Horizontal)
+    n_slider.setRange(1, max(1, len(all_idx)))
+    n_slider.setValue(init_n)
+    n_slider.setMinimumWidth(140)
+    n_spin = QSpinBox()
+    n_spin.setRange(1, max(1, len(all_idx)))
+    n_spin.setValue(init_n)
+    n_row.addWidget(n_label)
+    n_row.addWidget(n_slider, stretch=1)
+    n_row.addWidget(n_spin)
+    vbox.addLayout(n_row)
+
+    bgroup = QButtonGroup(dialog)
+    option_map = {}
+    opt_id = 0
+    default_btn = None
+
+    if (len(active_idx) > 0):
+      rb_active = QRadioButton('Display only active orbitals ({0} orbitals)'.format(len(active_idx)))
+      bgroup.addButton(rb_active, opt_id)
+      vbox.addWidget(rb_active)
+      option_map[opt_id] = ('active', active_idx)
+      if (default_btn is None):
+        default_btn = rb_active
+      opt_id += 1
+
+    if (0 < len(occup_idx) < len(all_idx)):
+      rb_occup = QRadioButton('Display only occupied orbitals ({0} orbitals)'.format(len(occup_idx)))
+      bgroup.addButton(rb_occup, opt_id)
+      vbox.addWidget(rb_occup)
+      option_map[opt_id] = ('occupied', occup_idx)
+      if ((default_btn is None) and (len(occup_idx) < init_n)):
+        default_btn = rb_occup
+      opt_id += 1
+
+    lowest_id = opt_id
+    rb_lowest = QRadioButton('Display only lowest {0} orbitals ({1} orbitals)'.format(init_n, len(lowest_n_idx)))
+    bgroup.addButton(rb_lowest, lowest_id)
+    vbox.addWidget(rb_lowest)
+    option_map[lowest_id] = ('lowest_n', lowest_n_idx)
+    if ((default_btn is None) and (len(occup_idx) < init_n)):
+      default_btn = rb_lowest
+    opt_id += 1
+
+    zero_id = opt_id
+    zero_target_txt = '1.0 occupation' if all_zero_ene else 'zero energy'
+    rb_zero = QRadioButton('Display {0} orbitals around {1} ({2} orbitals)'.format(init_n, zero_target_txt, len(around_zero_idx)))
+    bgroup.addButton(rb_zero, zero_id)
+    vbox.addWidget(rb_zero)
+    option_map[zero_id] = ('around_zero', around_zero_idx)
+    if (default_btn is None):
+      default_btn = rb_zero
+    opt_id += 1
+
+    range_id = -1
+    rb_range = None
+    min_box = None
+    max_box = None
+    if (not all_zero_ene):
+      range_id = opt_id
+      rb_range = QRadioButton('Display orbitals in energy range (0 orbitals):')
+      bgroup.addButton(rb_range, range_id)
+      vbox.addWidget(rb_range)
+      opt_id += 1
+
+      range_row = QHBoxLayout()
+      range_row.setContentsMargins(24, 0, 0, 0)
+      min_label = QLabel('Min:')
+      min_box = QLineEdit()
+      min_box.setFixedWidth(90)
+      max_label = QLabel('Max:')
+      max_box = QLineEdit()
+      max_box.setFixedWidth(90)
+      if (len(around_zero_idx) > 0):
+        az_enes = [float(mo_list[i - 1]['ene']) for i in around_zero_idx if np.isfinite(mo_list[i - 1].get('ene', np.nan))]
+      else:
+        az_enes = []
+      if (len(az_enes) > 0):
+        min_box.setText('{0:.4f}'.format(min(az_enes)))
+        max_box.setText('{0:.4f}'.format(max(az_enes)))
+      elif (len(valid_enes) > 0):
+        min_box.setText('{0:.4f}'.format(min(valid_enes)))
+        max_box.setText('{0:.4f}'.format(max(valid_enes)))
+      else:
+        min_box.setText('-1.0')
+        max_box.setText('1.0')
+      range_row.addWidget(min_label)
+      range_row.addWidget(min_box)
+      range_row.addSpacing(8)
+      range_row.addWidget(max_label)
+      range_row.addWidget(max_box)
+      range_row.addStretch(1)
+      vbox.addLayout(range_row)
+
+    rb_all = QRadioButton('Display all orbitals ({0} orbitals)'.format(len(all_idx)))
+    bgroup.addButton(rb_all, opt_id)
+    vbox.addWidget(rb_all)
+    option_map[opt_id] = ('all', all_idx)
+
+    std_btns = (QDialogButtonBox.Ok | QDialogButtonBox.Cancel) if allow_cancel else QDialogButtonBox.Ok
+    bbox = QDialogButtonBox(std_btns)
+    ok_btn = bbox.button(QDialogButtonBox.Ok)
+    vbox.addSpacing(6)
+    vbox.addWidget(bbox)
+
+    def get_range_indices():
+      if (all_zero_ene or (min_box is None) or (max_box is None)):
+        return None
+      try:
+        emin = float(min_box.text())
+        emax = float(max_box.text())
+        if (emin > emax):
+          return None
+      except:
+        return None
+      return [i for i in all_idx
+              if (np.isfinite(mo_list[i - 1].get('ene', np.nan)) and (emin <= mo_list[i - 1]['ene'] <= emax))]
+
+    def update_range_ui():
+      if ((rb_range is None) or (min_box is None) or (max_box is None)):
+        ok_btn.setEnabled(True)
+        return
+      r_idx = get_range_indices()
+      cnt = len(r_idx) if (r_idx is not None) else 0
+      rb_range.setText('Display orbitals in energy range ({0} orbitals):'.format(cnt))
+      is_range = (bgroup.checkedId() == range_id)
+      min_box.setEnabled(is_range)
+      max_box.setEnabled(is_range)
+      if (is_range):
+        ok_btn.setEnabled((r_idx is not None) and (cnt > 0))
+      else:
+        ok_btn.setEnabled(True)
+
+    def update_n_value(new_n):
+      new_n = max(1, min(len(all_idx), int(new_n)))
+      if (n_slider.value() != new_n):
+        n_slider.blockSignals(True)
+        n_slider.setValue(new_n)
+        n_slider.blockSignals(False)
+      if (n_spin.value() != new_n):
+        n_spin.blockSignals(True)
+        n_spin.setValue(new_n)
+        n_spin.blockSignals(False)
+      sub = self._compute_initial_subsets(new_n)
+      ln_idx = sub['lowest_n']
+      az_idx = sub['around_zero']
+      option_map[lowest_id] = ('lowest_n', ln_idx)
+      rb_lowest.setText('Display only lowest {0} orbitals ({1} orbitals)'.format(new_n, len(ln_idx)))
+      option_map[zero_id] = ('around_zero', az_idx)
+      rb_zero.setText('Display {0} orbitals around {1} ({2} orbitals)'.format(new_n, zero_target_txt, len(az_idx)))
+      if ((not all_zero_ene) and (min_box is not None) and (max_box is not None)):
+        az_e = [float(mo_list[i - 1]['ene']) for i in az_idx if np.isfinite(mo_list[i - 1].get('ene', np.nan))]
+        if (len(az_e) > 0):
+          min_box.blockSignals(True)
+          max_box.blockSignals(True)
+          min_box.setText('{0:.4f}'.format(min(az_e)))
+          max_box.setText('{0:.4f}'.format(max(az_e)))
+          min_box.blockSignals(False)
+          max_box.blockSignals(False)
+        update_range_ui()
+
+    if (default_btn is not None):
+      default_btn.setChecked(True)
+    n_slider.valueChanged.connect(update_n_value)
+    n_spin.valueChanged.connect(update_n_value)
+    bgroup.buttonClicked.connect(lambda _: update_range_ui())
+    if (min_box is not None):
+      min_box.textChanged.connect(lambda _: update_range_ui())
+    if (max_box is not None):
+      max_box.textChanged.connect(lambda _: update_range_ui())
+    update_range_ui()
+
+    bbox.accepted.connect(dialog.accept)
+    if (allow_cancel):
+      bbox.rejected.connect(dialog.reject)
+
+    if (dialog.exec_() != QDialog.Accepted):
+      return None
+
+    self.selected_n_orbitals = int(n_spin.value())
+    cid = bgroup.checkedId()
+    if ((range_id >= 0) and (cid == range_id)):
+      chosen = set(get_range_indices() or [])
+    else:
+      chosen = set(option_map.get(cid, ('all', all_idx))[1])
+    return set(all_idx) - chosen
+
+  def prepare_to_open(self):
+    main = self.parent()
+    mo_list = self.get_primary_mo_list()
+    if ((main.orbitals is None) or (mo_list is None)):
+      return True
+    all_idx = self.get_eligible_indices()
+    prompt_key = id(mo_list)
+    if ((len(all_idx) > self.max_initial_orbitals) and (self._prompted_mo_id != prompt_key)):
+      hidden = self.prompt_orbital_selection(allow_cancel=True)
+      if (hidden is None):
+        return False
+      self._prompted_mo_id = prompt_key
+      self._pending_hidden_orbs = hidden
+    return True
+
+  def get_sorted_indices(self):
+    main = self.parent()
+    mo_list = self.get_primary_mo_list()
+    if ((main.orbitals is None) or (mo_list is None) or (main.xyz is None)):
+      return []
+    eligible = self.get_eligible_indices()
+    if (main.sortedBox.isChecked()):
+      orbidx = {idx: [-snap(mo_list[idx - 1]['occup']), -np.inf if np.isnan(mo_list[idx - 1]['ene']) else mo_list[idx - 1]['ene'], np.copysign(1, mo_list[idx - 1]['occup'])]
+                for idx in eligible}
+      return sorted(orbidx.keys(), key=lambda k: orbidx[k])
+    else:
+      return eligible
+
+  def get_display_indices(self):
+    default_order = self.get_sorted_indices()
+    if (not self.tile_order):
+      self.tile_order = list(default_order)
+    else:
+      valid = set(default_order)
+      current = [idx for idx in self.tile_order if (idx in valid)]
+      seen = set(current)
+      for idx in default_order:
+        if (idx not in seen):
+          current.append(idx)
+      self.tile_order = current
+    return [idx for idx in self.tile_order if (idx in self.tiles)]
+
+  def compute_single_orbital(self, idx):
+    main = self.parent()
+    x, y, z = numpy_support.vtk_to_numpy(main.xyz.GetOutput().GetPoints().GetData()).T
+    if (main.MO is main.orbitals.MO_b):
+      spin = 'b'
+    elif (main.MO is main.orbitals.MO_a):
+      spin = 'a'
+    else:
+      spin = 'n'
+    data = main.orbitals.mo(idx - 1, x, y, z, spin, getattr(main, '_cache_file', None))
+    vtkmo = numpy_support.numpy_to_vtk(data.flatten('F'), 1, vtk.VTK_DOUBLE)
+    vtkmo.SetName('Values')
+    return vtkmo
+
+  def compute_pair_orbital(self, idx):
+    main = self.parent()
+    x, y, z = numpy_support.vtk_to_numpy(main.xyz.GetOutput().GetPoints().GetData()).T
+    cache = getattr(main, '_cache_file', None)
+    data_h = main.orbitals.mo(idx - 1, x, y, z, 'b', cache)
+    data_p = main.orbitals.mo(idx - 1, x, y, z, 'a', cache)
+    vtkmo_h = numpy_support.numpy_to_vtk(data_h.flatten('F'), 1, vtk.VTK_DOUBLE)
+    vtkmo_h.SetName('Values')
+    vtkmo_p = numpy_support.numpy_to_vtk(data_p.flatten('F'), 1, vtk.VTK_DOUBLE)
+    vtkmo_p.SetName('Values')
+    return (vtkmo_h, vtkmo_p)
+
+  def cancel_generation(self):
+    if (self._computing):
+      self.parent().interrupt.put(True)
+
+  def _ao_progress_callback(self, text):
+    main = self.parent()
+    main.setStatus(text)
+    t = time.time()
+    if (t - self._progress_time >= 0.05):
+      self._progress_time = t
+      main.qApp.processEvents()
+
+  def _render_mo_array_to_pixmap(self, mo_arr):
+    vtkmo = numpy_support.numpy_to_vtk(mo_arr.copy(), 1, vtk.VTK_DOUBLE)
+    vtkmo.SetName('Values')
+    self.cap_data['points'].GetPointData().SetScalars(vtkmo)
+    self.cap_data['points'].Modified()
+    pix = self.capture_from_renderer(self.cap_ren, self.cap_rw)
+    self.cap_data['points'].GetPointData().SetScalars(None)
+    return pix
+
+  def generate_snapshots(self, indices, render_size=None, out_pixmaps=None):
+    if ((len(indices) == 0) or self._computing):
+      return
+    main = self.parent()
+    mo_list = self.get_primary_mo_list()
+    if ((main.orbitals is None) or (mo_list is None) or (main.xyz is None)):
+      return
+    self._computing = True
+    self._progress_time = 0.0
+    total = len(indices)
+    paired = self.is_transition()
+    scale = (float(render_size) / float(self.tile_size)) if (render_size is not None) else 1.0
+    main.interrupt.put(False)
+    main.cancelButton.setEnabled(True)
+    main.cancelButton.show()
+    self.cancelButton.setEnabled(True)
+    self.cancelButton.show()
+    self.progressBar.setMinimum(0)
+    self.progressBar.setMaximum(max(1, total))
+    self.progressBar.setValue(0)
+    self.progressBar.setFormat('0/{0}'.format(total))
+    self.progressBar.show()
+    main.qApp.processEvents()
+    try:
+      self.sync_shared_properties()
+      if (scale != 1.0):
+        self.surface_prop.SetLineWidth(main.textureDock.size * scale)
+        self.surface_prop.SetPointSize(main.textureDock.size * scale)
+      self._ensure_capture_pipeline(render_size=render_size)
+
+      def _store_rendered(idx, pix1, pix2=None):
+        if (out_pixmaps is not None):
+          out_pixmaps[idx] = (pix1, pix2)
+        elif (paired):
+          self.tiles[idx].set_pixmap(pix1, pix2)
+        else:
+          self.tiles[idx].set_pixmap(pix1)
+
+      if (main.isGrid):
+        if (main.orbitals.type == 'luscus'):
+          batch_size = 1
+        else:
+          npoints = int(np.prod(main.orbitals.ngrid))
+          ram_cap = max(256 * (2 ** 20), min(1024 * (2 ** 20), main.scratchsize.get('max', 0) or 0))
+          batch_size = max(1, min(total, int(ram_cap // max(1, npoints * 8))))
+        for b_start in range(0, total, batch_size):
+          if (main.interrupt):
+            break
+          b_indices = indices[b_start:b_start + batch_size]
+          main.setStatus('Reading mosaic grids: {0}/{1} ...'.format(min(total, b_start + len(b_indices)), total), force=True)
+          main.qApp.processEvents()
+          vols = main.orbitals.mos([idx - 1 for idx in b_indices], interrupt=main.interrupt)
+          for m, idx in enumerate(b_indices):
+            if (main.interrupt):
+              break
+            k = b_start + m + 1
+            main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
+            self.progressBar.setValue(k)
+            self.progressBar.setFormat('{0}/{1}'.format(k, total))
+            pix = self._render_mo_array_to_pixmap(vols[m].flatten('F'))
+            _store_rendered(idx, pix)
+            main.qApp.processEvents()
+      else:
+        x, y, z = numpy_support.vtk_to_numpy(main.xyz.GetOutput().GetPoints().GetData()).T
+        npoints = x.size
+        nbas = sum(main.orbitals.N_bas)
+        if (paired):
+          coeffs_h = np.array([main.orbitals.MO_b[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices])
+          coeffs_p = np.array([main.orbitals.MO_a[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices])
+          coeffs_h[np.abs(coeffs_h) <= main.orbitals.eps] = 0.0
+          coeffs_p[np.abs(coeffs_p) <= main.orbitals.eps] = 0.0
+          active_bf = np.any(coeffs_h != 0.0, axis=0) | np.any(coeffs_p != 0.0, axis=0)
+        else:
+          coeffs_all = np.array([mo_list[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices])
+          coeffs_all[np.abs(coeffs_all) <= main.orbitals.eps] = 0.0
+          active_bf = np.any(coeffs_all != 0.0, axis=0)
+
+        cache = getattr(main, '_cache_file', None)
+        full_cached = (cache is not None) and ((cache.shape[2] if (cache.ndim == 3) else cache.shape[1]) >= npoints)
+        if (full_cached and (cache.ndim == 2)):
+          cache = cache[np.newaxis, :, :]
+
+        if (full_cached or (not np.any(active_bf))):
+          ao_view = np.asarray(cache)[:, :, :npoints] if full_cached else None
+          for m, idx in enumerate(indices):
+            if (main.interrupt):
+              break
+            if (paired):
+              ch = coeffs_h[m]
+              cp = coeffs_p[m]
+              b_active_bf = (ch != 0.0) | (cp != 0.0)
+              mo_h = np.zeros(npoints, dtype=x.dtype)
+              mo_p = np.zeros(npoints, dtype=x.dtype)
+              if (np.any(b_active_bf)):
+                main.orbitals._eval_ao(
+                  x.ravel(), y.ravel(), z.ravel(), b_active_bf,
+                  cache=cache, offset=0, callback=self._ao_progress_callback,
+                  interrupt=main.interrupt, der=0
+                )
+                if (main.interrupt):
+                  break
+                for f in np.flatnonzero(ch != 0.0):
+                  mo_h += ch[f] * ao_view[0, f, :]
+                for f in np.flatnonzero(cp != 0.0):
+                  mo_p += cp[f] * ao_view[0, f, :]
+              k = m + 1
+              main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
+              self.progressBar.setValue(k)
+              self.progressBar.setFormat('{0}/{1}'.format(k, total))
+              pix_h = self._render_mo_array_to_pixmap(mo_h)
+              pix_p = self._render_mo_array_to_pixmap(mo_p)
+              _store_rendered(idx, pix_h, pix_p)
+              main.qApp.processEvents()
+            else:
+              c0 = coeffs_all[m]
+              b_active_bf = (c0 != 0.0)
+              mo_row = np.zeros(npoints, dtype=x.dtype)
+              if (np.any(b_active_bf)):
+                main.orbitals._eval_ao(
+                  x.ravel(), y.ravel(), z.ravel(), b_active_bf,
+                  cache=cache, offset=0, callback=self._ao_progress_callback,
+                  interrupt=main.interrupt, der=0
+                )
+                if (main.interrupt):
+                  break
+                for f in np.flatnonzero(b_active_bf):
+                  mo_row += c0[f] * ao_view[0, f, :]
+              k = m + 1
+              main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
+              self.progressBar.setValue(k)
+              self.progressBar.setFormat('{0}/{1}'.format(k, total))
+              pix = self._render_mo_array_to_pixmap(mo_row)
+              _store_rendered(idx, pix)
+              main.qApp.processEvents()
+        else:
+          c_ref = getattr(main, '_cache_file', None)
+          if (c_ref is not None):
+            if (c_ref.ndim == 2):
+              c_ref = c_ref[np.newaxis, :, :]
+            chunk_size = c_ref.shape[2]
+          else:
+            max_mem = max(64 * 1024 * 1024, main.scratchsize.get('max', 0) or 0)
+            chunk_size = max(1000, min(npoints, int(max_mem // max(1, nbas * x.dtype.itemsize))))
+          nchunks = (npoints + chunk_size - 1) // chunk_size
+          x_flat = x.ravel()
+          y_flat = y.ravel()
+          z_flat = z.ravel()
+          if (nchunks == 1):
+            mem_cache = np.full((1, nbas, npoints), np.nan, dtype=x.dtype)
+            for m, idx in enumerate(indices):
+              if (main.interrupt):
+                break
+              if (paired):
+                ch = coeffs_h[m]
+                cp = coeffs_p[m]
+                b_active_bf = (ch != 0.0) | (cp != 0.0)
+                mo_h = np.zeros(npoints, dtype=x.dtype)
+                mo_p = np.zeros(npoints, dtype=x.dtype)
+                if (np.any(b_active_bf)):
+                  main.orbitals._eval_ao(
+                    x_flat, y_flat, z_flat, b_active_bf,
+                    cache=mem_cache, offset=0, callback=self._ao_progress_callback,
+                    interrupt=main.interrupt, der=0
+                  )
+                  if (main.interrupt):
+                    break
+                  for f in np.flatnonzero(ch != 0.0):
+                    mo_h += ch[f] * mem_cache[0, f, :]
+                  for f in np.flatnonzero(cp != 0.0):
+                    mo_p += cp[f] * mem_cache[0, f, :]
+                k = m + 1
+                main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
+                self.progressBar.setValue(k)
+                self.progressBar.setFormat('{0}/{1}'.format(k, total))
+                pix_h = self._render_mo_array_to_pixmap(mo_h)
+                pix_p = self._render_mo_array_to_pixmap(mo_p)
+                _store_rendered(idx, pix_h, pix_p)
+                main.qApp.processEvents()
+              else:
+                c0 = coeffs_all[m]
+                b_active_bf = (c0 != 0.0)
+                mo_row = np.zeros(npoints, dtype=x.dtype)
+                if (np.any(b_active_bf)):
+                  main.orbitals._eval_ao(
+                    x_flat, y_flat, z_flat, b_active_bf,
+                    cache=mem_cache, offset=0, callback=self._ao_progress_callback,
+                    interrupt=main.interrupt, der=0
+                  )
+                  if (main.interrupt):
+                    break
+                  for f in np.flatnonzero(b_active_bf):
+                    mo_row += c0[f] * mem_cache[0, f, :]
+                k = m + 1
+                main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
+                self.progressBar.setValue(k)
+                self.progressBar.setFormat('{0}/{1}'.format(k, total))
+                pix = self._render_mo_array_to_pixmap(mo_row)
+                _store_rendered(idx, pix)
+                main.qApp.processEvents()
+          else:
+            batch_size = 2 if paired else 4
+            for b_start in range(0, total, batch_size):
+              if (main.interrupt):
+                break
+              b_indices = indices[b_start:b_start + batch_size]
+              if (paired):
+                bh = coeffs_h[b_start:b_start + batch_size]
+                bp = coeffs_p[b_start:b_start + batch_size]
+                b_coeffs = np.vstack((bh, bp))
+              else:
+                b_coeffs = coeffs_all[b_start:b_start + batch_size]
+              b_active_bf = np.any(b_coeffs != 0.0, axis=0)
+              b_active_idx = np.flatnonzero(b_active_bf)
+              b_all_active = (b_active_idx.size == nbas)
+              bc = b_coeffs if b_all_active else np.ascontiguousarray(b_coeffs[:, b_active_idx])
+              mos = np.zeros((b_coeffs.shape[0], npoints), dtype=x.dtype)
+              if (np.any(b_active_bf)):
+                for c_idx, start in enumerate(range(0, npoints, chunk_size)):
+                  if (main.interrupt):
+                    break
+                  if (c_ref is not None):
+                    c_ref[..., 0] = np.nan
+                  end = min(start + chunk_size, npoints)
+                  ao = main.orbitals._eval_ao(
+                    x_flat[start:end], y_flat[start:end], z_flat[start:end], b_active_bf,
+                    cache=c_ref, offset=0, callback=self._ao_progress_callback,
+                    interrupt=main.interrupt, der=0, chunk_info=(c_idx + 1, nchunks)
+                  )
+                  if (ao is not None):
+                    ao0 = ao[0] if b_all_active else ao[0, b_active_idx, :]
+                    mos[:, start:end] = np.dot(bc, ao0)
+                  main.qApp.processEvents()
+              nb = len(b_indices)
+              for m, idx in enumerate(b_indices):
+                if (main.interrupt):
+                  break
+                k = b_start + m + 1
+                main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
+                self.progressBar.setValue(k)
+                self.progressBar.setFormat('{0}/{1}'.format(k, total))
+                if (paired):
+                  pix_h = self._render_mo_array_to_pixmap(mos[m])
+                  pix_p = self._render_mo_array_to_pixmap(mos[nb + m])
+                  _store_rendered(idx, pix_h, pix_p)
+                else:
+                  pix = self._render_mo_array_to_pixmap(mos[m])
+                  _store_rendered(idx, pix)
+                main.qApp.processEvents()
+    finally:
+      if (scale != 1.0):
+        self.surface_prop.SetLineWidth(main.textureDock.size)
+        self.surface_prop.SetPointSize(main.textureDock.size)
+      if (self.cap_data is not None):
+        self.cap_ren.RemoveAllViewProps()
+        self.cap_data = None
+      if (self.cap_rw is not None):
+        self.cap_rw.SetSize(self.tile_size, self.tile_size)
+      try:
+        main.vtkWidget.GetRenderWindow().MakeCurrent()
+      except:
+        pass
+      main.cancelButton.setEnabled(False)
+      main.cancelButton.hide()
+      self.cancelButton.setEnabled(False)
+      self.cancelButton.hide()
+      self.progressBar.hide()
+      if (main.interrupt):
+        if (out_pixmaps is None):
+          self._auto_generate = False
+        main.interrupt.put(False)
+        main.setStatus('Interrupted.', force=True)
+      else:
+        main.setStatus('Ready.', force=True)
+      self._computing = False
+
+  def format_label(self, idx, orb=None):
+    main = self.parent()
+    if (self.is_transition()):
+      if ((idx < 1) or (idx > len(main.orbitals.MO_b)) or (idx > len(main.orbitals.MO_a))):
+        return '#{0}'.format(idx)
+      oh = main.orbitals.MO_b[idx - 1]
+      op = main.orbitals.MO_a[idx - 1]
+      if (main.nosym):
+        sym = ''
+      else:
+        mh = self._sym_counts_b.get(idx)
+        if (mh is None):
+          mh = [o['sym'] for o in main.orbitals.MO_b[:idx]].count(oh['sym'])
+        mp = self._sym_counts_a.get(idx)
+        if (mp is None):
+          mp = [o['sym'] for o in main.orbitals.MO_a[:idx]].count(op['sym'])
+        sym = u' [{0}, {1} → {2}, {3}]'.format(oh['sym'], mh, op['sym'], mp)
+      tph = oh.get('newtype', oh['type'])
+      tpp = op.get('newtype', op['type'])
+      if ((tph == '?') and (tpp == '?')):
+        tp_str = ''
+      elif (tph == tpp):
+        tp_str = ' {0}'.format(tph)
+      else:
+        tp_str = u' {0}→{1}'.format(tph, tpp)
+      return u'#{0}{1} ({2:.4f}){3}'.format(idx, sym, oh['occup'], tp_str)
+    if (orb is None):
+      mo_list = self.get_primary_mo_list()
+      if ((mo_list is None) or (idx > len(mo_list))):
+        return '#{0}'.format(idx)
+      orb = mo_list[idx - 1]
+    tp = orb['type']
+    if (('newtype' in orb) and (orb['newtype'] != tp)):
+      tp += u'→' + orb['newtype']
+    if ('label' in orb):
+      return orb['label']
+    if (main.nosym):
+      sym = ''
+    else:
+      m = orb.get('num') or self._sym_counts.get(idx)
+      if (m is None):
+        m = [o['sym'] for o in main.MO[:idx]].count(orb['sym'])
+      sym = ' [{0}, {1}]'.format(orb['sym'], m)
+    return '#{0}{1} ({2:.4f}) {3}'.format(idx, sym, orb['occup'], tp)
+
+  def get_scene_bounds(self):
+    main = self.parent()
+    if (main.xyz is None):
+      return None
+    bounds = list(main.xyz.GetOutput().GetBounds())
+    if (main.mol is not None):
+      mb = main.mol.GetBounds()
+      for i in range(0, 6, 2):
+        bounds[i] = min(bounds[i], mb[i])
+        bounds[i+1] = max(bounds[i+1], mb[i+1])
+    return bounds
+
+  def tile_at_global_pos(self, global_pos):
+    for idx, tile in self.tiles.items():
+      if ((idx not in self.hidden_orbs) and tile.isVisible()):
+        local = tile.mapFromGlobal(global_pos)
+        if (tile.rect().contains(local)):
+          return idx
+    return None
+
+  def set_tile_selected(self, idx, selected):
+    selected = bool(selected)
+    if (selected):
+      self.selected_orbs.add(idx)
+    else:
+      self.selected_orbs.discard(idx)
+    if (idx in self.tiles):
+      self.tiles[idx].set_selected(selected)
+    self.update_selected_actions()
+
+  def begin_select_drag(self, idx):
+    self._select_dragging = True
+    self._select_drag_target = (idx not in self.selected_orbs)
+    self._select_drag_visited = {idx}
+    self.set_tile_selected(idx, self._select_drag_target)
+
+  def update_select_drag(self, global_pos):
+    if (not self._select_dragging):
+      return
+    idx = self.tile_at_global_pos(global_pos)
+    if ((idx is not None) and (idx not in self._select_drag_visited)):
+      self._select_drag_visited.add(idx)
+      self.set_tile_selected(idx, self._select_drag_target)
+
+  def end_select_drag(self):
+    self._select_dragging = False
+    self._select_drag_visited.clear()
+
+  def begin_reorder_drag(self, idx):
+    self._reorder_dragging_idx = idx
+    self.setCursor(Qt.ClosedHandCursor)
+    if (idx in self.tiles):
+      pix = self.tiles[idx].get_thumbnail_pixmap(96)
+      if (self._drag_thumb is None):
+        self._drag_thumb = QLabel(self, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self._drag_thumb.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._drag_thumb.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self._drag_thumb.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._drag_thumb.setStyleSheet('background: transparent; border: none;')
+      self._drag_thumb.setPixmap(pix)
+      self._drag_thumb.setFixedSize(pix.size())
+      pos = QCursor.pos()
+      self._drag_thumb.move(pos.x() + 14, pos.y() + 14)
+      self._drag_thumb.show()
+      self._drag_thumb.raise_()
+
+  def update_reorder_drag(self, global_pos):
+    src = self._reorder_dragging_idx
+    if (src is None):
+      return
+    if ((self._drag_thumb is not None) and self._drag_thumb.isVisible()):
+      self._drag_thumb.move(global_pos.x() + 14, global_pos.y() + 14)
+    dst = self.tile_at_global_pos(global_pos)
+    if ((dst is None) or (dst == src)):
+      return
+    order = self.get_display_indices()
+    if ((src in order) and (dst in order)):
+      src_pos = order.index(src)
+      dst_pos = order.index(dst)
+      order.pop(src_pos)
+      order.insert(dst_pos, src)
+      self.tile_order = order
+      self.update_layout(force=True)
+
+  def end_reorder_drag(self):
+    self._reorder_dragging_idx = None
+    if (self._drag_thumb is not None):
+      self._drag_thumb.hide()
+    self.unsetCursor()
+
+  def update_selected_actions(self):
+    visible_selected = [idx for idx in self.selected_orbs if ((idx not in self.hidden_orbs) and (idx in self.tiles))]
+    n = len(visible_selected)
+    if (n > 0):
+      self.selectedButton.setText('Selected ({0})'.format(n))
+      self.refreshButton.setText('Refresh ({0})'.format(n))
+    else:
+      self.selectedButton.setText('Selected')
+      self.refreshButton.setText('Refresh')
+    self.generateSelectedAction.setEnabled(n > 0)
+    self.toggleLiveSelectedAction.setEnabled(n > 0)
+    self.keepSelectedAction.setEnabled(n > 0)
+    self.removeSelectedAction.setEnabled(n > 0)
+    self.clearSelectionAction.setEnabled(len(self.selected_orbs) > 0)
+    has_visible = any([(idx not in self.hidden_orbs) for idx in self.tiles])
+    self.selectAllAction.setEnabled(has_visible)
+    self.saveImageButton.setEnabled(has_visible)
+
+  def select_all_visible(self):
+    for idx, tile in self.tiles.items():
+      if (idx not in self.hidden_orbs):
+        self.selected_orbs.add(idx)
+        tile.set_selected(True)
+    self.update_selected_actions()
+
+  def clear_selection(self):
+    for idx in list(self.selected_orbs):
+      if (idx in self.tiles):
+        self.tiles[idx].set_selected(False)
+    self.selected_orbs.clear()
+    self.update_selected_actions()
+
+  def toggle_selected_live(self):
+    targets = [idx for idx in self.get_display_indices() if ((idx in self.selected_orbs) and (idx not in self.hidden_orbs))]
+    for idx in targets:
+      self.tiles[idx].liveButton.toggle()
+
+  def keep_selected_tiles(self):
+    visible_selected = [idx for idx in self.selected_orbs if ((idx not in self.hidden_orbs) and (idx in self.tiles))]
+    if (len(visible_selected) == 0):
+      return
+    targets = [idx for idx in self.tiles if ((idx not in self.hidden_orbs) and (idx not in self.selected_orbs))]
+    for idx in targets:
+      self.hidden_orbs.add(idx)
+      if (self.tiles[idx].is_live):
+        self.tiles[idx].liveButton.setChecked(False)
+      self.tiles[idx].hide()
+    self.update_selected_actions()
+    self.update_add_combo()
+    self.update_layout(force=True)
+
+  def remove_selected_tiles(self):
+    targets = [idx for idx in list(self.selected_orbs) if (idx not in self.hidden_orbs)]
+    for idx in targets:
+      self.hidden_orbs.add(idx)
+      self.selected_orbs.discard(idx)
+      if (idx in self.tiles):
+        self.tiles[idx].set_selected(False)
+        if (self.tiles[idx].is_live):
+          self.tiles[idx].liveButton.setChecked(False)
+        self.tiles[idx].hide()
+    self.update_selected_actions()
+    self.update_add_combo()
+    self.update_layout(force=True)
+
+  def cycle_mode_changed(self, index):
+    self.simple_cycle = (index == 0)
+
+  def detect_default_cycle_mode(self):
+    main = self.parent()
+    if ((main.orbitals is None) or (main.MO is None)):
+      return True
+    all_orbs = list(main.orbitals.MO) + list(main.orbitals.MO_a) + list(main.orbitals.MO_b)
+    if (not all_orbs):
+      all_orbs = list(main.MO)
+    check_orbs = [o for o in all_orbs if (not o.get('hide')) and ('label' not in o)]
+    if (not check_orbs):
+      check_orbs = [o for o in all_orbs if (not o.get('hide'))]
+    simple_types = {'I', '2', 'S'}
+    for o in check_orbs:
+      tp = o.get('type', '?')
+      newtp = o.get('newtype', tp)
+      if ((tp not in simple_types) or (newtp not in simple_types)):
+        return False
+    return True
+
+  def show_screenshot(self):
+    main = self.parent()
+    if (self.screenshot is None):
+      self.screenshot = MosaicScreenshot(self)
+      self.screenshot.set_height(qt_to_py(main.settings.value('Screenshots/mosaic_tile_height', str(self.tile_size)), int))
+      self.screenshot.transparentBox.setChecked(qt_to_bool(main.settings.value('Screenshots/transparent', 'true')))
+      self.screenshot.panelBox.setChecked(qt_to_bool(main.settings.value('Screenshots/panel', 'false')))
+    self.screenshot.show()
+    self.screenshot.raise_()
+    self.screenshot.activateWindow()
+
+  def save_mosaic_image(self, filename, transparent=True, show_text=False, tile_height=None):
+    if (self._computing):
+      return False
+    main = self.parent()
+    visible = [idx for idx in self.get_display_indices() if ((idx not in self.hidden_orbs) and (idx in self.tiles))]
+    if (len(visible) == 0):
+      main.show_error('No orbitals displayed in the mosaic')
+      return False
+    s = int(tile_height) if (tile_height is not None) else self.tile_size
+    custom_rendered = None
+    if (s == self.tile_size):
+      missing = [idx for idx in visible
+                 if ((not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static()))]
+      if (len(missing) > 0):
+        self.generate_snapshots(missing)
+        if (any([((not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static())) for idx in visible])):
+          return False
+    else:
+      custom_rendered = {}
+      self.generate_snapshots(visible, render_size=s, out_pixmaps=custom_rendered)
+      if (len(custom_rendered) < len(visible)):
+        return False
+
+    cols = min(len(visible), max(1, self._cols))
+    rows = (len(visible) + cols - 1) // cols
+    sample_tile = self.tiles[visible[0]]
+    scale = float(s) / float(sample_tile.inner_size)
+    arrow_w = int(round(24 * scale)) if sample_tile.paired else 0
+    tile_w = (2 * s + arrow_w) if sample_tile.paired else s
+    tile_h = s
+    img_w = cols * tile_w
+    img_h = rows * tile_h
+
+    out_img = QImage(img_w, img_h, QImage.Format_RGBA8888)
+    if (transparent):
+      out_img.fill(Qt.transparent)
+    else:
+      bg_def = background_color['?']
+      out_img.fill(QColor(int(round(bg_def[0] * 255)), int(round(bg_def[1] * 255)), int(round(bg_def[2] * 255)), 255))
+
+    painter = QPainter(out_img)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setRenderHint(QPainter.TextAntialiasing, True)
+    for k, idx in enumerate(visible):
+      r = k // cols
+      c = k % cols
+      cpix = custom_rendered.get(idx) if (custom_rendered is not None) else None
+      self.tiles[idx].paint_to_image(painter, c * tile_w, r * tile_h, transparent=transparent, show_text=show_text, tile_size=s, custom_pixmaps=cpix)
+    painter.end()
+
+    try:
+      main.vtkWidget.GetRenderWindow().MakeCurrent()
+    except:
+      pass
+
+    if (not out_img.save(filename, 'PNG')):
+      main.show_error('Error saving image to {0}'.format(filename))
+      return False
+    return True
+
+  def show_help(self):
+    if (self.helpmess is None):
+      self.helpmess = QDialog(self)
+      self.helpmess.setWindowTitle('Orbitals mosaic help')
+      self.helpmess.setWindowFlags(self.helpmess.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+      self.helpmess.setSizeGripEnabled(True)
+      scroll = QTextEdit()
+      scroll.setReadOnly(True)
+      scroll.setFrameShape(QFrame.NoFrame)
+      scroll.viewport().setAutoFillBackground(False)
+      scroll.setMinimumSize(480, 380)
+      scroll.setHtml('''
+                     <p><b>Overview</b><br>
+                     The orbitals mosaic displays molecular orbitals across all irreps as static transparent-background snapshots, allowing any subset of tiles to be switched into live 3D views synchronized with the main window. For transition orbitals, pairs are displayed side-by-side (<b>hole &rarr; particle</b>) with their weight.</p>
+                     <p><b>Tile Mouse Controls</b><br>
+                     &nbsp;&nbsp;<b>Left-click</b>: Cycle orbital type forward (<b>I &rarr; 2 &rarr; S</b> in <i>Simple</i> mode, or <b>F &rarr; I &rarr; 1 &rarr; 2 &rarr; 3 &rarr; S &rarr; D</b> in <i>Full</i> mode)<br>
+                     &nbsp;&nbsp;<b>Shift + Left-click</b>: Cycle orbital type backward<br>
+                     &nbsp;&nbsp;<b>Ctrl + Left-click</b> (or <b>&#9679;</b> button): Toggle between static snapshot and live 3D view<br>
+                     &nbsp;&nbsp;<b>Left-click + drag</b>: Re-order tiles (or transition pairs) by dragging to another position<br>
+                     &nbsp;&nbsp;<b>Right-click</b>: Select or unselect a tile (highlighted with a bold outer border)<br>
+                     &nbsp;&nbsp;<b>Right-click + drag</b>: Paint-select or unselect all tiles the cursor passes through<br>
+                     &nbsp;&nbsp;<b>&times;</b> button: Remove the orbital tile from the mosaic</p>
+                     <p><b>Toolbar Controls</b><br>
+                     &nbsp;&nbsp;<b>All</b>: Show all eligible orbitals across all irreps and reset tile order<br>
+                     &nbsp;&nbsp;<b>Active</b>: Filter the mosaic to show only active (<b>1</b>, <b>2</b>, <b>3</b>) orbitals<br>
+                     &nbsp;&nbsp;<b>Select...</b>: Re-open the orbital selection dialog to choose which subset of orbitals to display<br>
+                     &nbsp;&nbsp;<b>Add</b>: Add a previously removed orbital back to the mosaic<br>
+                     &nbsp;&nbsp;<b>Selected</b>: Generate/refresh snapshots, toggle live status, keep only selected, remove, select all, or clear selection for right-click selected tiles<br>
+                     &nbsp;&nbsp;<b>Cycle</b>: Switch between <i>Simple</i> (<b>I, 2, S</b>) and <i>Full</i> (<b>F, I, 1, 2, 3, S, D</b>) orbital type cycling (defaults to <i>Simple</i> when the orbital set only contains <b>I</b>, <b>2</b>, and <b>S</b> orbitals)<br>
+                     &nbsp;&nbsp;<b>Cancel</b> (or <b>Esc</b>): Stop ongoing snapshot generation; already rendered tiles are kept, and remaining tiles can be generated selectively<br>
+                     &nbsp;&nbsp;<b>Refresh</b>: Generate or refresh static snapshots from the main window's current view (refreshes only selected tiles when any are selected, or all visible tiles otherwise)<br>
+                     &nbsp;&nbsp;<b>Save image</b>: Save all displayed orbitals in the mosaic (including scrolled rows) as a PNG image with optional transparent background and text labels</p>
+                     ''')
+      vbox = QVBoxLayout()
+      bbox = QDialogButtonBox(QDialogButtonBox.Ok)
+      vbox.addWidget(scroll)
+      vbox.addWidget(bbox)
+      self.helpmess.setLayout(vbox)
+      bbox.accepted.connect(self.helpmess.accept)
+    self.helpmess.show()
+    self.helpmess.raise_()
+    self.helpmess.activateWindow()
+
+  def remove_tile(self, idx):
+    self.hidden_orbs.add(idx)
+    self.selected_orbs.discard(idx)
+    if (idx in self.tiles):
+      self.tiles[idx].set_selected(False)
+      if (self.tiles[idx].is_live):
+        self.tiles[idx].liveButton.setChecked(False)
+      self.tiles[idx].hide()
+    self.update_selected_actions()
+    self.update_add_combo()
+    self.update_layout(force=True)
+
+  def show_all_orbitals(self):
+    self.hidden_orbs.clear()
+    self.tile_order = self.get_sorted_indices()
+    self._auto_generate = True
+    self.update_selected_actions()
+    self.update_add_combo()
+    self.update_layout(force=True)
+    self.parent().qApp.processEvents()
+    missing = [idx for idx in self.get_display_indices()
+               if ((idx not in self.hidden_orbs) and (not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static()))]
+    if (len(missing) > 0):
+      self.generate_snapshots(missing)
+
+  def show_active_orbitals(self):
+    main = self.parent()
+    mo_list = self.get_primary_mo_list()
+    if (mo_list is None):
+      return
+    all_idx = self.get_eligible_indices()
+    active_set = set(self.get_active_indices(all_idx))
+    self.hidden_orbs = set(all_idx) - active_set
+    self._auto_generate = True
+    for idx in self.hidden_orbs:
+      self.selected_orbs.discard(idx)
+      if (idx in self.tiles):
+        self.tiles[idx].set_selected(False)
+        if (self.tiles[idx].is_live):
+          self.tiles[idx].liveButton.setChecked(False)
+    self.update_selected_actions()
+    self.update_add_combo()
+    self.update_layout(force=True)
+    main.qApp.processEvents()
+    missing = [idx for idx in self.get_display_indices()
+               if ((idx not in self.hidden_orbs) and (not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static()))]
+    if (len(missing) > 0):
+      self.generate_snapshots(missing)
+
+  def rerun_orbital_selection(self):
+    main = self.parent()
+    mo_list = self.get_primary_mo_list()
+    if ((main.orbitals is None) or (mo_list is None)):
+      return
+    hidden = self.prompt_orbital_selection(allow_cancel=True, force=True)
+    if (hidden is None):
+      return
+    self._prompted_mo_id = id(mo_list)
+    self.hidden_orbs = set(hidden)
+    self._auto_generate = True
+    for idx in self.hidden_orbs:
+      self.selected_orbs.discard(idx)
+      if (idx in self.tiles):
+        self.tiles[idx].set_selected(False)
+        if (self.tiles[idx].is_live):
+          self.tiles[idx].liveButton.setChecked(False)
+    self.update_selected_actions()
+    self.update_add_combo()
+    self.update_layout(force=True)
+    main.qApp.processEvents()
+    missing = [idx for idx in self.get_display_indices()
+               if ((idx not in self.hidden_orbs) and (not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static()))]
+    if (len(missing) > 0):
+      self.generate_snapshots(missing)
+
+  def update_add_combo(self):
+    main = self.parent()
+    mo_list = self.get_primary_mo_list()
+    self.addCombo.blockSignals(True)
+    self.addCombo.setUpdatesEnabled(False)
+    try:
+      self.addCombo.clear()
+      self.addCombo.addItem('Select orbital...', -1)
+      if ((mo_list is not None) and (len(self.hidden_orbs) > 0)):
+        is_trans = self.is_transition()
+        for idx in self.get_sorted_indices():
+          if (idx in self.hidden_orbs):
+            if (is_trans):
+              txt = self.format_label(idx)
+            else:
+              orb = mo_list[idx - 1]
+              if ('label' in orb):
+                txt = '{0}'.format(orb['label'])
+              else:
+                num = orb.get('num', idx)
+                if (main.nosym):
+                  numsym = ''
+                else:
+                  m = self._sym_counts.get(idx)
+                  if (m is None):
+                    m = [o['sym'] for o in mo_list[:idx]].count(orb['sym'])
+                  numsym = ' [{0}, {1}]'.format(orb['sym'], m)
+                tp = orb['type']
+                if (('newtype' in orb) and (orb['newtype'] != tp)):
+                  tp += u'→' + orb['newtype']
+                txt = u'{0}{1}: {2:.4f} ({3:.4f}) {4}'.format(num, numsym, orb['ene'], orb['occup'], tp)
+            self.addCombo.addItem(txt, idx)
+      self.addCombo.setEnabled(self.addCombo.count() > 1)
+    finally:
+      self.addCombo.setUpdatesEnabled(True)
+      self.addCombo.blockSignals(False)
+
+  def add_orbital_from_combo(self, index):
+    if (index <= 0):
+      return
+    try:
+      idx = self.addCombo.currentData()
+    except AttributeError:
+      idx = self.addCombo.itemData(index)
+      try:
+        idx, _ = idx.toInt()
+      except AttributeError:
+        pass
+    if ((idx is not None) and (idx > 0)):
+      self.hidden_orbs.discard(idx)
+      self.update_selected_actions()
+      self.update_add_combo()
+      self.update_layout(force=True)
+      if ((idx in self.tiles) and (not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static())):
+        self.generate_snapshots([idx])
+
+  def refresh_selected_snapshots(self):
+    targets = [idx for idx in self.get_display_indices()
+               if ((idx in self.selected_orbs) and (idx not in self.hidden_orbs) and (idx in self.tiles) and (not self.tiles[idx].is_live))]
+    if (len(targets) > 0):
+      self.generate_snapshots(targets)
+    self.sync(live_only=True)
+
+  def refresh_snapshots(self):
+    visible_selected = [idx for idx in self.get_display_indices()
+                        if ((idx in self.selected_orbs) and (idx not in self.hidden_orbs) and (idx in self.tiles) and (not self.tiles[idx].is_live))]
+    if (len(visible_selected) > 0):
+      self.generate_snapshots(visible_selected)
+    else:
+      visible_static = [idx for idx in self.get_display_indices()
+                        if ((idx not in self.hidden_orbs) and (idx in self.tiles) and (not self.tiles[idx].is_live))]
+      if (len(visible_static) > 0):
+        self.generate_snapshots(visible_static)
+    self.sync(live_only=True)
+
+  def update_layout(self, force=False):
+    w = max(1, self.scroll.viewport().width())
+    if (self.is_transition()):
+      tile_w = (2 * self.tile_size + 24) + 14
+    else:
+      tile_w = self.tile_size + 14
+    cols = max(1, (w - 8) // tile_w)
+    visible = tuple(idx for idx in self.get_display_indices() if (idx not in self.hidden_orbs))
+    if ((not force) and (cols == self._cols) and (visible == self._layout_visible)):
+      return
+    self._cols = cols
+    self._layout_visible = visible
+    visible_set = set(visible)
+    was_enabled = self.gridWidget.updatesEnabled()
+    if (was_enabled):
+      self.gridWidget.setUpdatesEnabled(False)
+    try:
+      while (self.grid.count() > 0):
+        self.grid.takeAt(0)
+      for idx, tile in self.tiles.items():
+        if (idx not in visible_set):
+          tile.hide()
+      for k, idx in enumerate(visible):
+        r = k // cols
+        c = k % cols
+        tile = self.tiles[idx]
+        self.grid.addWidget(tile, r, c)
+        if (not tile.isVisible()):
+          tile.show()
+      self.grid.activate()
+      self.gridWidget.adjustSize()
+    finally:
+      if (was_enabled):
+        self.gridWidget.setUpdatesEnabled(True)
+    self.gridWidget.update()
+    self.scroll.viewport().update()
+
+  def sync(self, live_only=False):
+    main = self.parent()
+    if (self._computing or ((main._computeVolumeThread is not None) and main._computeVolumeThread.isRunning())):
+      return
+    mo_list = self.get_primary_mo_list()
+    if ((main.orbitals is None) or (mo_list is None) or (main.xyz is None)):
+      for tile in self.tiles.values():
+        tile.destroy_live_vtk()
+        tile.hide()
+        tile.deleteLater()
+      self.tiles.clear()
+      self.hidden_orbs.clear()
+      self.selected_orbs.clear()
+      self.tile_order = []
+      self._mo_signature = None
+      self._layout_visible = None
+      self.update_selected_actions()
+      self.update_add_combo()
+      return
+
+    cur_sorted = main.sortedBox.isChecked()
+    if (cur_sorted != self._last_sorted):
+      self._last_sorted = cur_sorted
+      self.tile_order = self.get_sorted_indices()
+      self.update_layout(force=True)
+
+    if (id(main.orbitals) != self._orbitals_id):
+      self._orbitals_id = id(main.orbitals)
+      self.simple_cycle = self.detect_default_cycle_mode()
+      self.cycleCombo.blockSignals(True)
+      self.cycleCombo.setCurrentIndex(0 if self.simple_cycle else 1)
+      self.cycleCombo.blockSignals(False)
+
+    is_trans = self.is_transition()
+    self.cycleCombo.setEnabled(not is_trans)
+    self.cycleLabel.setEnabled(not is_trans)
+
+    sig = self._get_mo_signature()
+    if (sig != self._mo_signature):
+      all_idx = self.get_eligible_indices()
+      prompt_key = id(mo_list)
+      if (self._pending_hidden_orbs is not None):
+        initial_hidden = set(self._pending_hidden_orbs)
+        self._pending_hidden_orbs = None
+      elif ((len(all_idx) > self.max_initial_orbitals) and (self._prompted_mo_id != prompt_key)):
+        hidden = self.prompt_orbital_selection(allow_cancel=False)
+        initial_hidden = set(hidden) if (hidden is not None) else set()
+        self._prompted_mo_id = prompt_key
+      else:
+        initial_hidden = None
+
+      self._sym_counts = {}
+      self._sym_counts_a = {}
+      self._sym_counts_b = {}
+      if (is_trans):
+        cb = {}
+        for i, o in enumerate(main.orbitals.MO_b):
+          s = o.get('sym')
+          cb[s] = cb.get(s, 0) + 1
+          self._sym_counts_b[i + 1] = cb[s]
+        ca = {}
+        for i, o in enumerate(main.orbitals.MO_a):
+          s = o.get('sym')
+          ca[s] = ca.get(s, 0) + 1
+          self._sym_counts_a[i + 1] = ca[s]
+      else:
+        counts_by_sym = {}
+        for i, o in enumerate(mo_list):
+          s = o.get('sym')
+          counts_by_sym[s] = counts_by_sym.get(s, 0) + 1
+          self._sym_counts[i + 1] = counts_by_sym[s]
+
+      need_rebuild = (set(all_idx) != set(self.tiles.keys())) or any([(t.paired != is_trans) for t in self.tiles.values()])
+      if (need_rebuild):
+        self.gridWidget.setUpdatesEnabled(False)
+        try:
+          for tile in self.tiles.values():
+            tile.destroy_live_vtk()
+            tile.hide()
+            tile.deleteLater()
+          self.tiles.clear()
+          self.hidden_orbs = initial_hidden if (initial_hidden is not None) else set()
+          self.selected_orbs.clear()
+          for idx in all_idx:
+            self.tiles[idx] = MosaicTile(self, idx, self.gridWidget)
+          self.tile_order = self.get_sorted_indices()
+          self.update_layout(force=True)
+        finally:
+          self.gridWidget.setUpdatesEnabled(True)
+      else:
+        if (initial_hidden is not None):
+          self.hidden_orbs = initial_hidden
+          for idx in self.hidden_orbs:
+            self.selected_orbs.discard(idx)
+            if (idx in self.tiles):
+              self.tiles[idx].set_selected(False)
+              if (self.tiles[idx].is_live):
+                self.tiles[idx].liveButton.setChecked(False)
+        for idx, tile in self.tiles.items():
+          if (tile.is_live):
+            if (is_trans):
+              vtkmo_h, vtkmo_p = self.compute_pair_orbital(idx)
+              tile.update_live_scalars(vtkmo_h, vtkmo_p)
+            else:
+              vtkmo = self.compute_single_orbital(idx)
+              tile.update_live_scalars(vtkmo)
+          else:
+            tile.set_pixmap(None)
+        self.update_layout(force=True)
+      self._mo_signature = sig
+      self._last_iso = None
+      self._auto_generate = True
+      self.update_selected_actions()
+      self.update_add_combo()
+      main.qApp.processEvents()
+      live_only = False
+
+    self.sync_shared_properties()
+    self.update_layout()
+    rendered_live = False
+    for tile in self.tiles.values():
+      tile.update_style()
+      if (tile.is_live):
+        self.sync_tile_live_properties(tile)
+        if (tile.isVisible()):
+          tile.render_live()
+          rendered_live = True
+    if (rendered_live):
+      try:
+        main.vtkWidget.GetRenderWindow().MakeCurrent()
+      except:
+        pass
+
+    if ((not live_only) and self._auto_generate):
+      missing = [idx for idx in self.get_display_indices()
+                 if ((idx not in self.hidden_orbs) and (idx in self.tiles) and (not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static()))]
+      if (len(missing) > 0):
+        self.generate_snapshots(missing)
+
+  def sync_shared_properties(self):
+    main = self.parent()
+    set_opacity_wrapper(self._dummy_actor, main.opacity)
+    self.surface_prop.SetColor(main.textureDock.zerocolor)
+    self.surface_prop.SetAmbient(main.textureDock.ambient)
+    self.surface_prop.SetDiffuse(main.textureDock.diffuse)
+    self.surface_prop.SetSpecular(main.textureDock.specular)
+    self.surface_prop.SetSpecularPower(main.textureDock.power)
+    self.surface_prop.SetSpecularColor(main.textureDock.specularcolor)
+    self.surface_prop.SetInterpolation(main.textureDock.interpolation)
+    self.surface_prop.SetRepresentation(main.textureDock.representation)
+    self.surface_prop.SetLineWidth(main.textureDock.size)
+    self.surface_prop.SetPointSize(main.textureDock.size)
+
+  def _sync_renderer_data(self, ren, data, force_iso=False):
+    main = self.parent()
+    try:
+      val = [i.toBool() for i in main.signButton.currentData().toList()]
+    except AttributeError:
+      try:
+        val = [i.toBool() for i in main.signButton.itemData(main.signButton.currentIndex()).toList()]
+      except AttributeError:
+        val = main.signButton.itemData(main.signButton.currentIndex())
+
+    ren.SetUseFXAA(main.antialiasAction.isChecked())
+    data['surf'].SetVisibility(main.surfaceBox.isChecked())
+    data['nodes'].SetVisibility(main.nodesBox.isChecked())
+    data['box'].SetVisibility((main.box is not None) and bool(main.box.GetVisibility()))
+    names_pd = main.names.GetMapper().GetInput() if (main.names is not None) else None
+    if (names_pd is not None):
+      try:
+        data['names'].GetMapper().SetInputData(names_pd)
+      except AttributeError:
+        data['names'].GetMapper().SetInput(names_pd)
+    data['names'].SetVisibility((main.names is not None) and bool(main.names.GetVisibility()))
+
+    rep = main.moleculeButton.currentIndex()
+    hide_mm = main.hideMMAction.isChecked()
+    if (rep == 3):
+      data['mol'].VisibilityOff()
+      data['mol_nb'].VisibilityOff()
+    else:
+      data['mol'].VisibilityOn()
+      if (hide_mm):
+        data['mol_nb'].VisibilityOff()
+      else:
+        data['mol_nb'].VisibilityOn()
+      mm = data['mol'].GetMapper()
+      mm_nb = data['mol_nb'].GetMapper()
+      if (rep == 0):
+        mm.SetAtomicRadiusTypeToVDWRadius()
+        mm.SetAtomicRadiusScaleFactor(0.3)
+        mm.SetRenderBonds(True)
+        mm_nb.SetAtomicRadiusTypeToVDWRadius()
+      elif (rep == 1):
+        mm.SetAtomicRadiusTypeToUnitRadius()
+        mm.SetAtomicRadiusScaleFactor(0.075)
+        mm.SetRenderBonds(True)
+        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+      elif (rep == 2):
+        mm.SetAtomicRadiusTypeToCustomArrayRadius()
+        mm.SetRenderBonds(False)
+        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+
+    c = data['contour']
+    c.SetNumberOfContours(np.count_nonzero(val))
+    i = 0
+    if (val[0]):
+      c.SetValue(i, main.isovalue)
+      i += 1
+    if (val[1]):
+      c.SetValue(i, -main.isovalue)
+
+  def sync_tile_live_properties(self, tile):
+    if (tile.is_live and (tile.ren is not None) and (tile.live_data is not None)):
+      self._sync_renderer_data(tile.ren, tile.live_data)
+    if (tile.is_live and tile.paired and (tile.ren2 is not None) and (tile.live_data2 is not None)):
+      self._sync_renderer_data(tile.ren2, tile.live_data2)
+
+  def render_live_views(self):
+    rendered = False
+    for tile in self.tiles.values():
+      if (tile.is_live and tile.isVisible()):
+        tile.render_live()
+        rendered = True
+    if (rendered):
+      try:
+        self.parent().vtkWidget.GetRenderWindow().MakeCurrent()
+      except:
+        pass
+
+  def cycle_orbital_type(self, idx, step=1):
+    if (self.is_transition()):
+      return
+    main = self.parent()
+    if ((main.MO is None) or (idx > len(main.MO))):
+      return
+    orb = main.MO[idx - 1]
+    if (self.simple_cycle):
+      types = ['I', '2', 'S']
+    else:
+      types = ['F', 'I', '1', '2', '3', 'S', 'D']
+    cur = orb.get('newtype', orb['type'])
+    if (cur in types):
+      tp = types[(types.index(cur) + step) % len(types)]
+    else:
+      tp = types[0 if (step >= 0) else -1]
+    if (tp == orb['type']):
+      orb.pop('newtype', None)
+    else:
+      orb['newtype'] = tp
+    item = main.orbitalButton.findData(idx)
+    if (item >= 0):
+      main.orbitalButton.setItemText(item, main.orb_to_list(idx, orb))
+    if (main.orbital == idx):
+      main.set_typeButtonGroup()
+    if (idx in self.tiles):
+      self.tiles[idx].update_style()
+      if (self.tiles[idx].is_live):
+        self.tiles[idx].render_live()
+    if (idx in self.hidden_orbs):
+      self.update_add_combo()
+    main.set_panel()
+
+  def deactivate_all_live_tiles(self):
+    for tile in self.tiles.values():
+      if (tile.is_live):
+        tile.liveButton.setChecked(False)
+
+  def resizeEvent(self, *args):
+    super().resizeEvent(*args)
+    self.update_layout()
+
+  def showEvent(self, *args):
+    self.parent().mosaicButton.setChecked(True)
+    super().showEvent(*args)
+
+  def hideEvent(self, *args):
+    self.deactivate_all_live_tiles()
+    self.parent().mosaicButton.setChecked(False)
+    super().hideEvent(*args)
+
+  def closeEvent(self, *args):
+    self.deactivate_all_live_tiles()
+    self.parent().mosaicButton.setChecked(False)
     super().closeEvent(*args)
 
 

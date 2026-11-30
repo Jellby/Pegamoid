@@ -1,6 +1,7 @@
 **x.xx.x** (xxxx-xx-xx)
 
 New features:
+* Orbital mosaic window for quick overview
 * Click on atoms to toggle their label
 * Axis orientation widget (Shift+X to toggle)
 * Specify image size when saving as PNG
