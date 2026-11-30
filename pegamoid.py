@@ -719,8 +719,9 @@ class Orbitals(object):
         occ = f['WFA/DESYM_{0}_OCCUPATIONS'.format(label)][:]
         norb = len(occ)
         vec = np.reshape(f['WFA/DESYM_{0}_VECTORS'.format(label)], (norb, -1))
+      hide_zero = ('_NDO' in label) or ('_NTO' in label)
       for i,o in enumerate(occ):
-        new_MO.append({'coeff': vec[i,:], 'occup': o, 'type': '?', 'ene': 0.0, 'sym': 'z'})
+        new_MO.append({'coeff': vec[i,:], 'occup': o, 'type': '?', 'ene': 0.0, 'sym': 'z', 'hide': (hide_zero and (np.abs(o) < 1e-6))})
       # if these are NTOs, split in hole and particle
       ntos = ('_NTO' in label) and (norb%2 == 0)
       if (ntos):
@@ -862,7 +863,7 @@ class Orbitals(object):
             o['coeff'] = c
             o['type'] = t
             o['ene'] = 0.0
-          if (AO and (density in ['Difference', 'Spin'])):
+          if (density in ['Difference', 'Spin']):
             for o in symact:
               #if (np.abs(o['occup']) < self.eps):
               if (np.abs(o['occup']) < 1e-6):
@@ -940,11 +941,10 @@ class Orbitals(object):
           o_r['occup'] = n**2/2
           o_r['coeff'] = cr
           o_r['type'] = tr
-        if (AO):
-          for o in symact_l+symact_r:
-            #if (np.abs(o['occup']) < self.eps):
-            if (np.abs(o['occup']) < 1e-6):
-              o['hide'] = True
+        for o in symact_l+symact_r:
+          #if (np.abs(o['occup']) < self.eps):
+          if (np.abs(o['occup']) < 1e-6):
+            o['hide'] = True
       # reorder the right NTOs to match them with the left, since they may come from different symmetries
       resort = deepcopy(new_MO_r)
       for i in np.flatnonzero(rl_sort >=0):
