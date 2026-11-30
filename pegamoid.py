@@ -3010,6 +3010,8 @@ class SimpleVTK(QVTKRenderWindowInteractor):
     pass
   def keyReleaseEvent(self, event):
     pass
+  def contextMenuEvent(self, event):
+    event.accept()
 
 
 # A menu with tooltips
@@ -3288,6 +3290,11 @@ class MainWindow(QMainWindow):
 
   # Hackish code to be able to enable back the options dock if for some reason it gets closed
   def contextMenuEvent(self, event):
+    if (getattr(self, 'iren', None) is not None):
+      try:
+        self.iren.RightButtonReleaseEvent()
+      except:
+        pass
     menu = self.createPopupMenu()
     for i in menu.actions():
       if i.text() == self.optionsDock.windowTitle():
@@ -3613,7 +3620,7 @@ class MainWindow(QMainWindow):
     self.sortedBox.setToolTip('Sort orbitals by occupation & energy')
     self.sortedBox.setWhatsThis('Sort the list of orbitals according to the occupation and energy values. The index still refers to the original order.<br>Key: <b>Shift+S</b>')
     self.listButton.setToolTip('Show/hide full list of orbitals')
-    self.listButton.setWhatsThis('Open or close a window showing the list of all orbitals (no restrictions), where custom notes can be added.<br>Key: <b>Shift+L</b>')
+    self.listButton.setWhatsThis('Open or close a window showing the list of all orbitals (no restrictions), where custom notes can be added.<br>Key: <b>Ctrl+L</b>')
     activeFrame.setWhatsThis('RAS1, RAS2 and RAS3 orbitals count as "active"')
     self.frozenButton.setToolTip('Set orbital as frozen')
     self.frozenButton.setWhatsThis('Set the type of the current orbital to "Frozen". This type will be saved in HDF5 or InpOrb files.<br>Key: <b>F</b>')
@@ -5533,19 +5540,19 @@ class MainWindow(QMainWindow):
 
   def update_cache(self, ngrid):
     self.scratchsize['rec'] = None
-    if (self._cache_file is not None):
+    if (getattr(self, '_cache_file', None) is not None):
       filename = self._cache_file.filename
       self._cache_file._mmap.close()
       del self._cache_file
       os.remove(filename)
-      self._cache_file = None
-    if (self._dens_cache is not None):
+    self._cache_file = None
+    if (getattr(self, '_dens_cache', None) is not None):
       filename = self._dens_cache.filename
       self._dens_cache._mmap.close()
       del self._dens_cache
       os.remove(filename)
-      self._dens_cache = None
-      self._dens_list = None
+    self._dens_cache = None
+    self._dens_list = None
     if (self.orbitals is None):
       return
     if (not self.use_scratch):
@@ -5676,13 +5683,25 @@ class MainWindow(QMainWindow):
       except:
         raise
     else:
-      if (self._cache_file is not None):
+      if (getattr(self, '_cache_file', None) is not None):
+        filename = self._cache_file.filename
+        self._cache_file._mmap.close()
         del self._cache_file
-        self._cache_file = None
-      if (self._dens_cache is not None):
+        try:
+          os.remove(filename)
+        except:
+          pass
+      self._cache_file = None
+      if (getattr(self, '_dens_cache', None) is not None):
+        filename = self._dens_cache.filename
+        self._dens_cache._mmap.close()
         del self._dens_cache
-        self._dens_cache = None
-        self._dens_list = None
+        try:
+          os.remove(filename)
+        except:
+          pass
+      self._dens_cache = None
+      self._dens_list = None
 
   def config_bgcolor(self):
     dialog = BGColorDialog(self)
@@ -5722,6 +5741,7 @@ class MainWindow(QMainWindow):
     except:
       pass
     dialog.accept()
+    self.vtk_update()
 
   def build_surface(self):
     if (self.xyz is None):
@@ -6513,7 +6533,7 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def cancel(self):
-    if (self._computeVolumeThread.isRunning()):
+    if ((self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning()):
       self.interrupt.put(True)
 
   def write_hdf5(self, *args):
