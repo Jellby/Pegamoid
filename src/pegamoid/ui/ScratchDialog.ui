@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ScratchDialog</class>
+ <widget class="QDialog" name="_scratchdialog">
+  <property name="windowTitle">
+   <string>Configure scratch</string>
+  </property>
+  <layout class="QVBoxLayout">
+   <item>
+    <layout class="QHBoxLayout">
+     <item>
+      <widget class="QCheckBox" name="scratchBox">
+       <property name="toolTip">
+        <string>Use a scratch file for caching basis functions (faster, but uses disk space)</string>
+       </property>
+       <property name="whatsThis">
+        <string>Enable or disable the usage of a scratch file. Switching orbitals and computing densities is considerably faster with a scratch file.</string>
+       </property>
+       <property name="layoutDirection">
+        <enum>Qt::RightToLeft</enum>
+       </property>
+       <property name="text">
+        <string>&amp;Use scratch:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>0</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <layout class="QHBoxLayout">
+     <item>
+      <widget class="QLabel" name="sizeLabel">
+       <property name="text">
+        <string>&amp;Maximum size:</string>
+       </property>
+       <property name="buddy">
+        <cstring>sizeBox</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLineEdit" name="sizeBox">
+       <property name="minimumSize">
+        <size>
+         <width>200</width>
+         <height>0</height>
+        </size>
+       </property>
+       <property name="toolTip">
+        <string>Maximum size for the scratch file (in bytes, accepts MB, GB... suffix)</string>
+       </property>
+       <property name="whatsThis">
+        <string>The maximum size for the scratch file, common units are accepted: KB, KiB, MB, MiB, GB, GiB, TB, TiB.</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="unitLabel">
+       <property name="text">
+        <string>bytes</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <layout class="QHBoxLayout">
+     <item>
+      <widget class="QLabel" name="locationLabel">
+       <property name="text">
+        <string>Location:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="tmpLabel">
+       <property name="toolTip">
+        <string>Location of the scratch file for the current instance</string>
+       </property>
+       <property name="whatsThis">
+        <string>The scratch file, if enabled, will be created in this directory, and removed when quitting.</string>
+       </property>
+       <property name="textInteractionFlags">
+        <set>Qt::TextSelectableByMouse</set>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>0</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QLabel" name="stringLabel">
+     <property name="toolTip">
+      <string>Maximum, current, recommended sizes</string>
+     </property>
+     <property name="whatsThis">
+      <string>Maximum scratch size, current scratch usage, and recommended scratch size for the current view.</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <spacer>
+     <property name="orientation">
+      <enum>Qt::Vertical</enum>
+     </property>
+     <property name="sizeHint" stdset="0">
+      <size>
+       <width>0</width>
+       <height>0</height>
+      </size>
+     </property>
+    </spacer>
+   </item>
+   <item>
+    <widget class="QDialogButtonBox" name="bbox">
+     <property name="standardButtons">
+      <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set>
+     </property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+</ui>

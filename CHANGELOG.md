@@ -1,4 +1,7 @@
-**x.xx.x** (xxxx-xx-xx)
+**3.0.0** (xxxx-xx-xx)
+* Reorganized as a modular Python 3 package (`pyproject.toml`, separate modules and `.ui` files)
+* Executable command `pegamoid` in addition to `pegamoid.py`
+* Improved compatibility with PyQt6, PySide6, and PySide2
 
 New features:
 * Orbital mosaic window for quick overview

@@ -1,0 +1,220 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>TransformDock</class>
+ <widget class="QDockWidget" name="_transformdock">
+  <property name="windowTitle">
+   <string>Transformation</string>
+  </property>
+  <widget class="QFrame" name="_widget">
+   <layout class="QVBoxLayout" name="vbox">
+    <item>
+     <layout class="QGridLayout">
+      <item row="0" column="0" colspan="3">
+       <widget class="QLabel" name="rotLabel">
+        <property name="text">
+         <string>Transformation matrix:</string>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="0">
+       <widget class="QLineEdit" name="rotXXBox">
+        <property name="toolTip">
+         <string>Element 1,1 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="1">
+       <widget class="QLineEdit" name="rotXYBox">
+        <property name="toolTip">
+         <string>Element 1,2 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="2">
+       <widget class="QLineEdit" name="rotXZBox">
+        <property name="toolTip">
+         <string>Element 1,3 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="0">
+       <widget class="QLineEdit" name="rotYXBox">
+        <property name="toolTip">
+         <string>Element 2,1 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="1">
+       <widget class="QLineEdit" name="rotYYBox">
+        <property name="toolTip">
+         <string>Element 2,2 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="2">
+       <widget class="QLineEdit" name="rotYZBox">
+        <property name="toolTip">
+         <string>Element 2,3 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="0">
+       <widget class="QLineEdit" name="rotZXBox">
+        <property name="toolTip">
+         <string>Element 3,1 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="1">
+       <widget class="QLineEdit" name="rotZYBox">
+        <property name="toolTip">
+         <string>Element 3,2 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="2">
+       <widget class="QLineEdit" name="rotZZBox">
+        <property name="toolTip">
+         <string>Element 3,3 of the rotation matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the 3×3 transformation matrix applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="4" column="0" colspan="3">
+       <widget class="QLabel" name="transLabel">
+        <property name="text">
+         <string>Translation:</string>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="0">
+       <widget class="QLineEdit" name="transXBox">
+        <property name="toolTip">
+         <string>Element 1 of the translation vector</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the translation vector applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="1">
+       <widget class="QLineEdit" name="transYBox">
+        <property name="toolTip">
+         <string>Element 2 of translation vectortrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the translation vector applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="2">
+       <widget class="QLineEdit" name="transZBox">
+        <property name="toolTip">
+         <string>Element 3 of translation vectortrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>These elements define the translation vector applied to the grid box.</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+    <item>
+     <layout class="QHBoxLayout">
+      <item>
+       <widget class="QPushButton" name="applyButton">
+        <property name="toolTip">
+         <string>Apply transformation matrix to the box</string>
+        </property>
+        <property name="whatsThis">
+         <string>By clicking this button the transformation defined here is applied to the grid box and the display is updated.</string>
+        </property>
+        <property name="text">
+         <string>Apply</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <spacer>
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+        <property name="sizeHint" stdset="0">
+         <size>
+          <width>0</width>
+          <height>0</height>
+         </size>
+        </property>
+       </spacer>
+      </item>
+      <item>
+       <widget class="QPushButton" name="alignButton">
+        <property name="toolTip">
+         <string>Align box axes with the molecule</string>
+        </property>
+        <property name="whatsThis">
+         <string>Set the transformation to align the box axes with the principal axes of the molecule</string>
+        </property>
+        <property name="text">
+         <string>Align</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="resetButton">
+        <property name="toolTip">
+         <string>Reset to unit matrix</string>
+        </property>
+        <property name="whatsThis">
+         <string>Reset the transformation to the identity (do nothing).</string>
+        </property>
+        <property name="text">
+         <string>Reset</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="cancelButton">
+        <property name="toolTip">
+         <string>Reset transformation matrix to the current one</string>
+        </property>
+        <property name="whatsThis">
+         <string>Restore the transformation as it was the last time the Apply button was used.</string>
+        </property>
+        <property name="text">
+         <string>Cancel</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+   </layout>
+  </widget>
+ </widget>
+</ui>

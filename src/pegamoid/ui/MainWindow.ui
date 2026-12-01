@@ -1,0 +1,1771 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <customwidgets>
+  <customwidget>
+   <class>MenuTT</class>
+   <extends>QMenu</extends>
+   <header>pegamoid.widgets</header>
+  </customwidget>
+  <customwidget>
+   <class>LineEditWithButton</class>
+   <extends>QLineEdit</extends>
+   <header>pegamoid.widgets</header>
+  </customwidget>
+ </customwidgets>
+ <class>MainWindow</class>
+ <widget class="QMainWindow" name="_mainwindow">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>800</width>
+    <height>800</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>Pegamoid</string>
+  </property>
+  <widget class="QFrame" name="frame">
+   <property name="minimumSize">
+    <size>
+     <width>400</width>
+     <height>300</height>
+    </size>
+   </property>
+   <property name="frameShape">
+    <enum>QFrame::Panel</enum>
+   </property>
+   <property name="frameShadow">
+    <enum>QFrame::Sunken</enum>
+   </property>
+  </widget>
+  <widget class="QMenuBar" name="mainMenu">
+   <property name="nativeMenuBar">
+    <bool>false</bool>
+   </property>
+   <widget class="MenuTT" name="fileMenu">
+    <property name="title">
+     <string>&amp;File</string>
+    </property>
+    <widget class="MenuTT" name="saveMenu">
+     <property name="toolTip">
+      <string/>
+     </property>
+     <property name="title">
+      <string>&amp;Save</string>
+     </property>
+     <addaction name="saveHDF5Action"/>
+     <addaction name="saveInpOrbAction"/>
+     <addaction name="saveCubeAction"/>
+     <addaction name="separator"/>
+     <addaction name="screenshotAction"/>
+    </widget>
+    <addaction name="loadAction"/>
+    <addaction name="separator"/>
+    <addaction name="saveMenu"/>
+    <addaction name="overwriteAction"/>
+    <addaction name="separator"/>
+    <addaction name="setScratchAction"/>
+    <addaction name="separator"/>
+    <addaction name="clearAction"/>
+    <addaction name="quitAction"/>
+   </widget>
+   <widget class="MenuTT" name="viewMenu">
+    <property name="title">
+     <string>Vie&amp;w</string>
+    </property>
+    <addaction name="autoAlignAction"/>
+    <addaction name="orthographicAction"/>
+    <addaction name="fitViewAction"/>
+    <addaction name="resetCameraAction"/>
+    <addaction name="LightsAction"/>
+    <addaction name="hideMMAction"/>
+    <addaction name="BGColorAction"/>
+    <addaction name="antialiasAction"/>
+    <addaction name="axisWidgetAction"/>
+   </widget>
+   <widget class="MenuTT" name="helpMenu">
+    <property name="title">
+     <string>&amp;Help</string>
+    </property>
+    <addaction name="keysAction"/>
+    <addaction name="widgetHelpAction"/>
+    <addaction name="aboutAction"/>
+   </widget>
+   <addaction name="fileMenu"/>
+   <addaction name="viewMenu"/>
+   <addaction name="helpMenu"/>
+  </widget>
+  <widget class="QStatusBar" name="statusbar"/>
+  <widget class="QDockWidget" name="optionsDock">
+   <property name="whatsThis">
+    <string>This panel contains the main options for the display window. The panel can be collapsed, or detached by dragging the top part, to increase the size of the viewing area.</string>
+   </property>
+   <property name="features">
+    <set>QDockWidget::DockWidgetFloatable|QDockWidget::DockWidgetMovable</set>
+   </property>
+   <property name="windowTitle">
+    <string>Options</string>
+   </property>
+   <attribute name="dockWidgetArea">
+    <number>8</number>
+   </attribute>
+   <widget class="QWidget" name="optionsContainer">
+    <layout class="QVBoxLayout">
+     <property name="spacing">
+      <number>0</number>
+     </property>
+     <property name="leftMargin">
+      <number>0</number>
+     </property>
+     <property name="topMargin">
+      <number>0</number>
+     </property>
+     <property name="rightMargin">
+      <number>0</number>
+     </property>
+     <property name="bottomMargin">
+      <number>0</number>
+     </property>
+     <item>
+      <widget class="QWidget" name="optionsTitleBar" native="true">
+       <layout class="QVBoxLayout">
+        <item>
+         <layout class="QHBoxLayout" stretch="0,0,1,1,0">
+          <item>
+           <widget class="QPushButton" name="fileButton">
+            <property name="toolTip">
+             <string>Load a file in any supported format</string>
+            </property>
+            <property name="whatsThis">
+             <string>Select a file to load, the format is auto-detected.</string>
+            </property>
+            <property name="text">
+             <string>Load file...</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="fileLabel">
+            <property name="text">
+             <string>File:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="filenameLabel">
+            <property name="toolTip">
+             <string>Currently loaded filename and title</string>
+            </property>
+            <property name="whatsThis">
+             <string>The name and path of the file that is currently being displayed, and title and orbital type if present.</string>
+            </property>
+            <property name="text">
+             <string/>
+            </property>
+            <property name="textInteractionFlags">
+             <set>Qt::TextSelectableByMouse</set>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QToolButton" name="collapseButton">
+            <property name="toolTip">
+             <string>Collapse or expand the options panel</string>
+            </property>
+            <property name="whatsThis">
+             <string>Toggle between the collapsed and expanded views of the options panel.&lt;br&gt;Key: &lt;b&gt;Ctrl+_&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>Collapse</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+_</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+            <property name="autoRaise">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <widget class="Line" name="line">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" stretch="0,1">
+          <item>
+           <widget class="QFrame" name="densityTypeGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="densityTypeLabel">
+               <property name="text">
+                <string>Density:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="densityTypeButton">
+               <property name="toolTip">
+                <string>Select type of density for natural orbitals</string>
+               </property>
+               <property name="whatsThis">
+                <string>Select the type of density to compute natural orbitals for, out of those available.&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string>
+               </property>
+               <property name="sizeAdjustPolicy">
+                <enum>QComboBox::AdjustToContents</enum>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" stretch="0,0,0,0,0,1,0,0">
+          <property name="spacing">
+           <number>10</number>
+          </property>
+          <item>
+           <widget class="QFrame" name="rootGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="rootLabel">
+               <property name="text">
+                <string>Root:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="rootButton">
+               <property name="toolTip">
+                <string>Select root for natural active orbitals</string>
+               </property>
+               <property name="whatsThis">
+                <string>Select a root to compute the natural active orbitals for, if the file contains root-specific density matrices.&lt;br&gt;Keys: &lt;b&gt;Shift+PgUp&lt;/b&gt;, &lt;b&gt;Shift+PgDown&lt;/b&gt;</string>
+               </property>
+               <property name="sizeAdjustPolicy">
+                <enum>QComboBox::AdjustToContents</enum>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QFrame" name="irrepGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="irrepLabel">
+               <property name="text">
+                <string>Irrep:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="irrepButton">
+               <property name="toolTip">
+                <string>Select irrep for the orbital list</string>
+               </property>
+               <property name="whatsThis">
+                <string>This list shows the irreps available in the file, by name or number. Selecting one irrep restricts the orbitals available in the button on the right to the selected irrep. Select &quot;All&quot; for no restriction.&lt;br&gt;Keys: &lt;b&gt;Ctrl+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+PgDown&lt;/b&gt;</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QFrame" name="orbitalGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="orbitalLabel">
+               <property name="text">
+                <string>Orbital:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="orbitalButton">
+               <property name="toolTip">
+                <string>Select orbital to display</string>
+               </property>
+               <property name="whatsThis">
+                <string>This shows all the orbitals available in the file, belonging to the selected irrep and spin if applicable. If no irrep is selected (&quot;All&quot;) and if the file is not a precomputed grid, the electron density, the spin density and the Laplacian of the electron density may also be available. Selecting an orbital displays it in the 3D view above.&lt;br&gt;Keys: &lt;b&gt;PgUp&lt;/b&gt;, &lt;b&gt;PgDown&lt;/b&gt;</string>
+               </property>
+               <property name="sizeAdjustPolicy">
+                <enum>QComboBox::AdjustToContents</enum>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="spinButton">
+               <property name="toolTip">
+                <string>Select spin for the orbital list</string>
+               </property>
+               <property name="whatsThis">
+                <string>Select alpha or beta orbitals. This list is only visible if the file contains spin-orbitals.&lt;br&gt;Keys: &lt;b&gt;A&lt;/b&gt;, &lt;b&gt;B&lt;/b&gt;</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="sortedBox">
+            <property name="toolTip">
+             <string>Sort orbitals by occupation &amp; energy</string>
+            </property>
+            <property name="whatsThis">
+             <string>Sort the list of orbitals according to the occupation and energy values. The index still refers to the original order.&lt;br&gt;Key: &lt;b&gt;Shift+S&lt;/b&gt;</string>
+            </property>
+            <property name="layoutDirection">
+             <enum>Qt::RightToLeft</enum>
+            </property>
+            <property name="text">
+             <string>Sort:</string>
+            </property>
+            <property name="shortcut">
+             <string>Shift+S</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeType">
+             <enum>QSizePolicy::Fixed</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>10</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QPushButton" name="mosaicButton">
+            <property name="enabled">
+             <bool>false</bool>
+            </property>
+            <property name="toolTip">
+             <string>Show/hide mosaic of orbitals</string>
+            </property>
+            <property name="whatsThis">
+             <string>Open or close a window showing a mosaic preview of orbitals.&lt;br&gt;Key: &lt;b&gt;Shift+L&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>Mosaic</string>
+            </property>
+            <property name="shortcut">
+             <string>Shift+L</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QPushButton" name="listButton">
+            <property name="toolTip">
+             <string>Show/hide full list of orbitals</string>
+            </property>
+            <property name="whatsThis">
+             <string>Open or close a window showing the list of all orbitals (no restrictions), where custom notes can be added.&lt;br&gt;Key: &lt;b&gt;Ctrl+L&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>List</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+L</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+       </layout>
+      </widget>
+     </item>
+     <item>
+      <widget class="QWidget" name="optionsBody" native="true">
+       <property name="sizePolicy">
+        <sizepolicy hsizetype="Expanding" vsizetype="Maximum">
+         <horstretch>0</horstretch>
+         <verstretch>0</verstretch>
+        </sizepolicy>
+       </property>
+       <layout class="QVBoxLayout">
+        <item>
+         <layout class="QHBoxLayout" stretch="0,0,0,0,0,1,0,0">
+          <item>
+           <widget class="QLabel" name="typeLabel">
+            <property name="text">
+             <string>Type:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeType">
+             <enum>QSizePolicy::Fixed</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>10</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QFrame" name="typeGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>6</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QRadioButton" name="frozenButton">
+               <property name="toolTip">
+                <string>Set orbital as frozen</string>
+               </property>
+               <property name="whatsThis">
+                <string>Set the type of the current orbital to &quot;Frozen&quot;. This type will be saved in HDF5 or InpOrb files.&lt;br&gt;Key: &lt;b&gt;F&lt;/b&gt;</string>
+               </property>
+               <property name="layoutDirection">
+                <enum>Qt::RightToLeft</enum>
+               </property>
+               <property name="text">
+                <string>F</string>
+               </property>
+               <property name="shortcut">
+                <string>F</string>
+               </property>
+               <attribute name="buttonGroup">
+                <string notr="true">typeButtonGroup</string>
+               </attribute>
+              </widget>
+             </item>
+             <item>
+              <widget class="QRadioButton" name="inactiveButton">
+               <property name="toolTip">
+                <string>Set orbital as inactive</string>
+               </property>
+               <property name="whatsThis">
+                <string>Set the type of the current orbital to &quot;Inactive&quot;. This type will be saved in HDF5 or InpOrb files.&lt;br&gt;Key: &lt;b&gt;I&lt;/b&gt;</string>
+               </property>
+               <property name="layoutDirection">
+                <enum>Qt::RightToLeft</enum>
+               </property>
+               <property name="text">
+                <string>I</string>
+               </property>
+               <property name="shortcut">
+                <string>I</string>
+               </property>
+               <attribute name="buttonGroup">
+                <string notr="true">typeButtonGroup</string>
+               </attribute>
+              </widget>
+             </item>
+             <item>
+              <widget class="QFrame" name="activeFrame">
+               <property name="whatsThis">
+                <string>RAS1, RAS2 and RAS3 orbitals count as &quot;active&quot;</string>
+               </property>
+               <property name="frameShape">
+                <enum>QFrame::StyledPanel</enum>
+               </property>
+               <property name="frameShadow">
+                <enum>QFrame::Raised</enum>
+               </property>
+               <layout class="QHBoxLayout">
+                <property name="spacing">
+                 <number>6</number>
+                </property>
+                <item>
+                 <widget class="QRadioButton" name="RAS1Button">
+                  <property name="toolTip">
+                   <string>Set orbital as RAS1 (active)</string>
+                  </property>
+                  <property name="whatsThis">
+                   <string>Set the type of the current orbital to &quot;RAS1&quot; (active). This type will be saved in HDF5 or InpOrb files.&lt;br&gt;Key: &lt;b&gt;1&lt;/b&gt;</string>
+                  </property>
+                  <property name="layoutDirection">
+                   <enum>Qt::RightToLeft</enum>
+                  </property>
+                  <property name="text">
+                   <string>1</string>
+                  </property>
+                  <property name="shortcut">
+                   <string>1</string>
+                  </property>
+                  <attribute name="buttonGroup">
+                   <string notr="true">typeButtonGroup</string>
+                  </attribute>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QRadioButton" name="RAS2Button">
+                  <property name="toolTip">
+                   <string>Set orbital as RAS2 (active)</string>
+                  </property>
+                  <property name="whatsThis">
+                   <string>Set the type of the current orbital to &quot;RAS2&quot; (active). This type will be saved in HDF5 or InpOrb files.&lt;br&gt;Key: &lt;b&gt;2&lt;/b&gt;</string>
+                  </property>
+                  <property name="layoutDirection">
+                   <enum>Qt::RightToLeft</enum>
+                  </property>
+                  <property name="text">
+                   <string>2</string>
+                  </property>
+                  <property name="shortcut">
+                   <string>2</string>
+                  </property>
+                  <attribute name="buttonGroup">
+                   <string notr="true">typeButtonGroup</string>
+                  </attribute>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QRadioButton" name="RAS3Button">
+                  <property name="toolTip">
+                   <string>Set orbital as RAS3 (active)</string>
+                  </property>
+                  <property name="whatsThis">
+                   <string>Set the type of the current orbital to &quot;RAS3&quot; (active). This type will be saved in HDF5 or InpOrb files.&lt;br&gt;Key: &lt;b&gt;3&lt;/b&gt;</string>
+                  </property>
+                  <property name="layoutDirection">
+                   <enum>Qt::RightToLeft</enum>
+                  </property>
+                  <property name="text">
+                   <string>3</string>
+                  </property>
+                  <property name="shortcut">
+                   <string>3</string>
+                  </property>
+                  <attribute name="buttonGroup">
+                   <string notr="true">typeButtonGroup</string>
+                  </attribute>
+                 </widget>
+                </item>
+               </layout>
+              </widget>
+             </item>
+             <item>
+              <widget class="QRadioButton" name="secondaryButton">
+               <property name="toolTip">
+                <string>Set orbital as secondary</string>
+               </property>
+               <property name="whatsThis">
+                <string>Set the type of the current orbital to &quot;Secondary&quot;. This type will be saved in HDF5 or InpOrb files.&lt;br&gt;Key: &lt;b&gt;S&lt;/b&gt;</string>
+               </property>
+               <property name="layoutDirection">
+                <enum>Qt::RightToLeft</enum>
+               </property>
+               <property name="text">
+                <string>S</string>
+               </property>
+               <property name="shortcut">
+                <string>S</string>
+               </property>
+               <attribute name="buttonGroup">
+                <string notr="true">typeButtonGroup</string>
+               </attribute>
+              </widget>
+             </item>
+             <item>
+              <widget class="QRadioButton" name="deletedButton">
+               <property name="toolTip">
+                <string>Set orbital as deleted</string>
+               </property>
+               <property name="whatsThis">
+                <string>Set the type of the current orbital to &quot;Deleted&quot;. This type will be saved in HDF5 or InpOrb files.&lt;br&gt;Key: &lt;b&gt;D&lt;/b&gt;</string>
+               </property>
+               <property name="layoutDirection">
+                <enum>Qt::RightToLeft</enum>
+               </property>
+               <property name="text">
+                <string>D</string>
+               </property>
+               <property name="shortcut">
+                <string>D</string>
+               </property>
+               <attribute name="buttonGroup">
+                <string notr="true">typeButtonGroup</string>
+               </attribute>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeType">
+             <enum>QSizePolicy::Fixed</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>10</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QPushButton" name="resetButton">
+            <property name="toolTip">
+             <string>Reset orbital to its initial type</string>
+            </property>
+            <property name="whatsThis">
+             <string>Discard changes to the current orbital type and restore the type (if any) specified in the file.&lt;br&gt;Key: &lt;b&gt;0&lt;/b&gt; (zero)</string>
+            </property>
+            <property name="text">
+             <string>Reset</string>
+            </property>
+            <property name="shortcut">
+             <string>0</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QFrame" name="moleculeGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="moleculeLabel">
+               <property name="text">
+                <string>Molecule:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="moleculeButton">
+               <property name="toolTip">
+                <string>Set molecule representation</string>
+               </property>
+               <property name="whatsThis">
+                <string>Select the type of representation used for the molecule: balls and sticks, sticks only, smaller nuclei, or none.&lt;br&gt;Key: &lt;b&gt;Ctrl+A&lt;/b&gt;</string>
+               </property>
+               <item>
+                <property name="text">
+                 <string>Balls&amp;Sticks</string>
+                </property>
+               </item>
+               <item>
+                <property name="text">
+                 <string>Sticks</string>
+                </property>
+               </item>
+               <item>
+                <property name="text">
+                 <string>Nuclei</string>
+                </property>
+               </item>
+               <item>
+                <property name="text">
+                 <string>None</string>
+                </property>
+               </item>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="namesBox">
+            <property name="toolTip">
+             <string>Show/hide the atom names</string>
+            </property>
+            <property name="whatsThis">
+             <string>If checked, text labels with the available names are shown at the nucleus or center positions. Individual atom names can also be toggled by clicking on the atoms.&lt;br&gt;Key: &lt;b&gt;Ctrl+M&lt;/b&gt;</string>
+            </property>
+            <property name="layoutDirection">
+             <enum>Qt::RightToLeft</enum>
+            </property>
+            <property name="text">
+             <string>Names:</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+M</string>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" stretch="2,1,0">
+          <property name="spacing">
+           <number>10</number>
+          </property>
+          <item>
+           <widget class="QFrame" name="isovalueGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="isovalueLabel">
+               <property name="text">
+                <string>&amp;Value:</string>
+               </property>
+               <property name="buddy">
+                <cstring>isovalueBox</cstring>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QSlider" name="isovalueSlider">
+               <property name="toolTip">
+                <string>Set value for the isosurfaces (inverse log scale)</string>
+               </property>
+               <property name="whatsThis">
+                <string>Change the value for which the isosurfaces are computed. The scale of the slider is inverse logarithmic, moving it to the right makes the value smaller and the surfaces typically &quot;larger&quot;. Both positive and negative surfaces are controlled with the slider. To show the isosurface for a value of 0 enable &quot;Nodes&quot; below.&lt;br&gt;Keys: &lt;b&gt;(Shift+)+&lt;/b&gt;, &lt;b&gt;(Shift+)-&lt;/b&gt;</string>
+               </property>
+               <property name="maximum">
+                <number>1000</number>
+               </property>
+               <property name="orientation">
+                <enum>Qt::Horizontal</enum>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLineEdit" name="isovalueBox">
+               <property name="minimumSize">
+                <size>
+                 <width>80</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>80</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Set value for the isosurfaces</string>
+               </property>
+               <property name="whatsThis">
+                <string>Value for which the isosurfaces are computed. Lower values make the surfaces typically &quot;larger&quot;. Both positive and negative surfaces are affected by this value. To show the isosurface for a value of 0 enable &quot;Nodes&quot; below.</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QFrame" name="opacityGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="opacityLabel">
+               <property name="text">
+                <string>&amp;Opacity:</string>
+               </property>
+               <property name="buddy">
+                <cstring>opacityBox</cstring>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QSlider" name="opacitySlider">
+               <property name="toolTip">
+                <string>Set opacity of the isosurfaces</string>
+               </property>
+               <property name="whatsThis">
+                <string>Change the opacity of the isosurfaces. Lower opacity makes the surface more transparent.&lt;br&gt;Keys: &lt;b&gt;(Shift+)O&lt;/b&gt; (oh), &lt;b&gt;(Shift+)T&lt;/b&gt;</string>
+               </property>
+               <property name="maximum">
+                <number>100</number>
+               </property>
+               <property name="orientation">
+                <enum>Qt::Horizontal</enum>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLineEdit" name="opacityBox">
+               <property name="minimumSize">
+                <size>
+                 <width>60</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>60</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Set opacity of the isosurfaces</string>
+               </property>
+               <property name="whatsThis">
+                <string>Opacity of the isosurfaces. Lower opacity makes the surface more transparent.</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QPushButton" name="textureButton">
+            <property name="toolTip">
+             <string>Show/hide the texture settings for the isosurfaces</string>
+            </property>
+            <property name="whatsThis">
+             <string>Open or close a window where isosurface colors and texture/shading settings can be changed.&lt;br&gt;Key: &lt;b&gt;X&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>Te&amp;xture</string>
+            </property>
+            <property name="shortcut">
+             <string>X</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" stretch="0,0,0,0,0,0,0,1">
+          <property name="spacing">
+           <number>10</number>
+          </property>
+          <item>
+           <widget class="QCheckBox" name="surfaceBox">
+            <property name="toolTip">
+             <string>Show/hide the isosurfaces</string>
+            </property>
+            <property name="whatsThis">
+             <string>If checked, the isosurfaces of the current orbital or density are displayed.&lt;br&gt;Key: &lt;b&gt;Ctrl+S&lt;/b&gt;</string>
+            </property>
+            <property name="layoutDirection">
+             <enum>Qt::RightToLeft</enum>
+            </property>
+            <property name="text">
+             <string>Surface:</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+S</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QComboBox" name="signButton">
+            <property name="toolTip">
+             <string>Set which parts of the isosurfaces are displayed</string>
+            </property>
+            <property name="whatsThis">
+             <string>Controls whether the positive, negative or both parts of the isosurface are displayed.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="nodesBox">
+            <property name="toolTip">
+             <string>Show/hide the nodal surfaces</string>
+            </property>
+            <property name="whatsThis">
+             <string>If checked, the nodal surfaces (value=0) of the current orbital or density are displayed.&lt;br&gt;Key: &lt;b&gt;Ctrl+N&lt;/b&gt;</string>
+            </property>
+            <property name="layoutDirection">
+             <enum>Qt::RightToLeft</enum>
+            </property>
+            <property name="text">
+             <string>Nodes:</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+N</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="boxBox">
+            <property name="toolTip">
+             <string>Show/hide the grid box</string>
+            </property>
+            <property name="whatsThis">
+             <string>If checked, the outline of the current grid box is displayed.&lt;br&gt;Key: &lt;b&gt;Ctrl+B&lt;/b&gt;</string>
+            </property>
+            <property name="layoutDirection">
+             <enum>Qt::RightToLeft</enum>
+            </property>
+            <property name="text">
+             <string>Box:</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+B</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QFrame" name="boxSizeGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="boxSizeLabel">
+               <property name="text">
+                <string>&amp;Box size:</string>
+               </property>
+               <property name="buddy">
+                <cstring>boxSizeBox</cstring>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="LineEditWithButton" name="boxSizeBox">
+               <property name="minimumSize">
+                <size>
+                 <width>140</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>140</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Set the box size in x, y, z (in bohr)</string>
+               </property>
+               <property name="whatsThis">
+                <string>Dimension of the grid box along the x, y and z axes, in bohr. Values can be separated by commas or spaces. Only available if the file is not a precomputed grid.</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QPushButton" name="transformButton">
+            <property name="toolTip">
+             <string>Show/hide the transformation matrix for the box</string>
+            </property>
+            <property name="whatsThis">
+             <string>Open or close a window where a translation and transformation matrix can be specified for the grid box.&lt;br&gt;Key: &lt;b&gt;Ctrl+T&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string/>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+T</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QFrame" name="gridPointsGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="gridPointsLabel">
+               <property name="text">
+                <string>&amp;Grid points:</string>
+               </property>
+               <property name="buddy">
+                <cstring>gridPointsBox</cstring>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLineEdit" name="gridPointsBox">
+               <property name="minimumSize">
+                <size>
+                 <width>50</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>50</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Set the number of grid points in the largest dimension</string>
+               </property>
+               <property name="whatsThis">
+                <string>Number of grid points along the largest dimension, the number in the other dimensions is adjusted to keep the grid approximately cubic. Only available if the file is not a precomputed grid.</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" stretch="0,0,0,1">
+          <item>
+           <widget class="QCheckBox" name="gradientBox">
+            <property name="toolTip">
+             <string>Show/hide the gradient stream lines (slow)</string>
+            </property>
+            <property name="whatsThis">
+             <string>If checked, stream lines representing the gradient field of the current orbital or density are displayed. Note that this may be slow.&lt;br&gt;Key: &lt;b&gt;Ctrl+G&lt;/b&gt;</string>
+            </property>
+            <property name="layoutDirection">
+             <enum>Qt::RightToLeft</enum>
+            </property>
+            <property name="text">
+             <string>Gradient:</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+G</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QFrame" name="gradientGroup">
+            <layout class="QHBoxLayout">
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QFrame" name="lineDensityGroup">
+               <layout class="QHBoxLayout">
+                <property name="spacing">
+                 <number>0</number>
+                </property>
+                <property name="leftMargin">
+                 <number>0</number>
+                </property>
+                <property name="topMargin">
+                 <number>0</number>
+                </property>
+                <property name="rightMargin">
+                 <number>0</number>
+                </property>
+                <property name="bottomMargin">
+                 <number>0</number>
+                </property>
+                <item>
+                 <widget class="QLabel" name="lineDensityLabel">
+                  <property name="text">
+                   <string>&amp;Line density:</string>
+                  </property>
+                  <property name="buddy">
+                   <cstring>lineDensityBox</cstring>
+                  </property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QLineEdit" name="lineDensityBox">
+                  <property name="minimumSize">
+                   <size>
+                    <width>50</width>
+                    <height>0</height>
+                   </size>
+                  </property>
+                  <property name="maximumSize">
+                   <size>
+                    <width>50</width>
+                    <height>16777215</height>
+                   </size>
+                  </property>
+                  <property name="toolTip">
+                   <string>Set the density of gradient lines</string>
+                  </property>
+                  <property name="whatsThis">
+                   <string>Controls the number of lines generated. The number of starting points is the square of this number for each nucleus or center.</string>
+                  </property>
+                 </widget>
+                </item>
+               </layout>
+              </widget>
+             </item>
+             <item>
+              <widget class="QFrame" name="startRadiusGroup">
+               <layout class="QHBoxLayout">
+                <property name="spacing">
+                 <number>0</number>
+                </property>
+                <property name="leftMargin">
+                 <number>0</number>
+                </property>
+                <property name="topMargin">
+                 <number>0</number>
+                </property>
+                <property name="rightMargin">
+                 <number>0</number>
+                </property>
+                <property name="bottomMargin">
+                 <number>0</number>
+                </property>
+                <item>
+                 <widget class="QLabel" name="startRadiusLabel">
+                  <property name="text">
+                   <string>&amp;Start radius:</string>
+                  </property>
+                  <property name="buddy">
+                   <cstring>startRadiusBox</cstring>
+                  </property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QLineEdit" name="startRadiusBox">
+                  <property name="minimumSize">
+                   <size>
+                    <width>50</width>
+                    <height>0</height>
+                   </size>
+                  </property>
+                  <property name="maximumSize">
+                   <size>
+                    <width>50</width>
+                    <height>16777215</height>
+                   </size>
+                  </property>
+                  <property name="toolTip">
+                   <string>Set the starting radius for the gradient lines</string>
+                  </property>
+                  <property name="whatsThis">
+                   <string>The lines start on a sphere of this radius (in bohr) around each nucleus or center.</string>
+                  </property>
+                 </widget>
+                </item>
+               </layout>
+              </widget>
+             </item>
+             <item>
+              <widget class="QFrame" name="maxStepsGroup">
+               <layout class="QHBoxLayout">
+                <property name="spacing">
+                 <number>0</number>
+                </property>
+                <property name="leftMargin">
+                 <number>0</number>
+                </property>
+                <property name="topMargin">
+                 <number>0</number>
+                </property>
+                <property name="rightMargin">
+                 <number>0</number>
+                </property>
+                <property name="bottomMargin">
+                 <number>0</number>
+                </property>
+                <item>
+                 <widget class="QLabel" name="maxStepsLabel">
+                  <property name="text">
+                   <string>&amp;Max. steps:</string>
+                  </property>
+                  <property name="buddy">
+                   <cstring>maxStepsBox</cstring>
+                  </property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QLineEdit" name="maxStepsBox">
+                  <property name="minimumSize">
+                   <size>
+                    <width>50</width>
+                    <height>0</height>
+                   </size>
+                  </property>
+                  <property name="maximumSize">
+                   <size>
+                    <width>50</width>
+                    <height>16777215</height>
+                   </size>
+                  </property>
+                  <property name="toolTip">
+                   <string>Set the maximum number of steps for the gradient lines</string>
+                  </property>
+                  <property name="whatsThis">
+                   <string>Maximum number of steps in the integration of the gradient stream lines. Reduce to speed up.</string>
+                  </property>
+                 </widget>
+                </item>
+               </layout>
+              </widget>
+             </item>
+             <item>
+              <widget class="QRadioButton" name="downButton">
+               <property name="toolTip">
+                <string>Show only lines towards lower values</string>
+               </property>
+               <property name="whatsThis">
+                <string>Integrate the gradient stream lines only towards lower values from the starting points (outwards for the electron density).&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+D&lt;/b&gt;</string>
+               </property>
+               <property name="layoutDirection">
+                <enum>Qt::RightToLeft</enum>
+               </property>
+               <property name="text">
+                <string>Down</string>
+               </property>
+               <property name="shortcut">
+                <string>Ctrl+Shift+D</string>
+               </property>
+               <attribute name="buttonGroup">
+                <string notr="true">directionButtonGroup</string>
+               </attribute>
+              </widget>
+             </item>
+             <item>
+              <widget class="QRadioButton" name="bothButton">
+               <property name="toolTip">
+                <string>Show lines in both directions</string>
+               </property>
+               <property name="whatsThis">
+                <string>Integrate the gradient stream lines in both directions.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+B&lt;/b&gt;</string>
+               </property>
+               <property name="layoutDirection">
+                <enum>Qt::RightToLeft</enum>
+               </property>
+               <property name="text">
+                <string>Both</string>
+               </property>
+               <property name="shortcut">
+                <string>Ctrl+Shift+B</string>
+               </property>
+               <attribute name="buttonGroup">
+                <string notr="true">directionButtonGroup</string>
+               </attribute>
+              </widget>
+             </item>
+             <item>
+              <widget class="QRadioButton" name="upButton">
+               <property name="toolTip">
+                <string>Show only lines towards higher values</string>
+               </property>
+               <property name="whatsThis">
+                <string>Integrate the gradient stream lines only towards higher values from the starting points (inwards for the electron density).&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+U&lt;/b&gt;</string>
+               </property>
+               <property name="layoutDirection">
+                <enum>Qt::RightToLeft</enum>
+               </property>
+               <property name="text">
+                <string>Up</string>
+               </property>
+               <property name="shortcut">
+                <string>Ctrl+Shift+U</string>
+               </property>
+               <attribute name="buttonGroup">
+                <string notr="true">directionButtonGroup</string>
+               </attribute>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QToolButton" name="showGradientButton">
+            <property name="toolTip">
+             <string>Show/hide advanced options for gradient lines</string>
+            </property>
+            <property name="whatsThis">
+             <string>Show or hide additional options for the representation of the gradient stream lines.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+G&lt;/b&gt;</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+Shift+G</string>
+            </property>
+            <property name="autoRaise">
+             <bool>true</bool>
+            </property>
+            <property name="arrowType">
+             <enum>Qt::RightArrow</enum>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </item>
+       </layout>
+      </widget>
+     </item>
+    </layout>
+   </widget>
+  </widget>
+  <action name="loadAction">
+   <property name="text">
+    <string>&amp;Load file...</string>
+   </property>
+   <property name="toolTip">
+    <string>Load a file in any supported format</string>
+   </property>
+  </action>
+  <action name="saveHDF5Action">
+   <property name="text">
+    <string>Save &amp;HDF5...</string>
+   </property>
+   <property name="toolTip">
+    <string>Save current orbitals in HDF5 format</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+H</string>
+   </property>
+  </action>
+  <action name="saveInpOrbAction">
+   <property name="text">
+    <string>Save &amp;InpOrb...</string>
+   </property>
+   <property name="toolTip">
+    <string>Save current orbitals in InpOrb format</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+I</string>
+   </property>
+  </action>
+  <action name="saveCubeAction">
+   <property name="text">
+    <string>Save &amp;cube...</string>
+   </property>
+   <property name="toolTip">
+    <string>Save current volume in cube format</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+C</string>
+   </property>
+  </action>
+  <action name="screenshotAction">
+   <property name="text">
+    <string>Save &amp;PNG image...</string>
+   </property>
+   <property name="toolTip">
+    <string>Save the current view as an image</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+P</string>
+   </property>
+  </action>
+  <action name="overwriteAction">
+   <property name="text">
+    <string>Over&amp;write</string>
+   </property>
+   <property name="toolTip">
+    <string>Overwrite current file</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+R</string>
+   </property>
+  </action>
+  <action name="setScratchAction">
+   <property name="text">
+    <string>Set scra&amp;tch...</string>
+   </property>
+   <property name="toolTip">
+    <string>View and configure scratch settings</string>
+   </property>
+  </action>
+  <action name="clearAction">
+   <property name="text">
+    <string>&amp;Clear</string>
+   </property>
+   <property name="toolTip">
+    <string>Clear the currently loaded file</string>
+   </property>
+  </action>
+  <action name="quitAction">
+   <property name="text">
+    <string>&amp;Quit</string>
+   </property>
+   <property name="toolTip">
+    <string>Quit Pegamoid</string>
+   </property>
+  </action>
+  <action name="autoAlignAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>&amp;Auto align</string>
+   </property>
+   <property name="toolTip">
+    <string>Automatically align the box with the molecule when loading a file</string>
+   </property>
+  </action>
+  <action name="orthographicAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>&amp;Orthographic</string>
+   </property>
+   <property name="toolTip">
+    <string>Toggle the use of an orthographic projection (perspective if disabled)</string>
+   </property>
+   <property name="shortcut">
+    <string>P</string>
+   </property>
+  </action>
+  <action name="fitViewAction">
+   <property name="text">
+    <string>&amp;Fit view</string>
+   </property>
+   <property name="toolTip">
+    <string>Fit the currently displayed objects in the view</string>
+   </property>
+   <property name="shortcut">
+    <string>R</string>
+   </property>
+  </action>
+  <action name="resetCameraAction">
+   <property name="text">
+    <string>&amp;Reset camera</string>
+   </property>
+   <property name="toolTip">
+    <string>Reset the camera to the default view</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+R</string>
+   </property>
+  </action>
+  <action name="LightsAction">
+   <property name="text">
+    <string>&amp;Lights...</string>
+   </property>
+   <property name="toolTip">
+    <string>Configure the scene lights</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+I</string>
+   </property>
+  </action>
+  <action name="hideMMAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>&amp;Hide atoms without basis</string>
+   </property>
+   <property name="toolTip">
+    <string>Toggle hiding atoms without basis functions (e.g. MM atoms)</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+M</string>
+   </property>
+  </action>
+  <action name="BGColorAction">
+   <property name="text">
+    <string>&amp;Background color...</string>
+   </property>
+   <property name="toolTip">
+    <string>Configure the background color</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+B</string>
+   </property>
+  </action>
+  <action name="antialiasAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>&amp;Antialiasing</string>
+   </property>
+   <property name="toolTip">
+    <string>Toggle antialiasing (reduce pixelation)</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+A</string>
+   </property>
+  </action>
+  <action name="axisWidgetAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>A&amp;xis widget</string>
+   </property>
+   <property name="toolTip">
+    <string>Toggle axis orientation widget</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+X</string>
+   </property>
+  </action>
+  <action name="keysAction">
+   <property name="text">
+    <string>&amp;Keys</string>
+   </property>
+   <property name="toolTip">
+    <string>Show list of hotkeys</string>
+   </property>
+  </action>
+  <action name="widgetHelpAction">
+   <property name="text">
+    <string>&amp;Widget help</string>
+   </property>
+   <property name="toolTip">
+    <string>Show more help about some particular interface item</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Shift+W</string>
+   </property>
+  </action>
+  <action name="aboutAction">
+   <property name="text">
+    <string>&amp;About</string>
+   </property>
+   <property name="toolTip">
+    <string>Show information about Pegamoid and environment</string>
+   </property>
+  </action>
+  <action name="fitBoxAction">
+   <property name="text">
+    <string>Fit box</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+F</string>
+   </property>
+  </action>
+ </widget>
+ <buttongroups>
+  <buttongroup name="typeButtonGroup"/>
+  <buttongroup name="directionButtonGroup"/>
+ </buttongroups>
+</ui>

@@ -1,0 +1,37 @@
+[build-system]
+requires = ['setuptools>=61.0.0', 'wheel']
+build-backend = 'setuptools.build_meta'
+
+[project]
+name = 'Pegamoid'
+version = '3.0.0'
+description = 'Orbital viewer for OpenMolcas'
+readme = 'README.md'
+authors = [{name = 'Ignacio Fdez. Galván', email = 'jellby@yahoo.com'}]
+license = {file = 'LICENSE'}
+requires-python = '>=3.7'
+classifiers = [
+  'Development Status :: 5 - Production/Stable',
+  'Intended Audience :: Science/Research',
+  'Environment :: X11 Applications :: Qt',
+  'Programming Language :: Python :: 3',
+  'Topic :: Scientific/Engineering :: Chemistry',
+  'Topic :: Scientific/Engineering :: Visualization',
+  'Topic :: Multimedia :: Graphics :: 3D Rendering',
+]
+dependencies = [
+  'numpy (>=1.9.0)',
+  'h5py',
+  'VTK (>=8.1.0)',
+  'qtpy',
+]
+
+[project.urls]
+Homepage = 'https://gitlab.com/Jellby/Pegamoid'
+
+[project.scripts]
+pegamoid = 'pegamoid.__main__:main'
+'pegamoid.py' = 'pegamoid.__main__:main'
+
+[tool.setuptools.package-data]
+pegamoid = ['images/*.png', 'ui/*.ui']

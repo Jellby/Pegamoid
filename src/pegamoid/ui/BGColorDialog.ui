@@ -1,0 +1,243 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <customwidgets>
+  <customwidget>
+   <class>ColorButton</class>
+   <extends>QToolButton</extends>
+   <header>pegamoid.widgets</header>
+  </customwidget>
+ </customwidgets>
+ <class>BGColorDialog</class>
+ <widget class="QDialog" name="_bgcolordialog">
+  <property name="minimumSize">
+   <size>
+    <width>350</width>
+    <height>0</height>
+   </size>
+  </property>
+  <property name="windowTitle">
+   <string>Configure background color</string>
+  </property>
+  <layout class="QVBoxLayout">
+   <item>
+    <layout class="QHBoxLayout">
+     <item>
+      <widget class="QLabel" name="mainLabel">
+       <property name="text">
+        <string>Main &amp;background color:</string>
+       </property>
+       <property name="buddy">
+        <cstring>mainColorButton</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>0</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="ColorButton" name="mainColorButton">
+       <property name="toolTip">
+        <string>Default background color</string>
+       </property>
+       <property name="whatsThis">
+        <string>Choose background color for densities, orbitals of uknown/mixed type, or if color by type is disabled</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="typeGroup">
+     <layout class="QGridLayout">
+      <item row="0" column="0" colspan="2" alignment="Qt::AlignRight">
+       <widget class="QCheckBox" name="typeBox">
+        <property name="toolTip">
+         <string>Use different background color based on the orbital type</string>
+        </property>
+        <property name="whatsThis">
+         <string>Enable or disable different background color based on the orbital type</string>
+        </property>
+        <property name="layoutDirection">
+         <enum>Qt::RightToLeft</enum>
+        </property>
+        <property name="text">
+         <string>Color by &amp;type:</string>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="0">
+       <widget class="QLabel" name="FLabel">
+        <property name="text">
+         <string>&amp;Frozen:</string>
+        </property>
+        <property name="buddy">
+         <cstring>FColorButton</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="1">
+       <widget class="ColorButton" name="FColorButton">
+        <property name="toolTip">
+         <string>Background color for frozen orbitals</string>
+        </property>
+        <property name="whatsThis">
+         <string>Choose background color when displaying frozen orbitals (if color by type is enabled)</string>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="0">
+       <widget class="QLabel" name="ILabel">
+        <property name="text">
+         <string>&amp;Inactive:</string>
+        </property>
+        <property name="buddy">
+         <cstring>IColorButton</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="1">
+       <widget class="ColorButton" name="IColorButton">
+        <property name="toolTip">
+         <string>Background color for inactive orbitals</string>
+        </property>
+        <property name="whatsThis">
+         <string>Choose background color when displaying inactive orbitals (if color by type is enabled)</string>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="0">
+       <widget class="QLabel" name="R1Label">
+        <property name="text">
+         <string>RAS &amp;1:</string>
+        </property>
+        <property name="buddy">
+         <cstring>R1ColorButton</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="1">
+       <widget class="ColorButton" name="R1ColorButton">
+        <property name="toolTip">
+         <string>Background color for RAS 1 orbitals</string>
+        </property>
+        <property name="whatsThis">
+         <string>Choose background color when displaying RAS 1 orbitals (if color by type is enabled)</string>
+        </property>
+       </widget>
+      </item>
+      <item row="4" column="0">
+       <widget class="QLabel" name="R2Label">
+        <property name="text">
+         <string>RAS &amp;2:</string>
+        </property>
+        <property name="buddy">
+         <cstring>R2ColorButton</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="4" column="1">
+       <widget class="ColorButton" name="R2ColorButton">
+        <property name="toolTip">
+         <string>Background color for RAS 2 orbitals</string>
+        </property>
+        <property name="whatsThis">
+         <string>Choose background color when displaying RAS 2 orbitals (if color by type is enabled)</string>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="0">
+       <widget class="QLabel" name="R3Label">
+        <property name="text">
+         <string>RAS &amp;3:</string>
+        </property>
+        <property name="buddy">
+         <cstring>R3ColorButton</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="1">
+       <widget class="ColorButton" name="R3ColorButton">
+        <property name="toolTip">
+         <string>Background color for RAS 3 orbitals</string>
+        </property>
+        <property name="whatsThis">
+         <string>Choose background color when displaying RAS 3 orbitals (if color by type is enabled)</string>
+        </property>
+       </widget>
+      </item>
+      <item row="6" column="0">
+       <widget class="QLabel" name="SLabel">
+        <property name="text">
+         <string>&amp;Secondary:</string>
+        </property>
+        <property name="buddy">
+         <cstring>SColorButton</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="6" column="1">
+       <widget class="ColorButton" name="SColorButton">
+        <property name="toolTip">
+         <string>Background color for secondary orbitals</string>
+        </property>
+        <property name="whatsThis">
+         <string>Choose background color when displaying secondary orbitals (if color by type is enabled)</string>
+        </property>
+       </widget>
+      </item>
+      <item row="7" column="0">
+       <widget class="QLabel" name="DLabel">
+        <property name="text">
+         <string>&amp;Deleted:</string>
+        </property>
+        <property name="buddy">
+         <cstring>DColorButton</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="7" column="1">
+       <widget class="ColorButton" name="DColorButton">
+        <property name="toolTip">
+         <string>Background color for deleted orbitals</string>
+        </property>
+        <property name="whatsThis">
+         <string>Choose background color when displaying deleted orbitals (if color by type is enabled)</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <spacer>
+     <property name="orientation">
+      <enum>Qt::Vertical</enum>
+     </property>
+     <property name="sizeHint" stdset="0">
+      <size>
+       <width>0</width>
+       <height>0</height>
+      </size>
+     </property>
+    </spacer>
+   </item>
+   <item>
+    <widget class="QDialogButtonBox" name="bbox">
+     <property name="standardButtons">
+      <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok|QDialogButtonBox::RestoreDefaults</set>
+     </property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+</ui>

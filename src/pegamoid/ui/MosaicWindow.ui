@@ -1,0 +1,321 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>MosaicWindow</class>
+ <widget class="QDialog" name="_mosaicwindow">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>780</width>
+    <height>640</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>Orbitals mosaic</string>
+  </property>
+  <property name="sizeGripEnabled">
+   <bool>true</bool>
+  </property>
+  <layout class="QVBoxLayout" stretch="1,0">
+   <property name="spacing">
+    <number>4</number>
+   </property>
+   <property name="leftMargin">
+    <number>4</number>
+   </property>
+   <property name="topMargin">
+    <number>4</number>
+   </property>
+   <property name="rightMargin">
+    <number>4</number>
+   </property>
+   <property name="bottomMargin">
+    <number>4</number>
+   </property>
+   <item>
+    <widget class="QScrollArea" name="scroll">
+     <property name="frameShape">
+      <enum>QFrame::Panel</enum>
+     </property>
+     <property name="frameShadow">
+      <enum>QFrame::Sunken</enum>
+     </property>
+     <property name="widgetResizable">
+      <bool>true</bool>
+     </property>
+     <widget class="QWidget" name="gridWidget">
+      <layout class="QGridLayout" name="grid">
+       <property name="leftMargin">
+        <number>8</number>
+       </property>
+       <property name="topMargin">
+        <number>8</number>
+       </property>
+       <property name="rightMargin">
+        <number>8</number>
+       </property>
+       <property name="bottomMargin">
+        <number>8</number>
+       </property>
+       <property name="spacing">
+        <number>8</number>
+       </property>
+      </layout>
+     </widget>
+    </widget>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" stretch="0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0">
+     <property name="leftMargin">
+      <number>6</number>
+     </property>
+     <property name="topMargin">
+      <number>4</number>
+     </property>
+     <property name="rightMargin">
+      <number>6</number>
+     </property>
+     <property name="bottomMargin">
+      <number>4</number>
+     </property>
+     <item>
+      <widget class="QPushButton" name="allButton">
+       <property name="toolTip">
+        <string>Show all orbitals in the mosaic</string>
+       </property>
+       <property name="whatsThis">
+        <string>Add all orbitals across all irreps to the mosaic view.</string>
+       </property>
+       <property name="text">
+        <string>All</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="activeButton">
+       <property name="toolTip">
+        <string>Show only active orbitals in the mosaic</string>
+       </property>
+       <property name="whatsThis">
+        <string>Filter the mosaic view to show only active (RAS1, RAS2, RAS3) orbitals.</string>
+       </property>
+       <property name="text">
+        <string>Active</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="selectSubsetsButton">
+       <property name="toolTip">
+        <string>Open the initial orbital selection dialog</string>
+       </property>
+       <property name="whatsThis">
+        <string>Re-open the orbital selection dialog to choose which subset of orbitals to display in the mosaic (active, occupied, lowest N, around zero energy / 1.0 occupation, energy range, or all).</string>
+       </property>
+       <property name="text">
+        <string>Select...</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeType">
+        <enum>QSizePolicy::Fixed</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>8</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QLabel" name="addLabel">
+       <property name="text">
+        <string>Add:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="addCombo">
+       <property name="minimumSize">
+        <size>
+         <width>160</width>
+         <height>0</height>
+        </size>
+       </property>
+       <property name="toolTip">
+        <string>Add a removed orbital back to the mosaic</string>
+       </property>
+       <property name="whatsThis">
+        <string>Select an orbital that was removed from the mosaic to add it back.</string>
+       </property>
+       <property name="sizeAdjustPolicy">
+        <enum>QComboBox::AdjustToContents</enum>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeType">
+        <enum>QSizePolicy::Fixed</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>8</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QPushButton" name="selectedButton">
+       <property name="toolTip">
+        <string>Actions on right-click selected orbitals</string>
+       </property>
+       <property name="whatsThis">
+        <string>Generate/refresh snapshots, toggle live 3D view, remove, or change selection for the currently selected orbital tiles.</string>
+       </property>
+       <property name="text">
+        <string>Selected</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeType">
+        <enum>QSizePolicy::Fixed</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>8</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QLabel" name="cycleLabel">
+       <property name="text">
+        <string>Cycle:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="cycleCombo">
+       <property name="toolTip">
+        <string>Orbital type cycling mode when left-clicking tiles</string>
+       </property>
+       <property name="whatsThis">
+        <string>Choose whether clicking a tile cycles only through Simple types (I, 2, S) or Full types (F, I, 1, 2, 3, S, D).</string>
+       </property>
+       <property name="sizeAdjustPolicy">
+        <enum>QComboBox::AdjustToContents</enum>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>0</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QProgressBar" name="progressBar">
+       <property name="minimumSize">
+        <size>
+         <width>140</width>
+         <height>0</height>
+        </size>
+       </property>
+       <property name="maximumSize">
+        <size>
+         <width>16777215</width>
+         <height>22</height>
+        </size>
+       </property>
+       <property name="toolTip">
+        <string>Progress of mosaic snapshot generation</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="cancelButton">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="toolTip">
+        <string>Cancel ongoing snapshot generation (Esc)</string>
+       </property>
+       <property name="whatsThis">
+        <string>Stop generating the remaining orbital snapshots. Already rendered tiles are kept, and unrendered tiles can be generated later by selecting them or clicking Refresh.</string>
+       </property>
+       <property name="text">
+        <string>Cancel</string>
+       </property>
+       <property name="shortcut">
+        <string>Esc</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="refreshButton">
+       <property name="toolTip">
+        <string>Generate or refresh static snapshots (only selected tiles if any are selected, otherwise all visible tiles)</string>
+       </property>
+       <property name="whatsThis">
+        <string>Recapture static orbital snapshots using the main window's current camera orientation, zoom, isovalue, and texture settings. If any tiles are selected, only the selected tiles are refreshed.</string>
+       </property>
+       <property name="text">
+        <string>Refresh</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="saveImageButton">
+       <property name="toolTip">
+        <string>Save the mosaic of displayed orbitals as a PNG image</string>
+       </property>
+       <property name="whatsThis">
+        <string>Save all currently displayed orbitals in the mosaic (including rows scrolled out of view) to a PNG image file, with options for transparent background and orbital text labels.</string>
+       </property>
+       <property name="text">
+        <string>Save image</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="helpButton">
+       <property name="toolTip">
+        <string>Show help for the orbitals mosaic window</string>
+       </property>
+       <property name="whatsThis">
+        <string>Open a help window explaining the mouse and toolbar controls in the orbitals mosaic.</string>
+       </property>
+       <property name="text">
+        <string>Help</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+  </layout>
+ </widget>
+</ui>

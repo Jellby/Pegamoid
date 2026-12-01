@@ -14,6 +14,9 @@ Screenshots
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/gradient.png" height=200 />
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/labels.png" height=200 />
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/list.png" height=200 />
+<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/laplacian.png" height=200 />
+<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/iboview.png" height=200 />
+<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/mosaic.png" height=200 />
 
 Features
 --------
@@ -67,22 +70,30 @@ For any orbital or density, gradient lines can be computed and displayed
 for reduced subsets of orbitals (for instance, only for the active orbitals),
 and the user can write arbitrary notes for each orbital.
 
+An orbital mosaic window (Shift+L) provides a side-by-side overview of multiple
+orbitals (or hole/particle natural transition orbital pairs), allowing orbital
+types to be cycled by clicking on tiles, individual tiles to be switched to live
+synchronized 3D views, and the mosaic to be exported as a PNG image.
+
 The Laplacian of the electron density is computed analytically by default.
 If this is too slow, it can be switched to numerical with the Ctrl+Shift+L
-keyboard shortcut.
+keyboard shortcut (or by setting `PEGAMOID_NUMERICAL_LAPLACIAN=1`).
 
-The value, opacity, colors and texture properties used to display isurfaces can
-be adjusted and the display of the following elements can be toggled:
+The value, opacity, colors and texture properties used to display isosurfaces,
+as well as scene lights and background colors, can be adjusted and the display
+of the following elements can be toggled:
 
 * Positive and negative parts of the isosurface.
 
 * Nodal surfaces.
 
-* Nuclei and bonds.
+* Nuclei and bonds (balls & sticks, sticks/licorice, or nuclei only; atoms without basis functions can also be hidden).
 
-* Atom labels.
+* Atom labels (all at once, or individually by clicking on atoms).
 
 * Volume box.
+
+* Axis orientation widget.
 
 Finally, the type of orbital (inactive, active...) can be changed and the
 orbitals saved in the following formats usable in the (Open)Molcas programs:
@@ -95,7 +106,7 @@ or the current volumetric data or snapshot can be saved as:
 
 * Cube format.
 
-* PNG image.
+* PNG image (with customizable dimensions and optional transparent background).
 
 Tips for OpenMolcas
 -------------------
@@ -121,67 +132,61 @@ manager](https://packaging.python.org/tutorials/installing-packages/#use-pip-for
 
 Then you just run:
 
-    pegamoid.py [filename]
+    pegamoid [filename]
 
-where ``[filename]`` is an optional supported file to open. In the case of
-InpOrb files, you can supply two filenames (in any order): the InpOrb file and
-a corresponding HDF5 file.
+(or `pegamoid.py [filename]`), where `[filename]` is an optional supported
+file to open. In the case of InpOrb files, you can supply two filenames (in any
+order): the InpOrb file and a corresponding HDF5 file.
 
-There are other ways to get Pegamoid. One is cloning the git repository, e.g.
+You can also install from a git clone, e.g.:
 
     git clone https://gitlab.com/Jellby/Pegamoid.git
+    pip install ./Pegamoid
 
-Another way, since Pegamoid is contained in a single python script, is
-downloading only the script file
-[pegamoid.py](https://gitlab.com/Jellby/Pegamoid/raw/master/pegamoid.py?inline=false).
+(or `pip install -e ./Pegamoid` for an editable installation), or run directly
+from the `src` directory without installing:
 
-Once the program is fetched, it can be run directly or through a python
-interpreter, no installation is needed, i.e.
+    PYTHONPATH=src python -m pegamoid [filename]
 
-    ./pegamoid.py [filename]
+Pegamoid has some requirements (`pip` will install them automatically, except
+for a Qt binding if none is installed):
 
-or
+* Python 3.7 or later.
 
-    python pegamoid.py [filename]
+* Qt with Python bindings: PyQt6, PyQt5, PySide6, or PySide2, together with
+  the `qtpy` Python module (`qtpy >= 2.0` for Qt 6; required for PySide,
+  optional for PyQt). Note that official PySide2 wheels require Python <= 3.10
+  and `numpy < 2`.
 
-However, the script has some requirements (this should be taken care of by
-`pip`, if you use it) that must be installed for it to work:
+* VTK with Python bindings: version 8.1.0 or later for PyQt5, 8.2.0 or later
+  for PySide2, 9.1.0 or later for PySide6, and 9.2.0 or later for PyQt6.
 
-* Python 2 or python 3 (at least versions 2.7 and 3.4 have been tested).
-
-* Qt with python bindings. PyQt 4, PyQt 5 and PySide have been tested. It is
-  recommended to install the python module qtpy (needed for PySide).
-
-* VTK with python bindings. Version 8.1.0 has been tested, earlier versions
-  will most likely not work.
-
-* The numpy and h5py python modules.
-
-* Other python modules that may not be installed by default, it should be clear
-  which ones, if any, are needed when trying to run Pegamoid.
+* The `numpy` and `h5py` Python modules.
 
 Use of scratch disk space
 -------------------------
 
-To speed up the display of several orbitals and the computation of densities,
-Pegamoid uses some scratch disk space to store the computed basis functions. A
-file named ``pegamoid.cache`` will be created in a temporary location (typically
-inside the ``/tmp`` directory). For grids with many points and with many basis
-functions, this file could grow very large and even use up all available disk
+To speed up the display of several orbitals and the computation of densities and
+analytical Laplacians, Pegamoid uses some scratch disk space to store the
+computed basis functions (and their derivatives, when space allows) as well as
+previously computed densities. Files named `pegamoid.cache` and
+`pegamoid.dens_cache` will be created in a temporary location (typically inside
+the `/tmp` directory). For grids with many points and with many basis
+functions, the cache could grow very large and even use up all available disk
 space. The maximum scratch size is by default 1 GiB, but it can be configured in
 "File > Set scratch", or through the environment variable
-``PEGAMOID_MAXSCRATCH``, e.g.:
+`PEGAMOID_MAXSCRATCH`, e.g.:
 
-    PEGAMOID_MAXSCRATCH=100MB ./pegamoid.py
+    PEGAMOID_MAXSCRATCH=100MB pegamoid
 
 for a maximum size of 100 MB. If the scratch size is not enough to hold all
 basis functions at the current resolution, it will only be used when computing
 the densities. In the "Set scratch" window you can also find the
 instance-specific temporary path, as well as the maximum cache size, the scratch
 size currently in use, and the recommended size to allow keeping a cache of all
-basis functions. The scratch file and directory are removed on a clean exit, but
-if the program crashes or is otherwise abnormally interrupted, they may be left
-behind.
+basis functions. The scratch files and directory are removed on a clean exit,
+but if the program crashes or is otherwise abnormally interrupted, they may be
+left behind.
 
 Use with a remote connection
 ----------------------------
@@ -195,13 +200,13 @@ are some difficulties that make this nontrivial.
 
 First, the different requirements may not be installed in the remote system. A
 possible solution is installing them for the user account with e.g.
-``pip install --user``. In this case it will probably be easier to install qtpy
+`pip install --user`. In this case it will probably be easier to install `qtpy`
 and PySide instead of PyQt.
 
 Then, the VTK visualization uses some advanced OpenGL features that may not be
 available with all graphical drivers and it could be challenging to make it
 work through a remote connection. We have had success running Pegamoid with
-``vglrun`` inside a
+`vglrun` inside a
 [ThinLinc](https://www.cendio.com/thinlinc/what-is-thinlinc) session, or a VNC
 session opened directly from an ssh connection. The specific needs and working
 solution will probably depend on the hardware and software available in the
@@ -215,12 +220,12 @@ are wrongly drawn "on top" of others (this does not refer to the atom names,
 which are always on top). This problem has been seen with PyQt 5, and it's
 usually solved by switching to PyQt 4 or installing QtOpenGL support (in the
 "About" dialog, check if the "Qt API" line says "with QtOpenGL"). To disable
-QtOpenGL detection, define the environment variable ``PEGAMOID_NO_QGL=1``.
+QtOpenGL detection, define the environment variable `PEGAMOID_NO_QGL=1`.
 
 Another reported issue is that the orbital/density isosurfaces completely
 disappear, while the "molecule" (nuclei and bonds) are normally displayed. This
 is probably a driver problem. As a workaround, defining the environment
-variable ``PEGAMOID_DISABLE_OPACITY=1`` will completely disable the opacity
+variable `PEGAMOID_DISABLE_OPACITY=1` will completely disable the opacity
 slider and hopefully allow the isosurfaces to be shown. However, the rendering
 of textures with transparency may be affected by artifacts.
 
@@ -231,7 +236,7 @@ reason for this.
 When running in KDE Plasma 5, some shortcuts may not work because KDE tries to
 be smart and overwrites them (see
 [here](https://stackoverflow.com/questions/32688153) for example). To fix this,
-you can add to the ``~/.config/kdeglobals`` file:
+you can add to the `~/.config/kdeglobals` file:
 
     [Development]
     AutoCheckAccelerators=false

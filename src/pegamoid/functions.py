@@ -1,0 +1,113 @@
+################################################################################
+# Shared utility functions and state for Pegamoid
+################################################################################
+# License: GPL v3.0
+# © 2018–2020,2022–2026, Ignacio Fdez. Galván
+################################################################################
+
+import re
+import numpy as np
+
+# For CIELab <-> RGB conversion: http://colorizer.org/
+def_background_color = {
+  'F': (0.449, 0.448, 0.646), # CIELab(50,12,-27)
+  'I': (0.711, 0.704, 0.918), # CIELab(75,12,-27)   Hue ~ 240
+  '1': (0.605, 0.759, 0.682), # CIELab(75,-17,5.5)  Hue ~ 150
+  '2': (0.569, 0.775, 0.569), # CIELab(75,-27.5,21) Hue ~ 120
+  '3': (0.654, 0.757, 0.548), # CIELab(75,-18.5,24) Hue ~  90
+  'S': (0.883, 0.673, 0.670), # CIELab(75,19.5,8)   Hue ~   0
+  'D': (0.609, 0.417, 0.416), # CIELab(50,19.5,8)
+  '?': (0.466, 0.466, 0.466)  # CIELab(50,0,0)
+}
+background_color = def_background_color.copy()
+
+
+# Convert a (Qt) type into type tp
+def qt_to_py(string, tp):
+  try:
+    return tp(string.toPyObject())
+  except AttributeError:
+    return tp(string)
+
+
+# Convert a (Qt) string into a bool, according to its value
+def qt_to_bool(string):
+  return qt_to_py(string, str).lower() in ['true', '1', 'yes', 'on']
+
+
+# Return a list, each element containing at most n items each with format f
+def wrap_list(data, n, f, sep=''):
+  text = []
+  ini = 0
+  while ini < len(data):
+    end = min(ini+n, len(data))
+    fmt = sep.join([f]*(end-ini))
+    text.append(fmt.format(*data[ini:end]))
+    ini = end
+  return text
+
+
+# Convert a "human-readable" file size into a number of bytes
+def parse_size(size):
+  units = { 'KB': 10**3,  'MB': 10**6,  'GB': 10**9,  'TB': 10**12,
+           'KIB': 2**10, 'MIB': 2**20, 'GIB': 2**30, 'TIB': 2**40}
+  factor = 1
+  try:
+    size_ = str(size).upper()
+    for i in units:
+      if (i in size_):
+        factor *= units[i]
+        size_ = size_.replace(i, '')
+    size_.replace('B', '')
+    num = float(size_)
+    if (num >= 0):
+      return int(factor*num)
+    else:
+      raise
+  except:
+    return None
+
+
+# Find out if a list is empty or contains only empty lists
+def isEmpty(a):
+  return all([isEmpty(b) for b in a]) if isinstance(a, list) else False
+
+
+# Pad a list with additional item up to a minimum length
+def list_pad(a, n, item=None):
+  if (len(a) < n):
+    a.extend([item] * (n-len(a)))
+
+
+# Snap occupation numbers close to an integer (for sorting purposes)
+def snap(x):
+  f, _ = np.modf(x)
+  return x if np.abs(f) > 1e-6 else np.rint(x)
+
+
+# Convert a Fortran-formatted number to float
+# replace d/D with e, add e if missing
+fortfixexp = re.compile(r'([\d.])[dD]?(((?<=[dD])[+-]?|[+-])\d)')
+def fortran_float(num):
+  try:
+    num = str(num.decode('ascii'))
+  except AttributeError:
+    pass
+  num = fortfixexp.sub(r'\1e\2', num)
+  return float(num)
+
+
+def fix_box(box, text):
+  box.blockSignals(True)
+  box.setText(text)
+  box.blockSignals(False)
+
+
+# A fake mutable boolean type, to pass as reference
+class MutableBool(object):
+  def __init__(self):
+    self.value = False
+  def put(self, value):
+    self.value = value
+  def __bool__(self):
+    return self.value

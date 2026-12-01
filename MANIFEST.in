@@ -1,0 +1,2 @@
+include src/pegamoid/images/*.png
+include src/pegamoid/ui/*.ui

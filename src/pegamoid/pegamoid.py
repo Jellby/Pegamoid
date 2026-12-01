@@ -1,0 +1,3448 @@
+################################################################################
+# Pegamoid: Main application window
+################################################################################
+# License: GPL v3.0
+# © 2018–2020,2022–2026, Ignacio Fdez. Galván
+################################################################################
+
+import os
+import os.path
+import re
+import sys
+import time
+import traceback
+from collections import OrderedDict
+from functools import partial
+from itertools import zip_longest
+from shutil import rmtree
+from tempfile import mkdtemp, TemporaryFile
+import h5py
+import numpy as np
+import vtk
+from vtk.util import numpy_support
+
+try:
+  from ttfquery._scriptregistry import registry
+except ImportError:
+  pass
+
+from pegamoid import __appname__, __author__, __copyright__, __version__
+from pegamoid.importqt import (
+  Qt, QSettings, QTimer, QCursor, QIcon, QKeySequence, QPixmap,
+  QApplication, QMainWindow, QDockWidget, QAction, QShortcut, QWhatsThis,
+  QLabel, QPushButton, QComboBox, QVBoxLayout, QFileDialog, QMessageBox, QStyle,
+  QtVersion, uic, exec_qt,
+)
+from pegamoid.functions import (
+  background_color, qt_to_py, qt_to_bool, wrap_list, parse_size,
+  isEmpty, snap, fortran_float, fix_box, MutableBool,
+)
+from pegamoid.vtk_tools import (
+  AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, get_input_type,
+)
+from pegamoid.orbitals import angstrom, Orbitals, Grid, create_index
+from pegamoid.threads import Initializer, FileRead, ComputeVolume
+from pegamoid.widgets import SimpleVTK, ScrollMessageBox
+from pegamoid.docks import ListDock, TransformDock, TextureDock
+from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog
+from pegamoid.mosaic import MosaicWindow
+
+class MainWindow(QMainWindow):
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self._ready = False
+    self.init_priv_properties()
+    self.init_UI()
+    self.init_properties()
+    self.init_VTK()
+    self.set_scale()
+
+    self.settings = QSettings('Pegamoid', 'Pegamoid')
+    self.restore_settings()
+    self.ren.SetBackground(*background_color['?'])
+
+    # QApplication.desktop is deprecated/removed
+    try:
+      screen = QApplication.desktop().screenNumber(QApplication.desktop().cursor().pos())
+      self.setGeometry(QStyle.alignedRect(Qt.LeftToRight, Qt.AlignCenter, self.size(), QApplication.desktop().availableGeometry(screen)))
+    except AttributeError:
+      screen = QApplication.primaryScreen().virtualSiblingAt(QCursor.pos())
+      self.setGeometry(QStyle.alignedRect(Qt.LeftToRight, Qt.AlignCenter, self.size(), screen.availableGeometry()))
+
+    self.vtkWidget.setFocus()
+    self.show()
+    self.ready = True
+    self.vtk_update()
+
+  # Clean up when exiting
+  def __del__(self):
+    self.deltmp()
+  def closeEvent(self, event):
+    try:
+      self.message.close()
+    except:
+      pass
+    self.save_settings()
+    self.deltmp()
+    event.accept()
+
+  # Hackish code to be able to enable back the options dock if for some reason it gets closed
+  def contextMenuEvent(self, event):
+    if (getattr(self, 'iren', None) is not None):
+      try:
+        self.iren.RightButtonReleaseEvent()
+      except:
+        pass
+    menu = self.createPopupMenu()
+    for i in menu.actions():
+      if i.text() == self.optionsDock.windowTitle():
+        if i.isChecked():
+          # This should always be the case and the default (i.e. not closable)
+          self.optionsDock.setFeatures(self.optionsDock.features() & ~QDockWidget.DockWidgetClosable)
+        else:
+          # This should never happen (make it closable so that the menu action is enabled)
+          self.optionsDock.setFeatures(self.optionsDock.features() | QDockWidget.DockWidgetClosable)
+    mosaic_action = QAction('Mosaic', menu)
+    mosaic_action.setCheckable(True)
+    mosaic_action.setChecked((self.mosaicWindow is not None) and self.mosaicWindow.isVisible())
+    mosaic_action.setEnabled(self.mosaicButton.isEnabled())
+    mosaic_action.triggered.connect(self.toggle_mosaic_from_menu)
+    actions = menu.actions()
+    inserted = False
+    for idx, act in enumerate(actions):
+      if (act.text() == self.listDock.windowTitle()):
+        if (idx + 1 < len(actions)):
+          menu.insertAction(actions[idx + 1], mosaic_action)
+        else:
+          menu.addAction(mosaic_action)
+        inserted = True
+        break
+    if (not inserted):
+      menu.addAction(mosaic_action)
+    exec_qt(menu, event.globalPos())
+
+  def toggle_mosaic_from_menu(self, checked):
+    self.mosaicButton.setChecked(checked)
+    self.show_mosaic()
+
+  def init_priv_properties(self):
+    self._filename = None
+    self._orbitals = None
+    self._MO = None
+    self._orbital = None
+    self._notes = None
+    self._xyz = None
+    self._surface_actor = None
+    self._nodes_actor = None
+    self._mol_actor = None
+    self._mol_nb_actor = None
+    self._names_actor = None
+    self._show_names = []
+    self._atom_xyz = None
+    self._atom_r_vdw = None
+    self._atom_r_nuc = None
+    self._atom_has_basis = None
+    self._click_pos = None
+    self._box_actor = None
+    self._axes_actor = None
+    self._gradient_actor = None
+    self._panel_actor = None
+    self._dens = None
+    self._root = None
+    self._irrep = None
+    self._irreplist = None
+    self._prev_irrep = None
+    self._spin = None
+    self._prev_spin = None
+    self._spinlist = None
+    self._haveBasis = None
+    self._haveInpOrb = None
+    self._isovalue = None
+    self._opacity = None
+    self._boxSize = None
+    self._transform = None
+    self._gridPoints = None
+    self._lineDensity = None
+    self._startRadius = None
+    self._maxSteps = None
+
+    self._fileReadThread = None
+    self._computeVolumeThread = None
+    self._newgrid = True
+    self._tainted = True
+    self._minval = 1e-10
+    self._maxval = 0.1
+    self._tmpdir = mkdtemp()
+    self._cache_file = None
+    self._dens_cache = None
+    self._dens_list = None
+    self._timestamp = time.time()
+    self._syncing = False
+    self._mosaic_sync_pending = False
+
+  def init_properties(self):
+    self.otherfile = None
+    self.orbitals = None
+    self.orbital = None
+    self.MO = None
+    self.notes = None
+    self.surface = None
+    self.nodes = None
+    self.mol = None
+    self.mol_nb = None
+    self.names = None
+    self.box = None
+    self.axes = None
+    self.gradient = None
+    self.haveBasis = False
+    self.haveInpOrb = False
+    self.transform = np.eye(4).flatten().tolist()
+    self.bgcolorbytype = True
+    self.isovalue = 0.05
+    self.opacity = 1.0
+    self.gridPoints = 30
+    self.lineDensity = 10
+    self.startRadius = 1.5
+    self.maxSteps = 50
+
+    self.type_setEnabled(False)
+    self.surfaceBox.setChecked(True)
+    self.surfaceBox.setEnabled(False)
+    self.nodesBox.setChecked(False)
+    self.nodesBox.setEnabled(False)
+    self.namesBox.setChecked(False)
+    self.boxBox.setChecked(False)
+    self.bothButton.setChecked(True)
+
+    self.interrupt = MutableBool()
+    self.num_laplacian = False
+    self.use_scratch = True
+    self.scratchsize = {'max':parse_size(os.environ.get('PEGAMOID_MAXSCRATCH')), 'rec':None}
+    if (self.scratchsize['max'] is None):
+      self.scratchsize['max'] = parse_size('1GiB')
+
+  def init_UI(self):
+    uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'MainWindow.ui'), self)
+    self.setCentralWidget(self.frame)
+
+    self.icon = QPixmap(os.path.join(os.path.dirname(__file__), 'images', 'icon.png'))
+    self.icon = QIcon(self.icon)
+    self.qApp = QApplication.instance()
+    self.qApp.setWindowIcon(self.icon)
+    self.setWindowIcon(self.icon)
+    self.setWindowFlags(self.windowFlags() | Qt.WindowContextHelpButtonHint)
+
+    self.boxicon = QPixmap(os.path.join(os.path.dirname(__file__), 'images', 'box.png'))
+    self.boxicon = QIcon(self.boxicon)
+    self.transformButton.setIcon(self.boxicon)
+
+    self.signButton.addItem('+', [True, False])
+    self.signButton.addItem('−', [False, True])
+    self.signButton.addItem('+ & −', [True, True])
+    self.signButton.setCurrentIndex(2)
+    self.moleculeButton.setCurrentIndex(0)
+
+    self.boxSizeBox.setButton('⇔')
+    self.boxSizeBox.button.setToolTip('Fit the box size to the molecule')
+    self.boxSizeBox.button.setWhatsThis('Set an automatic box size to fit the molecule, considering the current transformation and some extra spacing.')
+
+    if os.environ.get('PEGAMOID_DISABLE_OPACITY', None):
+      self.opacitySlider.setToolTip('Set opacity of the isosurfaces (disabled)')
+
+    self.gradientGroup.hide()
+
+    self.typeButtonGroup.setId(self.frozenButton, 1)
+    self.typeButtonGroup.setId(self.inactiveButton, 2)
+    self.typeButtonGroup.setId(self.RAS1Button, 3)
+    self.typeButtonGroup.setId(self.RAS2Button, 4)
+    self.typeButtonGroup.setId(self.RAS3Button, 5)
+    self.typeButtonGroup.setId(self.secondaryButton, 6)
+    self.typeButtonGroup.setId(self.deletedButton, 7)
+    self.directionButtonGroup.setId(self.downButton, vtk.vtkStreamTracer.BACKWARD)
+    self.directionButtonGroup.setId(self.bothButton, vtk.vtkStreamTracer.BOTH)
+    self.directionButtonGroup.setId(self.upButton, vtk.vtkStreamTracer.FORWARD)
+
+    self.optionsDock.setObjectName('Options')
+    self.optionsDock.setTitleBarWidget(self.optionsTitleBar)
+    self.optionsDock.setWidget(self.optionsBody)
+    self.optionsDock.collapse_list = [self.optionsBody]
+
+    self.listDock = ListDock(self)
+    self.listDock.setObjectName('List')
+    self.listDock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+    self.addDockWidget(Qt.RightDockWidgetArea, self.listDock)
+    self.listDock.hide()
+    self.listDock.setWhatsThis('This is a detachable window that shows all orbitals in the file. For each orbital you can add a custom note and specify whether it should be included in the electron and spin density. The notes are saved in HDF5 format.<br>Key: <b>Ctrl+L</b>')
+
+    self.transformDock = TransformDock(self)
+    self.transformDock.setObjectName('Transform')
+    self.addDockWidget(Qt.RightDockWidgetArea, self.transformDock)
+    self.transformDock.setFloating(True)
+    self.transformDock.hide()
+    self.transformDock.setWhatsThis('This is a detachable window that allows setting a transformation (rotation, scaling, shearing, translation) for the grid box. This is only possible if the current file is not a precomputed grid. The transformation affects the display and any grid saved in the cube format.')
+
+    self.textureDock = TextureDock(self)
+    self.textureDock.setObjectName('Texture')
+    self.addDockWidget(Qt.RightDockWidgetArea, self.textureDock)
+    self.textureDock.setFloating(True)
+    self.textureDock.hide()
+    self.textureDock.setWhatsThis('This is a detachable window that allows modifying the color and texture/shading properties for the isosurfaces.')
+
+    self.screenshot = None
+    self.keymess = None
+    self.mosaicWindow = None
+
+    self.cancelButton = QPushButton('Cancel')
+    self.cancelButton.setEnabled(False)
+    self.cancelButton.hide()
+    self.cancelButton.setToolTip('Interrupt current calculation')
+    self.cancelButton.setWhatsThis('Interrupt the current calculation as soon as possible, the display window will show the partial result in pink.<br>Key: <b>Esc</b>')
+    self.cancelButton.setShortcut('Esc')
+    self.statusLabel = QLabel()
+    self.statusBar().addWidget(self.statusLabel)
+    self.statusBar().addPermanentWidget(self.cancelButton)
+    self.statusBar().setStyleSheet('QStatusBar::item{border:0};')
+    self.statusLabel.setText('Ready.')
+
+    # platform-standard shortcuts & non-button shortcuts
+    self.loadAction.setShortcut(QKeySequence(QKeySequence.Open)) # Ctrl+O
+    self.clearAction.setShortcut(QKeySequence(QKeySequence.Close)) # Ctrl+W
+    self.quitAction.setShortcut(QKeySequence(QKeySequence.Quit)) # Ctrl+Q
+    self.keysAction.setShortcut(QKeySequence(QKeySequence.HelpContents)) # F1
+    self.addAction(self.fitBoxAction)
+
+    self.prevDensShortcut = QShortcut(QKeySequence('Alt+PgUp'), self)
+    self.prevDensShortcut.activated.connect(self.prev_dens)
+    self.nextDensShortcut = QShortcut(QKeySequence('Alt+PgDown'), self)
+    self.nextDensShortcut.activated.connect(self.next_dens)
+    self.prevRootShortcut = QShortcut(QKeySequence('Shift+PgUp'), self)
+    self.prevRootShortcut.activated.connect(self.prev_root)
+    self.nextRootShortcut = QShortcut(QKeySequence('Shift+PgDown'), self)
+    self.nextRootShortcut.activated.connect(self.next_root)
+    self.nextMoleculeShortcut = QShortcut(QKeySequence('Ctrl+A'), self)
+    self.nextMoleculeShortcut.activated.connect(self.next_molecule)
+    self.prevIrrepShortcut = QShortcut(QKeySequence('Ctrl+PgUp'), self)
+    self.prevIrrepShortcut.activated.connect(self.prev_irrep)
+    self.nextIrrepShortcut = QShortcut(QKeySequence('Ctrl+PgDown'), self)
+    self.nextIrrepShortcut.activated.connect(self.next_irrep)
+    self.prevOrbitalShortcut = QShortcut(QKeySequence('PgUp'), self)
+    self.prevOrbitalShortcut.activated.connect(self.prev_orbital)
+    self.nextOrbitalShortcut = QShortcut(QKeySequence('PgDown'), self)
+    self.nextOrbitalShortcut.activated.connect(self.next_orbital)
+    self.alphaShortcut = QShortcut(QKeySequence('A'), self)
+    self.alphaShortcut.activated.connect(self.select_alpha)
+    self.betaShortcut = QShortcut(QKeySequence('B'), self)
+    self.betaShortcut.activated.connect(self.select_beta)
+    self.naturalShortcut = QShortcut(QKeySequence('E'), self)
+    self.naturalShortcut.activated.connect(self.select_natural)
+    self.laplacianShortcut = QShortcut(QKeySequence('Ctrl+Shift+L'), self)
+    self.laplacianShortcut.activated.connect(self.toggle_laplacian)
+    self.increaseIsovalueShortcut = QShortcut(QKeySequence('+'), self)
+    self.increaseIsovalueShortcut.activated.connect(self.increase_isovalue)
+    self.decreaseIsovalueShortcut = QShortcut(QKeySequence('-'), self)
+    self.decreaseIsovalueShortcut.activated.connect(self.decrease_isovalue)
+    self.increaseMoreIsovalueShortcut = QShortcut(QKeySequence('Shift++'), self)
+    self.increaseMoreIsovalueShortcut.activated.connect(partial(self.increase_isovalue, True))
+    self.decreaseMoreIsovalueShortcut = QShortcut(QKeySequence('Shift+-'), self)
+    self.decreaseMoreIsovalueShortcut.activated.connect(partial(self.decrease_isovalue, True))
+    self.increaseOpacityShortcut = QShortcut(QKeySequence('O'), self)
+    self.increaseOpacityShortcut.activated.connect(self.increase_opacity)
+    self.decreaseOpacityShortcut = QShortcut(QKeySequence('T'), self)
+    self.decreaseOpacityShortcut.activated.connect(self.decrease_opacity)
+    self.increaseMoreOpacityShortcut = QShortcut(QKeySequence('Shift+O'), self)
+    self.increaseMoreOpacityShortcut.activated.connect(partial(self.increase_opacity, True))
+    self.decreaseMoreOpacityShortcut = QShortcut(QKeySequence('Shift+T'), self)
+    self.decreaseMoreOpacityShortcut.activated.connect(partial(self.decrease_opacity, True))
+    self.prevSignShortcut = QShortcut(QKeySequence('Ctrl+Shift+PgUp'), self)
+    self.prevSignShortcut.activated.connect(self.prev_sign)
+    self.nextSignShortcut = QShortcut(QKeySequence('Ctrl+Shift+PgDown'), self)
+    self.nextSignShortcut.activated.connect(self.next_sign)
+
+    # signals
+    self.qApp.aboutToQuit.connect(self.deltmp)
+    self.loadAction.triggered.connect(self.load_file)
+    self.saveHDF5Action.triggered.connect(self.write_hdf5)
+    self.saveInpOrbAction.triggered.connect(self.write_inporb)
+    self.saveCubeAction.triggered.connect(self.write_cube)
+    self.screenshotAction.triggered.connect(self.show_screenshot)
+    self.overwriteAction.triggered.connect(self.overwrite)
+    self.clearAction.triggered.connect(self.clear)
+    self.setScratchAction.triggered.connect(self.config_scratch)
+    self.quitAction.triggered.connect(self.close)
+    self.keysAction.triggered.connect(self.show_keys)
+    self.widgetHelpAction.triggered.connect(QWhatsThis.enterWhatsThisMode)
+    self.aboutAction.triggered.connect(self.show_about)
+    self.orthographicAction.triggered.connect(self.orthographic)
+    self.fitViewAction.triggered.connect(self.reset_camera)
+    self.resetCameraAction.triggered.connect(partial(self.reset_camera, True))
+    self.LightsAction.triggered.connect(self.config_lights)
+    self.hideMMAction.triggered.connect(self.toggleMM)
+    self.BGColorAction.triggered.connect(self.config_bgcolor)
+    self.antialiasAction.triggered.connect(self.toggleAA)
+    self.axisWidgetAction.triggered.connect(self.toggle_axis_widget)
+    self.fileButton.clicked.connect(self.load_file)
+    self.collapseButton.toggled.connect(self.collapse_options)
+    self.densityTypeButton.currentIndexChanged.connect(self.densityTypeButton_changed)
+    self.rootButton.currentIndexChanged.connect(self.rootButton_changed)
+    self.irrepButton.currentIndexChanged.connect(self.irrepButton_changed)
+    self.orbitalButton.currentIndexChanged.connect(self.orbitalButton_changed)
+    self.spinButton.currentIndexChanged.connect(self.spinButton_changed)
+    self.sortedBox.stateChanged.connect(self.populate_orbitals)
+    self.listButton.clicked.connect(self.show_list)
+    self.mosaicButton.clicked.connect(self.show_mosaic)
+    self.typeButtonGroup.buttonClicked.connect(self.typeButtonGroup_changed)
+    self.resetButton.clicked.connect(self.reset_type)
+    self.isovalueSlider.valueChanged.connect(self.isovalueSlider_changed)
+    self.isovalueBox.textChanged.connect(partial(self.isovalueBox_changed, False))
+    self.isovalueBox.editingFinished.connect(partial(self.isovalueBox_changed, True))
+    self.opacitySlider.valueChanged.connect(self.opacitySlider_changed)
+    self.opacityBox.textChanged.connect(partial(self.opacityBox_changed, False))
+    self.opacityBox.editingFinished.connect(partial(self.opacityBox_changed, True))
+    self.textureButton.clicked.connect(self.show_texture)
+    self.surfaceBox.stateChanged.connect(self.toggle_surface)
+    self.signButton.currentIndexChanged.connect(self.sign_changed)
+    self.nodesBox.stateChanged.connect(self.toggle_nodes)
+    self.moleculeButton.currentIndexChanged.connect(self.molecule_changed)
+    self.namesBox.stateChanged.connect(self.toggle_names)
+    self.boxBox.stateChanged.connect(self.toggle_box)
+    self.boxSizeBox.editingFinished.connect(self.boxSizeBox_changed)
+    self.boxSizeBox.button.clicked.connect(self.reset_box)
+    self.transformButton.clicked.connect(self.edit_transform)
+    self.gridPointsBox.editingFinished.connect(self.gridPointsBox_changed)
+    self.gradientBox.stateChanged.connect(self.toggle_gradient)
+    self.showGradientButton.clicked.connect(self.toggle_gradient_options)
+    self.lineDensityBox.editingFinished.connect(self.lineDensityBox_changed)
+    self.startRadiusBox.editingFinished.connect(self.startRadiusBox_changed)
+    self.maxStepsBox.editingFinished.connect(self.maxStepsBox_changed)
+    self.directionButtonGroup.buttonClicked.connect(self.directionButtonGroup_changed)
+    self.cancelButton.clicked.connect(self.cancel)
+
+    self.fitBoxAction.triggered.connect(partial(self.new_box, True))
+
+  def init_VTK(self):
+    framelayout = QVBoxLayout()
+    try:
+      self.vtkWidget = SimpleVTK(self.frame, stereo=1)
+    except:
+      self.vtkWidget = SimpleVTK(self.frame, Qt.WindowFlags(), stereo=1)
+    self.vtkWidget.setWhatsThis('Render window where the orbitals are displayed. Click on an atom to toggle its name label; click and drag with the primary (left) mouse button to rotate; use the secondary (right) button, the wheel, or Ctrl+Shift+primary to zoom; the tertiary (middle) button or Shift+primary to translate; Ctrl+primary to rotate in the screen plane.')
+    framelayout.addWidget(self.vtkWidget)
+    framelayout.setContentsMargins(0, 0, 0, 0)
+    self.frame.setLayout(framelayout)
+
+    rw = self.vtkWidget.GetRenderWindow()
+    rw.SetAlphaBitPlanes(1)
+    rw.SetMultiSamples(0)
+    self.ren = vtk.vtkRenderer()
+    self.ren.UseDepthPeelingOn()
+    self.ren.SetMaximumNumberOfPeels(20)
+    rw.AddRenderer(self.ren)
+    self.iren = self.vtkWidget.GetRenderWindow().GetInteractor()
+    style = vtk.vtkInteractorStyleTrackballCamera()
+    style.AddObserver(vtk.vtkCommand.LeftButtonPressEvent, self.left_button_press)
+    style.AddObserver(vtk.vtkCommand.LeftButtonReleaseEvent, self.left_button_release)
+    self.iren.SetInteractorStyle(style)
+    #self.iren.Initialize()
+    t = Initializer(self)
+    t.wait()
+    rw.AddObserver(vtk.vtkCommand.EndEvent, self.sync_mosaic_camera)
+
+    try:
+      self.axisWidget = vtk.vtkCameraOrientationWidget()
+      self.axisWidget.SetParentRenderer(self.ren)
+      rep = self.axisWidget.GetRepresentation()
+      col = vtk.vtkPropCollection()
+      rep.GetActors(col)
+      if (col.GetNumberOfItems() > 0):
+        container = col.GetItemAsObject(0)
+        container.ForceOpaqueOn()
+        container.SetPosition(0.0, 0.0, -1.5)
+    except AttributeError:
+      axes = vtk.vtkAxesActor()
+      self.axisWidget = vtk.vtkOrientationMarkerWidget()
+      self.axisWidget.SetOrientationMarker(axes)
+      self.axisWidget.SetInteractor(self.iren)
+      self.axisWidget.SetViewport(0.8, 0.8, 1.0, 1.0)
+
+    self.lut = vtk.vtkLookupTable()
+    self.lut.SetNumberOfTableValues(3)
+    self.lut.SetTableValue(0, *self.textureDock.negcolor)
+    self.lut.SetTableValue(1, *self.textureDock.zerocolor)
+    self.lut.SetTableValue(2, *self.textureDock.poscolor)
+    self.lut.SetTableRange(-np.finfo(float).eps, np.finfo(float).eps)
+    self.lut.SetNanColor(1, 1, 1, 1)
+
+    # lighting
+    light1 = vtk.vtkLight()
+    light1.SetColor(1.0, 1.0, 1.0)
+    light2 = vtk.vtkLight()
+    light1.DeepCopy(light2)
+    light3 = vtk.vtkLight()
+    light1.DeepCopy(light3)
+    light1.SetIntensity(1.0)
+    light1.SetPosition(self.light_pos(45, 45))
+    light1.SetLightTypeToCameraLight()
+    light2.SetIntensity(0.6)
+    light2.SetPosition(self.light_pos(-30, -60))
+    light2.SetLightTypeToCameraLight()
+    light3.SetIntensity(0.5)
+    light3.SetPosition(self.light_pos(-30, 60))
+    light3.SetLightTypeToCameraLight()
+    self.ren.AutomaticLightCreationOff()
+    self.ren.RemoveAllLights()
+    self.ren.AddLight(light1)
+    self.ren.AddLight(light2)
+    self.ren.AddLight(light3)
+
+    # fonts
+    try:
+      self.sansFont = registry.fontFile('Droid Sans')
+    except (NameError, KeyError):
+      self.sansFont = None
+    try:
+      self.sansBoldFont = registry.fontFile('Droid Sans Bold')
+    except (NameError, KeyError):
+      self.sansBoldFont = None
+    try:
+      self.monoFont = registry.fontFile('Droid Sans Mono')
+    except (NameError, KeyError):
+      self.monoFont = None
+
+  def deltmp(self):
+    try:
+      if (self._cache_file is not None):
+        del self._cache_file
+      if (self._dens_cache is not None):
+        del self._dens_cache
+      rmtree(self._tmpdir)
+    except:
+      pass
+
+  #========= properties
+
+  @property
+  def ready(self):
+    return self._ready
+
+  @ready.setter
+  def ready(self, value):
+    self._ready = value
+
+  @property
+  def filename(self):
+    return self._filename
+
+  @filename.setter
+  def filename(self, value):
+    old = self._filename
+    self._filename = value
+    self._filename_changed(value, old)
+
+  def _filename_changed(self, new, old):
+    if (new is None):
+      self.filenameLabel.setText('')
+      return
+    ftype = self.detect_format(new)
+    if (ftype is None):
+      error = 'File {0} not found'.format(new)
+      self.show_error(error)
+      return
+    elif (ftype == 'unknown'):
+      error = 'Format of {0} not recognized'.format(new)
+      self.show_error(error)
+      return
+    elif (ftype in ['inporb']):
+      try:
+        assert (self.orbitals.type == 'hdf5')
+      except (AssertionError, AttributeError):
+        error = 'The InpOrb format does not contain basis set information, it must be loaded after an HDF5 file (*.h5)'
+        self.show_error(error)
+        return
+    self.setStatus('Reading...')
+    if (self._fileReadThread is not None):
+      self._fileReadThread.wait()
+    self._fileReadThread = FileRead(self, filename=new, ftype=ftype)
+    self._fileReadThread.disable_list = [self.loadAction, self.saveMenu, self.clearAction, self.fileButton]
+    self._fileReadThread.finished.connect(self.file_read)
+    self._fileReadThread.start()
+
+  @property
+  def isGrid(self):
+    return isinstance(self.orbitals, Grid)
+
+  @property
+  def orbitals(self):
+    return self._orbitals
+
+  @orbitals.setter
+  def orbitals(self, value):
+    self._orbitals = value
+    self._orbitals_changed(value)
+
+  def _orbitals_changed(self, new):
+    enabled = new is not None
+    self.orbitalGroup.setEnabled(enabled)
+    self.saveHDF5Action.setEnabled(enabled and (new.type == 'hdf5'))
+    self.overwriteAction.setEnabled(enabled and (new.type == 'hdf5'))
+    self.MO = None
+    self.xyz = None
+    try:
+      roots = new.roots
+    except AttributeError:
+      roots = [(0, 'Average')]
+    self.rootButton.clear()
+    for i,r in enumerate(roots):
+      self.rootButton.addItem(r[1], r[0])
+    self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
+    self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    densities = ['State']
+    try:
+      if (self.orbitals.sdm):
+        densities.append('Spin')
+    except:
+      pass
+    if (len(roots) > 2):
+      densities.append('Difference')
+      if (self.orbitals.tdm):
+        densities.append('Transition')
+        if (self.orbitals.tsdm):
+          densities.append('Transition (alpha)')
+          densities.append('Transition (beta)')
+    if (hasattr(new, 'wfa_orbs') and (len(new.wfa_orbs) > 0)):
+      densities.append('WFA')
+    if ((len(roots) > 2) or (enabled and ((new.wf == 'PT2') or ('WFA' in densities)))):
+      self.rootGroup.setEnabled(True)
+      self.rootGroup.show()
+    else:
+      self.rootGroup.setEnabled(False)
+      self.rootGroup.hide()
+    self.densityTypeButton.clear()
+    for d in densities:
+      self.densityTypeButton.addItem(d)
+    self.densityTypeButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
+    self.densityTypeButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    if (len(densities) > 1):
+      self.densityTypeGroup.setEnabled(True)
+      self.densityTypeGroup.show()
+    else:
+      self.densityTypeGroup.setEnabled(False)
+      self.densityTypeGroup.hide()
+    if (not enabled):
+      self.orbital = None
+      self.haveBasis = False
+      self.haveInpOrb = False
+      self.irreplist = []
+      self.spinlist = ['']
+      self.type_setEnabled(False)
+      self.set_typeButtonGroup()
+      self.update_mosaic_button()
+      if (self.mosaicWindow is not None):
+        self.mosaicWindow.clear_cache()
+        if (self.mosaicWindow.isVisible()):
+          self.mosaicWindow.sync()
+      return
+    self.haveBasis = isinstance(new, Orbitals)
+    self.haveInpOrb = new.inporb is not None
+    # Select initial orbital
+    self.initial_orbital()
+    # Generate list of irreps
+    irreplist = []
+    for o in new.MO + new.MO_a + new.MO_b:
+      s = o['sym']
+      if (s not in irreplist):
+        irreplist.append(s)
+    if ('z' in irreplist):
+      irreplist.remove('z')
+    self.irreplist = irreplist
+    # Generate list of spins
+    spinlist = []
+    if (len(new.MO_a) > 0):
+      spinlist.append('alpha')
+    if (len(new.MO_b) > 0):
+      spinlist.append('beta')
+    if ((len(new.MO) > 0) and spinlist):
+      spinlist.insert(0, u'—')
+    if (not spinlist):
+      spinlist = ['']
+    self.spinlist = spinlist
+    # Create the list of orbitals for notes
+    self.build_notes()
+    self.ready = False
+    # Create molecule (nuclei)
+    self.new_mol()
+    # Create the box
+    self.surface = None
+    self.nodes = None
+    self.gradient = None
+    self.new_box()
+    self.toggle_names()
+    not_reset = (new.type == 'hdf5') and (type(new.inporb) is int)
+    if (self.box is not None):
+      v = self.box.GetVisibility()
+      self.box.VisibilityOn()
+      self.reset_camera(not not_reset)
+      self.box.SetVisibility(v)
+    else:
+      self.reset_camera(not not_reset)
+    self.ready = True
+    self.vtk_update()
+
+  @property
+  def orbital(self):
+    return self._orbital
+
+  @orbital.setter
+  def orbital(self, value):
+    old = self._orbital
+    self._orbital = value
+    self._orbital_changed(value, old)
+
+  def _orbital_changed(self, new, old):
+    if (new == old):
+      if ((new is not None) and (not self._tainted)):
+        return
+    self.signButton.setEnabled(new != 0)
+    self.build_surface()
+
+  @property
+  def MO(self):
+    return self._MO
+
+  @MO.setter
+  def MO(self, value):
+    try:
+      old_orb = None
+      if (self.orbital > 0):
+        try:
+          old_orb = self.MO[self.orbital-1]['coeff']
+        except IndexError:
+          pass
+    except (TypeError, KeyError):
+      pass
+    self._MO = value
+    if ((value is None) or (old_orb is None) or (self.orbital >= len(self.MO)) or not np.allclose(old_orb, self.MO[self.orbital-1]['coeff'])):
+      self._tainted = True
+    self.populate_orbitals()
+    self._tainted = False
+
+  @property
+  def notes(self):
+    return self._notes
+
+  @notes.setter
+  def notes(self, value):
+    self._notes = value
+    self._notes_changed(value)
+
+  def _notes_changed(self, new):
+    enabled = new is not None
+    self.listDock.set_list()
+
+  @property
+  def xyz(self):
+    return self._xyz
+
+  @xyz.setter
+  def xyz(self, value):
+    self._xyz = value
+    self._newgrid = True
+
+  @property
+  def surface(self):
+    return self._surface_actor
+
+  @surface.setter
+  def surface(self, value):
+    if (self._surface_actor is not None):
+      self.ren.RemoveActor(self._surface_actor)
+    self._surface_actor = value
+    if (self._surface_actor is not None):
+      self.ren.AddActor(self._surface_actor)
+    self._surface_changed(value)
+
+  def _surface_changed(self, new):
+    enabled = new is not None
+    self.isovalueGroup.setEnabled(enabled)
+    if os.environ.get('PEGAMOID_DISABLE_OPACITY', None):
+      self.opacityGroup.setEnabled(False)
+    else:
+      self.opacityGroup.setEnabled(enabled)
+    self.surfaceBox.setEnabled(enabled)
+    self.signButton.setEnabled(enabled)
+    self.saveCubeAction.setEnabled(enabled)
+    self.screenshotAction.setEnabled(enabled)
+
+  @property
+  def nodes(self):
+    return self._nodes_actor
+
+  @nodes.setter
+  def nodes(self, value):
+    if (self._nodes_actor is not None):
+      self.ren.RemoveActor(self._nodes_actor)
+    self._nodes_actor = value
+    if (self._nodes_actor is not None):
+      self.ren.AddActor(self._nodes_actor)
+    self._nodes_changed(value)
+
+  def _nodes_changed(self, new):
+    enabled = new is not None
+    self.nodesBox.setEnabled(enabled)
+
+  @property
+  def mol(self):
+    return self._mol_actor
+
+  @mol.setter
+  def mol(self, value):
+    if (self._mol_actor is not None):
+      self.ren.RemoveActor(self._mol_actor)
+    self._mol_actor = value
+    if (self._mol_actor is not None):
+      self.ren.AddActor(self._mol_actor)
+    self._mol_changed(value)
+
+  def _mol_changed(self, new):
+    enabled = new is not None
+    self.moleculeGroup.setEnabled(enabled)
+
+  @property
+  def mol_nb(self):
+    return self._mol_nb_actor
+
+  @mol_nb.setter
+  def mol_nb(self, value):
+    if (self._mol_nb_actor is not None):
+      self.ren.RemoveActor(self._mol_nb_actor)
+    self._mol_nb_actor = value
+    if (self._mol_nb_actor is not None):
+      self.ren.AddActor(self._mol_nb_actor)
+
+  @property
+  def names(self):
+    return self._names_actor
+
+  @names.setter
+  def names(self, value):
+    if (self._names_actor is not None):
+      self.ren.RemoveActor(self._names_actor)
+    self._names_actor = value
+    if (self._names_actor is not None):
+      self.ren.AddActor(self._names_actor)
+    self._names_changed(value)
+
+  def _names_changed(self, new):
+    enabled = new is not None
+    self.namesBox.setEnabled(enabled)
+
+  @property
+  def box(self):
+    return self._box_actor
+
+  @box.setter
+  def box(self, value):
+    if (self._box_actor is not None):
+      self.ren.RemoveActor(self._box_actor)
+    self._box_actor = value
+    if (self._box_actor is not None):
+      self.ren.AddActor(self._box_actor)
+    self._box_changed(value)
+
+  def _box_changed(self, new):
+    enabled = new is not None
+    self.boxBox.setEnabled(enabled)
+
+  @property
+  def axes(self):
+    return self._axes_actor
+
+  @axes.setter
+  def axes(self, value):
+    if (self._axes_actor is not None):
+      self.ren.RemoveActor(self._axes_actor)
+    self._axes_actor = value
+    if (self._axes_actor is not None):
+      self.ren.AddActor(self._axes_actor)
+
+  @property
+  def gradient(self):
+    return self._gradient_actor
+
+  @gradient.setter
+  def gradient(self, value):
+    if (self._gradient_actor is not None):
+      self.ren.RemoveActor(self._gradient_actor)
+    self._gradient_actor = value
+    if (self._gradient_actor is not None):
+      self.ren.AddActor(self._gradient_actor)
+    self._gradient_changed(value)
+
+  def _gradient_changed(self, new):
+    enabled = new is not None
+    self.gradientBox.setEnabled(enabled)
+    if (not enabled):
+      self.gradientBox.setChecked(False)
+
+  @property
+  def panel(self):
+    return self._panel_actor
+
+  @panel.setter
+  def panel(self, value):
+    if (self._panel_actor is not None):
+      self.ren.RemoveViewProp(self._panel_actor)
+    self._panel_actor = value
+    if (self._panel_actor is not None):
+      self.ren.AddViewProp(self._panel_actor)
+    self._panel_changed(value)
+
+  def _panel_changed(self, new):
+    enabled = new is not None
+
+  @property
+  def haveBasis(self):
+    return self._haveBasis
+
+  @haveBasis.setter
+  def haveBasis(self, value):
+    self._haveBasis = value
+    self.boxSizeGroup.setEnabled(value)
+    self.transformDock.set_enabled(value)
+    self.gridPointsGroup.setEnabled(value)
+    self.fitBoxAction.setEnabled(value)
+    if (self.orbitals is None):
+      self.gridPointsGroup.setEnabled(True)
+
+  @property
+  def haveInpOrb(self):
+    return self._haveInpOrb
+
+  @haveInpOrb.setter
+  def haveInpOrb(self, value):
+    self._haveInpOrb = value
+    self.saveInpOrbAction.setEnabled(value)
+
+  @property
+  def dens(self):
+    return self._dens
+
+  @dens.setter
+  def dens(self, value):
+    old = self._dens
+    self._dens = value
+    self._dens_changed(value, old)
+
+  def _dens_changed(self, new, old):
+    try:
+      roots = self.orbitals.roots
+    except AttributeError:
+      roots = [(0, 'Average')]
+    if (new in ['State', 'Spin']):
+      items = roots
+    elif (new.split()[0] in ['Difference', 'Transition']):
+      rootids = []
+      for r in roots:
+        i = r[1].find(':')
+        if (i > 0):
+          rootids.append(r[0])
+      items = []
+      for i,r1 in enumerate(rootids):
+        for r2 in rootids[i+1:]:
+          if ((new.split()[0] == 'Transition') and (not self.orbitals.have_tdm[r1-1,r2-1])):
+            continue
+          items.append(((r1, r2), u'{0} → {1}'.format(r1, r2)))
+    elif (new == 'WFA'):
+      items = enumerate(self.orbitals.wfa_orbs)
+    if (new != old):
+      self._tainted = True
+    old_root = self.rootButton.currentText()
+    self.rootButton.blockSignals(True)
+    self.rootButton.clear()
+    for r in items:
+      self.rootButton.addItem(r[1], r[0])
+    index = self.rootButton.findText(old_root)
+    if (index >= 0):
+      self.rootButton.setCurrentIndex(index)
+    self.rootButton.blockSignals(False)
+    self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
+    self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    index = self.rootButton.currentIndex()
+    try:
+      self.root = self.rootButton.itemData(index).toPyObject()
+    except AttributeError:
+      self.root = self.rootButton.itemData(index)
+
+  @property
+  def root(self):
+    return self._root
+
+  @root.setter
+  def root(self, value):
+    old = self._root
+    self._root = value
+    self._root_changed(value, old)
+
+  def _root_changed(self, new, old):
+    if (self.MO is None):
+      return
+    try:
+      self.orbitals.get_orbitals(self.dens, new)
+    except KeyError:
+      self.orbitals.MO = []
+      self.orbitals.MO_a = []
+      self.orbitals.MO_b = []
+      self.orbitals.current_orbs = None
+      self.show_error('Data could not be found. Has the file been modified since it was opened?')
+    irreplist = []
+    for o in self.orbitals.MO + self.orbitals.MO_a + self.orbitals.MO_b:
+      s = o['sym']
+      if (s not in irreplist):
+        irreplist.append(s)
+    if ('z' in irreplist):
+      irreplist.remove('z')
+    self.irreplist = irreplist
+    if (self.dens.startswith('Transition')):
+      spinlist = ['hole', 'particle']
+    elif ((self.dens == 'WFA') and (len(self.orbitals.MO_a) > 0)):
+      spinlist = ['hole', 'particle']
+    else:
+      try:
+        spinlist = []
+        if (len(self.orbitals.MO_a) > 0):
+          spinlist.append('alpha')
+        if (len(self.orbitals.MO_b) > 0):
+          spinlist.append('beta')
+        if ((len(self.orbitals.MO) > 0) and spinlist):
+          spinlist.insert(0, u'—')
+        if (not spinlist):
+          spinlist = ['']
+      except:
+        spinlist = ['']
+    if (set(spinlist) != set(self.spinlist)):
+      self.spinlist = spinlist
+    self.spin_select(self.spin)
+
+  @property
+  def irrep(self):
+    return self._irrep
+
+  @irrep.setter
+  def irrep(self, value):
+    old = self._irrep
+    self._irrep = value
+    if (value):
+      self._prev_irrep = value
+    if (value != old):
+      self.populate_orbitals()
+
+  @property
+  def irreplist(self):
+    return self._irreplist
+
+  @irreplist.setter
+  def irreplist(self, value):
+    self._irreplist = value
+    prev = self._prev_irrep
+    self.irrepButton.clear()
+    self.irrepButton.addItem('All')
+    enabled = len(value) > 1
+    if (enabled):
+      for i,v in enumerate(value):
+        self.irrepButton.addItem(v)
+        if (v == prev):
+          self.irrepButton.setCurrentIndex(i+1)
+    self.irrepGroup.setEnabled(enabled)
+
+  @property
+  def nosym(self):
+    return len(self.irreplist) <= 1
+
+  @property
+  def spin(self):
+    return self._spin
+
+  @spin.setter
+  def spin(self, value):
+    self._spin = value
+    if (value):
+      self._prev_spin = value
+    self.spin_select(value)
+
+  def spin_select(self, value):
+    if (self.orbitals is None):
+      return
+    if (value in ['alpha', 'particle']):
+      self.MO = self.orbitals.MO_a
+    elif (value in ['beta', 'hole']):
+      self.MO = self.orbitals.MO_b
+    else:
+      self.MO = self.orbitals.MO
+
+  @property
+  def spinlist(self):
+    return self._spinlist
+
+  @spinlist.setter
+  def spinlist(self, value):
+    self._spinlist = value
+    self.spinButton.blockSignals(True)
+    self.spinButton.clear()
+    item = 0
+    for i,v in enumerate(value):
+      self.spinButton.addItem(v)
+      if (v == self._prev_spin):
+        item = i
+    self.spinButton.blockSignals(False)
+    self.spinButton.setCurrentIndex(-1)
+    self.spinButton.setCurrentIndex(item)
+    enabled = len(value) > 1
+    self.spinButton.setEnabled(enabled)
+    if (len(value) > 1):
+      self.spinButton.show()
+    else:
+      self.spinButton.hide()
+
+  @property
+  def isovalue(self):
+    return self._isovalue
+
+  @isovalue.setter
+  def isovalue(self, value):
+    old = self._isovalue
+    self._isovalue = value
+    self._isovalue_changed(value, old)
+
+  def _isovalue_changed(self, new, old):
+    logrange = np.log(self._maxval/self._minval)
+    reldist = np.log(new/self._minval)/logrange
+    slider_value = round(self.isovalueSlider.maximum() - reldist * (self.isovalueSlider.maximum() + self.isovalueSlider.minimum()))
+    self.isovalueSlider.blockSignals(True)
+    self.isovalueSlider.setValue(slider_value)
+    self.isovalueSlider.blockSignals(False)
+    if (not self.isovalueBox.hasFocus()):
+      fix_box(self.isovalueBox, '{0:.4g}'.format(new))
+    if (self.surface is not None):
+      contour = get_input_type(self.surface.GetMapper(), vtk.vtkContourFilter)
+      if (self.orbital == 0):
+        val = [True, False]
+      else:
+        try:
+          val = [i.toBool() for i in self.signButton.currentData().toList()]
+        except AttributeError:
+          try:
+            val = [i.toBool() for i in self.signButton.itemData(self.signButton.currentIndex()).toList()]
+          except AttributeError:
+            val = self.signButton.itemData(self.signButton.currentIndex())
+      contour.SetNumberOfContours(np.count_nonzero(val))
+      i = 0
+      if (val[0]):
+        contour.SetValue(i, new)
+        i += 1
+      if (val[1]):
+        contour.SetValue(i, -new)
+      self.vtk_update()
+
+  @property
+  def opacity(self):
+    return self._opacity
+
+  @opacity.setter
+  def opacity(self, value):
+    old = self._opacity
+    self._opacity = value
+    self._opacity_changed(value, old)
+
+  def _opacity_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.opacitySlider.minimum() + new * (self.opacitySlider.maximum() + self.opacitySlider.minimum()))
+    self.opacitySlider.blockSignals(True)
+    self.opacitySlider.setValue(slider_value)
+    self.opacitySlider.blockSignals(False)
+    if (not self.opacityBox.hasFocus()):
+      fix_box(self.opacityBox, '{0:.2f}'.format(new))
+    if (self.surface is None):
+      return
+    set_opacity_wrapper(self.surface, new)
+    self.vtk_update()
+
+  @property
+  def boxSize(self):
+    return self._boxSize
+
+  @boxSize.setter
+  def boxSize(self, value):
+    old = self._boxSize
+    self._boxSize = value
+    self._boxSize_changed(value, old)
+
+  def _boxSize_changed(self, new, old):
+    if (new == old):
+      return
+    self.boxSizeBox.setText('def')
+    self.boxSizeBox.editingFinished.emit()
+    if (self.boxSize is not None):
+      self.build_grid()
+
+  @property
+  def transform(self):
+    return self._transform
+
+  @transform.setter
+  def transform(self, value):
+    old = self._transform
+    self._transform = value
+    self._transform_changed(value, old)
+
+  def _transform_changed(self, new, old):
+    if (new == old):
+      return
+    self.transformDock.set_boxes(new)
+    if (self.transform is not None):
+      self.build_grid()
+
+  @property
+  def gridPoints(self):
+    return self._gridPoints
+
+  @gridPoints.setter
+  def gridPoints(self, value):
+    old = self._gridPoints
+    self._gridPoints = value
+    self._gridPoints_changed(value, old)
+
+  def _gridPoints_changed(self, new, old):
+    if ((new == old) or (new is None)):
+      return
+    self.gridPointsBox.setText('def')
+    self.gridPointsBox.editingFinished.emit()
+    self.build_grid()
+
+  @property
+  def lineDensity(self):
+    return self._lineDensity
+
+  @lineDensity.setter
+  def lineDensity(self, value):
+    old = self._lineDensity
+    self._lineDensity = value
+    self._lineDensity_changed(value, old)
+
+  def _lineDensity_changed(self, new, old):
+    if ((new == old) or (new is None)):
+      return
+    self.lineDensityBox.setText('def')
+    self.lineDensityBox.editingFinished.emit()
+    self.set_gradient_source()
+
+  @property
+  def startRadius(self):
+    return self._startRadius
+
+  @startRadius.setter
+  def startRadius(self, value):
+    old = self._startRadius
+    self._startRadius = value
+    self._startRadius_changed(value, old)
+
+  def _startRadius_changed(self, new, old):
+    if ((new == old) or (new is None)):
+      return
+    self.startRadiusBox.setText('def')
+    self.startRadiusBox.editingFinished.emit()
+    self.set_gradient_source()
+
+  @property
+  def maxSteps(self):
+    return self._maxSteps
+
+  @maxSteps.setter
+  def maxSteps(self, value):
+    old = self._maxSteps
+    self._maxSteps = value
+    self._maxSteps_changed(value, old)
+
+  def _maxSteps_changed(self, new, old):
+    if ((new == old) or (new is None)):
+      return
+    self.maxStepsBox.setText('def')
+    self.maxStepsBox.editingFinished.emit()
+    self.set_gradient_source()
+
+  #=========
+
+  def save_settings(self):
+    self.settings.setValue('size', self.size())
+    self.settings.setValue('state', self.saveState())
+    self.settings.setValue('collapsed_options', self.collapseButton.isChecked())
+    self.settings.setValue('auto_align', self.autoAlignAction.isChecked())
+    self.settings.setValue('orthographic', self.orthographicAction.isChecked())
+    self.settings.setValue('antialiasing', self.antialiasAction.isChecked())
+    self.settings.setValue('axis_widget', self.axisWidgetAction.isChecked())
+    self.settings.setValue('use_scratch', self.use_scratch)
+    self.settings.setValue('scratch_size', str(self.scratchsize['max']))
+    self.settings.setValue('molecule_type', self.moleculeButton.currentText())
+    self.settings.setValue('names', self.namesBox.checkState() == Qt.Checked)
+    self.settings.setValue('opacity', self.opacity)
+    self.settings.setValue('nodal_surface', self.nodesBox.isChecked())
+    self.settings.setValue('box', self.boxBox.isChecked())
+    self.settings.setValue('grid_points', str(self.gridPoints))
+    self.settings.setValue('sorted', self.sortedBox.isChecked())
+    self.settings.setValue('numerical_laplacian', self.num_laplacian)
+    self.settings.beginGroup('Texture')
+    self.settings.setValue('ambient', self.textureDock.ambient)
+    self.settings.setValue('diffuse', self.textureDock.diffuse)
+    self.settings.setValue('dpower', self.textureDock.dpower)
+    self.settings.setValue('specular', self.textureDock.specular)
+    self.settings.setValue('power', self.textureDock.power)
+    self.settings.setValue('shift', self.textureDock.shift)
+    self.settings.setValue('transparency', self.textureDock.transparency)
+    self.settings.setValue('fresnel', self.textureDock.fresnel)
+    self.settings.setValue('interpolation', self.textureDock.interpolationButton.currentText())
+    self.settings.setValue('representation', self.textureDock.representationButton.currentText())
+    self.settings.setValue('size', self.textureDock.size)
+    self.settings.setValue('negcolor', ' '.join([str(i) for i in self.textureDock.negcolor]))
+    self.settings.setValue('zerocolor', ' '.join([str(i) for i in self.textureDock.zerocolor]))
+    self.settings.setValue('poscolor', ' '.join([str(i) for i in self.textureDock.poscolor]))
+    self.settings.setValue('specularcolor', ' '.join([str(i) for i in self.textureDock.specularcolor]))
+    self.settings.endGroup()
+    self.settings.setValue('bgcolor', ' '.join([str(i) for i in background_color['?']]))
+    self.settings.setValue('bgFcolor', ' '.join([str(i) for i in background_color['F']]))
+    self.settings.setValue('bgIcolor', ' '.join([str(i) for i in background_color['I']]))
+    self.settings.setValue('bg1color', ' '.join([str(i) for i in background_color['1']]))
+    self.settings.setValue('bg2color', ' '.join([str(i) for i in background_color['2']]))
+    self.settings.setValue('bg3color', ' '.join([str(i) for i in background_color['3']]))
+    self.settings.setValue('bgScolor', ' '.join([str(i) for i in background_color['S']]))
+    self.settings.setValue('bgDcolor', ' '.join([str(i) for i in background_color['D']]))
+    self.settings.setValue('bgtype', self.bgcolorbytype)
+    light = self.ren.GetLights().GetItemAsObject(0)
+    self.settings.setValue('light1', ' '.join([str(i) for i in [*light.GetPosition(), light.GetIntensity()]]))
+    light = self.ren.GetLights().GetItemAsObject(1)
+    self.settings.setValue('light2', ' '.join([str(i) for i in [*light.GetPosition(), light.GetIntensity()]]))
+    light = self.ren.GetLights().GetItemAsObject(2)
+    self.settings.setValue('light3', ' '.join([str(i) for i in [*light.GetPosition(), light.GetIntensity()]]))
+    if (self.screenshot):
+      self.settings.beginGroup('Screenshots')
+      self.settings.setValue('transparent', self.screenshot.transparentBox.isChecked())
+      self.settings.setValue('panel', self.screenshot.panelBox.isChecked())
+      self.settings.setValue('width', '' if (self.screenshot.custom_width is None) else self.screenshot.custom_width)
+      self.settings.setValue('height', '' if (self.screenshot.custom_height is None) else self.screenshot.custom_height)
+      self.settings.endGroup()
+    if ((self.mosaicWindow is not None) and (self.mosaicWindow.screenshot is not None)):
+      self.settings.beginGroup('Screenshots')
+      if (not self.screenshot):
+        self.settings.setValue('transparent', self.mosaicWindow.screenshot.transparentBox.isChecked())
+        self.settings.setValue('panel', self.mosaicWindow.screenshot.panelBox.isChecked())
+      self.settings.setValue('mosaic_tile_height', self.mosaicWindow.screenshot.tile_height)
+      self.settings.endGroup()
+
+  def restore_settings(self):
+    # PySide does not support the "type" option for QSettings.value()
+    self.collapseButton.setChecked(qt_to_bool(self.settings.value('collapsed_options', 'false')))
+    self.autoAlignAction.setChecked(qt_to_bool(self.settings.value('auto_align', 'false')))
+    self.orthographicAction.setChecked(qt_to_bool(self.settings.value('orthographic', 'false')))
+    self.orthographic(self.orthographicAction.isChecked())
+    self.antialiasAction.setChecked(qt_to_bool(self.settings.value('antialiasing', 'false')))
+    self.toggleAA(self.antialiasAction.isChecked())
+    self.axisWidgetAction.setChecked(qt_to_bool(self.settings.value('axis_widget', 'true')))
+    self.toggle_axis_widget(self.axisWidgetAction.isChecked())
+    self.use_scratch = qt_to_bool(self.settings.value('use_scratch', 'true'))
+    self.scratchsize['max'] = qt_to_py(self.settings.value('scratch_size', '1073741824'), int) # 1GiB
+    maxscratch = parse_size(os.environ.get('PEGAMOID_MAXSCRATCH'))
+    if (maxscratch is not None):
+      self.scratchsize['max'] = maxscratch
+    self.toggle_cache(self.use_scratch)
+    index = self.moleculeButton.findText(qt_to_py(self.settings.value('molecule_type', ''), str))
+    if (index >=0):
+      self.moleculeButton.setCurrentIndex(index)
+    self.namesBox.setChecked(qt_to_bool(self.settings.value('names', 'false')))
+    self.opacity = qt_to_py(self.settings.value('opacity', '1.0'), float)
+    self.nodesBox.setChecked(qt_to_bool(self.settings.value('nodal_surface', 'false')))
+    self.boxBox.setChecked(qt_to_bool(self.settings.value('box', 'false')))
+    self.gridPointsBox.setText(qt_to_py(self.settings.value('grid_points', '30'), str))
+    self.gridPointsBox.editingFinished.emit()
+    self.sortedBox.setChecked(qt_to_bool(self.settings.value('sorted', 'false')))
+    self.num_laplacian = qt_to_bool(self.settings.value('numerical_laplacian', 'false'))
+    self.settings.beginGroup('Texture')
+    self.textureDock.ambient = qt_to_py(self.settings.value('ambient', '0.0'), float)
+    self.textureDock.diffuse = qt_to_py(self.settings.value('diffuse', '0.7'), float)
+    self.textureDock.dpower = qt_to_py(self.settings.value('dpower', '1.0'), float)
+    self.textureDock.specular = qt_to_py(self.settings.value('specular', '0.7'), float)
+    self.textureDock.power = qt_to_py(self.settings.value('power', '3.0'), float)
+    self.textureDock.shift = qt_to_py(self.settings.value('shift', '0.0'), float)
+    self.textureDock.transparency = qt_to_py(self.settings.value('transparency', '0.0'), float)
+    self.textureDock.fresnel = qt_to_py(self.settings.value('fresnel', '0.0'), float)
+    index = self.textureDock.interpolationButton.findText(qt_to_py(self.settings.value('interpolation', ''), str))
+    if (index >=0):
+      self.textureDock.interpolationButton.setCurrentIndex(index)
+    index = self.textureDock.representationButton.findText(qt_to_py(self.settings.value('representation', ''), str))
+    if (index >=0):
+      self.textureDock.representationButton.setCurrentIndex(index)
+    self.textureDock.sizeBox.setValue(qt_to_py(self.settings.value('size', 1), int))
+    negcolor = qt_to_py(self.settings.value('negcolor'), str)
+    if (negcolor != 'None'):
+      self.textureDock.negcolor = tuple(map(float, negcolor.split()))
+    zerocolor = qt_to_py(self.settings.value('zerocolor'), str)
+    if (zerocolor != 'None'):
+      self.textureDock.zerocolor = tuple(map(float, zerocolor.split()))
+    poscolor = qt_to_py(self.settings.value('poscolor'), str)
+    if (poscolor != 'None'):
+      self.textureDock.poscolor = tuple(map(float, poscolor.split()))
+    specularcolor = qt_to_py(self.settings.value('specularcolor'), str)
+    if (specularcolor != 'None'):
+      self.textureDock.specularcolor = tuple(map(float, specularcolor.split()))
+    self.settings.endGroup()
+    bgcolor = qt_to_py(self.settings.value('bgcolor'), str)
+    if (bgcolor != 'None'):
+      background_color['?'] = tuple(map(float, bgcolor.split()))
+    bgFcolor = qt_to_py(self.settings.value('bgFcolor'), str)
+    if (bgFcolor != 'None'):
+      background_color['F'] = tuple(map(float, bgFcolor.split()))
+    bgIcolor = qt_to_py(self.settings.value('bgIcolor'), str)
+    if (bgIcolor != 'None'):
+      background_color['I'] = tuple(map(float, bgIcolor.split()))
+    bg1color = qt_to_py(self.settings.value('bg1color'), str)
+    if (bg1color != 'None'):
+      background_color['1'] = tuple(map(float, bg1color.split()))
+    bg2color = qt_to_py(self.settings.value('bg2color'), str)
+    if (bg2color != 'None'):
+      background_color['2'] = tuple(map(float, bg2color.split()))
+    bg3color = qt_to_py(self.settings.value('bg3color'), str)
+    if (bg3color != 'None'):
+      background_color['3'] = tuple(map(float, bg3color.split()))
+    bgScolor = qt_to_py(self.settings.value('bgScolor'), str)
+    if (bgScolor != 'None'):
+      background_color['S'] = tuple(map(float, bgScolor.split()))
+    bgDcolor = qt_to_py(self.settings.value('bgDcolor'), str)
+    if (bgDcolor != 'None'):
+      background_color['D'] = tuple(map(float, bgDcolor.split()))
+    self.bgcolorbytype = qt_to_bool(self.settings.value('bgtype', 'true'))
+    light1 = qt_to_py(self.settings.value('light1'), str)
+    if (light1 != 'None'):
+      values = tuple(map(float, light1.split()))
+      light = self.ren.GetLights().GetItemAsObject(0)
+      light.SetPosition(values[0:3])
+      light.SetIntensity(values[3])
+    light2 = qt_to_py(self.settings.value('light2'), str)
+    if (light2 != 'None'):
+      values = tuple(map(float, light2.split()))
+      light = self.ren.GetLights().GetItemAsObject(1)
+      light.SetPosition(values[0:3])
+      light.SetIntensity(values[3])
+    light3 = qt_to_py(self.settings.value('light3'), str)
+    if (light3 != 'None'):
+      values = tuple(map(float, light3.split()))
+      light = self.ren.GetLights().GetItemAsObject(2)
+      light.SetPosition(values[0:3])
+      light.SetIntensity(values[3])
+    size = self.settings.value('size')
+    if (size):
+      try:
+        self.resize(size)
+      except TypeError:
+        self.resize(size.toSize())
+    state = self.settings.value('state')
+    if (state):
+      try:
+        self.restoreState(state)
+      except TypeError:
+        self.restoreState(state.toByteArray())
+    self.show()
+    self.listButton.setChecked(self.listDock.isVisible())
+    self.transformButton.setChecked(self.transformDock.isVisible())
+    self.transformDock.pos = self.transformDock.isVisible()
+    self.textureButton.setChecked(self.textureDock.isVisible())
+    self.textureDock.pos = self.textureDock.isVisible()
+
+  def light_pos(self, elevation, azimuth):
+    e = np.deg2rad(elevation)
+    a = np.deg2rad(azimuth)
+    return [np.cos(e)*np.sin(a), np.sin(e), np.cos(e)*np.cos(a)]
+
+  def light_invpos(self, x, y, z):
+    v = np.array([x, y, z])
+    v /= np.linalg.norm(v)
+    e = np.rad2deg(np.arcsin(v[1]))
+    a = np.rad2deg(np.arctan2(v[0], v[2]))
+    return (e, a)
+
+  def clear(self):
+    self.filename = None
+    self.orbitals = None
+    self.MO = None
+    self.notes = None
+    self.surface = None
+    self.nodes = None
+    self.mol = None
+    self.mol_nb = None
+    self.names = None
+    self.box = None
+    self.axes = None
+    self.gradient = None
+    self.panel = None
+    self.ren.SetBackground(*background_color['?'])
+    self.vtk_update()
+
+  def load_file(self):
+    result = QFileDialog.getOpenFileName(self, 'Load file')
+    try:
+      filename, _ = result
+    except ValueError:
+      filename = result
+    if (filename):
+      self.filename = str(filename)
+
+  # Detect the format of an input file
+  def detect_format(self, infile):
+    if (not os.path.isfile(infile)):
+      return None
+    try:
+      with h5py.File(infile, 'r') as f:
+        return 'hdf5'
+    except (OSError, IOError):
+      with open(infile, 'rb') as f:
+        line = f.readline().decode('ascii', errors='replace')
+        if (re.search(r'\[MOLDEN FORMAT\]', line, re.IGNORECASE)):
+          return 'molden'
+        elif (line.startswith('#INPORB')):
+          return 'inporb'
+        else:
+          try:
+            N = int(line)
+            line = f.readline()
+            for i in range(N):
+              line = f.readline().decode('ascii', errors='replace')
+            line = f.readline().decode('ascii', errors='replace')
+            assert (line.strip() == '<GRID>')
+            return 'luscus'
+          except:
+            f.seek(0)
+            line = f.readline()
+            line = f.readline()
+            line = f.readline().decode('ascii', errors='replace')
+            if (line.startswith('Natom=')):
+              return 'grid'
+            else:
+              try:
+                data = line.split()
+                N = int(data[0])
+                o = (fortran_float(i) for i in data[1:])
+                return 'cube'
+              except:
+                pass
+    return 'unknown'
+
+  def setStatus(self, text, force=False):
+    # Try to to change status too fast, it may cause crashes
+    t = time.time()
+    if (t - self._timestamp >= 0.05):
+      self.statusLabel.setText(text)
+      self._timestamp = time.time()
+    elif (force):
+      time.sleep(0.05)
+      self.statusLabel.setText(text)
+      self._timestamp = time.time()
+
+  def file_read(self):
+    self.setStatus('Ready.', force=True)
+    if (self._fileReadThread.error is None):
+      self.filenameLabel.setText(self.filename)
+    else:
+      self.show_error(self._fileReadThread.error)
+      return
+    self._fileReadThread.quit()
+    self._fileReadThread.wait()
+    self.orbitals = self._fileReadThread.orbitals
+    if self.orbitals.title:
+      self.filenameLabel.setText(self.filenameLabel.text() + f' [{self.orbitals.title}]')
+    if (self.otherfile):
+      f = self.otherfile
+      self.otherfile = None
+      self.filename = f
+    # Enable warning after the first file has been loaded
+    self.textureDock._transparency_warning = True
+
+  # Return a string with orbital information for the drop-down list
+  def orb_to_list(self, n, orb):
+    if ('label' in orb):
+      return '{0}'.format(orb['label'])
+    else:
+      num = orb.get('num', n)
+      # Build irrep and local numbering
+      if (self.nosym):
+        numsym = ''
+      else:
+        m = [o['sym'] for o in self.MO[:n]].count(orb['sym'])
+        numsym = ' [{0}, {1}]'.format(orb['sym'], m)
+      # Add new type if it has been modified
+      tp = orb['type']
+      if (('newtype' in orb) and (orb['newtype'] != tp)):
+        tp += u'→' + orb['newtype']
+      return u'{0}{1}: {2:.4f} ({3:.4f}) {4}'.format(num, numsym, orb['ene'], orb['occup'], tp)
+
+  def populate_orbitals(self):
+    prev = self.orbital
+    self.orbitalButton.blockSignals(True)
+    self.orbitalButton.clear()
+    if (self.MO is None):
+      return
+    if (self.irrep == 'All'):
+      orblist = {i+1:self.orb_to_list(i+1, o) for i,o in enumerate(self.MO) if (not o.get('hide'))}
+      orbidx = {i+1:[-snap(o['occup']), -np.inf if np.isnan(o['ene']) else o['ene'], np.copysign(1, o['occup'])]
+                     for i,o in enumerate(self.MO) if (not o.get('hide'))}
+      if ((not self.isGrid) and any([(o['occup'] != 0.0) for o in self.MO])):
+        is_it_spin = (self.dens == 'State') and any([(o['occup'] < -1e-4) for o in self.MO])
+        if (self.dens == 'State'):
+          if (not is_it_spin):
+            orblist[0] = 'Density'
+            if (self.num_laplacian):
+              orblist[-2] = 'Laplacian (numerical)'
+            else:
+              orblist[-2] = 'Laplacian'
+          if (is_it_spin or ('beta' in self.spinlist)):
+            orblist[-1] = 'Spin density'
+        elif (self.dens == 'Spin'):
+          orblist[-3] = 'Spin density'
+        elif ((self.dens == 'Difference') or ((self.dens == 'WFA') and ('_NDO' in self.rootButton.currentText()))):
+          orblist[-3] = 'Difference density'
+          orblist[-4] = 'Attachment density'
+          orblist[-5] = 'Detachment density'
+        elif ('hole' in self.spinlist):
+          orblist[-3] = 'Unrelaxed diff. density'
+          if (self.spin == 'hole'):
+            orblist[-5] = 'Hole density'
+          elif (self.spin == 'particle'):
+            orblist[-4] = 'Particle density'
+          orblist[-6] = 'Transition density'
+        elif ((self.dens == 'WFA') and ('_NO' in self.rootButton.currentText())):
+          orblist[0] = 'Density'
+    else:
+      orblist = {i+1:self.orb_to_list(i+1, o) for i,o in enumerate(self.MO) if ((o['sym'] == self.irrep) and not o.get('hide'))}
+      orbidx = {i+1:[-snap(o['occup']), -np.inf if np.isnan(o['ene']) else o['ene'], np.copysign(1, o['occup']), o['sym']]
+                     for i,o in enumerate(self.MO) if ((o['sym'] == self.irrep) and not o.get('hide'))}
+    if (self.sortedBox.isChecked()):
+      for k in orblist.keys():
+        if (not k in orbidx):
+          orbidx[k] = [-np.inf, k]
+      orbsort = sorted(orbidx.keys(), key=lambda k: orbidx[k])
+    else:
+      orbsort = sorted(orblist.keys())
+    for k in orbsort:
+      self.orbitalButton.addItem(orblist[k], k)
+    if (prev is None):
+      prev = 1
+    new = self.orbitalButton.findData(prev)
+    if ((new < 0) and (prev in [-4, -5])):
+      prev = -5 if (prev == -4) else -4
+      new = self.orbitalButton.findData(prev)
+    if (new < 0):
+      prev = 1 if (prev > 0) else 0
+      new = self.orbitalButton.findData(prev)
+    if (new < 0):
+      new = self.orbitalButton.findData(-3)
+    if (new < 0):
+      new = 0
+    self.orbitalButton.setCurrentIndex(new)
+    self.orbitalButton.blockSignals(False)
+    self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
+    self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    self.update_mosaic_button()
+    self.orbitalButton.currentIndexChanged.emit(new)
+    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+      self.mosaicWindow.sync()
+
+  def build_notes(self):
+    notes = []
+    if (self.orbitals.MO_b):
+      alphaMO = self.orbitals.MO_a
+    else:
+      alphaMO = self.orbitals.MO
+    for i,orb in enumerate([j for i in zip_longest(alphaMO, self.orbitals.MO_b) for j in i]):
+      if (orb is None):
+        continue
+      note = {}
+      if ('label' in orb):
+        note['name'] = orb['label']
+      else:
+        if (i%2 == 0):
+          num = '{0}'.format(i//2+1)
+        else:
+          num = '{0}b'.format(i//2+1)
+        if (self.nosym):
+          note['name'] = '#{0} {1:.4f} {2}'.format(num, orb['ene'], orb['type'])
+        else:
+          note['name'] = '#{0} [{1}] {2:.4f} {3}'.format(num, orb['sym'], orb['ene'], orb['type'])
+      note['occup'] = orb['occup']
+      # This could be nice, but it's not so good when changing states or density types
+      #note['density'] = orb['occup'] != 0
+      note['density'] = True
+      note['note'] = ''
+      notes.append(note)
+    for i,note in enumerate(notes):
+      try:
+        note['note'] = self.orbitals.notes[i]
+      except:
+        pass
+    self.notes = notes
+
+  def initial_orbital(self):
+    thr = 1e-6
+    if (len(self.orbitals.MO_b) > 0):
+      maxocc = 1.0
+    else:
+      maxocc = 2.0
+    maxene = -np.inf
+    orb = -10
+    if (self.MO is None):
+      MO = self.orbitals.MO if (self.orbitals.MO) else self.orbitals.MO_a
+    else:
+      MO = self.MO
+    for i,o in enumerate(MO):
+      if ((o['occup']+thr >= maxocc/2) and (o['ene'] >= maxene)):
+        orb = i+1
+        maxene = o['ene']
+    if (orb < 0):
+      orb = 1
+    self.orbital = orb
+
+  def new_mol(self):
+    # Assign nuclear radii
+    r = np.array([c['Z'] for c in self.orbitals.centers])
+    try:
+      r = np.cbrt(r)
+    except AttributeError:
+      r = np.power(r, 1.0/3)
+    r[r<0.5] = 0.5
+    # Create VTK objects
+    not_reset = (self.orbitals.type == 'hdf5') and (type(self.orbitals.inporb) is int)
+    if ((not not_reset) or (len(self._show_names) != len(self.orbitals.centers))):
+      if (self.namesBox.checkState() == Qt.PartiallyChecked):
+        self.namesBox.blockSignals(True)
+        self.namesBox.setCheckState(Qt.Unchecked)
+        self.namesBox.setTristate(False)
+        self.namesBox.blockSignals(False)
+      self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
+    # Add actor for molecule (nb = no basis)
+    mol = vtk.vtkMolecule()
+    mol_nb = vtk.vtkMolecule()
+    vtkr = vtk.vtkDoubleArray()
+    vtkr.SetName('radii')
+    vtkr_nb = vtk.vtkDoubleArray()
+    vtkr_nb.SetName('radii')
+    # Change coordinates to angstrom for setting bonds
+    for i,c in enumerate(self.orbitals.centers):
+      xyz = c['xyz']
+      if (isEmpty(c.get('basis', [0]))):
+        mol_nb.AppendAtom(c['Z'], *xyz)
+        vtkr_nb.InsertNextValue(0.1*r[i])
+      else:
+        mol.AppendAtom(c['Z'], *xyz/angstrom)
+        vtkr.InsertNextValue(0.1*r[i])
+    bp = vtk.vtkSimpleBondPerceiver()
+    bp.SetInputData(mol)
+    bp.Update()
+    molb = vtk.vtkMolecule()
+    molb.DeepCopy(bp.GetOutput())
+    pt = vtk.vtkPeriodicTable()
+    self._atom_xyz = np.array([c['xyz'] for c in self.orbitals.centers])
+    self._atom_r_vdw = np.array([0.3*pt.GetVDWRadius(c['Z']) for c in self.orbitals.centers])
+    self._atom_r_nuc = 0.1*r
+    self._atom_has_basis = np.array([not isEmpty(c.get('basis', [0])) for c in self.orbitals.centers], dtype=bool)
+    # Fix default bonds
+    for i in range(molb.GetNumberOfBonds()):
+      bond = molb.GetBond(i)
+      Z1 = bond.GetBeginAtom().GetAtomicNumber()
+      Z2 = bond.GetEndAtom().GetAtomicNumber()
+      # Remove (hide) bonds with ghost and MM atoms
+      if ((Z1 < 1) or (Z2 < 1)):
+        molb.SetBondOrder(i, 0)
+      # Fix missing radii being taken as 1e38 (use 1.6 instead)
+      r1 = pt.GetCovalentRadius(Z1)
+      r1 = 1.6 if (r1 > 10.0) else r1
+      r2 = pt.GetCovalentRadius(Z2)
+      r2 = 1.6 if (r2 > 10.0) else r2
+      if (bond.GetLength() > r1+r2+bp.GetTolerance()):
+        molb.SetBondOrder(i, 0)
+    # Change coordinates back to bohr
+    for i in range(molb.GetNumberOfAtoms()):
+      xyz = np.array(molb.GetAtomPosition(i))*angstrom
+      molb.SetAtomPosition(i, *xyz)
+    molb.GetVertexData().AddArray(vtkr)
+    mol_nb.GetVertexData().AddArray(vtkr_nb)
+    mm = vtk.vtkMoleculeMapper()
+    mm.SetInputData(molb)
+    mm.SetRenderAtoms(True)
+    mm.SetAtomicRadiusScaleFactor(0.3)
+    mm.SetBondRadius(0.075)
+    mm.SetAtomicRadiusTypeToVDWRadius()
+    mm.SetRenderBonds(True)
+    mm_nb = vtk.vtkMoleculeMapper()
+    mm_nb.SetInputData(mol_nb)
+    mm_nb.SetRenderAtoms(True)
+    mm_nb.SetAtomicRadiusScaleFactor(0.3)
+    mm_nb.SetRenderBonds(False)
+    self.mol = vtk.vtkActor()
+    self.mol.SetMapper(mm)
+    self.mol_nb = vtk.vtkActor()
+    self.mol_nb.SetMapper(mm_nb)
+    set_opacity_wrapper(self.mol_nb, 0.3)
+    self.set_representation(self.moleculeButton.currentIndex())
+    # Add actor for names
+    l = vtk.vtkLabeledDataMapper()
+    l.SetLabelModeToLabelFieldData()
+    l.SetFieldDataName('labels')
+    l.GetLabelTextProperty().SetColor(0, 0, 0)
+    if (self.sansBoldFont is not None):
+      l.GetLabelTextProperty().SetFontFamily(vtk.VTK_FONT_FILE)
+      l.GetLabelTextProperty().SetFontFile(self.sansBoldFont)
+    else:
+      l.GetLabelTextProperty().ItalicOff()
+      l.GetLabelTextProperty().BoldOn()
+    l.GetLabelTextProperty().ShadowOn()
+    l.GetLabelTextProperty().SetJustificationToCentered()
+    l.GetLabelTextProperty().SetVerticalJustificationToCentered()
+    self.names = vtk.vtkActor2D()
+    self.names.SetMapper(l)
+    self.update_names()
+
+  def new_box(self, align=False):
+    if (align or self.autoAlignAction.isChecked()):
+      self.align_box()
+    else:
+      self.transform[:] = np.eye(4).flatten().tolist()
+    self.boxSize = None
+    self.boxSize = self.default_box()[0]
+
+  def default_box(self, clearance=4.0):
+    # Center molecule and compute max/min extent
+    xyz = np.array([c['xyz'] for c in self.orbitals.centers if (not isEmpty(c.get('basis', [0])))]) - self.orbitals.geomcenter
+    vec = np.reshape(self.transform, (4,4))[0:3,0:3]
+    xyz = np.dot(xyz, np.linalg.inv(vec).T)
+    extent = np.array([np.amin(xyz, axis=0), np.amax(xyz, axis=0)])
+    center = (np.amin(xyz, axis=0) + np.amax(xyz, axis=0))/2
+    center = np.dot(vec, center)
+    # To add correct clearance, normalize edges and find angles
+    norm = np.linalg.norm(vec, axis=0)
+    vec = vec/norm
+    ang = np.zeros_like(norm)
+    for i in range(len(ang)):
+      plane = np.cross(vec[:,(i+1)%3], vec[:,(i+2)%3])
+      plane /= np.linalg.norm(plane)
+      ang[i] = abs(np.dot(vec[:,i], plane))
+    size = extent[1] - extent[0] + 2*clearance/ang/norm
+    return (np.ceil(size).tolist(), center)
+
+  def reset_box(self):
+    box, center = self.default_box()
+    # Force rebuild if center changes
+    c = np.array(self.transform[:])[[3,7,11]]
+    center = np.round(center, 6)
+    if (np.linalg.norm(center-c) > 1e-5):
+      self.transform[3] = center[0]
+      self.transform[7] = center[1]
+      self.transform[11] = center[2]
+      self.boxSize = None
+    self.boxSize = box
+
+  def align_box(self):
+    if (self.transformDock.alignButton.isEnabled()):
+      t = self.transformDock.align()
+      self.transform[:] = np.round(t.flatten(), decimals=6).tolist()
+
+  def build_grid(self):
+    if (self.isGrid):
+      # For precomputed grids, just take the defined grid
+      lims = np.array([self.orbitals.orig, self.orbitals.end])
+      ngrid = self.orbitals.ngrid
+      boxSize = lims[1,:]-lims[0,:]
+      matrix = self.orbitals.transform.flatten()
+      # Fill up the box size and transformation boxes with the values that would reproduce this grid
+      # Since the number of grid points is controlled by a single parameter,
+      # we have to scale the axes according to the number of grid divisions
+      # and modify the transformation accordingly; out of the infinite
+      # possible scalings, we chose the one that will make the determinant
+      # of the transformation equal to 1.
+      t = vtk.vtkTransform()
+      t.SetMatrix(matrix)
+      ng = [n-1 for n in ngrid]
+      f = np.cbrt(abs(t.GetMatrix().Determinant())*np.prod(boxSize)/np.prod(ng))
+      bSize = [np.round(f*n, decimals=2) for n in ng]
+      m = np.copy(matrix).reshape(4, 4)
+      m[0:3,0] *= boxSize[0]/bSize[0]
+      m[0:3,1] *= boxSize[1]/bSize[1]
+      m[0:3,2] *= boxSize[2]/bSize[2]
+      midpoint = 0.5*(lims[0,:]+lims[1,:])
+      m[0:3,3] = t.TransformPoint(midpoint)-self.orbitals.geomcenter
+      self.transformDock.set_boxes(np.round(m.flatten(), decimals=6))
+      self.boxSizeBox.blockSignals(True)
+      self.boxSizeBox.setText('{0}, {1}, {2}'.format(*bSize))
+      self.boxSizeBox.blockSignals(False)
+    else:
+      if (self.boxSize is None):
+        return
+      boxSize = self.boxSize
+      lims = np.array([[-0.5*x for x in self.boxSize], [0.5*x for x in self.boxSize]])
+      # Get the actual number of points according to the maximum set on the UI
+      dim = [abs(x-y) for x,y in zip(lims[1], lims[0])]
+      size = max(dim)/(self.gridPoints-1)
+      if (size == 0.0):
+        size = 1.0
+      ngrid = [min(int(np.ceil(x/size))+1,self.gridPoints) for x in dim]
+      matrix = self.transform[:]
+      matrix[3]  += self.orbitals.geomcenter[0]
+      matrix[7]  += self.orbitals.geomcenter[1]
+      matrix[11] += self.orbitals.geomcenter[2]
+      self.transformDock.set_boxes()
+    self.gridPointsBox.blockSignals(True)
+    self.gridPointsBox.setText('{0}'.format(np.max(ngrid)))
+    self.gridPointsBox.blockSignals(False)
+    self.update_cache(ngrid)
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.clear_cache()
+    grid = vtk.vtkImageData()
+    grid.SetOrigin(lims[0,:])
+    grid.SetSpacing([b/(n-1) for b,n in zip(boxSize, ngrid)])
+    grid.SetDimensions(ngrid)
+    transform = vtk.vtkTransform()
+    transform.SetMatrix(matrix)
+    self.xyz = vtk.vtkTransformFilter()
+    self.xyz.SetTransform(transform)
+    try:
+      self.xyz.SetInputData(grid)
+    except AttributeError:
+      self.xyz.SetInput(grid)
+    self.xyz.Update()
+    o = vtk.vtkStructuredGridOutlineFilter()
+    o.SetInputConnection(self.xyz.GetOutputPort())
+    m = vtk.vtkPolyDataMapper()
+    m.SetInputConnection(o.GetOutputPort())
+    self.box = vtk.vtkActor()
+    self.box.SetMapper(m)
+    self.box.GetProperty().SetColor(1, 1, 1)
+    set_opacity_wrapper(self.box, 0.5)
+    self.build_axes()
+    self.toggle_box()
+    self.build_surface()
+
+  def build_axes(self):
+    bounds = self.box.GetBounds()
+    grid = self.xyz.GetOutput()
+    ngrid = [0, 0, 0]
+    grid.GetDimensions(ngrid)
+    o = np.zeros(3)
+    ox = np.zeros(3)
+    oy = np.zeros(3)
+    oz = np.zeros(3)
+    grid.GetPoint(0, 0, 0, o)
+    grid.GetPoint(ngrid[0]-1, 0, 0, ox)
+    grid.GetPoint(0, ngrid[1]-1, 0, oy)
+    grid.GetPoint(0, 0, ngrid[2]-1, oz)
+    nx = (ox-o)/(ngrid[0]-1)
+    ny = (oy-o)/(ngrid[1]-1)
+    nz = (oz-o)/(ngrid[2]-1)
+    axisX = vtk.vtkAxisActor()
+    axisX.SetAxisBaseForX(nx)
+    axisX.SetAxisBaseForY(ny)
+    axisX.SetAxisBaseForZ(nz)
+    axisX.GetAxisMainLineProperty().SetOpacity(0)
+    axisX.SetMajorTickSize(0.5)
+    axisX.MinorTicksVisibleOff()
+    axisX.SetBounds(bounds)
+    axisX.SetPoint1(o)
+    axisX.SetPoint2(ox)
+    axisX.SetAxisTypeToX()
+    axisX.GetAxisMajorTicksProperty().SetColor(1, 0.8, 0.8)
+    axisX.SetRange(0, ngrid[0]-1)
+    axisY = vtk.vtkAxisActor()
+    axisY.SetAxisBaseForX(nx)
+    axisY.SetAxisBaseForY(ny)
+    axisY.SetAxisBaseForZ(nz)
+    axisY.GetAxisMainLineProperty().SetOpacity(0)
+    axisY.SetMajorTickSize(0.5)
+    axisY.MinorTicksVisibleOff()
+    axisY.SetBounds(bounds)
+    axisY.SetPoint1(o)
+    axisY.SetPoint2(oy)
+    axisY.SetAxisTypeToY()
+    axisY.GetAxisMajorTicksProperty().SetColor(0.8, 1, 0.8)
+    axisY.SetRange(0, ngrid[1]-1)
+    axisZ = vtk.vtkAxisActor()
+    axisZ.SetAxisBaseForX(nx)
+    axisZ.SetAxisBaseForY(ny)
+    axisZ.SetAxisBaseForZ(nz)
+    axisZ.GetAxisMainLineProperty().SetOpacity(0)
+    axisZ.SetMajorTickSize(0.5)
+    axisZ.MinorTicksVisibleOff()
+    axisZ.SetBounds(bounds)
+    axisZ.SetPoint1(o)
+    axisZ.SetPoint2(oz)
+    axisZ.SetAxisTypeToZ()
+    axisZ.GetAxisMajorTicksProperty().SetColor(0.8, 0.8, 1)
+    axisZ.SetRange(0, ngrid[2]-1)
+    self.axes = vtk.vtkAssembly()
+    self.axes.AddPart(axisX)
+    self.axes.AddPart(axisY)
+    self.axes.AddPart(axisZ)
+
+  def update_cache(self, ngrid):
+    self.scratchsize['rec'] = None
+    if (getattr(self, '_cache_file', None) is not None):
+      filename = self._cache_file.filename
+      self._cache_file._mmap.close()
+      del self._cache_file
+      os.remove(filename)
+    self._cache_file = None
+    if (getattr(self, '_dens_cache', None) is not None):
+      filename = self._dens_cache.filename
+      self._dens_cache._mmap.close()
+      del self._dens_cache
+      os.remove(filename)
+    self._dens_cache = None
+    self._dens_list = None
+    if (self.orbitals is None):
+      return
+    if (not self.use_scratch):
+      return
+    if (self.isGrid):
+      self._cache_file = None
+      self._dens_cache = None
+      self._dens_list = None
+    else:
+      nbas = sum(self.orbitals.N_bas)
+      npoints = np.prod(ngrid)
+      size = nbas*npoints
+      mintype = 'float32'
+      self.scratchsize['rec'] = size*np.dtype(mintype).itemsize
+      # Select a type such that everything fits
+      for i in ['float64', mintype]:
+        if (size*np.dtype(i).itemsize <= self.scratchsize['max']):
+          dtype = i
+          break
+      else:
+        # If not possible, find out maximum size
+        dtype = mintype
+        npoints = self.scratchsize['max']//(nbas*np.dtype(dtype).itemsize)
+        self._cache_file = None
+        if (npoints < 100):
+          return
+      itemsize = np.dtype(dtype).itemsize
+      full_npoints = np.prod(ngrid)
+      maxdens = (self.scratchsize['max'] - nbas*npoints*itemsize)//int(full_npoints*itemsize)
+      maxdens = min(10, maxdens)
+      dens_bytes = maxdens*int((full_npoints+1)*itemsize) if (maxdens > 0) else 0
+      if ((npoints == full_npoints) and (5*nbas*npoints*itemsize + dens_bytes <= self.scratchsize['max'])):
+        ncomp = 5
+      else:
+        ncomp = 1
+      self._cache_file = np.memmap(os.path.join(self._tmpdir, '{0}.cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(ncomp, nbas, npoints))
+      self._cache_file[:,:,0] = np.nan
+      # Use remaining space for density cache
+      if (maxdens > 0):
+        self._dens_cache = np.memmap(os.path.join(self._tmpdir, '{0}.dens_cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(maxdens, full_npoints+1))
+        self._dens_cache[:,0] = np.nan
+        self._dens_list = [['', i] for i in range(maxdens)]
+      else:
+        self._dens_cache = None
+        self._dens_list = None
+
+  def scratchstring(self):
+    if (self._cache_file is None):
+      s_act = 0
+    else:
+      s_act = self._cache_file.nbytes / 2**20
+    if (self._dens_cache is not None):
+      s_act += self._dens_cache.nbytes / 2**20
+    s_max = 0
+    if (self.scratchsize['max'] is not None):
+      s_max = self.scratchsize['max'] / 2**20
+    s_rec = 0
+    if (self.scratchsize['rec'] is not None):
+      s_rec = np.ceil(self.scratchsize['rec'] / 2**20)
+    return 'max: {0:.2f}, used: {1:.2f}, rec: {2:.0f}, in MiB'.format(s_max, s_act, s_rec)
+
+  def config_scratch(self):
+    dialog = ScratchDialog(self)
+    exec_qt(dialog)
+  def set_scratch(self, dialog):
+    size = parse_size(dialog.sizeBox.text())
+    if (size is None):
+      self.show_error('Invalid size')
+    else:
+      self.use_scratch = dialog.scratchBox.isChecked()
+      self.scratchsize['max'] = size
+      self.toggle_cache(self.use_scratch)
+      dialog.accept()
+
+  def toggle_cache(self, enabled):
+    if (enabled):
+      if (self.xyz is None):
+        return
+      try:
+        ngrid = [0, 0, 0]
+        self.xyz.GetInput().GetDimensions(ngrid)
+        self.update_cache(ngrid)
+      except:
+        raise
+    else:
+      if (getattr(self, '_cache_file', None) is not None):
+        filename = self._cache_file.filename
+        self._cache_file._mmap.close()
+        del self._cache_file
+        try:
+          os.remove(filename)
+        except:
+          pass
+      self._cache_file = None
+      if (getattr(self, '_dens_cache', None) is not None):
+        filename = self._dens_cache.filename
+        self._dens_cache._mmap.close()
+        del self._dens_cache
+        try:
+          os.remove(filename)
+        except:
+          pass
+      self._dens_cache = None
+      self._dens_list = None
+
+  def config_bgcolor(self):
+    dialog = BGColorDialog(self)
+    exec_qt(dialog)
+
+  def set_bgcolors(self, dialog):
+    self.bgcolorbytype = dialog.typeBox.isChecked()
+    background_color['F'] = dialog.FColorButton.color.getRgbF()[0:3]
+    background_color['I'] = dialog.IColorButton.color.getRgbF()[0:3]
+    background_color['1'] = dialog.R1ColorButton.color.getRgbF()[0:3]
+    background_color['2'] = dialog.R2ColorButton.color.getRgbF()[0:3]
+    background_color['3'] = dialog.R3ColorButton.color.getRgbF()[0:3]
+    background_color['S'] = dialog.SColorButton.color.getRgbF()[0:3]
+    background_color['D'] = dialog.DColorButton.color.getRgbF()[0:3]
+    background_color['?'] = dialog.mainColorButton.color.getRgbF()[0:3]
+    dialog.accept()
+    self.typeButtonGroup_changed()
+
+  def config_lights(self):
+    dialog = LightsDialog(self)
+    exec_qt(dialog)
+
+  def set_lights(self, dialog):
+    try:
+      light = self.ren.GetLights().GetItemAsObject(0)
+      (e, a) = (float(dialog.light1e.text()), float(dialog.light1a.text()))
+      light.SetPosition(self.light_pos(e, a))
+      light.SetIntensity(float(dialog.light1w.text()))
+      light = self.ren.GetLights().GetItemAsObject(1)
+      (e, a) = (float(dialog.light2e.text()), float(dialog.light2a.text()))
+      light.SetPosition(self.light_pos(e, a))
+      light.SetIntensity(float(dialog.light2w.text()))
+      light = self.ren.GetLights().GetItemAsObject(2)
+      (e, a) = (float(dialog.light3e.text()), float(dialog.light3a.text()))
+      light.SetPosition(self.light_pos(e, a))
+      light.SetIntensity(float(dialog.light3w.text()))
+    except:
+      pass
+    dialog.accept()
+    self.vtk_update()
+
+  def build_surface(self):
+    if (self.xyz is None):
+      return
+    if (self.otherfile):
+      return
+    if (self.isGrid):
+      self.setStatus('Reading...')
+    else:
+      self.setStatus('Computing...')
+    self.cancelButton.setEnabled(True)
+    self.cancelButton.show()
+    if (self._computeVolumeThread is not None):
+      self._computeVolumeThread.wait()
+    dens_type = ''
+    dt = self.orbitalButton.currentText()
+    if (dt == 'Transition density'):
+      dens_type = 'transition'
+    elif (dt == 'Unrelaxed diff. density'):
+      dens_type = 'unrelaxed'
+    elif (dt == 'Hole density'):
+      dens_type = 'hole'
+    elif (dt == 'Particle density'):
+      dens_type = 'particle'
+    elif (dt == 'Attachment density'):
+      dens_type = 'attachment'
+    elif (dt == 'Detachment density'):
+      dens_type = 'detachment'
+    self._computeVolumeThread = ComputeVolume(self, cache=self._cache_file, dens_type=dens_type)
+    self._computeVolumeThread.disable_list = [self.setScratchAction, self.densityTypeGroup, self.rootGroup, self.irrepGroup, self.orbitalGroup, self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.fitBoxAction, self.gradientBox, self.gradientGroup, self.transformDock]
+    self._computeVolumeThread.finished.connect(self.volume_computed)
+    self._computeVolumeThread.start()
+
+  def volume_computed(self):
+    self.cancelButton.setEnabled(False)
+    self.cancelButton.hide()
+    points = self.xyz.GetInput()
+    try:
+      vtkmo = numpy_support.numpy_to_vtk(self._computeVolumeThread.data.flatten('F'), 1, vtk.VTK_DOUBLE)
+    except AttributeError:
+      if (type(self._computeVolumeThread.data) is str):
+        self.show_error(self._computeVolumeThread.data)
+      vtkmo = numpy_support.numpy_to_vtk(1e-6*(np.random.rand(points.GetNumberOfPoints())-0.5), 1, vtk.VTK_DOUBLE)
+    vtkmo.SetName('Values')
+    self._computeVolumeThread.quit()
+    self._computeVolumeThread.wait()
+    points.GetPointData().SetScalars(vtkmo)
+    if (self._newgrid):
+      self.ready = False
+      self._newgrid = False
+      transform = self.xyz.GetTransform()
+      # Create the isosurface
+      c = vtk.vtkContourFilter()
+      try:
+        c.SetInputData(points)
+      except AttributeError:
+        c.SetInput(points)
+      t = vtk.vtkTransformPolyDataFilter()
+      t.SetTransform(transform)
+      t.SetInputConnection(c.GetOutputPort())
+      # split positive and negative parts to get good normals
+      pos = vtk.vtkClipPolyData()
+      pos.SetInputConnection(t.GetOutputPort())
+      neg = vtk.vtkClipPolyData()
+      neg.InsideOutOn()
+      neg.SetInputConnection(t.GetOutputPort())
+      rvneg = vtk.vtkReverseSense()
+      rvneg.SetInputConnection(neg.GetOutputPort())
+      rvneg.ReverseCellsOn()
+      rvneg.ReverseNormalsOn()
+      fix_normals = vtkRenameArrayFilter()
+      fix_normals.SetInputConnection(rvneg.GetOutputPort())
+      fix_normals.SetIndex(1)
+      fix_normals.SetName('Normals')
+      tot = vtk.vtkAppendPolyData()
+      tot.AddInputConnection(pos.GetOutputPort())
+      tot.AddInputConnection(fix_normals.GetOutputPort())
+      rv = vtk.vtkReverseSense()
+      rv.SetInputConnection(tot.GetOutputPort())
+      rv.SetReverseCells(transform.GetMatrix().Determinant() < 0)
+      self.surface = vtk.vtkActor()
+      sh = AOIShader(texture=self.textureDock)
+      if (isinstance(sh, vtk.vtkOpenGLPolyDataMapper)):
+        m = sh
+      else:
+        m = vtk.vtkOpenGLPolyDataMapper()
+        self.surface.SetShaderProperty(sh)
+      m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
+      m.SetInputConnection(rv.GetOutputPort())
+      m.UseLookupTableScalarRangeOn()
+      m.SetLookupTable(self.lut)
+      self.surface.SetMapper(m)
+      self.surface.GetProperty().SetColor(self.textureDock.zerocolor)
+      set_opacity_wrapper(self.surface, self.opacity)
+      self.surface.GetProperty().SetAmbient(self.textureDock.ambient)
+      self.surface.GetProperty().SetDiffuse(self.textureDock.diffuse)
+      self.surface.GetProperty().SetSpecular(self.textureDock.specular)
+      self.surface.GetProperty().SetSpecularPower(self.textureDock.power)
+      self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
+      self.surface.GetProperty().SetInterpolation(self.textureDock.interpolation)
+      self.surface.GetProperty().SetRepresentation(self.textureDock.representation)
+      self.surface.GetProperty().SetLineWidth(self.textureDock.size)
+      self.surface.GetProperty().SetPointSize(self.textureDock.size)
+      # Create the nodal surface
+      cn = vtk.vtkContourFilter()
+      try:
+        cn.SetInputData(points)
+      except AttributeError:
+        cn.SetInput(points)
+      cn.SetNumberOfContours(1)
+      cn.SetValue(0, 0.0)
+      tn = vtk.vtkTransformPolyDataFilter()
+      tn.SetTransform(transform)
+      tn.SetInputConnection(cn.GetOutputPort())
+      rvn = vtk.vtkReverseSense()
+      rvn.SetInputConnection(tn.GetOutputPort())
+      rvn.SetReverseCells(transform.GetMatrix().Determinant() < 0)
+      mn = vtk.vtkPolyDataMapper()
+      mn.SetInputConnection(rvn.GetOutputPort())
+      mn.ScalarVisibilityOff()
+      self.nodes = vtk.vtkActor()
+      self.nodes.SetMapper(mn)
+      self.nodes.GetProperty().SetColor(1, 1, 1)
+      set_opacity_wrapper(self.nodes, 0.5)
+      # Streamlines
+      g = vtk.vtkGradientFilter()
+      g.SetInputConnection(self.xyz.GetOutputPort())
+      a = vtk.vtkAssignAttribute()
+      a.SetInputConnection(g.GetOutputPort())
+      a.Assign('Gradients', 'VECTORS', 'POINT_DATA')
+      b = vtk.vtkArrayCalculator()
+      b.SetInputConnection(a.GetOutputPort())
+      b.AddScalarArrayName('Values')
+      b.SetFunction('abs(Values)')
+      b.SetResultArrayName('Values')
+      b.ReplaceInvalidValuesOn()
+      b.SetReplacementValue(0.0)
+      sl = vtk.vtkStreamTracer()
+      sl.SetInputConnection(b.GetOutputPort())
+      sl.SetIntegratorTypeToRungeKutta45()
+      sl.SetInitialIntegrationStep(0.1)
+      sl.SetMinimumIntegrationStep(1e-6) # make it small enough to be able to converge (see below)
+      sl.SetTerminalSpeed(1e-8)          # affects tails, but also convergence to stationary points
+      sl.SetMaximumNumberOfSteps(100)
+      sl.SetMaximumPropagation(100)
+      sl.SetIntegrationDirection(self.directionButtonGroup.checkedId())
+      sl.SetComputeVorticity(False)
+      lut = vtk.vtkLookupTable()
+      lut.SetAlphaRange(0.2, 0.8)
+      lut.SetHueRange(0.75, 0)
+      lut.SetScaleToLog10()
+      lut.Build()
+      sss = vtk.vtkSphereSource()
+      slm = vtk.vtkPolyDataMapper()
+      slm.SetInputConnection(sl.GetOutputPort())
+      slm.InterpolateScalarsBeforeMappingOn()
+      slm.SetLookupTable(lut)
+      slm.SetScalarRange(1e-5, 2)
+      self.gradient = vtk.vtkActor()
+      self.gradient.SetMapper(slm)
+      set_opacity_wrapper(self.gradient, 0.1)
+      self.gradient.GetProperty().SetLineWidth(3)
+    if ((self.orbital == -2) and self.num_laplacian):
+      # Remove outer points from Laplacian
+      e = vtk.vtkExtractVOI()
+      try:
+        e.SetInputData(points)
+      except AttributeError:
+        e.SetInput(points)
+      subgrid = list(points.GetExtent())
+      subgrid[0] += 1
+      subgrid[2] += 1
+      subgrid[4] += 1
+      subgrid[1] -= 1
+      subgrid[3] -= 1
+      subgrid[5] -= 1
+      e.SetVOI(subgrid)
+      c = get_input_type(self.surface.GetMapper(), vtk.vtkContourFilter)
+      c.SetInputConnection(e.GetOutputPort())
+      cn = get_input_type(self.nodes.GetMapper(), vtk.vtkContourFilter)
+      cn.SetInputConnection(e.GetOutputPort())
+    else:
+      c = get_input_type(self.surface.GetMapper(), vtk.vtkContourFilter)
+      e = c.GetInputAlgorithm()
+      if (isinstance(e, vtk.vtkExtractVOI)):
+        try:
+          c.SetInputData(e.GetInput())
+        except AttributeError:
+          c.SetInput(e.GetInput())
+        cn = get_input_type(self.nodes.GetMapper(), vtk.vtkContourFilter)
+        try:
+          cn.SetInputData(e.GetInput())
+        except AttributeError:
+          cn.SetInput(e.GetInput())
+    self.set_gradient_source()
+    b = get_input_type(self.gradient.GetMapper(), vtk.vtkArrayCalculator)
+    b.Update()
+    self.gradient.GetMapper().SetScalarRange(b.GetOutput().GetScalarRange())
+    # If interrupted the surface is probably incomplete
+    if (self.interrupt):
+      self.surface.GetMapper().SetScalarVisibility(False)
+      self.surface.GetProperty().SetColor(1.0, 0.8, 1.0)
+      self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
+    else:
+      self.surface.GetMapper().SetScalarVisibility(self.orbital != 0)
+      self.surface.GetProperty().SetColor(self.textureDock.zerocolor)
+      self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
+    self.update_range()
+    self.toggle_surface()
+    self.toggle_nodes()
+    self.toggle_gradient()
+    self.ready = True
+    enabled = (self.orbital is not None) and (self.orbital > 0)
+    self.type_setEnabled(enabled)
+    self.set_typeButtonGroup()
+    self.set_panel()
+    if (self.interrupt):
+      self.interrupt.put(False)
+      self.setStatus('Interrupted.', force=True)
+    else:
+      self.setStatus('Ready.', force=True)
+
+  def set_gradient_source(self):
+    if (self.gradient is None):
+      return
+    seeds = vtk.vtkAppendPolyData()
+    for i in self.orbitals.centers:
+      s = vtk.vtkSphereSource()
+      s.SetCenter(i['xyz'])
+      s.SetThetaResolution(self.lineDensity)
+      s.SetPhiResolution(self.lineDensity)
+      s.SetRadius(self.startRadius)
+      seeds.AddInputConnection(s.GetOutputPort())
+    sl = get_input_type(self.gradient.GetMapper(), vtk.vtkStreamTracer)
+    sl.SetSourceConnection(seeds.GetOutputPort())
+    sl.SetMaximumNumberOfSteps(self.maxSteps)
+    self.vtk_update()
+
+  def update_range(self):
+    minval, maxval = self.xyz.GetInput().GetScalarRange()
+    if (maxval*minval < 0):
+      maxval = max(abs(minval), abs(maxval))
+      minval = 0.0
+    else:
+      minval, maxval = (min(abs(minval), abs(maxval)), max(abs(minval), abs(maxval)))
+    if (maxval == 0):
+      maxval = 1.0
+    if (minval < 100):
+      maxval = min(maxval, 100)
+    if (maxval == minval):
+      maxval *= 1.1
+    if (minval == 0):
+      minval = np.nanmin(abs(numpy_support.vtk_to_numpy(self.xyz.GetInput().GetPointData().GetScalars())))
+      minval = max(minval, 1e-6*maxval)
+    self._minval, self._maxval = (minval, maxval)
+    self.isovalue = self.isovalue
+
+  def densityTypeButton_changed(self, value):
+    if (value >= 0):
+      self.dens = str(self.densityTypeButton.currentText())
+
+  def rootButton_changed(self, value):
+    if (value >= 0):
+      index = self.rootButton.currentIndex()
+      try:
+        self.root = self.rootButton.itemData(index).toPyObject()
+      except AttributeError:
+        self.root = self.rootButton.itemData(index)
+
+  def irrepButton_changed(self, value):
+    if (value >= 0):
+      self.irrep = self.irrepButton.currentText()
+
+  def orbitalButton_changed(self, value):
+    if (value < 0):
+      return
+    try:
+      self.orbital = self.orbitalButton.currentData()
+    except AttributeError:
+      index = self.orbitalButton.currentIndex()
+      if (index < 0):
+        self.orbital = None
+      else:
+        try:
+          self.orbital, _ = self.orbitalButton.itemData(index).toInt()
+        except AttributeError:
+          self.orbital = self.orbitalButton.itemData(index)
+
+  def spinButton_changed(self, value):
+    if (value >= 0):
+      self.spin = self.spinButton.currentText()
+
+  def isovalueSlider_changed(self, value):
+    logrange = np.log(self._maxval/self._minval)
+    reldist = (value - self.isovalueSlider.minimum())/(self.isovalueSlider.maximum() - self.isovalueSlider.minimum())
+    new = self._maxval * np.exp(-reldist*logrange)
+    self.isovalue = new
+
+  def isovalueBox_changed(self, fix=False):
+    try:
+      value = float(self.isovalueBox.text())
+      assert 0.0 < value
+      if (not fix):
+        self.isovalue = value
+    except:
+      pass
+    if (fix):
+      fix_box(self.isovalueBox, '{0:.4g}'.format(self.isovalue))
+
+  def opacitySlider_changed(self, value):
+    new = (value - self.opacitySlider.minimum())/(self.opacitySlider.maximum() - self.opacitySlider.minimum())
+    self.opacity = new
+
+  def opacityBox_changed(self, fix=False):
+    try:
+      value = float(self.opacityBox.text())
+      assert 0.0 <= value <= 1.0
+      if (not fix):
+        self.opacity = value
+    except:
+      pass
+    if (fix):
+      fix_box(self.opacityBox, '{0:.2f}'.format(self.opacity))
+
+  def collapse_options(self):
+    if (self.collapseButton.isChecked()):
+      for widget in self.optionsDock.collapse_list:
+        widget.setMaximumHeight(0)
+      shortcut = self.collapseButton.shortcut()
+      self.collapseButton.setText('Show options')
+      self.collapseButton.setShortcut(shortcut)
+    else:
+      for widget in self.optionsDock.collapse_list:
+        widget.setMaximumHeight(16777215)
+      shortcut = self.collapseButton.shortcut()
+      self.collapseButton.setText('Collapse')
+      self.collapseButton.setShortcut(shortcut)
+
+  def show_list(self):
+    if (self.listButton.isChecked()):
+      self.listDock.show()
+    else:
+      self.listDock.hide()
+
+  def show_mosaic(self):
+    if (self.mosaicButton.isChecked()):
+      if (self.mosaicWindow is None):
+        self.mosaicWindow = MosaicWindow(self)
+      if (not self.mosaicWindow.prepare_to_open()):
+        self.mosaicButton.setChecked(False)
+        return
+      self.mosaicWindow.set_pos()
+      self.mosaicWindow.show()
+      self.mosaicWindow.activateWindow()
+      self.mosaicWindow.sync()
+    elif (self.mosaicWindow is not None):
+      self.mosaicWindow.hide()
+
+  def update_mosaic_button(self):
+    has_orbs = (self.MO is not None) and any([not o.get('hide') for o in self.MO])
+    self.mosaicButton.setEnabled(has_orbs)
+
+  def show_texture(self):
+    if (self.textureButton.isChecked()):
+      self.textureDock.set_pos()
+      self.textureDock.show()
+    else:
+      self.textureDock.hide()
+
+  def toggle_surface(self):
+    if (self.surface is None):
+      return
+    if (self.surfaceBox.isChecked()):
+      self.surface.VisibilityOn()
+    else:
+      self.surface.VisibilityOff()
+    self.vtk_update()
+
+  def sign_changed(self):
+    self.isovalue += 0
+
+  def toggle_nodes(self):
+    if (self.nodes is None):
+      return
+    if (self.nodesBox.isChecked()):
+      self.nodes.VisibilityOn()
+    else:
+      self.nodes.VisibilityOff()
+    self.vtk_update()
+
+  def molecule_changed(self, new):
+    if (self.mol is None):
+      return
+    self.set_representation(new)
+    self.vtk_update()
+
+  def set_representation(self, rep):
+    if (rep == 3):
+      self.mol.VisibilityOff()
+      self.mol_nb.VisibilityOff()
+    else:
+      self.mol.VisibilityOn()
+      self.toggleMM(self.hideMMAction.isChecked())
+      mm = self.mol.GetMapper()
+      mm_nb = self.mol_nb.GetMapper()
+      if (rep == 0):
+        mm.SetAtomicRadiusTypeToVDWRadius()
+        mm.SetAtomicRadiusScaleFactor(0.3)
+        mm.SetRenderBonds(True)
+        mm_nb.SetAtomicRadiusTypeToVDWRadius()
+      elif (rep == 1):
+        mm.SetAtomicRadiusTypeToUnitRadius()
+        mm.SetAtomicRadiusScaleFactor(0.075)
+        mm.SetRenderBonds(True)
+        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+      elif (rep == 2):
+        mm.SetAtomicRadiusTypeToCustomArrayRadius()
+        mm.SetRenderBonds(False)
+        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+
+  def update_names(self):
+    if ((self.names is None) or (self.orbitals is None)):
+      return
+    hide_mm = self.hideMMAction.isChecked()
+    pts = vtk.vtkPoints()
+    vtkl = vtk.vtkStringArray()
+    vtkl.SetName('labels')
+    shown_active = []
+    for c, show, has_b in zip(self.orbitals.centers, self._show_names, self._atom_has_basis):
+      if (has_b or (not hide_mm)):
+        shown_active.append(show)
+        if (show):
+          pts.InsertNextPoint(*c['xyz'])
+          vtkl.InsertNextValue(c['name'])
+    pd = vtk.vtkPolyData()
+    pd.SetPoints(pts)
+    pd.GetPointData().AddArray(vtkl)
+    l = self.names.GetMapper()
+    try:
+      l.SetInputData(pd)
+    except AttributeError:
+      l.SetInput(pd)
+    self.namesBox.blockSignals(True)
+    if (shown_active and all(shown_active)):
+      self.namesBox.setCheckState(Qt.Checked)
+      self.namesBox.setTristate(False)
+    elif (any(shown_active)):
+      self.namesBox.setCheckState(Qt.PartiallyChecked)
+    else:
+      self.namesBox.setCheckState(Qt.Unchecked)
+      self.namesBox.setTristate(False)
+    self.namesBox.blockSignals(False)
+    if (any(shown_active)):
+      self.names.VisibilityOn()
+    else:
+      self.names.VisibilityOff()
+    self.vtk_update()
+
+  def toggle_names(self, state=None):
+    if (self.names is None):
+      return
+    if (state is not None):
+      if (state == Qt.PartiallyChecked):
+        self.namesBox.blockSignals(True)
+        self.namesBox.setCheckState(Qt.Checked)
+        self.namesBox.setTristate(False)
+        self.namesBox.blockSignals(False)
+      else:
+        self.namesBox.setTristate(False)
+      self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
+    elif (self.namesBox.checkState() != Qt.PartiallyChecked):
+      self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
+    self.update_names()
+
+  def left_button_press(self, obj, event):
+    if (self.iren.GetShiftKey() or self.iren.GetControlKey() or self.iren.GetAltKey()):
+      self._click_pos = None
+    else:
+      self._click_pos = self.iren.GetEventPosition()
+    obj.OnLeftButtonDown()
+
+  def left_button_release(self, obj, event):
+    obj.OnLeftButtonUp()
+    if (self._click_pos is None):
+      return
+    pos = self.iren.GetEventPosition()
+    click_pos = self._click_pos
+    self._click_pos = None
+    if ((pos[0] - click_pos[0])**2 + (pos[1] - click_pos[1])**2 <= 9):
+      self.pick_atom(*pos)
+
+  def pick_atom(self, x, y, ren=None):
+    if ((self.orbitals is None) or (self.mol is None) or (self.names is None)):
+      return
+    if (ren is None):
+      ren = self.ren
+    rep = self.moleculeButton.currentIndex()
+    hide_mm = self.hideMMAction.isChecked()
+    shown = np.array(self._show_names, dtype=bool)
+    if (rep == 0):
+      radii = np.where(shown & (self._atom_r_vdw == 0.0), self._atom_r_nuc, self._atom_r_vdw)
+    elif (rep == 1):
+      radii = np.where(self._atom_has_basis, 0.075, self._atom_r_nuc)
+    elif (rep == 2):
+      radii = self._atom_r_nuc.copy()
+    else:
+      radii = np.where(shown, self._atom_r_nuc, 0.0)
+    if (hide_mm):
+      radii = np.where(self._atom_has_basis, radii, 0.0)
+    if (not np.any(radii > 0.0)):
+      return
+    ren.SetDisplayPoint(x, y, 0.0)
+    ren.DisplayToWorld()
+    p0 = np.array(ren.GetWorldPoint())
+    p0 = p0[:3] / p0[3]
+    ren.SetDisplayPoint(x, y, 1.0)
+    ren.DisplayToWorld()
+    p1 = np.array(ren.GetWorldPoint())
+    p1 = p1[:3] / p1[3]
+    d = p1 - p0
+    norm = np.linalg.norm(d)
+    if (norm == 0.0):
+      return
+    d /= norm
+    v = self._atom_xyz - p0
+    t_proj = np.dot(v, d)
+    b2 = np.einsum('ij,ij->i', v, v) - t_proj**2
+    r2 = radii**2
+    hit = (radii > 0.0) & (b2 <= r2) & (t_proj >= 0.0)
+    if (not np.any(hit)):
+      return
+    t_hit = np.where(hit, t_proj - np.sqrt(np.maximum(0.0, r2 - b2)), np.inf)
+    idx = int(np.argmin(t_hit))
+    self._show_names[idx] = not self._show_names[idx]
+    self.update_names()
+
+  def toggle_box(self):
+    if (self.box is None):
+      return
+    if (self.boxBox.isChecked()):
+      self.box.VisibilityOn()
+      if (self.axes is not None):
+        self.axes.VisibilityOn()
+    else:
+      self.box.VisibilityOff()
+      if (self.axes is not None):
+        self.axes.VisibilityOff()
+    self.vtk_update()
+
+  def toggle_gradient(self):
+    if (self.gradient is None):
+      return
+    if (self.gradientBox.isChecked()):
+      self.gradient.VisibilityOn()
+    else:
+      self.gradient.VisibilityOff()
+    self.vtk_update()
+
+  def reset_type(self):
+    orb = self.MO[self.orbital-1]
+    orb.pop('newtype', None)
+    self.set_typeButtonGroup()
+
+  def type_setEnabled(self, enabled):
+    self.typeLabel.setEnabled(enabled)
+    self.typeGroup.setEnabled(enabled)
+    self.resetButton.setEnabled(enabled)
+
+  def typeButtonGroup_changed(self):
+    try:
+      tp = str(self.typeButtonGroup.checkedButton().text())
+    except AttributeError:
+      tp = '?'
+    tp = tp.replace('&', '')
+    if ((self.orbital is None) or (self.MO is None)):
+      return
+    if (self.orbital > 0):
+      orb = self.MO[self.orbital-1]
+      item = self.orbitalButton.findData(self.orbital)
+      old = orb['type']
+      if (tp == old):
+        orb.pop('newtype', None)
+      else:
+        orb['newtype'] = tp
+      self.orbitalButton.setItemText(item, self.orb_to_list(self.orbital, orb))
+    self.update_mosaic_button()
+    self.ren.SetBackground(*background_color[tp if self.bgcolorbytype else '?'])
+    self.vtk_update()
+    self.set_panel()
+
+  def set_typeButtonGroup(self):
+    init = self.typeButtonGroup.checkedId()
+    if ((self.orbital is None) or (self.MO is None)):
+      tp = '?'
+    else:
+      if (self.orbital < 1):
+        tp = ''
+      else:
+        orb = self.MO[self.orbital-1]
+        try:
+          tp = orb.get('newtype', orb['type'])
+        except:
+          tp = ''
+    if (tp == 'F'):
+      self.frozenButton.setChecked(True)
+    elif (tp == 'I'):
+      self.inactiveButton.setChecked(True)
+    elif (tp == '1'):
+      self.RAS1Button.setChecked(True)
+    elif (tp == '2'):
+      self.RAS2Button.setChecked(True)
+    elif (tp == '3'):
+      self.RAS3Button.setChecked(True)
+    elif (tp == 'S'):
+      self.secondaryButton.setChecked(True)
+    elif (tp == 'D'):
+      self.deletedButton.setChecked(True)
+    else:
+      self.typeButtonGroup.setExclusive(False)
+      for b in self.typeButtonGroup.buttons():
+        b.setChecked(False)
+      self.typeButtonGroup.setExclusive(True)
+    if (self.typeButtonGroup.checkedId() != init):
+      self.typeButtonGroup_changed()
+
+  def set_panel(self):
+    # Update the description text
+    if (self.orbital is None):
+      tp = ''
+    elif (self.orbital > 0):
+      tp = self.MO[self.orbital-1]['type']
+    elif (self.orbital < 1):
+      tp = '2'
+    else:
+      tp = '?'
+    text = ''
+    try:
+      if (len(self.MO) == len(self.orbitals.base_MO[0])):
+        modified = not np.allclose(self.MO[self.orbital-1]['coeff'], self.orbitals.base_MO[0][self.orbital-1]['coeff'])
+      else:
+        modified = True
+    except (TypeError, KeyError, AttributeError):
+      modified = False
+    if (self.rootGroup.isEnabled()):
+      if (self.orbitals.wf in ['PT2', 'SI']):
+        state = 'State'
+      else:
+        state = 'Root'
+      if (len(self.MO) == 0):
+        text = 'Nothing\n'
+      elif ((not modified) and (self.orbital > 0)):
+        if (self.orbitals.wf == 'PT2'):
+          text = 'Reference\n'
+        else:
+          text = 'State average\n'
+      elif (self.dens in ['State', 'Spin']):
+        if (self.root == 0):
+          if (self.orbitals.wf == 'PT2'):
+            text = 'Reference\n'
+          elif (self.orbitals.wf == 'SI'):
+            text = 'Average\n'
+          else:
+            text = 'State average\n'
+        else:
+          text = '{0} {1}\n'.format(state, self.rootButton.currentText().split(':')[0])
+      elif (self.dens == 'Difference'):
+        text = 'Difference from {0} {1} to {2}\n'.format(state.lower(), *self.rootButton.currentText().split(u' → '))
+      elif (self.dens.startswith('Transition')):
+        ttype = self.spin
+        if ('(alpha)' in self.dens):
+          ttype = 'alpha, {0}'.format(ttype)
+        elif ('(beta)' in self.dens):
+          ttype = 'beta, {0}'.format(ttype)
+        text = 'Transition ({0}) from {1} {2} to {3}\n'.format(ttype, state.lower(), *self.rootButton.currentText().split(u' → '))
+      elif (self.dens == 'WFA'):
+        text = 'WFA ({0})'.format(self.rootButton.currentText())
+        if (self.spin):
+          text += ' ({0})'.format(self.spin)
+        text += '\n'
+    if (self.orbital is None):
+      pass
+    elif ((self.orbital <= 0) and (len(self.MO) > 0)):
+      text += '{0} ({1:.4f} electrons)'.format(self.orbitalButton.currentText(), self.orbitals.total_occup)
+    else:
+      if (self.orbital is not None):
+        orb = self.MO[self.orbital-1]
+        tp = orb.get('newtype', orb['type'])
+        if ('label' in orb):
+          text += orb['label']
+        else:
+          if (self.nosym):
+            sym = ''
+          else:
+            m = [o['sym'] for o in self.MO[:self.orbital]].count(orb['sym'])
+            sym = ' [{0}, {1}]'.format(orb['sym'], m)
+          text += '#{0}{1}   E: {2:.6f}   occ: {3:.4f}   {4}'.format(self.orbital, sym, orb['ene'], orb['occup'], tp)
+    # Update the counts
+    irrep = [i for i in self.orbitals.irrep if (i != 'z')]
+    nsym = len(irrep)
+    types = {k:[0]*nsym for k in ['F', 'I', '1', '2', '3', 'S', 'D']}
+    for o in self.MO:
+      try:
+        sym = irrep.index(o['sym'])
+        tp = o.get('newtype', o['type'])
+        if (tp in types):
+          types[tp][sym] += 1
+      except:
+        pass
+    text += '\n' + '   '.join(['{0}: {1}'.format(i, ','.join(map(str, types[i]))) for i in ['F', 'I', '1', '2', '3', 'S', 'D'] if (sum(types[i]) > 0)])
+    if (self.panel is None):
+      self.panel = vtk.vtkTextActor()
+      if (self.monoFont is not None):
+        self.panel.GetTextProperty().SetFontFamily(vtk.VTK_FONT_FILE)
+        self.panel.GetTextProperty().SetFontFile('/usr/share/fonts/truetype/droid/DroidSansMono.ttf')
+      self.panel.GetTextProperty().SetFontSize(12)
+      self.panel.GetTextProperty().SetLineSpacing(1.2)
+      self.panel.GetTextProperty().SetBackgroundOpacity(0.1)
+      self.panel.SetPosition(5, 5)
+      self.panel.SetWidth(300)
+      self.panel.SetHeight(300)
+    self.panel.SetInput(text)
+    self.vtk_update()
+
+  def boxSizeBox_changed(self):
+    try:
+      value = [float(i) for i in re.split(r'[ ,]+', str(self.boxSizeBox.text()).strip())]
+      assert (len(value) == 3) and all([i > 0 for i in value])
+      self.boxSize = value
+      self.boxSizeBox.blockSignals(True)
+      self.boxSizeBox.setText('{0}, {1}, {2}'.format(*self.boxSize))
+      self.boxSizeBox.blockSignals(False)
+    except Exception as e:
+      self.boxSizeBox.blockSignals(True)
+      if (self.boxSize is None):
+        self.boxSizeBox.setText('')
+      else:
+        self.boxSizeBox.setText('{0}, {1}, {2}'.format(*self.boxSize))
+      self.boxSizeBox.blockSignals(False)
+
+  def edit_transform(self):
+    if (self.transformButton.isChecked()):
+      self.transformDock.set_pos()
+      self.transformDock.show()
+    else:
+      self.transformDock.hide()
+
+  def gridPointsBox_changed(self):
+    try:
+      value = int(self.gridPointsBox.text())
+      assert 2 <= value <= 200
+      self.gridPoints = value
+    except:
+      self.gridPointsBox.blockSignals(True)
+      if (self.gridPoints is None):
+        self.gridPointsBox.setText('')
+      else:
+        self.gridPointsBox.setText('{0}'.format(self.gridPoints))
+      self.gridPointsBox.blockSignals(False)
+
+  def toggle_gradient_options(self):
+    if (self.gradientGroup.isVisible()):
+       self.gradientGroup.hide()
+       self.showGradientButton.setArrowType(Qt.RightArrow)
+    else:
+       self.gradientGroup.show()
+       self.showGradientButton.setArrowType(Qt.LeftArrow)
+
+  def lineDensityBox_changed(self):
+    try:
+      value = int(self.lineDensityBox.text())
+      assert 2 <= value <= 50
+      self.lineDensity = value
+    except:
+      self.lineDensityBox.blockSignals(True)
+      if (self.lineDensity is None):
+        self.lineDensityBox.setText('')
+      else:
+        self.lineDensityBox.setText('{0}'.format(self.lineDensity))
+      self.lineDensityBox.blockSignals(False)
+
+  def startRadiusBox_changed(self):
+    try:
+      value = float(self.startRadiusBox.text())
+      assert 0 <= value
+      self.startRadius = value
+    except:
+      self.startRadiusBox.blockSignals(True)
+      if (self.startRadius is None):
+        self.startRadiusBox.setText('')
+      else:
+        self.startRadiusBox.setText('{0}'.format(self.startRadius))
+      self.startRadiusBox.blockSignals(False)
+
+  def maxStepsBox_changed(self):
+    try:
+      value = int(self.maxStepsBox.text())
+      assert 0 <= value
+      self.maxSteps = value
+    except:
+      self.maxStepsBox.blockSignals(True)
+      if (self.maxSteps is None):
+        self.maxStepsBox.setText('')
+      else:
+        self.maxStepsBox.setText('{0}'.format(self.maxSteps))
+      self.maxStepsBox.blockSignals(False)
+
+  def directionButtonGroup_changed(self):
+    sl = get_input_type(self.gradient.GetMapper(), vtk.vtkStreamTracer)
+    sl.SetIntegrationDirection(self.directionButtonGroup.checkedId())
+    self.vtk_update()
+
+  def cancel(self):
+    if ((self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning()):
+      self.interrupt.put(True)
+    elif ((self.mosaicWindow is not None) and self.mosaicWindow._computing):
+      self.interrupt.put(True)
+
+  def write_hdf5(self, *args):
+    if (self.orbitals.type != 'hdf5'):
+      return
+    result = QFileDialog.getSaveFileName(self, 'Save HDF5')
+    try:
+      filename, _ = result
+    except ValueError:
+      filename = result
+    if (not filename):
+      return
+    self._write_hdf5(filename)
+
+  def _write_hdf5(self, filename):
+    notes = [n['note'] for n in self.notes]
+    if (any(notes)):
+      self.orbitals.notes = notes
+    else:
+      self.orbitals.notes = None
+    try:
+      self.orbitals.write_hdf5(str(filename))
+    except Exception as e:
+      error = 'Error writing hdf5 file {0}:\n{1}'.format(filename, e)
+      traceback.print_exc()
+      self.show_error(error)
+
+  def write_inporb(self, *args):
+    if (not self.haveInpOrb):
+      return
+    result = QFileDialog.getSaveFileName(self, 'Save InpOrb')
+    try:
+      filename, _ = result
+    except ValueError:
+      filename = result
+    if (not filename):
+      return
+    self._write_inporb(filename)
+
+  def _write_inporb(self, filename):
+    try:
+      if (self.orbitals.inporb == 'gen'):
+        self.orbitals.create_inporb(filename, self.MO)
+      else:
+        self.patch_inporb(filename)
+    except Exception as e:
+      error = 'Error writing inporb file {0}:\n{1}'.format(filename, e)
+      traceback.print_exc()
+      self.show_error(error)
+
+  def write_cube(self, *args):
+    if (self.surface is None):
+      return
+    result = QFileDialog.getSaveFileName(self, 'Save cube')
+    try:
+      filename, _ = result
+    except ValueError:
+      filename = result
+    if (not filename):
+      return
+    try:
+      data = self.xyz.GetInput()
+      ngrid = [0, 0, 0]
+      data.GetDimensions(ngrid)
+      grid = data.GetSpacing()
+      orig = list(data.GetOrigin())
+      transform = self.xyz.GetTransform().GetMatrix()
+      try:
+        note = ' {0}'.format(self.notes[self.orbital-1]['note'])
+      except:
+        note = ''
+      with open(filename, 'w') as f:
+        f.write('File generated by {0} from {1}\n'.format(__appname__, self.filename))
+        f.write('{0} {1}\n'.format(self.orbitalButton.currentText(), note))
+        orig.append(1.0)
+        transform.MultiplyPoint(orig, orig)
+        f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(len(self.orbitals.centers), *orig))
+        for i in range(3):
+          axis = [0, 0, 0, 0]
+          axis[i] = grid[i]
+          axis = transform.MultiplyPoint(axis)
+          f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(ngrid[i], *axis))
+        for c in self.orbitals.centers:
+          f.write('{0:5d} {0:11.6f} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(c['Z'], *c['xyz']))
+        vol = numpy_support.vtk_to_numpy(data.GetPointData().GetScalars()).reshape(ngrid[::-1]).T
+        for x in vol:
+          for y in x:
+            f.write('\n'.join(wrap_list(y, 6, '{:13.5E}')))
+            f.write('\n')
+    except Exception as e:
+      error = 'Error writing cube file {0}:\n{1}'.format(filename, e)
+      traceback.print_exc()
+      self.show_error(error)
+
+  def overwrite(self):
+    if (self.orbitals.type != 'hdf5'):
+      return
+    message = 'Are you sure you want to overwrite the current file?<br/>{}'.format(self.orbitals.file)
+    if (QMessageBox.question(self, 'Overwrite?', message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes):
+      return
+    if (self.orbitals.file == self.orbitals.h5file):
+      self._write_hdf5(self.orbitals.file)
+    else:
+      self._write_inporb(self.orbitals.file)
+
+  # Copy an InpOrb file, changing header and index section
+  def patch_inporb(self, outfile):
+    with open(self.orbitals.file, 'r') as f:
+      f.seek(self.orbitals.inporb)
+      # Write to a temporary file if overwriting
+      if (outfile == self.orbitals.file):
+        fo = TemporaryFile(mode='w+', dir=self._tmpdir)
+      else:
+        fo = open(outfile, 'w')
+      line = f.readline()
+      while (line != ''):
+        fo.write(line)
+        line = f.readline()
+        # In the header, modify only the title, but read numbers of orbitals
+        if (line.startswith('#INFO')):
+          fo.write(line)
+          line = f.readline()
+          fo.write('* File generated by {0} from {1}\n'.format(__appname__, self.filename))
+          line = f.readline()
+          fo.write(line)
+          line = f.readline()
+          fo.write(line)
+          line = f.readline()
+          fo.write(line)
+          line = f.readline()
+          fo.write(line)
+          line = f.readline()
+        # Read the existing index section
+        if (line.startswith('#INDEX')):
+          fo.write(line)
+          index = []
+          line = f.readline()
+          while (line and (line.lstrip()[0] not in ['#', '<'])):
+            if (line[0] == '*'):
+              index.append('')
+            else:
+              index[-1] += line.split()[1]
+            line = f.readline()
+          nMO = OrderedDict()
+          for i,l in enumerate(index):
+            nMO[self.orbitals.irrep[i]] = len(l)
+          break
+      if (self.orbitals.MO_b):
+        alphaMO = self.orbitals.MO_a
+      else:
+        alphaMO = self.orbitals.MO
+      index, error = create_index(alphaMO, self.orbitals.MO_b, nMO, old=index)
+      if (index is None):
+        if (error is not None):
+          self.show_error(error)
+          return
+      # Write the new index section
+      fo.write('\n'.join(index))
+      fo.write('\n')
+    # Copy back from temporary file if overwriting
+    if (outfile == self.orbitals.file):
+      fo.seek(0)
+      with open(outfile, 'w') as ffo:
+        for line in fo:
+          ffo.write(line)
+    fo.close()
+
+  def prev_dens(self):
+    if (not self.densityTypeButton.isEnabled()):
+      return
+    self.densityTypeButton.setEnabled(False)
+    index = self.densityTypeButton.currentIndex()
+    if (index > 0):
+      self.densityTypeButton.setCurrentIndex(index-1)
+    self.densityTypeButton.setEnabled(True)
+
+  def next_dens(self):
+    if (not self.densityTypeButton.isEnabled()):
+      return
+    self.densityTypeButton.setEnabled(False)
+    index = self.densityTypeButton.currentIndex()
+    if (index < self.densityTypeButton.count()-1):
+      self.densityTypeButton.setCurrentIndex(index+1)
+    self.densityTypeButton.setEnabled(True)
+
+  def prev_root(self):
+    if (not self.rootButton.isEnabled()):
+      return
+    self.rootButton.setEnabled(False)
+    index = self.rootButton.currentIndex()
+    if (index > 0):
+      self.rootButton.setCurrentIndex(index-1)
+    self.rootButton.setEnabled(True)
+
+  def next_root(self):
+    if (not self.rootButton.isEnabled()):
+      return
+    self.rootButton.setEnabled(False)
+    index = self.rootButton.currentIndex()
+    if (index < self.rootButton.count()-1):
+      self.rootButton.setCurrentIndex(index+1)
+    self.rootButton.setEnabled(True)
+
+  def prev_irrep(self):
+    if (not self.irrepButton.isEnabled()):
+      return
+    self.irrepButton.setEnabled(False)
+    index = self.irrepButton.currentIndex()
+    if (index > 0):
+      self.irrepButton.setCurrentIndex(index-1)
+    self.irrepButton.setEnabled(True)
+
+  def next_irrep(self):
+    if (not self.irrepButton.isEnabled()):
+      return
+    self.irrepButton.setEnabled(False)
+    index = self.irrepButton.currentIndex()
+    if (index < self.irrepButton.count()-1):
+      self.irrepButton.setCurrentIndex(index+1)
+    self.irrepButton.setEnabled(True)
+
+  def prev_orbital(self):
+    if (not self.orbitalButton.isEnabled()):
+      return
+    self.orbitalButton.setEnabled(False)
+    index = self.orbitalButton.currentIndex()
+    if (index > 0):
+      self.orbitalButton.setCurrentIndex(index-1)
+    self.orbitalButton.setEnabled(True)
+
+  def next_orbital(self):
+    if (not self.orbitalButton.isEnabled()):
+      return
+    self.orbitalButton.setEnabled(False)
+    index = self.orbitalButton.currentIndex()
+    if (index < self.orbitalButton.count()-1):
+      self.orbitalButton.setCurrentIndex(index+1)
+    self.orbitalButton.setEnabled(True)
+
+  def select_alpha(self):
+    if (not self.spinButton.isEnabled()):
+      return
+    index = self.spinButton.findText('alpha')
+    if (index < 0):
+      index = self.spinButton.findText('hole')
+    if (index >= 0):
+      self.spinButton.setCurrentIndex(index)
+
+  def select_beta(self):
+    if (not self.spinButton.isEnabled()):
+      return
+    index = self.spinButton.findText('beta')
+    if (index < 0):
+      index = self.spinButton.findText('particle')
+    if (index >= 0):
+      self.spinButton.setCurrentIndex(index)
+
+  def select_natural(self):
+    if (not self.spinButton.isEnabled()):
+      return
+    index = self.spinButton.findText('—')
+    if (index >= 0):
+      self.spinButton.setCurrentIndex(index)
+
+  def toggle_laplacian(self):
+    if (not self.orbitalButton.isEnabled()):
+      return
+    self.num_laplacian = not self.num_laplacian
+    item = self.orbitalButton.findData(-2)
+    if (item >= 0):
+      if (self.num_laplacian):
+        self.orbitalButton.setItemText(item, 'Laplacian (numerical)')
+      else:
+        self.orbitalButton.setItemText(item, 'Laplacian')
+    if (self.orbital == -2):
+      self.build_surface()
+
+  def increase_isovalue(self, more=False):
+    if (not self.isovalueSlider.isEnabled()):
+      return
+    value = self.isovalueSlider.value()
+    if (more):
+      step = self.isovalueSlider.pageStep()
+    else:
+      step = self.isovalueSlider.singleStep()
+    self.isovalueSlider.setValue(value-step)
+
+  def decrease_isovalue(self, more=False):
+    if (not self.isovalueSlider.isEnabled()):
+      return
+    value = self.isovalueSlider.value()
+    if (more):
+      step = self.isovalueSlider.pageStep()
+    else:
+      step = self.isovalueSlider.singleStep()
+    self.isovalueSlider.setValue(value+step)
+
+  def increase_opacity(self, more=False):
+    if (not self.opacitySlider.isEnabled()):
+      return
+    value = self.opacitySlider.value()
+    if (more):
+      step = self.opacitySlider.pageStep()
+    else:
+      step = self.opacitySlider.singleStep()
+    self.opacitySlider.setValue(value+step)
+
+  def decrease_opacity(self, more=False):
+    if (not self.opacitySlider.isEnabled()):
+      return
+    value = self.opacitySlider.value()
+    if (more):
+      step = self.opacitySlider.pageStep()
+    else:
+      step = self.opacitySlider.singleStep()
+    self.opacitySlider.setValue(value-step)
+
+  def prev_sign(self):
+    if (not self.signButton.isEnabled()):
+      return
+    index = self.signButton.currentIndex()
+    index = (index-1) % self.signButton.count()
+    self.signButton.setCurrentIndex(index)
+
+  def next_sign(self):
+    if (not self.signButton.isEnabled()):
+      return
+    index = self.signButton.currentIndex()
+    index = (index+1) % self.signButton.count()
+    self.signButton.setCurrentIndex(index)
+
+  def prev_molecule(self):
+    if (not self.moleculeButton.isEnabled()):
+      return
+    index = self.moleculeButton.currentIndex()
+    index = (index-1) % self.moleculeButton.count()
+    self.moleculeButton.setCurrentIndex(index)
+
+  def next_molecule(self):
+    if (not self.moleculeButton.isEnabled()):
+      return
+    index = self.moleculeButton.currentIndex()
+    index = (index+1) % self.moleculeButton.count()
+    self.moleculeButton.setCurrentIndex(index)
+
+  def show_keys(self):
+    if (self.keymess is None):
+      self.keymess = ScrollMessageBox(self)
+    self.keymess.show()
+    self.keymess.activateWindow()
+
+  def show_about(self):
+    python_version = sys.version
+    vtk_version = vtk.vtkVersion.GetVTKVersion()
+    env = []
+    for var in ['PEGAMOID_NO_QGL', 'PEGAMOID_MAXSCRATCH', 'PEGAMOID_DISABLE_OPACITY', 'PEGAMOID_NUMERICAL_LAPLACIAN']:
+      val = os.environ.get(var, None)
+      if val:
+        env.append('{0}={1}'.format(var, val))
+    if env:
+      env = '<p>' + '<br/>'.join(env) + '</p>'
+    else:
+      env = ''
+    QMessageBox.about(self, 'About {0}'.format(__appname__),
+                      u'''<h2>{0} v{1}</h2>
+                      <p>An orbital viewer ideal for OpenMolcas.<br>
+                      {2}, {3}</p>
+                      <p>{0} can open files in <i>HDF5</i>, <i>Molden</i>, <i>Luscus</i>, <i>grid</i> (ascii) and <i>cube</i> (formatted) formats;
+                      after loading an HDF5 file, it can also read files in <i>InpOrb</i> format.<br>
+                      It can modify orbital types and save the result in <i>HDF5</i> and <i>InpOrb</i> formats, or save the volume data in <i>cube</i> format.</p>
+                      <p>Use and redistribute under the terms of the GNU General Public License.</p>
+                      <p><b>Python</b>: {4}<br>
+                      <b>Qt API</b>: {5}<br>
+                      <b>VTK</b>: {6}</p>
+                      {7}
+                      <p>Settings stored in: {8}</p>
+                      '''.format(__appname__, __version__, __copyright__, __author__, python_version, QtVersion, vtk_version, env, self.settings.fileName())
+                      )
+
+  def show_screenshot(self):
+    if (self.screenshot is None):
+      self.screenshot = TakeScreenshot(self)
+      self.screenshot.set_custom_width(qt_to_py(self.settings.value('Screenshots/width', ''), str))
+      self.screenshot.set_custom_height(qt_to_py(self.settings.value('Screenshots/height', ''), str))
+      self.screenshot.transparentBox.setChecked(qt_to_bool(self.settings.value('Screenshots/transparent', 'true')))
+      self.screenshot.panelBox.setChecked(qt_to_bool(self.settings.value('Screenshots/panel', 'false')))
+    self.screenshot.sync_default_size(force=True)
+    self.screenshot.show()
+    self.screenshot.raise_()
+    self.screenshot.activateWindow()
+
+  def show_error(self, error):
+    msg = QMessageBox()
+    msg.setIcon(QMessageBox.Critical)
+    msg.setText(error)
+    msg.setWindowTitle('Error')
+    msg.setStandardButtons(QMessageBox.Ok)
+    exec_qt(msg)
+    del msg
+
+  def set_scale(self):
+    camera = self.ren.GetActiveCamera()
+    if (camera.GetParallelProjection()):
+      self._prevscale = camera.GetParallelScale()
+    else:
+      self._prevscale = camera.GetDistance()
+
+  def orthographic(self, enabled):
+    camera = self.ren.GetActiveCamera()
+    # Set the orthographic or perspective projection, trying to keep the same scale factor
+    if (enabled):
+      # Zooming in perspective projection changes distance
+      scale = camera.GetDistance()/self._prevscale * camera.GetParallelScale()
+      camera.SetParallelScale(scale)
+      camera.ParallelProjectionOn()
+    else:
+      # Zooming in orthographic projection changes parallel scale
+      factor = self._prevscale/camera.GetParallelScale()
+      camera.Dolly(factor)
+      camera.ParallelProjectionOff()
+    self.set_scale()
+    self.vtk_update()
+
+  def reset_camera(self, restore=False, align=False):
+    if (restore):
+      self.ren.GetActiveCamera().SetFocalPoint(0, 0, 0)
+      if (align):
+        vec = np.reshape(self.transform, (4,4))[0:3,0:3]
+        norm = np.linalg.norm(vec, axis=0)
+        vec = vec/norm
+        self.ren.GetActiveCamera().SetPosition(*vec[:,2])
+        self.ren.GetActiveCamera().SetViewUp(*vec[:,1])
+      else:
+        self.ren.GetActiveCamera().SetPosition(0, 0, 10)
+        self.ren.GetActiveCamera().SetViewUp(0, 1, 0)
+    self.ren.ResetCamera()
+    self.set_scale()
+    self.vtk_update()
+
+  def toggleMM(self, value):
+    if (value or (self.moleculeButton.currentIndex() == 3)):
+      self.mol_nb.VisibilityOff()
+    else:
+      self.mol_nb.VisibilityOn()
+    self.update_names()
+    self.vtk_update()
+
+  def toggleAA(self, value):
+    self.ren.SetUseFXAA(value)
+    self.vtk_update()
+
+  def toggle_axis_widget(self, value):
+    self.axisWidget.SetEnabled(value)
+    if (value):
+      try:
+        self.axisWidget.InteractiveOff()
+      except AttributeError:
+        pass
+    self.vtk_update()
+
+  def sync_mosaic_camera(self, obj=None, event=None):
+    if (self._syncing):
+      return
+    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+      if (not self._mosaic_sync_pending):
+        self._mosaic_sync_pending = True
+        QTimer.singleShot(0, self._do_sync_mosaic_camera)
+
+  def _do_sync_mosaic_camera(self):
+    self._mosaic_sync_pending = False
+    if (self._syncing):
+      return
+    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+      self._syncing = True
+      try:
+        self.mosaicWindow.render_live_views()
+        self.vtkWidget.GetRenderWindow().MakeCurrent()
+      finally:
+        self._syncing = False
+
+  def vtk_update(self):
+    if (self.ready):
+      self.ren.ResetCameraClippingRange()
+      self.vtkWidget.GetRenderWindow().Render()
+      if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+        self.mosaicWindow.sync(live_only=True)
+
