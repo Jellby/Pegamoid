@@ -66,6 +66,7 @@
     <addaction name="overwriteAction"/>
     <addaction name="separator"/>
     <addaction name="setScratchAction"/>
+    <addaction name="setComputeAction"/>
     <addaction name="separator"/>
     <addaction name="clearAction"/>
     <addaction name="quitAction"/>
@@ -1599,6 +1600,14 @@
    </property>
    <property name="toolTip">
     <string>View and configure scratch settings</string>
+   </property>
+  </action>
+  <action name="setComputeAction">
+   <property name="text">
+    <string>Set c&amp;ompute...</string>
+   </property>
+   <property name="toolTip">
+    <string>View and configure compute backend and threads</string>
    </property>
   </action>
   <action name="clearAction">

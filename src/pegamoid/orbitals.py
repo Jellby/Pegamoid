@@ -21,6 +21,7 @@ import numpy as np
 
 from pegamoid import __appname__, __version__
 from pegamoid.functions import wrap_list, isEmpty, list_pad, fortran_float
+from pegamoid.compute import eval_ao, eval_mo_coeffs, eval_dens
 
 angstrom = 1.88972612590 # = 1 / 0.529177210544
 
@@ -1401,309 +1402,32 @@ class Orbitals(object):
 
   # Evaluate needed atomic orbitals (and optional derivatives) on a grid
   def _eval_ao(self, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callback=None, interrupt=False, der=0, chunk_info=None):
-    npoints = x.size
-    ncomp = 1 if (der == 0) else (4 if (der == 1) else 5)
-    nbas = sum(self.N_bas)
-    if (cache is not None):
-      if (cache.ndim == 2):
-        cache = cache[np.newaxis, :, :]
-      cache_arr = np.asarray(cache)
-      use_cache = (offset + npoints <= cache.shape[2])
-      use_dcache = use_cache and (cache.shape[0] >= ncomp)
-    else:
-      use_cache = False
-      use_dcache = False
+    return eval_ao(self, x, y, z, active_bf, cache=cache, offset=offset, fill_c0=fill_c0,
+                   callback=callback, interrupt=interrupt, der=der, chunk_info=chunk_info)
 
-    if (use_dcache):
-      ao = cache_arr[0:ncomp, :, offset:offset+npoints]
-      todo_bf = active_bf & np.isnan(ao[ncomp-1, :, 0])
-      if (not np.any(todo_bf)):
-        return ao
-    else:
-      ao = np.empty((ncomp, nbas, npoints), dtype=x.dtype)
-      todo_bf = active_bf
-      if (use_cache and (fill_c0 is None)):
-        fill_c0 = active_bf & np.isnan(cache_arr[0, :, 0])
-
-    total = int(np.sum(todo_bf))
-    num = 0
-    dirty = False
-    f = 0
-    # For each center, the relative x,y,z and r**2 are different
-    for c in self.centers:
-      x0, y0, z0 = [None]*3
-      r2 = None
-      # For each center, l and shell we have different radial parts
-      for l,ll in enumerate(c['basis']):
-        # Since all shells are computed for each m value, but the radial
-        # part does not depend on m, we will save the radial part for
-        # each shell to reuse it. This is a dict and not a list because
-        # some shells could be skipped altogether
-        rad_l = {}
-        prim_cache = {}
-        # For each center, l and m we have different angular parts
-        # (the range includes both spherical and Cartesian indices)
-        #for m in range(-l, l*(l+1)+1):
-        for m in range(-l, l*(l+1)//2+1):
-          ao_ang = None
-          cart = None
-          # Now each shell is an atomic orbital (basis function)
-          for s,p in enumerate(ll):
-            if (interrupt):
-              return None
-            # Skip when out of range for spherical shells
-            # Also invalidate the angular part if for some reason
-            # there is a mixture of types among shells
-            if ((l, s) in c['cart']):
-              if (cart is False):
-                ao_ang = None
-              cart = True
-            else:
-              if (cart is True):
-                ao_ang = None
-              cart = False
-              if (m > l):
-                continue
-            # Only compute if needed
-            if (todo_bf[f]):
-              if (callback is not None):
-                num += 1
-                if (chunk_info is not None):
-                  callback('Computing: {0}/{1} (chunk {2}/{3}) ...'.format(num, total, chunk_info[0], chunk_info[1]))
-                else:
-                  callback('Computing: {0}/{1} ...'.format(num, total))
-              # Compute relative coordinates if not done yet
-              if (x0 is None):
-                x0, y0, z0 = [x, y, z] - c['xyz'][:, np.newaxis]
-                r2 = x0**2 + y0**2 + z0**2
-              # Compute angular part if not done yet
-              if (ao_ang is None):
-                ao_ang = self.ang(x0, y0, z0, l, m, cart=cart, der=der)
-              # Compute radial part if not done yet
-              if (s not in rad_l):
-                rad_l[s] = self.rad(r2, l, p[1], p[0], cache=prim_cache, der=der)
-              if (der == 0):
-                ao[0, f, :] = ao_ang*rad_l[s]
-              else:
-                r0 = rad_l[s][0]
-                ar1 = ao_ang[0]*rad_l[s][1]
-                ao[0, f, :] = ao_ang[0]*r0
-                ao[1, f, :] = x0*ar1 if (type(ao_ang[1]) is int) else (ao_ang[1]*r0 + x0*ar1)
-                ao[2, f, :] = y0*ar1 if (type(ao_ang[2]) is int) else (ao_ang[2]*r0 + y0*ar1)
-                ao[3, f, :] = z0*ar1 if (type(ao_ang[3]) is int) else (ao_ang[3]*r0 + z0*ar1)
-                if (der > 1):
-                  ao[4, f, :] = ao_ang[0]*rad_l[s][2] if (type(ao_ang[4]) is int) else (ao_ang[4]*r0 + ao_ang[0]*rad_l[s][2])
-              if (use_dcache):
-                dirty = True
-              elif (use_cache and fill_c0[f]):
-                cache_arr[0, f, offset:offset+npoints] = ao[0, f, :]
-                dirty = True
-            f += 1
-    if (dirty and (offset + npoints == cache.shape[2]) and hasattr(cache, 'flush')):
-      cache.flush()
-    return ao
+  # Evaluate one or more pre-sorted MO coefficient vectors on a grid
+  def mo_coeffs(self, coeffs, x, y, z, cache=None, precomp=None, callback=None, interrupt=False, der=0):
+    return eval_mo_coeffs(self, coeffs, x, y, z, cache=cache, precomp=precomp, callback=callback, interrupt=interrupt, der=der)
 
   # Compute a molecular orbital, as linear combination of atomic orbitals
   # at different centers. It can use a cache of atomic orbitals to avoid
   # recomputing them. "spin" specifies if the coefficients will be taken
   # from self.MO_a (alpha) or self.MO_b (beta)
-  def mo(self, n, x, y, z, spin='n', cache=None, callback=None, interrupt=False, der=0):
-    ncomp = 1 if (der == 0) else (4 if (der == 1) else 5)
-    if (der == 0):
-      mo = np.zeros_like(x)
-    else:
-      mo = np.zeros((ncomp,) + x.shape)
-    # Reorder MO coefficients
+  def mo(self, n, x, y, z, spin='n', cache=None, precomp=None, callback=None, interrupt=False, der=0):
     if (spin == 'b'):
       MO = self.MO_b[n]
     elif (spin == 'a'):
       MO = self.MO_a[n]
     else:
       MO = self.MO[n]
-    MO = MO['coeff'][self.bf_sort]
-    active_bf = np.abs(MO) > self.eps
-    if (not np.any(active_bf)):
-      return mo
-    ao = self._eval_ao(x.ravel(), y.ravel(), z.ravel(), active_bf, cache=cache, callback=callback, interrupt=interrupt, der=der)
-    if (ao is None):
-      return mo
-    nz = np.flatnonzero(active_bf)
-    if (der == 0):
-      mo_flat = mo.ravel()
-      for f in nz:
-        mo_flat += MO[f]*ao[0, f, :]
-    else:
-      mo_flat = mo.reshape(ncomp, -1)
-      for f in nz:
-        mo_flat += MO[f]*ao[:, f, :]
-    return mo
+    coeffs = MO['coeff'][self.bf_sort]
+    return eval_mo_coeffs(self, coeffs, x, y, z, cache=cache, precomp=precomp, callback=callback, interrupt=interrupt, der=der)
 
   # Compute electron density as sum of square of (natural) orbitals times occupation.
   # It can use a cache for MO evaluation and a mask to select only some orbitals.
   def dens(self, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False, callback=None, interrupt=False):
-    dens = np.zeros_like(x)
-    if (self.MO_b):
-      MO_list = [j for i in zip_longest(self.MO_a, self.MO_b) for j in i]
-    else:
-      MO_list = self.MO
-
-    # Try to build a unique identifier for this density
-    # and see if has already been computed (and stored)
-    if (precomp is not None):
-      denshash = hash(repr([[(o['coeff'], o['occup']) for o in MO_list], mask, spin, trans, lapl]))
-      denslist = precomp[0]
-      try:
-        idx = [i[0] for i in denslist].index(denshash)
-      except ValueError:
-        self.total_occup = np.nan
-      else:
-        pos = denslist.pop(idx)
-        denscache = precomp[1]
-        self.total_occup = denscache[pos[1],0]
-        dens = denscache[pos[1],1:]
-        denslist.append(pos)
-        return dens
-
-    occups = []
-    coeffs = []
-    if (trans):
-      coeffs_b = []
-    j = 0
-    for i,orb in enumerate(MO_list):
-      if (orb is None):
-        continue
-      f = 1.0
-      if (MO_list is self.MO):
-        # Natural orbitals
-        ii = i
-        s = 'n'
-      else:
-        # Add alternated alpha and beta orbitals
-        ii = i//2
-        if (i%2 == 0):
-          s = 'a'
-        else:
-          s = 'b'
-          if (spin):
-            f = -1.0
-      if (trans and (s == 'b')):
-        continue
-      if ((mask is None) or (len(mask) < j+1) or mask[j]):
-        occup = f*orb['occup']
-        if (abs(occup) > self.eps):
-          occups.append(occup)
-          if (trans):
-            ca = self.MO_a[ii]['coeff'][self.bf_sort].copy()
-            cb = self.MO_b[ii]['coeff'][self.bf_sort].copy()
-            ca[np.abs(ca) <= self.eps] = 0.0
-            cb[np.abs(cb) <= self.eps] = 0.0
-            coeffs.append(ca)
-            coeffs_b.append(cb)
-          else:
-            c = orb['coeff'][self.bf_sort].copy()
-            c[np.abs(c) <= self.eps] = 0.0
-            coeffs.append(c)
-      j += 1
-    self.total_occup = sum(occups)
-    if (len(occups) == 0):
-      if (precomp is not None):
-        denslist = precomp[0]
-        denscache = precomp[1]
-        if (denscache.shape[0] > 0):
-          pos = denslist.pop(0)
-          denscache[pos[1],0] = self.total_occup
-          denscache[pos[1],1:] = dens
-          denslist.append((denshash, pos[1]))
-      return dens
-
-    occups = np.array(occups)
-    coeffs = np.array(coeffs)
-    if (trans):
-      coeffs_b = np.array(coeffs_b)
-      active_bf = np.any(coeffs != 0.0, axis=0) | np.any(coeffs_b != 0.0, axis=0)
-    else:
-      active_bf = np.any(coeffs != 0.0, axis=0)
-    active_idx = np.flatnonzero(active_bf)
-    all_active = (active_idx.size == sum(self.N_bas))
-    if (not all_active):
-      coeffs = np.ascontiguousarray(coeffs[:, active_idx])
-      if (trans):
-        coeffs_b = np.ascontiguousarray(coeffs_b[:, active_idx])
-
-    der = 2 if lapl else 0
-    ncomp = 5 if lapl else 1
-    npoints = x.size
-    nbas = sum(self.N_bas)
-    fill_c0 = None
-    if (cache is not None):
-      if (cache.ndim == 2):
-        cache = cache[np.newaxis, :, :]
-      cache_chunk = cache.shape[2]
-      use_dcache = (cache.shape[0] >= ncomp) and (cache_chunk >= npoints)
-      if (use_dcache):
-        chunk_size = cache_chunk
-      else:
-        chunk_size = max(1, (cache_chunk + ncomp - 1) // ncomp) if (der > 0) else cache_chunk
-        if (cache_chunk >= npoints):
-          fill_c0 = active_bf & np.isnan(cache[0, :, 0])
-    else:
-      cache_chunk = npoints
-      use_dcache = False
-      max_pts = (32 * 2**20) // max(1, ncomp * nbas * x.dtype.itemsize)
-      chunk_size = max(1, min(npoints, max_pts)) if (der > 0) else npoints
-    chunk_list = list(range(0, npoints, chunk_size))
-
-    x_flat = x.ravel()
-    y_flat = y.ravel()
-    z_flat = z.ravel()
-    dens_flat = dens.ravel()
-
-    for chunk,start in enumerate(chunk_list):
-      if (interrupt):
-        if ((fill_c0 is not None) and np.any(fill_c0)):
-          cache[0, fill_c0, 0] = np.nan
-        return dens
-      if ((cache is not None) and (len(chunk_list) > 1) and (cache_chunk < npoints)):
-        cache[...,0] = np.nan
-      end = min(start+chunk_size, npoints)
-      offset = start if ((cache is not None) and (cache_chunk >= npoints)) else 0
-      chunk_info = (chunk+1, len(chunk_list)) if (len(chunk_list) > 1) else None
-      ao = self._eval_ao(x_flat[start:end], y_flat[start:end], z_flat[start:end], active_bf,
-                         cache=cache, offset=offset, fill_c0=fill_c0,
-                         callback=callback, interrupt=interrupt, der=der, chunk_info=chunk_info)
-      if (ao is None):
-        if ((fill_c0 is not None) and np.any(fill_c0)):
-          cache[0, fill_c0, 0] = np.nan
-        return dens
-      if (trans):
-        ao0 = ao[0] if all_active else ao[0, active_idx, :]
-        mo_a = np.dot(coeffs, ao0)
-        mo_b = np.dot(coeffs_b, ao0)
-        dens_flat[start:end] = np.einsum('i,ip,ip->p', occups, mo_a, mo_b)
-      elif (lapl):
-        w = 2 * occups
-        npts = end - start
-        ao_act = ao if all_active else ao[:, active_idx, :]
-        ao_2d = np.ascontiguousarray(ao_act.swapaxes(0, 1)).reshape(coeffs.shape[1], 5 * npts)
-        mo = np.dot(coeffs, ao_2d).reshape(coeffs.shape[0], 5, npts)
-        dens_chunk = np.einsum('i,ip,ip->p', w, mo[:, 0, :], mo[:, 4, :])
-        dens_chunk += np.einsum('i,ikp,ikp->p', w, mo[:, 1:4, :], mo[:, 1:4, :])
-        dens_flat[start:end] = dens_chunk
-      else:
-        ao0 = ao[0] if all_active else ao[0, active_idx, :]
-        mo0 = np.dot(coeffs, ao0)
-        dens_flat[start:end] = np.einsum('i,ip,ip->p', occups, mo0, mo0)
-
-    # Save the computed density in the oldest slot
-    if (precomp is not None):
-      denslist = precomp[0]
-      denscache = precomp[1]
-      if (denscache.shape[0] > 0):
-        pos = denslist.pop(0)
-        denscache[pos[1],0] = self.total_occup
-        denscache[pos[1],1:] = dens
-        denslist.append((denshash, pos[1]))
-    return dens
+    return eval_dens(self, x, y, z, cache=cache, precomp=precomp, mask=mask,
+                     spin=spin, trans=trans, lapl=lapl, callback=callback, interrupt=interrupt)
 
   # Compute the Laplacian of a field by central finite differences
   def laplacian(self, box, field):
@@ -2185,7 +1909,7 @@ class Grid(object):
           break
 
   # Read and return precomputed MO values
-  def mo(self, n, x, y, z, spin=None, cache=None, callback=None, interrupt=False):
+  def mo(self, n, x, y, z, spin=None, cache=None, precomp=None, callback=None, interrupt=False):
     if (self.type == 'cube'):
       # In Cube format, the nesting is x:y:z:MO
       vol = np.empty(tuple(self.ngrid))

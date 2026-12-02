@@ -18,6 +18,7 @@ from pegamoid.importqt import (
   QHBoxLayout, QVBoxLayout, QSizePolicy, uic, exec_qt,
 )
 from pegamoid.functions import background_color, qt_to_py, qt_to_bool, snap
+from pegamoid.compute import is_gpu_backend, needs_compilation, ensure_backend_ready
 from pegamoid.vtk_tools import AOIShader, vtkRenameArrayFilter, set_opacity_wrapper
 from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox
 
@@ -1529,8 +1530,20 @@ class MosaicWindow(QDialog):
       self.tile_order = current
     return [idx for idx in self.tile_order if (idx in self.tiles)]
 
+  def _warmup_backend_ui(self):
+    main = self.parent()
+    if ((main is not None) and (main.orbitals is not None) and (not main.isGrid) and needs_compilation()):
+      QApplication.setOverrideCursor(Qt.WaitCursor)
+      try:
+        ensure_backend_ready(main.orbitals, callback=self._ao_progress_callback)
+      finally:
+        QApplication.restoreOverrideCursor()
+      return True
+    return False
+
   def compute_single_orbital(self, idx):
     main = self.parent()
+    did_compile = self._warmup_backend_ui()
     x, y, z = numpy_support.vtk_to_numpy(main.xyz.GetOutput().GetPoints().GetData()).T
     if (main.MO is main.orbitals.MO_b):
       spin = 'b'
@@ -1538,17 +1551,23 @@ class MosaicWindow(QDialog):
       spin = 'a'
     else:
       spin = 'n'
-    data = main.orbitals.mo(idx - 1, x, y, z, spin, getattr(main, '_cache_file', None))
+    data = main.orbitals.mo(idx - 1, x, y, z, spin, getattr(main, '_cache_file', None), precomp=main.get_mo_precomp(), callback=self._ao_progress_callback)
+    if did_compile:
+      main.setStatus('Ready.', force=True)
     vtkmo = numpy_support.numpy_to_vtk(data.flatten('F'), 1, vtk.VTK_DOUBLE)
     vtkmo.SetName('Values')
     return vtkmo
 
   def compute_pair_orbital(self, idx):
     main = self.parent()
+    did_compile = self._warmup_backend_ui()
     x, y, z = numpy_support.vtk_to_numpy(main.xyz.GetOutput().GetPoints().GetData()).T
     cache = getattr(main, '_cache_file', None)
-    data_h = main.orbitals.mo(idx - 1, x, y, z, 'b', cache)
-    data_p = main.orbitals.mo(idx - 1, x, y, z, 'a', cache)
+    mo_precomp = main.get_mo_precomp()
+    data_h = main.orbitals.mo(idx - 1, x, y, z, 'b', cache, precomp=mo_precomp, callback=self._ao_progress_callback)
+    data_p = main.orbitals.mo(idx - 1, x, y, z, 'a', cache, precomp=mo_precomp, callback=self._ao_progress_callback)
+    if did_compile:
+      main.setStatus('Ready.', force=True)
     vtkmo_h = numpy_support.numpy_to_vtk(data_h.flatten('F'), 1, vtk.VTK_DOUBLE)
     vtkmo_h.SetName('Values')
     vtkmo_p = numpy_support.numpy_to_vtk(data_p.flatten('F'), 1, vtk.VTK_DOUBLE)
@@ -1559,11 +1578,11 @@ class MosaicWindow(QDialog):
     if (self._computing):
       self.parent().interrupt.put(True)
 
-  def _ao_progress_callback(self, text):
+  def _ao_progress_callback(self, text, force=False):
     main = self.parent()
-    main.setStatus(text)
+    main.setStatus(text, force=force)
     t = time.time()
-    if (t - self._progress_time >= 0.05):
+    if (force or (t - self._progress_time >= 0.05)):
       self._progress_time = t
       main.qApp.processEvents()
 
@@ -1654,55 +1673,73 @@ class MosaicWindow(QDialog):
           active_bf = np.any(coeffs_all != 0.0, axis=0)
 
         cache = getattr(main, '_cache_file', None)
+        mo_precomp = main.get_mo_precomp()
         full_cached = (cache is not None) and ((cache.shape[2] if (cache.ndim == 3) else cache.shape[1]) >= npoints)
         if (full_cached and (cache.ndim == 2)):
           cache = cache[np.newaxis, :, :]
+        x_flat = x.ravel()
+        y_flat = y.ravel()
+        z_flat = z.ravel()
+        self._warmup_backend_ui()
 
-        if (full_cached or (not np.any(active_bf))):
-          ao_view = np.asarray(cache)[:, :, :npoints] if full_cached else None
+        if is_gpu_backend():
+          batch_size = 4 if paired else 8
+          for b_start in range(0, total, batch_size):
+            if (main.interrupt):
+              break
+            b_indices = indices[b_start:b_start + batch_size]
+            nb = len(b_indices)
+            if (paired):
+              bh = coeffs_h[b_start:b_start + batch_size]
+              bp = coeffs_p[b_start:b_start + batch_size]
+              b_coeffs = np.vstack((bh, bp))
+            else:
+              b_coeffs = coeffs_all[b_start:b_start + batch_size]
+            mos = main.orbitals.mo_coeffs(
+              b_coeffs, x_flat, y_flat, z_flat,
+              cache=None, precomp=mo_precomp, callback=self._ao_progress_callback, interrupt=main.interrupt
+            )
+            for m, idx in enumerate(b_indices):
+              if (main.interrupt):
+                break
+              k = b_start + m + 1
+              main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
+              self.progressBar.setValue(k)
+              self.progressBar.setFormat('{0}/{1}'.format(k, total))
+              if (paired):
+                pix_h = self._render_mo_array_to_pixmap(mos[m])
+                pix_p = self._render_mo_array_to_pixmap(mos[nb + m])
+                _store_rendered(idx, pix_h, pix_p)
+              else:
+                pix = self._render_mo_array_to_pixmap(mos[m])
+                _store_rendered(idx, pix)
+              main.qApp.processEvents()
+        elif (full_cached or (not np.any(active_bf))):
           for m, idx in enumerate(indices):
             if (main.interrupt):
               break
             if (paired):
-              ch = coeffs_h[m]
-              cp = coeffs_p[m]
-              b_active_bf = (ch != 0.0) | (cp != 0.0)
-              mo_h = np.zeros(npoints, dtype=x.dtype)
-              mo_p = np.zeros(npoints, dtype=x.dtype)
-              if (np.any(b_active_bf)):
-                main.orbitals._eval_ao(
-                  x.ravel(), y.ravel(), z.ravel(), b_active_bf,
-                  cache=cache, offset=0, callback=self._ao_progress_callback,
-                  interrupt=main.interrupt, der=0
-                )
-                if (main.interrupt):
-                  break
-                for f in np.flatnonzero(ch != 0.0):
-                  mo_h += ch[f] * ao_view[0, f, :]
-                for f in np.flatnonzero(cp != 0.0):
-                  mo_p += cp[f] * ao_view[0, f, :]
+              mos_pair = main.orbitals.mo_coeffs(
+                np.vstack((coeffs_h[m], coeffs_p[m])), x_flat, y_flat, z_flat,
+                cache=cache, precomp=mo_precomp, callback=self._ao_progress_callback, interrupt=main.interrupt
+              )
+              if (main.interrupt):
+                break
               k = m + 1
               main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
               self.progressBar.setValue(k)
               self.progressBar.setFormat('{0}/{1}'.format(k, total))
-              pix_h = self._render_mo_array_to_pixmap(mo_h)
-              pix_p = self._render_mo_array_to_pixmap(mo_p)
+              pix_h = self._render_mo_array_to_pixmap(mos_pair[0])
+              pix_p = self._render_mo_array_to_pixmap(mos_pair[1])
               _store_rendered(idx, pix_h, pix_p)
               main.qApp.processEvents()
             else:
-              c0 = coeffs_all[m]
-              b_active_bf = (c0 != 0.0)
-              mo_row = np.zeros(npoints, dtype=x.dtype)
-              if (np.any(b_active_bf)):
-                main.orbitals._eval_ao(
-                  x.ravel(), y.ravel(), z.ravel(), b_active_bf,
-                  cache=cache, offset=0, callback=self._ao_progress_callback,
-                  interrupt=main.interrupt, der=0
-                )
-                if (main.interrupt):
-                  break
-                for f in np.flatnonzero(b_active_bf):
-                  mo_row += c0[f] * ao_view[0, f, :]
+              mo_row = main.orbitals.mo_coeffs(
+                coeffs_all[m], x_flat, y_flat, z_flat,
+                cache=cache, precomp=mo_precomp, callback=self._ao_progress_callback, interrupt=main.interrupt
+              )
+              if (main.interrupt):
+                break
               k = m + 1
               main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
               self.progressBar.setValue(k)
@@ -1720,54 +1757,33 @@ class MosaicWindow(QDialog):
             max_mem = max(64 * 1024 * 1024, main.scratchsize.get('max', 0) or 0)
             chunk_size = max(1000, min(npoints, int(max_mem // max(1, nbas * x.dtype.itemsize))))
           nchunks = (npoints + chunk_size - 1) // chunk_size
-          x_flat = x.ravel()
-          y_flat = y.ravel()
-          z_flat = z.ravel()
-          if (nchunks == 1):
+          if ((mo_precomp is None) and (nchunks == 1)):
             mem_cache = np.full((1, nbas, npoints), np.nan, dtype=x.dtype)
             for m, idx in enumerate(indices):
               if (main.interrupt):
                 break
               if (paired):
-                ch = coeffs_h[m]
-                cp = coeffs_p[m]
-                b_active_bf = (ch != 0.0) | (cp != 0.0)
-                mo_h = np.zeros(npoints, dtype=x.dtype)
-                mo_p = np.zeros(npoints, dtype=x.dtype)
-                if (np.any(b_active_bf)):
-                  main.orbitals._eval_ao(
-                    x_flat, y_flat, z_flat, b_active_bf,
-                    cache=mem_cache, offset=0, callback=self._ao_progress_callback,
-                    interrupt=main.interrupt, der=0
-                  )
-                  if (main.interrupt):
-                    break
-                  for f in np.flatnonzero(ch != 0.0):
-                    mo_h += ch[f] * mem_cache[0, f, :]
-                  for f in np.flatnonzero(cp != 0.0):
-                    mo_p += cp[f] * mem_cache[0, f, :]
+                mos_pair = main.orbitals.mo_coeffs(
+                  np.vstack((coeffs_h[m], coeffs_p[m])), x_flat, y_flat, z_flat,
+                  cache=mem_cache, callback=self._ao_progress_callback, interrupt=main.interrupt
+                )
+                if (main.interrupt):
+                  break
                 k = m + 1
                 main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
                 self.progressBar.setValue(k)
                 self.progressBar.setFormat('{0}/{1}'.format(k, total))
-                pix_h = self._render_mo_array_to_pixmap(mo_h)
-                pix_p = self._render_mo_array_to_pixmap(mo_p)
+                pix_h = self._render_mo_array_to_pixmap(mos_pair[0])
+                pix_p = self._render_mo_array_to_pixmap(mos_pair[1])
                 _store_rendered(idx, pix_h, pix_p)
                 main.qApp.processEvents()
               else:
-                c0 = coeffs_all[m]
-                b_active_bf = (c0 != 0.0)
-                mo_row = np.zeros(npoints, dtype=x.dtype)
-                if (np.any(b_active_bf)):
-                  main.orbitals._eval_ao(
-                    x_flat, y_flat, z_flat, b_active_bf,
-                    cache=mem_cache, offset=0, callback=self._ao_progress_callback,
-                    interrupt=main.interrupt, der=0
-                  )
-                  if (main.interrupt):
-                    break
-                  for f in np.flatnonzero(b_active_bf):
-                    mo_row += c0[f] * mem_cache[0, f, :]
+                mo_row = main.orbitals.mo_coeffs(
+                  coeffs_all[m], x_flat, y_flat, z_flat,
+                  cache=mem_cache, callback=self._ao_progress_callback, interrupt=main.interrupt
+                )
+                if (main.interrupt):
+                  break
                 k = m + 1
                 main.setStatus('Rendering mosaic: {0}/{1} ...'.format(k, total))
                 self.progressBar.setValue(k)
@@ -1776,39 +1792,24 @@ class MosaicWindow(QDialog):
                 _store_rendered(idx, pix)
                 main.qApp.processEvents()
           else:
-            batch_size = 2 if paired else 4
+            ram_cap = max(1024 * (2 ** 20), min(2048 * (2 ** 20), main.scratchsize.get('max', 0) or 0))
+            per_tile = max(1, npoints * 8 * (2 if paired else 1))
+            batch_size = max(2 if paired else 4, min(total, int(ram_cap // per_tile)))
             for b_start in range(0, total, batch_size):
               if (main.interrupt):
                 break
               b_indices = indices[b_start:b_start + batch_size]
+              nb = len(b_indices)
               if (paired):
                 bh = coeffs_h[b_start:b_start + batch_size]
                 bp = coeffs_p[b_start:b_start + batch_size]
                 b_coeffs = np.vstack((bh, bp))
               else:
                 b_coeffs = coeffs_all[b_start:b_start + batch_size]
-              b_active_bf = np.any(b_coeffs != 0.0, axis=0)
-              b_active_idx = np.flatnonzero(b_active_bf)
-              b_all_active = (b_active_idx.size == nbas)
-              bc = b_coeffs if b_all_active else np.ascontiguousarray(b_coeffs[:, b_active_idx])
-              mos = np.zeros((b_coeffs.shape[0], npoints), dtype=x.dtype)
-              if (np.any(b_active_bf)):
-                for c_idx, start in enumerate(range(0, npoints, chunk_size)):
-                  if (main.interrupt):
-                    break
-                  if (c_ref is not None):
-                    c_ref[..., 0] = np.nan
-                  end = min(start + chunk_size, npoints)
-                  ao = main.orbitals._eval_ao(
-                    x_flat[start:end], y_flat[start:end], z_flat[start:end], b_active_bf,
-                    cache=c_ref, offset=0, callback=self._ao_progress_callback,
-                    interrupt=main.interrupt, der=0, chunk_info=(c_idx + 1, nchunks)
-                  )
-                  if (ao is not None):
-                    ao0 = ao[0] if b_all_active else ao[0, b_active_idx, :]
-                    mos[:, start:end] = np.dot(bc, ao0)
-                  main.qApp.processEvents()
-              nb = len(b_indices)
+              mos = main.orbitals.mo_coeffs(
+                b_coeffs, x_flat, y_flat, z_flat,
+                cache=c_ref, precomp=mo_precomp, callback=self._ao_progress_callback, interrupt=main.interrupt
+              )
               for m, idx in enumerate(b_indices):
                 if (main.interrupt):
                   break

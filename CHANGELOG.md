@@ -5,6 +5,7 @@
 
 New features:
 * Orbital mosaic window for quick overview
+* Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation
 * Click on atoms to toggle their label
 * Axis orientation widget (Shift+X to toggle)
 * Specify image size when saving as PNG

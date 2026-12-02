@@ -5,6 +5,7 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+import os
 import os.path
 from copy import deepcopy
 from functools import partial
@@ -16,6 +17,7 @@ from pegamoid.importqt import (
   QTimer, QApplication, QDialog, QDialogButtonBox, QFileDialog, uic,
 )
 from pegamoid.functions import def_background_color, background_color
+from pegamoid.compute import get_available_backends, resolve_backend, is_gpu_backend
 
 
 class TakeScreenshot(QDialog):
@@ -475,3 +477,77 @@ class ScratchDialog(QDialog):
     self.stringLabel.setText(main.scratchstring())
     self.bbox.accepted.connect(partial(main.set_scratch, self))
     self.bbox.rejected.connect(self.close)
+
+
+class ComputeDialog(QDialog):
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'ComputeDialog.ui'), self)
+    main = self.parent()
+    ncpu = os.cpu_count() or 1
+    self.avail = get_available_backends()
+
+    options = [
+      ('Auto', 'auto', True),
+      ('GPU (CuPy)', 'cupy', self.avail['cupy']['available']),
+      ('GPU (PyTorch)', 'torch', self.avail['torch']['available']),
+      ('CPU (Numba)', 'numba', self.avail['numba']['available']),
+      ('CPU (NumPy)', 'numpy', True),
+    ]
+    cur_backend = main.compute_backend
+    if (cur_backend == 'gpu'):
+      cur_backend = 'cupy' if self.avail['cupy']['available'] else ('torch' if self.avail['torch']['available'] else 'auto')
+    elif (cur_backend == 'cpu'):
+      cur_backend = 'numba' if self.avail['numba']['available'] else 'numpy'
+
+    sel_idx = 0
+    model = self.backendBox.model()
+    for i, (label, key, enabled) in enumerate(options):
+      self.backendBox.addItem(label, key)
+      if (not enabled):
+        model.item(i).setEnabled(False)
+      elif (key == cur_backend):
+        sel_idx = i
+    self.backendBox.setCurrentIndex(sel_idx)
+
+    max_threads = max(ncpu, int(main.compute_threads))
+    self.threadsBox.setMaximum(max_threads)
+    self.threadsBox.setValue(int(main.compute_threads))
+    self.cpuInfoLabel.setText('({0} logical CPU{1})'.format(ncpu, '' if (ncpu == 1) else 's'))
+
+    self.defaultButton = self.bbox.button(QDialogButtonBox.RestoreDefaults)
+    self.defaultButton.setText('&Default')
+    self.defaultButton.setToolTip('Restore default backend and thread count')
+    self.defaultButton.clicked.connect(self.set_defaults)
+
+    self.backendBox.currentIndexChanged.connect(self.update_status)
+    self.threadsBox.valueChanged.connect(self.update_status)
+    self.bbox.accepted.connect(partial(main.set_compute, self))
+    self.bbox.rejected.connect(self.close)
+    self.update_status()
+
+  def selected_backend(self):
+    return str(self.backendBox.currentData() or 'auto')
+
+  def set_defaults(self):
+    ncpu = os.cpu_count() or 1
+    self.backendBox.setCurrentIndex(0)
+    self.threadsBox.setValue(min(4, ncpu))
+    self.update_status()
+
+  def update_status(self):
+    req = self.selected_backend()
+    eff = resolve_backend(req)
+    gpu_mode = is_gpu_backend(req)
+    self.threadsBox.setEnabled(not gpu_mode)
+    nt = int(self.threadsBox.value())
+    if (eff == 'cupy'):
+      txt = 'Active: GPU / CuPy ({0})'.format(self.avail['cupy']['device'])
+    elif (eff == 'torch'):
+      txt = 'Active: GPU / PyTorch ({0})'.format(self.avail['torch']['device'])
+    elif (eff == 'numba'):
+      txt = 'Active: CPU / Numba ({0} thread{1})'.format(nt, '' if (nt == 1) else 's')
+    else:
+      txt = 'Active: CPU / NumPy ({0} thread{1})'.format(nt, '' if (nt == 1) else 's')
+    self.statusLabel.setText(txt)

@@ -149,4 +149,5 @@ class ComputeVolume(Worker):
         self.data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
                                                 mask=mask, lapl=True, callback=print_func, interrupt=self.parent().interrupt)
     else:
-      self.data = self.parent().orbitals.mo(orb-1, x, y, z, spin, self.cache, callback=print_func, interrupt=self.parent().interrupt)
+      mo_precomp = self.parent().get_mo_precomp()
+      self.data = self.parent().orbitals.mo(orb-1, x, y, z, spin, self.cache, precomp=mo_precomp, callback=print_func, interrupt=self.parent().interrupt)

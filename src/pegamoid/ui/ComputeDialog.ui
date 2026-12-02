@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ComputeDialog</class>
+ <widget class="QDialog" name="_computedialog">
+  <property name="windowTitle">
+   <string>Configure computation</string>
+  </property>
+  <layout class="QVBoxLayout">
+   <item>
+    <layout class="QHBoxLayout">
+     <item>
+      <widget class="QLabel" name="backendLabel">
+       <property name="text">
+        <string>&amp;Backend:</string>
+       </property>
+       <property name="buddy">
+        <cstring>backendBox</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="backendBox">
+       <property name="minimumSize">
+        <size>
+         <width>180</width>
+         <height>0</height>
+        </size>
+       </property>
+       <property name="toolTip">
+        <string>Select the backend used to evaluate orbitals and densities</string>
+       </property>
+       <property name="whatsThis">
+        <string>Select Auto to automatically use a GPU backend (CuPy or PyTorch) if available, otherwise CPU (Numba if installed, else multithreaded NumPy).</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>0</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <layout class="QHBoxLayout">
+     <item>
+      <widget class="QLabel" name="threadsLabel">
+       <property name="text">
+        <string>CPU &amp;threads:</string>
+       </property>
+       <property name="buddy">
+        <cstring>threadsBox</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QSpinBox" name="threadsBox">
+       <property name="minimum">
+        <number>1</number>
+       </property>
+       <property name="toolTip">
+        <string>Number of CPU worker threads used for orbital and density evaluation</string>
+       </property>
+       <property name="whatsThis">
+        <string>Number of CPU threads used when evaluating orbitals, densities, and Laplacians on the CPU (can also be overridden via PEGAMOID_THREADS).</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="cpuInfoLabel">
+       <property name="text">
+        <string/>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>0</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QLabel" name="statusLabel">
+     <property name="toolTip">
+      <string>Currently resolved execution backend and device</string>
+     </property>
+     <property name="alignment">
+      <set>Qt::AlignCenter</set>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <spacer>
+     <property name="orientation">
+      <enum>Qt::Vertical</enum>
+     </property>
+     <property name="sizeHint" stdset="0">
+      <size>
+       <width>0</width>
+       <height>0</height>
+      </size>
+     </property>
+    </spacer>
+   </item>
+   <item>
+    <widget class="QDialogButtonBox" name="bbox">
+     <property name="standardButtons">
+      <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok|QDialogButtonBox::RestoreDefaults</set>
+     </property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+</ui>

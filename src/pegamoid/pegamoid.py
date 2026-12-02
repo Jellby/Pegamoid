@@ -41,10 +41,14 @@ from pegamoid.vtk_tools import (
   AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, get_input_type,
 )
 from pegamoid.orbitals import angstrom, Orbitals, Grid, create_index
+from pegamoid.compute import (
+  default_threads, parse_threads, normalize_backend_name,
+  set_compute_options, compute_summary,
+)
 from pegamoid.threads import Initializer, FileRead, ComputeVolume
 from pegamoid.widgets import SimpleVTK, ScrollMessageBox
 from pegamoid.docks import ListDock, TransformDock, TextureDock
-from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog
+from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog, ComputeDialog
 from pegamoid.mosaic import MosaicWindow
 
 class MainWindow(QMainWindow):
@@ -175,6 +179,8 @@ class MainWindow(QMainWindow):
     self._maxval = 0.1
     self._tmpdir = mkdtemp()
     self._cache_file = None
+    self._mo_cache = None
+    self._mo_list = None
     self._dens_cache = None
     self._dens_list = None
     self._timestamp = time.time()
@@ -221,6 +227,9 @@ class MainWindow(QMainWindow):
     self.scratchsize = {'max':parse_size(os.environ.get('PEGAMOID_MAXSCRATCH')), 'rec':None}
     if (self.scratchsize['max'] is None):
       self.scratchsize['max'] = parse_size('1GiB')
+    self.compute_backend = normalize_backend_name(os.environ.get('PEGAMOID_BACKEND', 'auto'))
+    self.compute_threads = default_threads()
+    set_compute_options(self.compute_backend, self.compute_threads, scratch_dir=self._tmpdir)
 
   def init_UI(self):
     uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'MainWindow.ui'), self)
@@ -369,6 +378,7 @@ class MainWindow(QMainWindow):
     self.overwriteAction.triggered.connect(self.overwrite)
     self.clearAction.triggered.connect(self.clear)
     self.setScratchAction.triggered.connect(self.config_scratch)
+    self.setComputeAction.triggered.connect(self.config_compute)
     self.quitAction.triggered.connect(self.close)
     self.keysAction.triggered.connect(self.show_keys)
     self.widgetHelpAction.triggered.connect(QWhatsThis.enterWhatsThisMode)
@@ -513,6 +523,8 @@ class MainWindow(QMainWindow):
     try:
       if (self._cache_file is not None):
         del self._cache_file
+      if (getattr(self, '_mo_cache', None) is not None):
+        del self._mo_cache
       if (self._dens_cache is not None):
         del self._dens_cache
       rmtree(self._tmpdir)
@@ -1282,6 +1294,8 @@ class MainWindow(QMainWindow):
     self.settings.setValue('axis_widget', self.axisWidgetAction.isChecked())
     self.settings.setValue('use_scratch', self.use_scratch)
     self.settings.setValue('scratch_size', str(self.scratchsize['max']))
+    self.settings.setValue('compute_backend', self.compute_backend)
+    self.settings.setValue('threads', self.compute_threads)
     self.settings.setValue('molecule_type', self.moleculeButton.currentText())
     self.settings.setValue('names', self.namesBox.checkState() == Qt.Checked)
     self.settings.setValue('opacity', self.opacity)
@@ -1353,6 +1367,14 @@ class MainWindow(QMainWindow):
     if (maxscratch is not None):
       self.scratchsize['max'] = maxscratch
     self.toggle_cache(self.use_scratch)
+    saved_backend = qt_to_py(self.settings.value('compute_backend', 'auto'), str)
+    env_backend = os.environ.get('PEGAMOID_BACKEND')
+    self.compute_backend = normalize_backend_name(env_backend if env_backend else saved_backend)
+    def_t = default_threads()
+    saved_threads = parse_threads(qt_to_py(self.settings.value('threads', str(def_t)), str))
+    env_threads = parse_threads(os.environ.get('PEGAMOID_THREADS'))
+    self.compute_threads = env_threads if (env_threads is not None) else (saved_threads if (saved_threads is not None) else def_t)
+    set_compute_options(self.compute_backend, self.compute_threads)
     index = self.moleculeButton.findText(qt_to_py(self.settings.value('molecule_type', ''), str))
     if (index >=0):
       self.moleculeButton.setCurrentIndex(index)
@@ -1985,74 +2007,125 @@ class MainWindow(QMainWindow):
     self.axes.AddPart(axisY)
     self.axes.AddPart(axisZ)
 
+  def _close_memmap(self, attr):
+    mm = getattr(self, attr, None)
+    if (mm is not None):
+      filename = mm.filename
+      try:
+        mm._mmap.close()
+      except Exception:
+        pass
+      delattr(self, attr)
+      try:
+        os.remove(filename)
+      except OSError:
+        pass
+    setattr(self, attr, None)
+
+  def get_mo_precomp(self):
+    if (getattr(self, '_mo_cache', None) is None):
+      return None
+    return [self._mo_list, self._mo_cache]
+
+  def ensure_laplacian_cache(self):
+    if ((self._cache_file is None) or (self._cache_file.shape[0] >= 5)):
+      return
+    ao1_bytes = self._cache_file.nbytes
+    other_bytes = 0
+    if (getattr(self, '_mo_cache', None) is not None):
+      other_bytes += self._mo_cache.nbytes
+    if (self._dens_cache is not None):
+      other_bytes += self._dens_cache.nbytes
+    if (5 * ao1_bytes + other_bytes > self.scratchsize['max']):
+      return
+    dtype = self._cache_file.dtype
+    nbas = self._cache_file.shape[1]
+    full_npoints = self._cache_file.shape[2]
+    c0_saved = np.array(self._cache_file[0], copy=True)
+    self._close_memmap('_cache_file')
+    self._cache_file = np.memmap(os.path.join(self._tmpdir, '{0}.cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(5, nbas, full_npoints))
+    self._cache_file[0, :, :] = c0_saved
+    self._cache_file[1:5, :, 0] = np.nan
+
   def update_cache(self, ngrid):
     self.scratchsize['rec'] = None
-    if (getattr(self, '_cache_file', None) is not None):
-      filename = self._cache_file.filename
-      self._cache_file._mmap.close()
-      del self._cache_file
-      os.remove(filename)
-    self._cache_file = None
-    if (getattr(self, '_dens_cache', None) is not None):
-      filename = self._dens_cache.filename
-      self._dens_cache._mmap.close()
-      del self._dens_cache
-      os.remove(filename)
-    self._dens_cache = None
+    self._close_memmap('_cache_file')
+    self._close_memmap('_mo_cache')
+    self._mo_list = None
+    self._close_memmap('_dens_cache')
     self._dens_list = None
-    if (self.orbitals is None):
+    if ((self.orbitals is None) or self.isGrid):
       return
+    nbas = sum(self.orbitals.N_bas)
+    full_npoints = int(np.prod(ngrid))
+    size = nbas * full_npoints
+    mintype = 'float32'
+    total_mos = max(1, len(self.orbitals.MO) + len(self.orbitals.MO_a) + len(self.orbitals.MO_b))
+    rec_mos = min(total_mos, 25)
+    self.scratchsize['rec'] = (nbas + rec_mos) * full_npoints * np.dtype(mintype).itemsize
     if (not self.use_scratch):
       return
-    if (self.isGrid):
-      self._cache_file = None
-      self._dens_cache = None
-      self._dens_list = None
-    else:
-      nbas = sum(self.orbitals.N_bas)
-      npoints = np.prod(ngrid)
-      size = nbas*npoints
-      mintype = 'float32'
-      self.scratchsize['rec'] = size*np.dtype(mintype).itemsize
-      # Select a type such that everything fits
-      for i in ['float64', mintype]:
-        if (size*np.dtype(i).itemsize <= self.scratchsize['max']):
-          dtype = i
-          break
+    if (size * np.dtype(mintype).itemsize <= self.scratchsize['max']):
+      # Full AO cache fits (ncomp=1 initially; expanded to 5 on demand for analytical Laplacian)
+      if ((nbas + rec_mos) * full_npoints * np.dtype('float64').itemsize <= self.scratchsize['max']):
+        dtype = 'float64'
       else:
-        # If not possible, find out maximum size
         dtype = mintype
-        npoints = self.scratchsize['max']//(nbas*np.dtype(dtype).itemsize)
-        self._cache_file = None
-        if (npoints < 100):
-          return
       itemsize = np.dtype(dtype).itemsize
-      full_npoints = np.prod(ngrid)
-      maxdens = (self.scratchsize['max'] - nbas*npoints*itemsize)//int(full_npoints*itemsize)
-      maxdens = min(10, maxdens)
-      dens_bytes = maxdens*int((full_npoints+1)*itemsize) if (maxdens > 0) else 0
-      if ((npoints == full_npoints) and (5*nbas*npoints*itemsize + dens_bytes <= self.scratchsize['max'])):
-        ncomp = 5
-      else:
-        ncomp = 1
-      self._cache_file = np.memmap(os.path.join(self._tmpdir, '{0}.cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(ncomp, nbas, npoints))
-      self._cache_file[:,:,0] = np.nan
-      # Use remaining space for density cache
+      ao_bytes = size * itemsize
+      self._cache_file = np.memmap(os.path.join(self._tmpdir, '{0}.cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(1, nbas, full_npoints))
+      self._cache_file[:, :, 0] = np.nan
+      rem_bytes = self.scratchsize['max'] - ao_bytes
+      grid_bytes = int(full_npoints * itemsize)
+      maxmos = min(total_mos, 50, rem_bytes // grid_bytes) if (grid_bytes > 0) else 0
+      if (maxmos > 0):
+        self._mo_cache = np.memmap(os.path.join(self._tmpdir, '{0}.mo_cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(maxmos, full_npoints))
+        self._mo_list = [[None, None, i] for i in range(maxmos)]
+        rem_bytes -= maxmos * grid_bytes
+      dens_row_bytes = int((full_npoints + 1) * itemsize)
+      maxdens = min(10, rem_bytes // dens_row_bytes) if (dens_row_bytes > 0) else 0
       if (maxdens > 0):
-        self._dens_cache = np.memmap(os.path.join(self._tmpdir, '{0}.dens_cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(maxdens, full_npoints+1))
-        self._dens_cache[:,0] = np.nan
+        self._dens_cache = np.memmap(os.path.join(self._tmpdir, '{0}.dens_cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(maxdens, full_npoints + 1))
+        self._dens_cache[:, 0] = np.nan
         self._dens_list = [['', i] for i in range(maxdens)]
+    else:
+      # Full AO cache does not fit: allocate an LRU cache for computed MO grids
+      if (rec_mos * full_npoints * np.dtype('float64').itemsize <= self.scratchsize['max']):
+        dtype = 'float64'
       else:
-        self._dens_cache = None
-        self._dens_list = None
+        dtype = mintype
+      itemsize = np.dtype(dtype).itemsize
+      grid_bytes = int(full_npoints * itemsize)
+      total_slots = (self.scratchsize['max'] // grid_bytes) if (grid_bytes > 0) else 0
+      maxmos = min(total_mos, 50, total_slots)
+      if (maxmos > 0):
+        self._mo_cache = np.memmap(os.path.join(self._tmpdir, '{0}.mo_cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(maxmos, full_npoints))
+        self._mo_list = [[None, None, i] for i in range(maxmos)]
+      rem_bytes = self.scratchsize['max'] - maxmos * grid_bytes
+      dens_row_bytes = int((full_npoints + 1) * itemsize)
+      maxdens = min(10, rem_bytes // dens_row_bytes) if (dens_row_bytes > 0) else 0
+      if (maxdens > 0):
+        self._dens_cache = np.memmap(os.path.join(self._tmpdir, '{0}.dens_cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(maxdens, full_npoints + 1))
+        self._dens_cache[:, 0] = np.nan
+        self._dens_list = [['', i] for i in range(maxdens)]
 
   def scratchstring(self):
     if (self._cache_file is None):
       s_act = 0
     else:
       s_act = self._cache_file.nbytes / 2**20
+    if (getattr(self, '_mo_cache', None) is not None):
+      s_act += self._mo_cache.nbytes / 2**20
     if (self._dens_cache is not None):
       s_act += self._dens_cache.nbytes / 2**20
+    cupy_cache = os.path.join(self._tmpdir, 'cupy_cache')
+    if os.path.isdir(cupy_cache):
+      for root_d, _, files in os.walk(cupy_cache):
+        for fn in files:
+          try:
+            s_act += os.path.getsize(os.path.join(root_d, fn)) / 2**20
+          except OSError:
+            pass
     s_max = 0
     if (self.scratchsize['max'] is not None):
       s_max = self.scratchsize['max'] / 2**20
@@ -2074,6 +2147,16 @@ class MainWindow(QMainWindow):
       self.toggle_cache(self.use_scratch)
       dialog.accept()
 
+  def config_compute(self):
+    dialog = ComputeDialog(self)
+    exec_qt(dialog)
+
+  def set_compute(self, dialog):
+    self.compute_backend = dialog.selected_backend()
+    self.compute_threads = int(dialog.threadsBox.value())
+    set_compute_options(self.compute_backend, self.compute_threads)
+    dialog.accept()
+
   def toggle_cache(self, enabled):
     if (enabled):
       if (self.xyz is None):
@@ -2085,24 +2168,10 @@ class MainWindow(QMainWindow):
       except:
         raise
     else:
-      if (getattr(self, '_cache_file', None) is not None):
-        filename = self._cache_file.filename
-        self._cache_file._mmap.close()
-        del self._cache_file
-        try:
-          os.remove(filename)
-        except:
-          pass
-      self._cache_file = None
-      if (getattr(self, '_dens_cache', None) is not None):
-        filename = self._dens_cache.filename
-        self._dens_cache._mmap.close()
-        del self._dens_cache
-        try:
-          os.remove(filename)
-        except:
-          pass
-      self._dens_cache = None
+      self._close_memmap('_cache_file')
+      self._close_memmap('_mo_cache')
+      self._mo_list = None
+      self._close_memmap('_dens_cache')
       self._dens_list = None
 
   def config_bgcolor(self):
@@ -2172,8 +2241,10 @@ class MainWindow(QMainWindow):
       dens_type = 'attachment'
     elif (dt == 'Detachment density'):
       dens_type = 'detachment'
+    if ((not self.isGrid) and (self.orbital == -2) and (not self.num_laplacian)):
+      self.ensure_laplacian_cache()
     self._computeVolumeThread = ComputeVolume(self, cache=self._cache_file, dens_type=dens_type)
-    self._computeVolumeThread.disable_list = [self.setScratchAction, self.densityTypeGroup, self.rootGroup, self.irrepGroup, self.orbitalGroup, self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.fitBoxAction, self.gradientBox, self.gradientGroup, self.transformDock]
+    self._computeVolumeThread.disable_list = [self.setScratchAction, self.setComputeAction, self.densityTypeGroup, self.rootGroup, self.irrepGroup, self.orbitalGroup, self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.fitBoxAction, self.gradientBox, self.gradientGroup, self.transformDock]
     self._computeVolumeThread.finished.connect(self.volume_computed)
     self._computeVolumeThread.start()
 
@@ -3314,7 +3385,7 @@ class MainWindow(QMainWindow):
     python_version = sys.version
     vtk_version = vtk.vtkVersion.GetVTKVersion()
     env = []
-    for var in ['PEGAMOID_NO_QGL', 'PEGAMOID_MAXSCRATCH', 'PEGAMOID_DISABLE_OPACITY', 'PEGAMOID_NUMERICAL_LAPLACIAN']:
+    for var in ['PEGAMOID_NO_QGL', 'PEGAMOID_MAXSCRATCH', 'PEGAMOID_THREADS', 'PEGAMOID_BACKEND', 'PEGAMOID_DISABLE_OPACITY', 'PEGAMOID_NUMERICAL_LAPLACIAN']:
       val = os.environ.get(var, None)
       if val:
         env.append('{0}={1}'.format(var, val))
@@ -3332,10 +3403,11 @@ class MainWindow(QMainWindow):
                       <p>Use and redistribute under the terms of the GNU General Public License.</p>
                       <p><b>Python</b>: {4}<br>
                       <b>Qt API</b>: {5}<br>
-                      <b>VTK</b>: {6}</p>
-                      {7}
-                      <p>Settings stored in: {8}</p>
-                      '''.format(__appname__, __version__, __copyright__, __author__, python_version, QtVersion, vtk_version, env, self.settings.fileName())
+                      <b>VTK</b>: {6}<br>
+                      <b>Compute</b>: {7}</p>
+                      {8}
+                      <p>Settings stored in: {9}</p>
+                      '''.format(__appname__, __version__, __copyright__, __author__, python_version, QtVersion, vtk_version, compute_summary(), env, self.settings.fileName())
                       )
 
   def show_screenshot(self):

@@ -163,30 +163,53 @@ for a Qt binding if none is installed):
 
 * The `numpy` and `h5py` Python modules.
 
+* Optional acceleration packages: `numba` (for faster multithreaded CPU JIT
+  evaluation) or `cupy` / `torch` (for GPU evaluation on CUDA/ROCm devices).
+
+Computation backend and multithreading
+--------------------------------------
+
+Orbital, density, and Laplacian evaluations use multiple CPU threads by default
+(up to 4 threads, or `OMP_NUM_THREADS` if set) and automatically take advantage
+of `numba` (CPU JIT) or `cupy` / `torch` (GPU) when installed. Both the backend
+and the number of CPU threads can be configured in "File > Set compute" (saved
+in the user settings) or overridden via environment variables, e.g.:
+
+    PEGAMOID_THREADS=8 pegamoid
+    PEGAMOID_BACKEND=numpy pegamoid
+
+(`PEGAMOID_BACKEND` accepts `auto`, `gpu`, `cupy`, `torch`, `cpu`, `numba`, or
+`numpy`).
+
 Use of scratch disk space
 -------------------------
 
-To speed up the display of several orbitals and the computation of densities and
-analytical Laplacians, Pegamoid uses some scratch disk space to store the
-computed basis functions (and their derivatives, when space allows) as well as
-previously computed densities. Files named `pegamoid.cache` and
-`pegamoid.dens_cache` will be created in a temporary location (typically inside
-the `/tmp` directory). For grids with many points and with many basis
-functions, the cache could grow very large and even use up all available disk
-space. The maximum scratch size is by default 1 GiB, but it can be configured in
-"File > Set scratch", or through the environment variable
-`PEGAMOID_MAXSCRATCH`, e.g.:
+To speed up switching between orbitals, generating orbital mosaics, and
+computing densities and analytical Laplacians, Pegamoid uses scratch disk space
+to cache grid values: the computed basis functions (expanded to include
+derivatives on demand when an analytical Laplacian is requested), recently
+computed molecular orbitals, and previously computed densities. Files named
+`pegamoid.cache`, `pegamoid.mo_cache`, and `pegamoid.dens_cache` (as well as
+`cupy_cache` if CuPy is used and `~/.cupy` is not writable) are created in a
+temporary directory (typically inside `/tmp`).
 
-    PEGAMOID_MAXSCRATCH=100MB pegamoid
+The maximum scratch size is 1 GiB by default and can be configured in
+"File > Set scratch" (saved in the user settings) or through the environment
+variable `PEGAMOID_MAXSCRATCH`, e.g.:
 
-for a maximum size of 100 MB. If the scratch size is not enough to hold all
-basis functions at the current resolution, it will only be used when computing
-the densities. In the "Set scratch" window you can also find the
-instance-specific temporary path, as well as the maximum cache size, the scratch
-size currently in use, and the recommended size to allow keeping a cache of all
-basis functions. The scratch files and directory are removed on a clean exit,
-but if the program crashes or is otherwise abnormally interrupted, they may be
-left behind.
+    PEGAMOID_MAXSCRATCH=500MB pegamoid
+
+When the maximum size is large enough to hold all basis functions at the current
+resolution, remaining space is used to cache molecular orbitals and densities
+(using double precision when space permits, or single precision otherwise). If
+the scratch limit cannot fit all basis functions, Pegamoid falls back to caching
+only the most recently used molecular orbitals and densities. In the "Set
+scratch" window you can find the instance-specific temporary path, the maximum
+scratch size, the space currently in use, and the recommended size for typical
+use (caching all basis functions and ~25 molecular orbitals in single precision,
+excluding Laplacian derivatives). The scratch directory and its contents are
+removed on a clean exit, though they may be left behind if the program crashes
+or is abnormally terminated.
 
 Use with a remote connection
 ----------------------------

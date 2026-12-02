@@ -11,7 +11,7 @@
      <item>
       <widget class="QCheckBox" name="scratchBox">
        <property name="toolTip">
-        <string>Use a scratch file for caching basis functions (faster, but uses disk space)</string>
+        <string>Use scratch files for caching grid values (faster, but uses disk space)</string>
        </property>
        <property name="whatsThis">
         <string>Enable or disable the usage of a scratch file. Switching orbitals and computing densities is considerably faster with a scratch file.</string>
