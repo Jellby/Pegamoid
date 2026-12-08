@@ -6,7 +6,100 @@
 ################################################################################
 
 import os
-import vtk
+import sys
+import types
+
+
+def _build_vtk_namespace():
+  if ('vtk' in sys.modules):
+    import vtk as _vtk_full
+    from vtk.util import numpy_support as _np_sup
+    return (_vtk_full, _np_sup)
+  try:
+    import vtkmodules.vtkRenderingUI
+    import vtkmodules.vtkRenderingOpenGL2
+    import vtkmodules.vtkDomainsChemistryOpenGL2
+    import vtkmodules.vtkInteractionStyle
+    import vtkmodules.vtkInteractionWidgets
+    import vtkmodules.vtkRenderingFreeType
+    import vtkmodules.vtkCommonCore as _cc
+    import vtkmodules.vtkCommonMath as _cm
+    import vtkmodules.vtkCommonTransforms as _ct
+    import vtkmodules.vtkCommonDataModel as _cdm
+    import vtkmodules.vtkCommonExecutionModel as _cem
+    import vtkmodules.vtkFiltersCore as _fc
+    import vtkmodules.vtkFiltersGeneral as _fg
+    import vtkmodules.vtkFiltersFlowPaths as _ffp
+    import vtkmodules.vtkFiltersModeling as _fm
+    import vtkmodules.vtkFiltersSources as _fs
+    import vtkmodules.vtkFiltersProgrammable as _fp
+    import vtkmodules.vtkImagingCore as _ic
+    import vtkmodules.vtkDomainsChemistry as _dc
+    import vtkmodules.vtkRenderingCore as _rc
+    import vtkmodules.vtkRenderingUI as _rui
+    import vtkmodules.vtkRenderingOpenGL2 as _rogl
+    import vtkmodules.vtkRenderingAnnotation as _ra
+    import vtkmodules.vtkRenderingLabel as _rl
+    import vtkmodules.vtkInteractionStyle as _is
+    import vtkmodules.vtkInteractionWidgets as _iw
+    from vtkmodules.util import numpy_support as _np_sup
+    from vtkmodules.util.misc import calldata_type as _calldata_type
+
+    class _LazyVTKModule(types.ModuleType):
+      _all_loaded = False
+
+      def __getattr__(self, name):
+        if name.startswith('__') and name.endswith('__'):
+          raise AttributeError(name)
+        for mod_name in ('vtkmodules.vtkIOImage', 'vtkmodules.vtkIOExport'):
+          try:
+            sub = __import__(mod_name, fromlist=[name])
+            if hasattr(sub, name):
+              val = getattr(sub, name)
+              self.__dict__[name] = val
+              return val
+          except ImportError:
+            pass
+        if (not self._all_loaded):
+          self._all_loaded = True
+          import vtkmodules.all as _vall
+          for k, v in _vall.__dict__.items():
+            if not k.startswith('_'):
+              self.__dict__.setdefault(k, v)
+          if (name in self.__dict__):
+            return self.__dict__[name]
+        raise AttributeError("module 'vtk' has no attribute {0!r}".format(name))
+
+    ns = _LazyVTKModule('pegamoid._vtk')
+    ns.calldata_type = _calldata_type
+    for sub in (_cc, _cm, _ct, _cdm, _cem, _fc, _fg, _ffp, _fm, _fs, _fp, _ic, _dc, _rc, _rui, _rogl, _ra, _rl, _is, _iw):
+      for k, v in sub.__dict__.items():
+        if not k.startswith('_'):
+          ns.__dict__[k] = v
+    return (ns, _np_sup)
+  except ImportError:
+    import vtk as _vtk_full
+    from vtk.util import numpy_support as _np_sup
+    return (_vtk_full, _np_sup)
+
+
+vtk, numpy_support = _build_vtk_namespace()
+
+IMAGE_CONTOUR_TYPES = (
+  (vtk.vtkFlyingEdges3D, vtk.vtkContourFilter)
+  if hasattr(vtk, 'vtkFlyingEdges3D')
+  else (vtk.vtkContourFilter,)
+)
+
+
+def make_image_contour_filter():
+  if hasattr(vtk, 'vtkFlyingEdges3D'):
+    fe = vtk.vtkFlyingEdges3D()
+    fe.ComputeNormalsOn()
+    fe.ComputeGradientsOff()
+    fe.ComputeScalarsOn()
+    return fe
+  return vtk.vtkContourFilter()
 
 
 # Wrapper to set VTK opacity, with a couple of workarounds

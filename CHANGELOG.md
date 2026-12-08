@@ -4,6 +4,7 @@
 * Improved compatibility with PyQt6, PySide6, and PySide2
 
 New features:
+* QTAIM electron density analysis window (Shift+Q) with critical points, critical paths, and zero-flux basin boundaries
 * Orbital mosaic window for quick overview
 * Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation
 * Click on atoms to toggle their label

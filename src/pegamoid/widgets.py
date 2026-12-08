@@ -5,12 +5,14 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+import os
 import os.path
 from pegamoid.importqt import (
   Qt, QEvent, QKeySequence, QColor, QPalette,
   QWidget, QFrame, QHBoxLayout, QLineEdit, QToolButton, QMenu, QDialog,
   QStyle, QToolTip, QColorDialog, uic, QVTKRenderWindowInteractor, exec_qt,
 )
+from pegamoid.vtk_tools import vtk
 
 
 def group_widgets(*args, **kwargs):
@@ -26,7 +28,22 @@ def group_widgets(*args, **kwargs):
 
 class SimpleVTK(QVTKRenderWindowInteractor):
   def __init__(self, *args, **kwargs):
+    self._offscreen_noop = (
+      (os.environ.get('QT_QPA_PLATFORM', '') == 'offscreen')
+      and ('VTK_DEFAULT_OPENGL_WINDOW' not in os.environ)
+    )
+    if self._offscreen_noop and ('rw' not in kwargs) and hasattr(vtk, 'vtkGenericOpenGLRenderWindow'):
+      class _OffscreenRW(vtk.vtkGenericOpenGLRenderWindow):
+        def Render(self):
+          pass
+        def MakeCurrent(self):
+          pass
+        def Finalize(self):
+          pass
+      kwargs['rw'] = _OffscreenRW()
     super().__init__(*args, **kwargs)
+    if self._offscreen_noop:
+      self.Initialize = lambda: None
   def resizeEvent(self, event):
     super().resizeEvent(event)
     win = self.window()
@@ -154,6 +171,7 @@ class ScrollMessageBox(QDialog):
              <p><b>Shift+S</b>: Toggle sorting of orbital list by occupation &amp; energy</p>
              <p><b>Ctrl+L</b>: Show/hide full list of orbitals</p>
              <p><b>Shift+L</b>: Show/hide mosaic of orbitals</p>
+             <p><b>Shift+Q</b>: Show/hide QTAIM electron density analysis window</p>
              <p><b>F</b>: Change orbital type to frozen</p>
              <p><b>I</b>: Change orbital type to inactive</p>
              <p><b>1</b>: Change orbital type to RAS1 (active)</p>
@@ -176,15 +194,6 @@ class ScrollMessageBox(QDialog):
              <p><b>Ctrl+T</b>: Show/hide grid box transform editor</p>
              <p><b>Ctrl+F</b>: Fit the box to the molecule (aling and resize)</p>
              <p><b>Alt+G</b>: Set focus to grid points</p>
-             <p><b>Ctrl+Shift+L</b>: Toggle between analytical and numerical Laplacian</p>
-             <p><b>Ctrl+G</b>: Toggle gradient lines display</p>
-             <p><b>Ctrl+Shift+G</b>: Show/hide gradient lines options</p>
-             <p><b>Alt+L</b>: Set focus to line density</p>
-             <p><b>Alt+S</b>: Set focus to start radius</p>
-             <p><b>Alt+M</b>: Set focus to max. steps</p>
-             <p><b>Ctrl+Shift+D</b>: Set gradient lines direction to down</p>
-             <p><b>Ctrl+Shift+B</b>: Set gradient lines direction to both (up and down)</p>
-             <p><b>Ctrl+Shift+U</b>: Set gradient lines direction to up</p>
              <p><b>X</b>: Show/hide texture and color settings</p>
              '''.format(
                  QKeySequence(QKeySequence.Open).toString(),

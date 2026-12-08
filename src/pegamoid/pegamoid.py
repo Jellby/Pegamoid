@@ -18,26 +18,20 @@ from shutil import rmtree
 from tempfile import mkdtemp, TemporaryFile
 import h5py
 import numpy as np
-import vtk
-from vtk.util import numpy_support
-
-try:
-  from ttfquery._scriptregistry import registry
-except ImportError:
-  pass
 
 from pegamoid import __appname__, __author__, __copyright__, __version__
 from pegamoid.importqt import (
-  Qt, QSettings, QTimer, QCursor, QIcon, QKeySequence, QPixmap,
-  QApplication, QMainWindow, QDockWidget, QAction, QShortcut, QWhatsThis,
+  Qt, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap,
+  QApplication, QMainWindow, QDialog, QDockWidget, QAction, QShortcut, QWhatsThis,
   QLabel, QPushButton, QComboBox, QVBoxLayout, QFileDialog, QMessageBox, QStyle,
-  QtVersion, uic, exec_qt,
+  QtVersion, uic, exec_qt, qt_to_qsize,
 )
 from pegamoid.functions import (
   background_color, qt_to_py, qt_to_bool, wrap_list, parse_size,
   isEmpty, snap, fortran_float, fix_box, MutableBool,
 )
 from pegamoid.vtk_tools import (
+  vtk, numpy_support, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
   AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, get_input_type,
 )
 from pegamoid.orbitals import angstrom, Orbitals, Grid, create_index
@@ -45,11 +39,68 @@ from pegamoid.compute import (
   default_threads, parse_threads, normalize_backend_name,
   set_compute_options, compute_summary,
 )
-from pegamoid.threads import Initializer, FileRead, ComputeVolume
+from pegamoid.threads import FileRead, ComputeVolume
 from pegamoid.widgets import SimpleVTK, ScrollMessageBox
 from pegamoid.docks import ListDock, TransformDock, TextureDock
 from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog, ComputeDialog
-from pegamoid.mosaic import MosaicWindow
+
+
+_FONT_PATHS_CACHE = None
+
+
+def _resolve_droid_fonts():
+  global _FONT_PATHS_CACHE
+  if (_FONT_PATHS_CACHE is not None):
+    return _FONT_PATHS_CACHE
+
+  def _first_existing(paths):
+    for p in paths:
+      if os.path.isfile(p):
+        return p
+    return None
+
+  sans = _first_existing((
+    '/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf',
+    '/usr/share/fonts/truetype/droid/DroidSans.ttf',
+    '/usr/share/fonts/droid/DroidSans.ttf',
+  ))
+  sans_bold = _first_existing((
+    '/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf',
+    '/usr/share/fonts/truetype/droid/DroidSans-Bold.ttf',
+    '/usr/share/fonts/droid/DroidSans-Bold.ttf',
+  ))
+  mono = _first_existing((
+    '/usr/share/fonts/google-droid-sans-mono-fonts/DroidSansMono.ttf',
+    '/usr/share/fonts/truetype/droid/DroidSansMono.ttf',
+    '/usr/share/fonts/droid/DroidSansMono.ttf',
+  ))
+  if (sans is None) or (sans_bold is None) or (mono is None):
+    try:
+      from ttfquery._scriptregistry import registry
+      if (sans is None):
+        try:
+          sans = registry.fontFile('Droid Sans')
+        except KeyError:
+          pass
+      if (sans_bold is None):
+        try:
+          sans_bold = registry.fontFile('Droid Sans Bold')
+        except KeyError:
+          pass
+      if (mono is None):
+        try:
+          mono = registry.fontFile('Droid Sans Mono')
+        except KeyError:
+          pass
+    except ImportError:
+      pass
+  _FONT_PATHS_CACHE = (sans, sans_bold, mono)
+  return _FONT_PATHS_CACHE
+
+
+def _get_qtaim_mod():
+  import pegamoid.qtaim as _qm
+  return _qm
 
 class MainWindow(QMainWindow):
 
@@ -66,28 +117,79 @@ class MainWindow(QMainWindow):
     self.restore_settings()
     self.ren.SetBackground(*background_color['?'])
 
+    target_size = self._restored_size if (self._restored_size is not None) else self.size()
+    avail = None
     # QApplication.desktop is deprecated/removed
     try:
-      screen = QApplication.desktop().screenNumber(QApplication.desktop().cursor().pos())
-      self.setGeometry(QStyle.alignedRect(Qt.LeftToRight, Qt.AlignCenter, self.size(), QApplication.desktop().availableGeometry(screen)))
+      desk = QApplication.desktop()
+      screen = desk.screenNumber(desk.cursor().pos())
+      avail = desk.availableGeometry(screen)
     except AttributeError:
-      screen = QApplication.primaryScreen().virtualSiblingAt(QCursor.pos())
-      self.setGeometry(QStyle.alignedRect(Qt.LeftToRight, Qt.AlignCenter, self.size(), screen.availableGeometry()))
+      ps = QApplication.primaryScreen()
+      scr = ps.virtualSiblingAt(QCursor.pos()) if (ps is not None) else None
+      if (scr is None):
+        scr = ps
+      if (scr is not None):
+        avail = scr.availableGeometry()
+
+    if (avail is not None) and avail.isValid():
+      if (os.environ.get('QT_QPA_PLATFORM', '') != 'offscreen') and (avail.width() >= 400) and (avail.height() >= 300):
+        win_size = QSize(min(target_size.width(), avail.width()), min(target_size.height(), avail.height()))
+      else:
+        win_size = QSize(target_size)
+      self.setGeometry(QStyle.alignedRect(Qt.LeftToRight, Qt.AlignCenter, win_size, avail))
+    elif (self._restored_size is not None):
+      self.resize(self._restored_size)
 
     self.vtkWidget.setFocus()
     self.show()
+    self.listButton.setChecked(self.listDock.isVisible())
+    self.transformButton.setChecked(self.transformDock.isVisible())
+    self.transformDock.pos = self.transformDock.isVisible()
+    self.textureButton.setChecked(self.textureDock.isVisible())
+    self.textureDock.pos = self.textureDock.isVisible()
+    if (self._saved_window_size is None):
+      self._saved_window_size = QSize(self.size())
     self.ready = True
     self.vtk_update()
 
   # Clean up when exiting
   def __del__(self):
     self.deltmp()
+  def resizeEvent(self, event):
+    super().resizeEvent(event)
+    if getattr(self, '_ready', False) and self.isVisible() and (not self.isMinimized()) and (not self.isMaximized()):
+      self._saved_window_size = QSize(self.size())
+  def window_size_for_save(self):
+    if self.isMaximized():
+      return qt_to_qsize(self.normalGeometry().size()) or self._saved_window_size or QSize(self.size())
+    if self.isMinimized() and (self._saved_window_size is not None):
+      return QSize(self._saved_window_size)
+    return QSize(self.size())
   def closeEvent(self, event):
-    try:
-      self.message.close()
-    except:
-      pass
+    self.interrupt.put(True)
+    self._cancel_qtaim_mol_worker()
+    for thr_attr, slot in (
+      ('_computeVolumeThread', self.volume_computed),
+      ('_fileReadThread', self.file_read),
+    ):
+      thr = getattr(self, thr_attr, None)
+      if (thr is not None):
+        try:
+          thr.finished.disconnect(slot)
+        except Exception:
+          pass
+        if thr.isRunning():
+          thr.quit()
+          thr.wait(10000)
+        setattr(self, thr_attr, None)
     self.save_settings()
+    for child_win in (self.qtaimWindow, self.mosaicWindow, getattr(self, 'message', None)):
+      if (child_win is not None):
+        try:
+          child_win.close()
+        except Exception:
+          pass
     self.deltmp()
     event.accept()
 
@@ -112,23 +214,35 @@ class MainWindow(QMainWindow):
     mosaic_action.setChecked((self.mosaicWindow is not None) and self.mosaicWindow.isVisible())
     mosaic_action.setEnabled(self.mosaicButton.isEnabled())
     mosaic_action.triggered.connect(self.toggle_mosaic_from_menu)
+    qtaim_action = QAction('QTAIM', menu)
+    qtaim_action.setCheckable(True)
+    qtaim_action.setChecked((self.qtaimWindow is not None) and self.qtaimWindow.isVisible())
+    qtaim_action.setEnabled(self.qtaimButton.isEnabled())
+    qtaim_action.triggered.connect(self.toggle_qtaim_from_menu)
     actions = menu.actions()
     inserted = False
     for idx, act in enumerate(actions):
       if (act.text() == self.listDock.windowTitle()):
         if (idx + 1 < len(actions)):
           menu.insertAction(actions[idx + 1], mosaic_action)
+          menu.insertAction(actions[idx + 1], qtaim_action)
         else:
+          menu.addAction(qtaim_action)
           menu.addAction(mosaic_action)
         inserted = True
         break
     if (not inserted):
+      menu.addAction(qtaim_action)
       menu.addAction(mosaic_action)
     exec_qt(menu, event.globalPos())
 
   def toggle_mosaic_from_menu(self, checked):
     self.mosaicButton.setChecked(checked)
     self.show_mosaic()
+
+  def toggle_qtaim_from_menu(self, checked):
+    self.qtaimButton.setChecked(checked)
+    self.show_qtaim()
 
   def init_priv_properties(self):
     self._filename = None
@@ -141,6 +255,11 @@ class MainWindow(QMainWindow):
     self._nodes_actor = None
     self._mol_actor = None
     self._mol_nb_actor = None
+    self._last_std_molecule_rep = 0
+    self._qtaim_mol_data = None
+    self._qtaim_mol_actors = []
+    self._qtaimMolWorker = None
+    self._qtaim_disabled_widgets = None
     self._names_actor = None
     self._show_names = []
     self._atom_xyz = None
@@ -150,7 +269,6 @@ class MainWindow(QMainWindow):
     self._click_pos = None
     self._box_actor = None
     self._axes_actor = None
-    self._gradient_actor = None
     self._panel_actor = None
     self._dens = None
     self._root = None
@@ -167,9 +285,6 @@ class MainWindow(QMainWindow):
     self._boxSize = None
     self._transform = None
     self._gridPoints = None
-    self._lineDensity = None
-    self._startRadius = None
-    self._maxSteps = None
 
     self._fileReadThread = None
     self._computeVolumeThread = None
@@ -178,6 +293,7 @@ class MainWindow(QMainWindow):
     self._minval = 1e-10
     self._maxval = 0.1
     self._tmpdir = mkdtemp()
+    self._tmpdir_cleaned = False
     self._cache_file = None
     self._mo_cache = None
     self._mo_list = None
@@ -186,6 +302,8 @@ class MainWindow(QMainWindow):
     self._timestamp = time.time()
     self._syncing = False
     self._mosaic_sync_pending = False
+    self._restored_size = None
+    self._saved_window_size = None
 
   def init_properties(self):
     self.otherfile = None
@@ -200,7 +318,6 @@ class MainWindow(QMainWindow):
     self.names = None
     self.box = None
     self.axes = None
-    self.gradient = None
     self.haveBasis = False
     self.haveInpOrb = False
     self.transform = np.eye(4).flatten().tolist()
@@ -208,9 +325,6 @@ class MainWindow(QMainWindow):
     self.isovalue = 0.05
     self.opacity = 1.0
     self.gridPoints = 30
-    self.lineDensity = 10
-    self.startRadius = 1.5
-    self.maxSteps = 50
 
     self.type_setEnabled(False)
     self.surfaceBox.setChecked(True)
@@ -219,10 +333,9 @@ class MainWindow(QMainWindow):
     self.nodesBox.setEnabled(False)
     self.namesBox.setChecked(False)
     self.boxBox.setChecked(False)
-    self.bothButton.setChecked(True)
 
     self.interrupt = MutableBool()
-    self.num_laplacian = False
+    self.num_laplacian = bool(os.environ.get('PEGAMOID_NUMERICAL_LAPLACIAN', ''))
     self.use_scratch = True
     self.scratchsize = {'max':parse_size(os.environ.get('PEGAMOID_MAXSCRATCH')), 'rec':None}
     if (self.scratchsize['max'] is None):
@@ -233,6 +346,8 @@ class MainWindow(QMainWindow):
 
   def init_UI(self):
     uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'MainWindow.ui'), self)
+    self.setObjectName('PegamoidMainWindow')
+    self.setWindowRole('main')
     self.setCentralWidget(self.frame)
 
     self.icon = QPixmap(os.path.join(os.path.dirname(__file__), 'images', 'icon.png'))
@@ -259,8 +374,6 @@ class MainWindow(QMainWindow):
     if os.environ.get('PEGAMOID_DISABLE_OPACITY', None):
       self.opacitySlider.setToolTip('Set opacity of the isosurfaces (disabled)')
 
-    self.gradientGroup.hide()
-
     self.typeButtonGroup.setId(self.frozenButton, 1)
     self.typeButtonGroup.setId(self.inactiveButton, 2)
     self.typeButtonGroup.setId(self.RAS1Button, 3)
@@ -268,9 +381,6 @@ class MainWindow(QMainWindow):
     self.typeButtonGroup.setId(self.RAS3Button, 5)
     self.typeButtonGroup.setId(self.secondaryButton, 6)
     self.typeButtonGroup.setId(self.deletedButton, 7)
-    self.directionButtonGroup.setId(self.downButton, vtk.vtkStreamTracer.BACKWARD)
-    self.directionButtonGroup.setId(self.bothButton, vtk.vtkStreamTracer.BOTH)
-    self.directionButtonGroup.setId(self.upButton, vtk.vtkStreamTracer.FORWARD)
 
     self.optionsDock.setObjectName('Options')
     self.optionsDock.setTitleBarWidget(self.optionsTitleBar)
@@ -301,6 +411,7 @@ class MainWindow(QMainWindow):
     self.screenshot = None
     self.keymess = None
     self.mosaicWindow = None
+    self.qtaimWindow = None
 
     self.cancelButton = QPushButton('Cancel')
     self.cancelButton.setEnabled(False)
@@ -345,8 +456,6 @@ class MainWindow(QMainWindow):
     self.betaShortcut.activated.connect(self.select_beta)
     self.naturalShortcut = QShortcut(QKeySequence('E'), self)
     self.naturalShortcut.activated.connect(self.select_natural)
-    self.laplacianShortcut = QShortcut(QKeySequence('Ctrl+Shift+L'), self)
-    self.laplacianShortcut.activated.connect(self.toggle_laplacian)
     self.increaseIsovalueShortcut = QShortcut(QKeySequence('+'), self)
     self.increaseIsovalueShortcut.activated.connect(self.increase_isovalue)
     self.decreaseIsovalueShortcut = QShortcut(QKeySequence('-'), self)
@@ -401,6 +510,7 @@ class MainWindow(QMainWindow):
     self.sortedBox.stateChanged.connect(self.populate_orbitals)
     self.listButton.clicked.connect(self.show_list)
     self.mosaicButton.clicked.connect(self.show_mosaic)
+    self.qtaimButton.clicked.connect(self.show_qtaim)
     self.typeButtonGroup.buttonClicked.connect(self.typeButtonGroup_changed)
     self.resetButton.clicked.connect(self.reset_type)
     self.isovalueSlider.valueChanged.connect(self.isovalueSlider_changed)
@@ -420,12 +530,6 @@ class MainWindow(QMainWindow):
     self.boxSizeBox.button.clicked.connect(self.reset_box)
     self.transformButton.clicked.connect(self.edit_transform)
     self.gridPointsBox.editingFinished.connect(self.gridPointsBox_changed)
-    self.gradientBox.stateChanged.connect(self.toggle_gradient)
-    self.showGradientButton.clicked.connect(self.toggle_gradient_options)
-    self.lineDensityBox.editingFinished.connect(self.lineDensityBox_changed)
-    self.startRadiusBox.editingFinished.connect(self.startRadiusBox_changed)
-    self.maxStepsBox.editingFinished.connect(self.maxStepsBox_changed)
-    self.directionButtonGroup.buttonClicked.connect(self.directionButtonGroup_changed)
     self.cancelButton.clicked.connect(self.cancel)
 
     self.fitBoxAction.triggered.connect(partial(self.new_box, True))
@@ -453,9 +557,7 @@ class MainWindow(QMainWindow):
     style.AddObserver(vtk.vtkCommand.LeftButtonPressEvent, self.left_button_press)
     style.AddObserver(vtk.vtkCommand.LeftButtonReleaseEvent, self.left_button_release)
     self.iren.SetInteractorStyle(style)
-    #self.iren.Initialize()
-    t = Initializer(self)
-    t.wait()
+    self.vtkWidget.Initialize()
     rw.AddObserver(vtk.vtkCommand.EndEvent, self.sync_mosaic_camera)
 
     try:
@@ -506,29 +608,20 @@ class MainWindow(QMainWindow):
     self.ren.AddLight(light3)
 
     # fonts
-    try:
-      self.sansFont = registry.fontFile('Droid Sans')
-    except (NameError, KeyError):
-      self.sansFont = None
-    try:
-      self.sansBoldFont = registry.fontFile('Droid Sans Bold')
-    except (NameError, KeyError):
-      self.sansBoldFont = None
-    try:
-      self.monoFont = registry.fontFile('Droid Sans Mono')
-    except (NameError, KeyError):
-      self.monoFont = None
+    self.sansFont, self.sansBoldFont, self.monoFont = _resolve_droid_fonts()
 
   def deltmp(self):
     try:
-      if (self._cache_file is not None):
-        del self._cache_file
-      if (getattr(self, '_mo_cache', None) is not None):
-        del self._mo_cache
-      if (self._dens_cache is not None):
-        del self._dens_cache
-      rmtree(self._tmpdir)
-    except:
+      if self.__dict__.get('_tmpdir_cleaned', True):
+        return
+      self.__dict__['_tmpdir_cleaned'] = True
+      self._close_memmap('_cache_file')
+      self._close_memmap('_mo_cache')
+      self._close_memmap('_dens_cache')
+      tmpdir = self.__dict__.get('_tmpdir', None)
+      if tmpdir and os.path.isdir(tmpdir):
+        rmtree(tmpdir, ignore_errors=True)
+    except Exception:
       pass
 
   #========= properties
@@ -593,6 +686,7 @@ class MainWindow(QMainWindow):
     self._orbitals_changed(value)
 
   def _orbitals_changed(self, new):
+    self._clear_qtaim_mol(revert_combo=True)
     enabled = new is not None
     self.orbitalGroup.setEnabled(enabled)
     self.saveHDF5Action.setEnabled(enabled and (new.type == 'hdf5'))
@@ -649,10 +743,13 @@ class MainWindow(QMainWindow):
       self.type_setEnabled(False)
       self.set_typeButtonGroup()
       self.update_mosaic_button()
+      self.update_qtaim_button()
       if (self.mosaicWindow is not None):
         self.mosaicWindow.clear_cache()
         if (self.mosaicWindow.isVisible()):
           self.mosaicWindow.sync()
+      if (self.qtaimWindow is not None):
+        self.qtaimWindow.clear_results()
       return
     self.haveBasis = isinstance(new, Orbitals)
     self.haveInpOrb = new.inporb is not None
@@ -686,7 +783,6 @@ class MainWindow(QMainWindow):
     # Create the box
     self.surface = None
     self.nodes = None
-    self.gradient = None
     self.new_box()
     self.toggle_names()
     not_reset = (new.type == 'hdf5') and (type(new.inporb) is int)
@@ -876,25 +972,6 @@ class MainWindow(QMainWindow):
     self._axes_actor = value
     if (self._axes_actor is not None):
       self.ren.AddActor(self._axes_actor)
-
-  @property
-  def gradient(self):
-    return self._gradient_actor
-
-  @gradient.setter
-  def gradient(self, value):
-    if (self._gradient_actor is not None):
-      self.ren.RemoveActor(self._gradient_actor)
-    self._gradient_actor = value
-    if (self._gradient_actor is not None):
-      self.ren.AddActor(self._gradient_actor)
-    self._gradient_changed(value)
-
-  def _gradient_changed(self, new):
-    enabled = new is not None
-    self.gradientBox.setEnabled(enabled)
-    if (not enabled):
-      self.gradientBox.setChecked(False)
 
   @property
   def panel(self):
@@ -1128,14 +1205,14 @@ class MainWindow(QMainWindow):
   def _isovalue_changed(self, new, old):
     logrange = np.log(self._maxval/self._minval)
     reldist = np.log(new/self._minval)/logrange
-    slider_value = round(self.isovalueSlider.maximum() - reldist * (self.isovalueSlider.maximum() + self.isovalueSlider.minimum()))
+    slider_value = round(self.isovalueSlider.minimum() + reldist * (self.isovalueSlider.maximum() - self.isovalueSlider.minimum()))
     self.isovalueSlider.blockSignals(True)
     self.isovalueSlider.setValue(slider_value)
     self.isovalueSlider.blockSignals(False)
     if (not self.isovalueBox.hasFocus()):
       fix_box(self.isovalueBox, '{0:.4g}'.format(new))
     if (self.surface is not None):
-      contour = get_input_type(self.surface.GetMapper(), vtk.vtkContourFilter)
+      contour = get_input_type(self.surface.GetMapper(), IMAGE_CONTOUR_TYPES)
       if (self.orbital == 0):
         val = [True, False]
       else:
@@ -1231,62 +1308,15 @@ class MainWindow(QMainWindow):
     self.gridPointsBox.editingFinished.emit()
     self.build_grid()
 
-  @property
-  def lineDensity(self):
-    return self._lineDensity
-
-  @lineDensity.setter
-  def lineDensity(self, value):
-    old = self._lineDensity
-    self._lineDensity = value
-    self._lineDensity_changed(value, old)
-
-  def _lineDensity_changed(self, new, old):
-    if ((new == old) or (new is None)):
-      return
-    self.lineDensityBox.setText('def')
-    self.lineDensityBox.editingFinished.emit()
-    self.set_gradient_source()
-
-  @property
-  def startRadius(self):
-    return self._startRadius
-
-  @startRadius.setter
-  def startRadius(self, value):
-    old = self._startRadius
-    self._startRadius = value
-    self._startRadius_changed(value, old)
-
-  def _startRadius_changed(self, new, old):
-    if ((new == old) or (new is None)):
-      return
-    self.startRadiusBox.setText('def')
-    self.startRadiusBox.editingFinished.emit()
-    self.set_gradient_source()
-
-  @property
-  def maxSteps(self):
-    return self._maxSteps
-
-  @maxSteps.setter
-  def maxSteps(self, value):
-    old = self._maxSteps
-    self._maxSteps = value
-    self._maxSteps_changed(value, old)
-
-  def _maxSteps_changed(self, new, old):
-    if ((new == old) or (new is None)):
-      return
-    self.maxStepsBox.setText('def')
-    self.maxStepsBox.editingFinished.emit()
-    self.set_gradient_source()
-
   #=========
 
   def save_settings(self):
-    self.settings.setValue('size', self.size())
+    self.settings.setValue('size', self.window_size_for_save())
     self.settings.setValue('state', self.saveState())
+    if (self.qtaimWindow is not None):
+      self.qtaimWindow.save_window_settings()
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.save_window_settings()
     self.settings.setValue('collapsed_options', self.collapseButton.isChecked())
     self.settings.setValue('auto_align', self.autoAlignAction.isChecked())
     self.settings.setValue('orthographic', self.orthographicAction.isChecked())
@@ -1296,7 +1326,11 @@ class MainWindow(QMainWindow):
     self.settings.setValue('scratch_size', str(self.scratchsize['max']))
     self.settings.setValue('compute_backend', self.compute_backend)
     self.settings.setValue('threads', self.compute_threads)
-    self.settings.setValue('molecule_type', self.moleculeButton.currentText())
+    if (self.moleculeButton.currentIndex() == 2):
+      mol_type_save = self.moleculeButton.itemText(self._last_std_molecule_rep)
+    else:
+      mol_type_save = self.moleculeButton.currentText()
+    self.settings.setValue('molecule_type', mol_type_save)
     self.settings.setValue('names', self.namesBox.checkState() == Qt.Checked)
     self.settings.setValue('opacity', self.opacity)
     self.settings.setValue('nodal_surface', self.nodesBox.isChecked())
@@ -1350,6 +1384,13 @@ class MainWindow(QMainWindow):
         self.settings.setValue('panel', self.mosaicWindow.screenshot.panelBox.isChecked())
       self.settings.setValue('mosaic_tile_height', self.mosaicWindow.screenshot.tile_height)
       self.settings.endGroup()
+    if ((not self.screenshot) and (self.qtaimWindow is not None) and (self.qtaimWindow.screenshot is not None)):
+      self.settings.beginGroup('Screenshots')
+      self.settings.setValue('transparent', self.qtaimWindow.screenshot.transparentBox.isChecked())
+      self.settings.setValue('panel', self.qtaimWindow.screenshot.panelBox.isChecked())
+      self.settings.setValue('width', '' if (self.qtaimWindow.screenshot.custom_width is None) else self.qtaimWindow.screenshot.custom_width)
+      self.settings.setValue('height', '' if (self.qtaimWindow.screenshot.custom_height is None) else self.qtaimWindow.screenshot.custom_height)
+      self.settings.endGroup()
 
   def restore_settings(self):
     # PySide does not support the "type" option for QSettings.value()
@@ -1375,9 +1416,12 @@ class MainWindow(QMainWindow):
     env_threads = parse_threads(os.environ.get('PEGAMOID_THREADS'))
     self.compute_threads = env_threads if (env_threads is not None) else (saved_threads if (saved_threads is not None) else def_t)
     set_compute_options(self.compute_backend, self.compute_threads)
-    index = self.moleculeButton.findText(qt_to_py(self.settings.value('molecule_type', ''), str))
-    if (index >=0):
-      self.moleculeButton.setCurrentIndex(index)
+    saved_mol_type = qt_to_py(self.settings.value('molecule_type', ''), str)
+    if (saved_mol_type != 'QTAIM'):
+      index = self.moleculeButton.findText(saved_mol_type)
+      if (index in (0, 1, 3, 4)):
+        self._last_std_molecule_rep = index
+        self.moleculeButton.setCurrentIndex(index)
     self.namesBox.setChecked(qt_to_bool(self.settings.value('names', 'false')))
     self.opacity = qt_to_py(self.settings.value('opacity', '1.0'), float)
     self.nodesBox.setChecked(qt_to_bool(self.settings.value('nodal_surface', 'false')))
@@ -1385,7 +1429,7 @@ class MainWindow(QMainWindow):
     self.gridPointsBox.setText(qt_to_py(self.settings.value('grid_points', '30'), str))
     self.gridPointsBox.editingFinished.emit()
     self.sortedBox.setChecked(qt_to_bool(self.settings.value('sorted', 'false')))
-    self.num_laplacian = qt_to_bool(self.settings.value('numerical_laplacian', 'false'))
+    self.num_laplacian = bool(os.environ.get('PEGAMOID_NUMERICAL_LAPLACIAN', '')) or qt_to_bool(self.settings.value('numerical_laplacian', 'false'))
     self.settings.beginGroup('Texture')
     self.textureDock.ambient = qt_to_py(self.settings.value('ambient', '0.0'), float)
     self.textureDock.diffuse = qt_to_py(self.settings.value('diffuse', '0.7'), float)
@@ -1458,24 +1502,19 @@ class MainWindow(QMainWindow):
       light = self.ren.GetLights().GetItemAsObject(2)
       light.SetPosition(values[0:3])
       light.SetIntensity(values[3])
-    size = self.settings.value('size')
-    if (size):
-      try:
-        self.resize(size)
-      except TypeError:
-        self.resize(size.toSize())
+    saved_size = qt_to_qsize(self.settings.value('size'))
+    self._restored_size = saved_size
+    self._saved_window_size = QSize(saved_size) if (saved_size is not None) else None
+    if (saved_size is not None):
+      self.resize(saved_size)
     state = self.settings.value('state')
     if (state):
       try:
         self.restoreState(state)
       except TypeError:
         self.restoreState(state.toByteArray())
-    self.show()
-    self.listButton.setChecked(self.listDock.isVisible())
-    self.transformButton.setChecked(self.transformDock.isVisible())
-    self.transformDock.pos = self.transformDock.isVisible()
-    self.textureButton.setChecked(self.textureDock.isVisible())
-    self.textureDock.pos = self.textureDock.isVisible()
+    if (saved_size is not None):
+      self.resize(saved_size)
 
   def light_pos(self, elevation, azimuth):
     e = np.deg2rad(elevation)
@@ -1490,6 +1529,7 @@ class MainWindow(QMainWindow):
     return (e, a)
 
   def clear(self):
+    self._clear_qtaim_mol(revert_combo=True)
     self.filename = None
     self.orbitals = None
     self.MO = None
@@ -1501,7 +1541,6 @@ class MainWindow(QMainWindow):
     self.names = None
     self.box = None
     self.axes = None
-    self.gradient = None
     self.panel = None
     self.ren.SetBackground(*background_color['?'])
     self.vtk_update()
@@ -1520,10 +1559,11 @@ class MainWindow(QMainWindow):
     if (not os.path.isfile(infile)):
       return None
     try:
-      with h5py.File(infile, 'r') as f:
-        return 'hdf5'
-    except (OSError, IOError):
       with open(infile, 'rb') as f:
+        head = f.read(8)
+        if (head == b'\x89HDF\r\n\x1a\n'):
+          return 'hdf5'
+        f.seek(0)
         line = f.readline().decode('ascii', errors='replace')
         if (re.search(r'\[MOLDEN FORMAT\]', line, re.IGNORECASE)):
           return 'molden'
@@ -1538,7 +1578,7 @@ class MainWindow(QMainWindow):
             line = f.readline().decode('ascii', errors='replace')
             assert (line.strip() == '<GRID>')
             return 'luscus'
-          except:
+          except Exception:
             f.seek(0)
             line = f.readline()
             line = f.readline()
@@ -1549,22 +1589,28 @@ class MainWindow(QMainWindow):
               try:
                 data = line.split()
                 N = int(data[0])
-                o = (fortran_float(i) for i in data[1:])
+                for tok in data[1:4]:
+                  fortran_float(tok)
                 return 'cube'
-              except:
+              except Exception:
                 pass
+    except OSError:
+      return None
+    try:
+      if h5py.is_hdf5(infile):
+        return 'hdf5'
+    except Exception:
+      pass
     return 'unknown'
 
   def setStatus(self, text, force=False):
-    # Try to to change status too fast, it may cause crashes
     t = time.time()
-    if (t - self._timestamp >= 0.05):
-      self.statusLabel.setText(text)
-      self._timestamp = time.time()
-    elif (force):
-      time.sleep(0.05)
-      self.statusLabel.setText(text)
-      self._timestamp = time.time()
+    if force or (t - self._timestamp >= 0.05):
+      self._timestamp = t
+      if (QThread.currentThread() is self.thread()):
+        self.statusLabel.setText(text)
+      else:
+        QTimer.singleShot(0, partial(self.statusLabel.setText, str(text)))
 
   def file_read(self):
     self.setStatus('Ready.', force=True)
@@ -1586,7 +1632,7 @@ class MainWindow(QMainWindow):
     self.textureDock._transparency_warning = True
 
   # Return a string with orbital information for the drop-down list
-  def orb_to_list(self, n, orb):
+  def orb_to_list(self, n, orb, sym_num=None):
     if ('label' in orb):
       return '{0}'.format(orb['label'])
     else:
@@ -1595,7 +1641,9 @@ class MainWindow(QMainWindow):
       if (self.nosym):
         numsym = ''
       else:
-        m = [o['sym'] for o in self.MO[:n]].count(orb['sym'])
+        m = sym_num if (sym_num is not None) else orb.get('_sym_num')
+        if (m is None):
+          m = sum(1 for o in self.MO[:n] if (o['sym'] == orb['sym']))
         numsym = ' [{0}, {1}]'.format(orb['sym'], m)
       # Add new type if it has been modified
       tp = orb['type']
@@ -1606,73 +1654,101 @@ class MainWindow(QMainWindow):
   def populate_orbitals(self):
     prev = self.orbital
     self.orbitalButton.blockSignals(True)
-    self.orbitalButton.clear()
-    if (self.MO is None):
-      return
-    if (self.irrep == 'All'):
-      orblist = {i+1:self.orb_to_list(i+1, o) for i,o in enumerate(self.MO) if (not o.get('hide'))}
-      orbidx = {i+1:[-snap(o['occup']), -np.inf if np.isnan(o['ene']) else o['ene'], np.copysign(1, o['occup'])]
-                     for i,o in enumerate(self.MO) if (not o.get('hide'))}
-      if ((not self.isGrid) and any([(o['occup'] != 0.0) for o in self.MO])):
-        is_it_spin = (self.dens == 'State') and any([(o['occup'] < -1e-4) for o in self.MO])
-        if (self.dens == 'State'):
-          if (not is_it_spin):
+    was_updates = self.orbitalButton.updatesEnabled()
+    if was_updates:
+      self.orbitalButton.setUpdatesEnabled(False)
+    try:
+      self.orbitalButton.clear()
+      if (self.MO is None):
+        return
+      if (not self.nosym):
+        sym_counts = {}
+        for o in self.MO:
+          s = o['sym']
+          cnt = sym_counts.get(s, 0) + 1
+          sym_counts[s] = cnt
+          o['_sym_num'] = cnt
+      is_sorted = self.sortedBox.isChecked()
+      orblist = {}
+      orbidx = {} if is_sorted else None
+      irrep_sel = self.irrep
+      all_irrep = (irrep_sel == 'All')
+      for i, o in enumerate(self.MO):
+        if o.get('hide'):
+          continue
+        if (not all_irrep) and (o['sym'] != irrep_sel):
+          continue
+        k = i + 1
+        orblist[k] = self.orb_to_list(k, o, sym_num=o.get('_sym_num'))
+        if is_sorted:
+          occ = float(o['occup'])
+          ene = float(o['ene'])
+          ene_k = -np.inf if (ene != ene) else ene
+          sgn_k = -1.0 if (occ < 0.0 or (occ == 0.0 and np.copysign(1.0, occ) < 0.0)) else 1.0
+          if all_irrep:
+            orbidx[k] = (-snap(occ), ene_k, sgn_k)
+          else:
+            orbidx[k] = (-snap(occ), ene_k, sgn_k, o['sym'])
+      if all_irrep:
+        if ((not self.isGrid) and any((o['occup'] != 0.0) for o in self.MO)):
+          is_it_spin = (self.dens == 'State') and any((o['occup'] < -1e-4) for o in self.MO)
+          if (self.dens == 'State'):
+            if (not is_it_spin):
+              orblist[0] = 'Density'
+            if (is_it_spin or ('beta' in self.spinlist)):
+              orblist[-1] = 'Spin density'
+          elif (self.dens == 'Spin'):
+            orblist[-3] = 'Spin density'
+          elif ((self.dens == 'Difference') or ((self.dens == 'WFA') and ('_NDO' in self.rootButton.currentText()))):
+            orblist[-3] = 'Difference density'
+            orblist[-4] = 'Attachment density'
+            orblist[-5] = 'Detachment density'
+          elif ('hole' in self.spinlist):
+            orblist[-3] = 'Unrelaxed diff. density'
+            if (self.spin == 'hole'):
+              orblist[-5] = 'Hole density'
+            elif (self.spin == 'particle'):
+              orblist[-4] = 'Particle density'
+            orblist[-6] = 'Transition density'
+          elif ((self.dens == 'WFA') and ('_NO' in self.rootButton.currentText())):
             orblist[0] = 'Density'
-            if (self.num_laplacian):
-              orblist[-2] = 'Laplacian (numerical)'
-            else:
-              orblist[-2] = 'Laplacian'
-          if (is_it_spin or ('beta' in self.spinlist)):
-            orblist[-1] = 'Spin density'
-        elif (self.dens == 'Spin'):
-          orblist[-3] = 'Spin density'
-        elif ((self.dens == 'Difference') or ((self.dens == 'WFA') and ('_NDO' in self.rootButton.currentText()))):
-          orblist[-3] = 'Difference density'
-          orblist[-4] = 'Attachment density'
-          orblist[-5] = 'Detachment density'
-        elif ('hole' in self.spinlist):
-          orblist[-3] = 'Unrelaxed diff. density'
-          if (self.spin == 'hole'):
-            orblist[-5] = 'Hole density'
-          elif (self.spin == 'particle'):
-            orblist[-4] = 'Particle density'
-          orblist[-6] = 'Transition density'
-        elif ((self.dens == 'WFA') and ('_NO' in self.rootButton.currentText())):
-          orblist[0] = 'Density'
-    else:
-      orblist = {i+1:self.orb_to_list(i+1, o) for i,o in enumerate(self.MO) if ((o['sym'] == self.irrep) and not o.get('hide'))}
-      orbidx = {i+1:[-snap(o['occup']), -np.inf if np.isnan(o['ene']) else o['ene'], np.copysign(1, o['occup']), o['sym']]
-                     for i,o in enumerate(self.MO) if ((o['sym'] == self.irrep) and not o.get('hide'))}
-    if (self.sortedBox.isChecked()):
-      for k in orblist.keys():
-        if (not k in orbidx):
-          orbidx[k] = [-np.inf, k]
-      orbsort = sorted(orbidx.keys(), key=lambda k: orbidx[k])
-    else:
-      orbsort = sorted(orblist.keys())
-    for k in orbsort:
-      self.orbitalButton.addItem(orblist[k], k)
-    if (prev is None):
-      prev = 1
-    new = self.orbitalButton.findData(prev)
-    if ((new < 0) and (prev in [-4, -5])):
-      prev = -5 if (prev == -4) else -4
+      if is_sorted:
+        for k in orblist.keys():
+          if (k not in orbidx):
+            orbidx[k] = (-np.inf, k)
+        orbsort = sorted(orbidx.keys(), key=orbidx.__getitem__)
+      else:
+        orbsort = sorted(orblist.keys())
+      add_item = self.orbitalButton.addItem
+      for k in orbsort:
+        add_item(orblist[k], k)
+      if (prev is None):
+        prev = 1
       new = self.orbitalButton.findData(prev)
-    if (new < 0):
-      prev = 1 if (prev > 0) else 0
-      new = self.orbitalButton.findData(prev)
-    if (new < 0):
-      new = self.orbitalButton.findData(-3)
-    if (new < 0):
-      new = 0
-    self.orbitalButton.setCurrentIndex(new)
-    self.orbitalButton.blockSignals(False)
-    self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
-    self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+      if ((new < 0) and (prev in [-4, -5])):
+        prev = -5 if (prev == -4) else -4
+        new = self.orbitalButton.findData(prev)
+      if (new < 0):
+        prev = 1 if (prev > 0) else 0
+        new = self.orbitalButton.findData(prev)
+      if (new < 0):
+        new = self.orbitalButton.findData(-3)
+      if (new < 0):
+        new = 0
+      self.orbitalButton.setCurrentIndex(new)
+      self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
+      self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    finally:
+      if was_updates:
+        self.orbitalButton.setUpdatesEnabled(True)
+      self.orbitalButton.blockSignals(False)
     self.update_mosaic_button()
+    self.update_qtaim_button()
     self.orbitalButton.currentIndexChanged.emit(new)
     if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
       self.mosaicWindow.sync()
+    if ((self.qtaimWindow is not None) and self.qtaimWindow.isVisible()):
+      self.qtaimWindow.sync()
 
   def build_notes(self):
     notes = []
@@ -1753,13 +1829,15 @@ class MainWindow(QMainWindow):
     vtkr_nb = vtk.vtkDoubleArray()
     vtkr_nb.SetName('radii')
     # Change coordinates to angstrom for setting bonds
-    for i,c in enumerate(self.orbitals.centers):
+    has_basis_list = [not isEmpty(c.get('basis', [0])) for c in self.orbitals.centers]
+    inv_ang = 1.0 / angstrom
+    for i, (c, has_b) in enumerate(zip(self.orbitals.centers, has_basis_list)):
       xyz = c['xyz']
-      if (isEmpty(c.get('basis', [0]))):
+      if (not has_b):
         mol_nb.AppendAtom(c['Z'], *xyz)
         vtkr_nb.InsertNextValue(0.1*r[i])
       else:
-        mol.AppendAtom(c['Z'], *xyz/angstrom)
+        mol.AppendAtom(c['Z'], *(xyz*inv_ang))
         vtkr.InsertNextValue(0.1*r[i])
     bp = vtk.vtkSimpleBondPerceiver()
     bp.SetInputData(mol)
@@ -1770,7 +1848,7 @@ class MainWindow(QMainWindow):
     self._atom_xyz = np.array([c['xyz'] for c in self.orbitals.centers])
     self._atom_r_vdw = np.array([0.3*pt.GetVDWRadius(c['Z']) for c in self.orbitals.centers])
     self._atom_r_nuc = 0.1*r
-    self._atom_has_basis = np.array([not isEmpty(c.get('basis', [0])) for c in self.orbitals.centers], dtype=bool)
+    self._atom_has_basis = np.array(has_basis_list, dtype=bool)
     # Fix default bonds
     for i in range(molb.GetNumberOfBonds()):
       bond = molb.GetBond(i)
@@ -2027,26 +2105,6 @@ class MainWindow(QMainWindow):
       return None
     return [self._mo_list, self._mo_cache]
 
-  def ensure_laplacian_cache(self):
-    if ((self._cache_file is None) or (self._cache_file.shape[0] >= 5)):
-      return
-    ao1_bytes = self._cache_file.nbytes
-    other_bytes = 0
-    if (getattr(self, '_mo_cache', None) is not None):
-      other_bytes += self._mo_cache.nbytes
-    if (self._dens_cache is not None):
-      other_bytes += self._dens_cache.nbytes
-    if (5 * ao1_bytes + other_bytes > self.scratchsize['max']):
-      return
-    dtype = self._cache_file.dtype
-    nbas = self._cache_file.shape[1]
-    full_npoints = self._cache_file.shape[2]
-    c0_saved = np.array(self._cache_file[0], copy=True)
-    self._close_memmap('_cache_file')
-    self._cache_file = np.memmap(os.path.join(self._tmpdir, '{0}.cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(5, nbas, full_npoints))
-    self._cache_file[0, :, :] = c0_saved
-    self._cache_file[1:5, :, 0] = np.nan
-
   def update_cache(self, ngrid):
     self.scratchsize['rec'] = None
     self._close_memmap('_cache_file')
@@ -2241,10 +2299,9 @@ class MainWindow(QMainWindow):
       dens_type = 'attachment'
     elif (dt == 'Detachment density'):
       dens_type = 'detachment'
-    if ((not self.isGrid) and (self.orbital == -2) and (not self.num_laplacian)):
-      self.ensure_laplacian_cache()
     self._computeVolumeThread = ComputeVolume(self, cache=self._cache_file, dens_type=dens_type)
-    self._computeVolumeThread.disable_list = [self.setScratchAction, self.setComputeAction, self.densityTypeGroup, self.rootGroup, self.irrepGroup, self.orbitalGroup, self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.fitBoxAction, self.gradientBox, self.gradientGroup, self.transformDock]
+    self._computeVolumeThread.disable_list = [self.setScratchAction, self.setComputeAction, self.densityTypeGroup, self.rootGroup, self.irrepGroup, self.orbitalGroup, self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.fitBoxAction, self.transformDock]
+    self._computeVolumeThread.status_msg.connect(self.setStatus)
     self._computeVolumeThread.finished.connect(self.volume_computed)
     self._computeVolumeThread.start()
 
@@ -2267,7 +2324,7 @@ class MainWindow(QMainWindow):
       self._newgrid = False
       transform = self.xyz.GetTransform()
       # Create the isosurface
-      c = vtk.vtkContourFilter()
+      c = make_image_contour_filter()
       try:
         c.SetInputData(points)
       except AttributeError:
@@ -2319,7 +2376,7 @@ class MainWindow(QMainWindow):
       self.surface.GetProperty().SetLineWidth(self.textureDock.size)
       self.surface.GetProperty().SetPointSize(self.textureDock.size)
       # Create the nodal surface
-      cn = vtk.vtkContourFilter()
+      cn = make_image_contour_filter()
       try:
         cn.SetInputData(points)
       except AttributeError:
@@ -2339,80 +2396,6 @@ class MainWindow(QMainWindow):
       self.nodes.SetMapper(mn)
       self.nodes.GetProperty().SetColor(1, 1, 1)
       set_opacity_wrapper(self.nodes, 0.5)
-      # Streamlines
-      g = vtk.vtkGradientFilter()
-      g.SetInputConnection(self.xyz.GetOutputPort())
-      a = vtk.vtkAssignAttribute()
-      a.SetInputConnection(g.GetOutputPort())
-      a.Assign('Gradients', 'VECTORS', 'POINT_DATA')
-      b = vtk.vtkArrayCalculator()
-      b.SetInputConnection(a.GetOutputPort())
-      b.AddScalarArrayName('Values')
-      b.SetFunction('abs(Values)')
-      b.SetResultArrayName('Values')
-      b.ReplaceInvalidValuesOn()
-      b.SetReplacementValue(0.0)
-      sl = vtk.vtkStreamTracer()
-      sl.SetInputConnection(b.GetOutputPort())
-      sl.SetIntegratorTypeToRungeKutta45()
-      sl.SetInitialIntegrationStep(0.1)
-      sl.SetMinimumIntegrationStep(1e-6) # make it small enough to be able to converge (see below)
-      sl.SetTerminalSpeed(1e-8)          # affects tails, but also convergence to stationary points
-      sl.SetMaximumNumberOfSteps(100)
-      sl.SetMaximumPropagation(100)
-      sl.SetIntegrationDirection(self.directionButtonGroup.checkedId())
-      sl.SetComputeVorticity(False)
-      lut = vtk.vtkLookupTable()
-      lut.SetAlphaRange(0.2, 0.8)
-      lut.SetHueRange(0.75, 0)
-      lut.SetScaleToLog10()
-      lut.Build()
-      sss = vtk.vtkSphereSource()
-      slm = vtk.vtkPolyDataMapper()
-      slm.SetInputConnection(sl.GetOutputPort())
-      slm.InterpolateScalarsBeforeMappingOn()
-      slm.SetLookupTable(lut)
-      slm.SetScalarRange(1e-5, 2)
-      self.gradient = vtk.vtkActor()
-      self.gradient.SetMapper(slm)
-      set_opacity_wrapper(self.gradient, 0.1)
-      self.gradient.GetProperty().SetLineWidth(3)
-    if ((self.orbital == -2) and self.num_laplacian):
-      # Remove outer points from Laplacian
-      e = vtk.vtkExtractVOI()
-      try:
-        e.SetInputData(points)
-      except AttributeError:
-        e.SetInput(points)
-      subgrid = list(points.GetExtent())
-      subgrid[0] += 1
-      subgrid[2] += 1
-      subgrid[4] += 1
-      subgrid[1] -= 1
-      subgrid[3] -= 1
-      subgrid[5] -= 1
-      e.SetVOI(subgrid)
-      c = get_input_type(self.surface.GetMapper(), vtk.vtkContourFilter)
-      c.SetInputConnection(e.GetOutputPort())
-      cn = get_input_type(self.nodes.GetMapper(), vtk.vtkContourFilter)
-      cn.SetInputConnection(e.GetOutputPort())
-    else:
-      c = get_input_type(self.surface.GetMapper(), vtk.vtkContourFilter)
-      e = c.GetInputAlgorithm()
-      if (isinstance(e, vtk.vtkExtractVOI)):
-        try:
-          c.SetInputData(e.GetInput())
-        except AttributeError:
-          c.SetInput(e.GetInput())
-        cn = get_input_type(self.nodes.GetMapper(), vtk.vtkContourFilter)
-        try:
-          cn.SetInputData(e.GetInput())
-        except AttributeError:
-          cn.SetInput(e.GetInput())
-    self.set_gradient_source()
-    b = get_input_type(self.gradient.GetMapper(), vtk.vtkArrayCalculator)
-    b.Update()
-    self.gradient.GetMapper().SetScalarRange(b.GetOutput().GetScalarRange())
     # If interrupted the surface is probably incomplete
     if (self.interrupt):
       self.surface.GetMapper().SetScalarVisibility(False)
@@ -2425,7 +2408,6 @@ class MainWindow(QMainWindow):
     self.update_range()
     self.toggle_surface()
     self.toggle_nodes()
-    self.toggle_gradient()
     self.ready = True
     enabled = (self.orbital is not None) and (self.orbital > 0)
     self.type_setEnabled(enabled)
@@ -2436,22 +2418,8 @@ class MainWindow(QMainWindow):
       self.setStatus('Interrupted.', force=True)
     else:
       self.setStatus('Ready.', force=True)
-
-  def set_gradient_source(self):
-    if (self.gradient is None):
-      return
-    seeds = vtk.vtkAppendPolyData()
-    for i in self.orbitals.centers:
-      s = vtk.vtkSphereSource()
-      s.SetCenter(i['xyz'])
-      s.SetThetaResolution(self.lineDensity)
-      s.SetPhiResolution(self.lineDensity)
-      s.SetRadius(self.startRadius)
-      seeds.AddInputConnection(s.GetOutputPort())
-    sl = get_input_type(self.gradient.GetMapper(), vtk.vtkStreamTracer)
-    sl.SetSourceConnection(seeds.GetOutputPort())
-    sl.SetMaximumNumberOfSteps(self.maxSteps)
-    self.vtk_update()
+    if ((self.qtaimWindow is not None) and self.qtaimWindow.isVisible()):
+      self.qtaimWindow.sync()
 
   def update_range(self):
     minval, maxval = self.xyz.GetInput().GetScalarRange()
@@ -2467,8 +2435,17 @@ class MainWindow(QMainWindow):
     if (maxval == minval):
       maxval *= 1.1
     if (minval == 0):
-      minval = np.nanmin(abs(numpy_support.vtk_to_numpy(self.xyz.GetInput().GetPointData().GetScalars())))
-      minval = max(minval, 1e-6*maxval)
+      arr = numpy_support.vtk_to_numpy(self.xyz.GetInput().GetPointData().GetScalars())
+      min_pos = np.inf
+      step = 65536
+      for i0 in range(0, arr.size, step):
+        sub = np.abs(arr[i0:i0 + step])
+        v = float(np.nanmin(sub))
+        if (v < min_pos):
+          min_pos = v
+          if (min_pos <= 1e-6 * maxval):
+            break
+      minval = max(min_pos if np.isfinite(min_pos) else 0.0, 1e-6*maxval)
     self._minval, self._maxval = (minval, maxval)
     self.isovalue = self.isovalue
 
@@ -2510,7 +2487,7 @@ class MainWindow(QMainWindow):
   def isovalueSlider_changed(self, value):
     logrange = np.log(self._maxval/self._minval)
     reldist = (value - self.isovalueSlider.minimum())/(self.isovalueSlider.maximum() - self.isovalueSlider.minimum())
-    new = self._maxval * np.exp(-reldist*logrange)
+    new = self._minval * np.exp(reldist*logrange)
     self.isovalue = new
 
   def isovalueBox_changed(self, fix=False):
@@ -2562,6 +2539,7 @@ class MainWindow(QMainWindow):
   def show_mosaic(self):
     if (self.mosaicButton.isChecked()):
       if (self.mosaicWindow is None):
+        from pegamoid.mosaic import MosaicWindow
         self.mosaicWindow = MosaicWindow(self)
       if (not self.mosaicWindow.prepare_to_open()):
         self.mosaicButton.setChecked(False)
@@ -2574,8 +2552,40 @@ class MainWindow(QMainWindow):
       self.mosaicWindow.hide()
 
   def update_mosaic_button(self):
-    has_orbs = (self.MO is not None) and any([not o.get('hide') for o in self.MO])
+    has_orbs = (self.MO is not None) and any((not o.get('hide')) for o in self.MO)
     self.mosaicButton.setEnabled(has_orbs)
+
+  def show_qtaim(self):
+    if (self.qtaimButton.isChecked()):
+      if (self.qtaimWindow is None):
+        qm = _get_qtaim_mod()
+        self.qtaimWindow = qm.QTAIMWindow(self)
+      self.qtaimWindow.prepare_for_show()
+      self.qtaimWindow.set_pos()
+      self.qtaimWindow.show()
+      self.qtaimWindow.activateWindow()
+      self.qtaimWindow.finish_vtk_show()
+      self.qtaimWindow.sync()
+    elif (self.qtaimWindow is not None):
+      self.qtaimWindow.hide()
+
+  def update_qtaim_button(self):
+    has_dens = (self.orbitals is not None) and (len(_get_qtaim_mod().list_state_densities(self.orbitals, self.isGrid)) > 0)
+    self.qtaimButton.setEnabled(has_dens)
+    try:
+      it = self.moleculeButton.model().item(2)
+      if (it is not None):
+        it.setEnabled(has_dens)
+    except Exception:
+      pass
+    if (not has_dens):
+      if (self.moleculeButton.currentIndex() == 2):
+        self._clear_qtaim_mol(revert_combo=True)
+        if (self.mol is not None):
+          self.set_representation(self._last_std_molecule_rep)
+          self.update_names()
+      if (self.qtaimWindow is not None) and self.qtaimWindow.isVisible():
+        self.qtaimWindow.hide()
 
   def show_texture(self):
     if (self.textureButton.isChecked()):
@@ -2605,14 +2615,268 @@ class MainWindow(QMainWindow):
       self.nodes.VisibilityOff()
     self.vtk_update()
 
-  def molecule_changed(self, new):
-    if (self.mol is None):
+  def _restore_qtaim_disabled_widgets(self):
+    if (self._qtaim_disabled_widgets is not None):
+      for w, was_en in self._qtaim_disabled_widgets:
+        w.setEnabled(was_en)
+      self._qtaim_disabled_widgets = None
+    vol_busy = (getattr(self, '_computeVolumeThread', None) is not None) and self._computeVolumeThread.isRunning()
+    if (not vol_busy) and (getattr(self, 'cancelButton', None) is not None):
+      self.cancelButton.setEnabled(False)
+      self.cancelButton.hide()
+
+  def _cancel_qtaim_mol_worker(self):
+    if (self._qtaimMolWorker is not None):
+      try:
+        self._qtaimMolWorker.progress.disconnect(self._on_qtaim_mol_progress)
+      except Exception:
+        pass
+      try:
+        self._qtaimMolWorker.finished_result.disconnect(self._on_qtaim_mol_finished)
+      except Exception:
+        pass
+      if self._qtaimMolWorker.isRunning():
+        self._qtaimMolWorker.cancel()
+        self._qtaimMolWorker.quit()
+        self._qtaimMolWorker.wait(2000)
+      self._qtaimMolWorker = None
+    self._restore_qtaim_disabled_widgets()
+
+  def _clear_qtaim_mol(self, revert_combo=False):
+    self._cancel_qtaim_mol_worker()
+    ren = getattr(self, 'ren', None)
+    if (ren is not None):
+      for act in self._qtaim_mol_actors:
+        ren.RemoveActor(act)
+    self._qtaim_mol_actors = []
+    self._qtaim_mol_data = None
+    if revert_combo and (getattr(self, 'moleculeButton', None) is not None) and (self.moleculeButton.currentIndex() == 2):
+      self.moleculeButton.blockSignals(True)
+      self.moleculeButton.setCurrentIndex(self._last_std_molecule_rep)
+      self.moleculeButton.blockSignals(False)
+
+  def _prompt_qtaim_molecule_dialog(self, choices, matched_choice):
+    qm = _get_qtaim_mod()
+    dlg = qm.QTAIMMoleculeDialog(
+      self,
+      choices=choices,
+      need_density_choice=(matched_choice is None),
+      preselect_choice=matched_choice,
+    )
+    if (exec_qt(dlg) != QDialog.Accepted):
+      return None
+    return matched_choice if (matched_choice is not None) else dlg.selected_choice()
+
+  def _extract_density_grid_info_if_ready(self, choice):
+    if (choice is None) or self.isGrid or (self.xyz is None):
+      return None
+    mode, key, _ = choice
+    busy = (self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning()
+    img_src = self.xyz.GetInput()
+    scalars = img_src.GetPointData().GetScalars() if (img_src is not None) else None
+    matches_state = (
+      (mode == 'SCF')
+      or ((mode == 'State') and (self.dens == 'State') and (self.root == key))
+      or ((mode == 'WFA') and (self.dens == 'WFA') and (self.root == key))
+    )
+    if busy or (not matches_state) or (self.orbital != 0) or (scalars is None):
+      return None
+    ngrid = [0, 0, 0]
+    img_src.GetDimensions(ngrid)
+    ngrid = tuple(int(n) for n in ngrid)
+    if (scalars.GetNumberOfTuples() != int(np.prod(ngrid))):
+      return None
+    orig = np.array(img_src.GetOrigin(), dtype=np.float64)
+    spacing = np.array(img_src.GetSpacing(), dtype=np.float64)
+    mat_src = self.xyz.GetTransform().GetMatrix()
+    T = np.array([[mat_src.GetElement(r, c) for c in range(4)] for r in range(4)], dtype=np.float64)
+    r0 = T[0:3, 3] + np.dot(T[0:3, 0:3], orig)
+    A = T[0:3, 0:3] * spacing[None, :]
+    rho_3d = np.reshape(numpy_support.vtk_to_numpy(scalars).astype(np.float64, copy=True), ngrid, order='F')
+    return {'rho_3d': rho_3d, 'r0': r0, 'step_matrix': A}
+
+  def set_qtaim_representation(self, mol_data):
+    if (mol_data is None):
       return
-    self.set_representation(new)
-    self.vtk_update()
+    self._cancel_qtaim_mol_worker()
+
+    # Preserve existing NNA label visibility at matching positions, else initialize from namesBox
+    prev_nna = []
+    if (self._qtaim_mol_data is not None):
+      old_show = self._qtaim_mol_data.get('nna_show') or {}
+      for attr in (self._qtaim_mol_data.get('attractors') or []):
+        if (attr['type'] == 'NNA'):
+          prev_nna.append((attr['xyz'], bool(old_show.get(attr['cp_idx'], False))))
+    all_checked = (self.namesBox.checkState() == Qt.Checked)
+    nna_show = mol_data.get('nna_show')
+    if (nna_show is None):
+      nna_show = {}
+      mol_data['nna_show'] = nna_show
+    for attr in (mol_data.get('attractors') or []):
+      if (attr['type'] == 'NNA'):
+        cid = int(attr['cp_idx'])
+        matched_val = None
+        for p_xyz, p_vis in prev_nna:
+          if (float(np.linalg.norm(attr['xyz'] - p_xyz)) < 0.05):
+            matched_val = p_vis
+            break
+        nna_show[cid] = matched_val if (matched_val is not None) else all_checked
+
+    if (self.ren is not None):
+      for act in self._qtaim_mol_actors:
+        self.ren.RemoveActor(act)
+    self._qtaim_mol_data = mol_data
+    self._qtaim_mol_actors = _get_qtaim_mod().make_qtaim_representation_actors(mol_data)
+    if (self.ren is not None):
+      for act in self._qtaim_mol_actors:
+        self.ren.AddActor(act)
+
+    cur_idx = self.moleculeButton.currentIndex()
+    if (cur_idx in (0, 1, 3, 4)):
+      self._last_std_molecule_rep = cur_idx
+    if (cur_idx != 2):
+      self.moleculeButton.blockSignals(True)
+      self.moleculeButton.setCurrentIndex(2)
+      self.moleculeButton.blockSignals(False)
+
+    if (self.mol is not None):
+      self.set_representation(2)
+    self.update_names()
+    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+      self.mosaicWindow.sync(live_only=True)
+
+  def _on_qtaim_mol_progress(self, msg):
+    self.setStatus(msg)
+
+  def _on_qtaim_mol_finished(self, res, err_msg):
+    sender = self.sender()
+    if (sender is not None) and (sender is not self._qtaimMolWorker):
+      return
+    if (self._qtaimMolWorker is not None):
+      self._qtaimMolWorker.quit()
+      self._qtaimMolWorker.wait()
+      self._qtaimMolWorker = None
+    self._restore_qtaim_disabled_widgets()
+
+    if (res is None):
+      self.moleculeButton.blockSignals(True)
+      self.moleculeButton.setCurrentIndex(self._last_std_molecule_rep)
+      self.moleculeButton.blockSignals(False)
+      if (self.mol is not None):
+        self.set_representation(self._last_std_molecule_rep)
+      if (err_msg == 'Interrupted.'):
+        self.setStatus('Interrupted.', force=True)
+      else:
+        self.setStatus('Ready.', force=True)
+        if err_msg:
+          self.show_error(err_msg)
+      self.vtk_update()
+      return
+
+    mol_data = _get_qtaim_mod().build_qtaim_representation_data(
+      res['cps'],
+      visible_cp_types=('NCP', 'NNA', 'BCP'),
+      bond_paths=res.get('bond_paths'),
+    )
+    self.set_qtaim_representation(mol_data)
+    self.setStatus('Ready.', force=True)
+
+  def molecule_changed(self, new):
+    if (new in (0, 1, 3, 4)):
+      self._last_std_molecule_rep = int(new)
+      if (self.mol is None):
+        return
+      self.set_representation(new)
+      self.update_names()
+      if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+        self.mosaicWindow.sync(live_only=True)
+      return
+
+    if (new != 2):
+      return
+
+    if (self.mol is None) or (self.orbitals is None):
+      self.moleculeButton.blockSignals(True)
+      self.moleculeButton.setCurrentIndex(self._last_std_molecule_rep)
+      self.moleculeButton.blockSignals(False)
+      return
+
+    # Reuse already-computed QTAIM representation for the current file without re-prompting
+    if (self._qtaim_mol_data is not None):
+      self.set_representation(2)
+      self.update_names()
+      if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+        self.mosaicWindow.sync(live_only=True)
+      return
+
+    qm = _get_qtaim_mod()
+    choices, matched_choice = qm.resolve_active_main_density(self)
+    if (not choices):
+      self.moleculeButton.blockSignals(True)
+      self.moleculeButton.setCurrentIndex(self._last_std_molecule_rep)
+      self.moleculeButton.blockSignals(False)
+      return
+
+    chosen = self._prompt_qtaim_molecule_dialog(choices, matched_choice)
+    if (chosen is None):
+      self.moleculeButton.blockSignals(True)
+      self.moleculeButton.setCurrentIndex(self._last_std_molecule_rep)
+      self.moleculeButton.blockSignals(False)
+      return
+
+    # Reuse CPs and bond paths immediately if QTAIMWindow already computed this exact state density
+    sig = qm.compute_main_density_signature(self, chosen)
+    qw = self.qtaimWindow
+    if (
+      (qw is not None)
+      and (qw._density_signature == sig)
+      and (qw.qtaim_state is not None)
+      and (qw.qtaim_state.get('cps') is not None)
+      and (qw.qtaim_state.get('bond_paths') is not None)
+    ):
+      st = qw.qtaim_state
+      mol_data = qm.build_qtaim_representation_data(
+        st['cps'],
+        visible_cp_types=('NCP', 'NNA', 'BCP'),
+        bond_paths=st['bond_paths'],
+      )
+      self.set_qtaim_representation(mol_data)
+      return
+
+    field = qm.build_field_for_choice(self, chosen)
+    if (field is None) or (field.is_analytical and (field.occups.size == 0)):
+      self.moleculeButton.blockSignals(True)
+      self.moleculeButton.setCurrentIndex(self._last_std_molecule_rep)
+      self.moleculeButton.blockSignals(False)
+      self.show_error('No occupied orbitals in the selected density.')
+      return
+
+    grid_info = self._extract_density_grid_info_if_ready(chosen)
+    self._cancel_qtaim_mol_worker()
+    dis_list = [self.loadAction, self.saveMenu, self.clearAction, self.fileButton, self.moleculeGroup]
+    self._qtaim_disabled_widgets = [(w, w.isEnabled()) for w in dis_list]
+    for w in dis_list:
+      w.setEnabled(False)
+    self.cancelButton.setEnabled(True)
+    self.cancelButton.show()
+    self.setStatus('Computing QTAIM molecular graph...', force=True)
+
+    self._qtaimMolWorker = qm.QTAIMGraphWorker(field, grid_info=grid_info, accuracy='Medium', parent=self)
+    self._qtaimMolWorker.progress.connect(self._on_qtaim_mol_progress)
+    self._qtaimMolWorker.finished_result.connect(self._on_qtaim_mol_finished)
+    self._qtaimMolWorker.start()
 
   def set_representation(self, rep):
-    if (rep == 3):
+    if (rep == 2):
+      self.mol.VisibilityOff()
+      self.mol_nb.VisibilityOff()
+      for act in self._qtaim_mol_actors:
+        act.VisibilityOn()
+      return
+
+    for act in self._qtaim_mol_actors:
+      act.VisibilityOff()
+    if (rep == 4):
       self.mol.VisibilityOff()
       self.mol_nb.VisibilityOff()
     else:
@@ -2630,7 +2894,7 @@ class MainWindow(QMainWindow):
         mm.SetAtomicRadiusScaleFactor(0.075)
         mm.SetRenderBonds(True)
         mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
-      elif (rep == 2):
+      elif (rep == 3):
         mm.SetAtomicRadiusTypeToCustomArrayRadius()
         mm.SetRenderBonds(False)
         mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
@@ -2649,6 +2913,15 @@ class MainWindow(QMainWindow):
         if (show):
           pts.InsertNextPoint(*c['xyz'])
           vtkl.InsertNextValue(c['name'])
+    if (self.moleculeButton.currentIndex() == 2) and (self._qtaim_mol_data is not None):
+      nna_show = self._qtaim_mol_data.get('nna_show') or {}
+      for attr in (self._qtaim_mol_data.get('attractors') or []):
+        if (attr['type'] == 'NNA'):
+          s_nna = bool(nna_show.get(attr['cp_idx'], False))
+          shown_active.append(s_nna)
+          if s_nna:
+            pts.InsertNextPoint(*attr['xyz'])
+            vtkl.InsertNextValue(attr['label'])
     pd = vtk.vtkPolyData()
     pd.SetPoints(pts)
     pd.GetPointData().AddArray(vtkl)
@@ -2676,6 +2949,7 @@ class MainWindow(QMainWindow):
   def toggle_names(self, state=None):
     if (self.names is None):
       return
+    apply_all = False
     if (state is not None):
       if (state == Qt.PartiallyChecked):
         self.namesBox.blockSignals(True)
@@ -2684,9 +2958,17 @@ class MainWindow(QMainWindow):
         self.namesBox.blockSignals(False)
       else:
         self.namesBox.setTristate(False)
-      self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
+      apply_all = True
     elif (self.namesBox.checkState() != Qt.PartiallyChecked):
-      self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
+      apply_all = True
+    if apply_all:
+      checked = (self.namesBox.checkState() == Qt.Checked)
+      self._show_names = [checked] * len(self.orbitals.centers)
+      if (self._qtaim_mol_data is not None):
+        nna_show = self._qtaim_mol_data.get('nna_show')
+        if (nna_show is not None):
+          for k in list(nna_show.keys()):
+            nna_show[k] = checked
     self.update_names()
 
   def left_button_press(self, obj, event):
@@ -2712,13 +2994,84 @@ class MainWindow(QMainWindow):
     if (ren is None):
       ren = self.ren
     rep = self.moleculeButton.currentIndex()
+    if (rep == 2):
+      if (self._qtaim_mol_data is None):
+        return
+      attrs = self._qtaim_mol_data.get('attractors') or []
+      if (not attrs):
+        return
+      ren.SetDisplayPoint(x, y, 0.0)
+      ren.DisplayToWorld()
+      p0 = np.array(ren.GetWorldPoint())
+      if (p0[3] == 0.0):
+        return
+      p0 = p0[:3] / p0[3]
+      ren.SetDisplayPoint(x, y, 1.0)
+      ren.DisplayToWorld()
+      p1 = np.array(ren.GetWorldPoint())
+      if (p1[3] == 0.0):
+        return
+      p1 = p1[:3] / p1[3]
+      d = p1 - p0
+      norm = np.linalg.norm(d)
+      if (norm == 0.0):
+        return
+      d /= norm
+
+      nna_show = self._qtaim_mol_data.get('nna_show')
+      if (nna_show is None):
+        nna_show = {}
+        self._qtaim_mol_data['nna_show'] = nna_show
+
+      best_t = np.inf
+      best_attr = None
+      for attr in attrs:
+        a_idx = attr.get('atom_idx')
+        if (attr['type'] == 'NCP') and (a_idx is not None) and (0 <= int(a_idx) < len(self._show_names)):
+          lbl_shown = bool(self._show_names[int(a_idx)])
+        else:
+          lbl_shown = bool(nna_show.get(attr['cp_idx'], False))
+
+        if attr.get('visible', True):
+          semi = np.maximum(attr['semi_axes'] * 1.25, 1e-6)
+        elif lbl_shown:
+          semi = np.array([0.12, 0.12, 0.12], dtype=np.float64)
+        else:
+          continue
+
+        vec = attr['evecs']
+        o_loc = np.dot(vec.T, p0 - attr['xyz']) / semi
+        d_loc = np.dot(vec.T, d) / semi
+        qa = float(np.dot(d_loc, d_loc))
+        qb = float(np.dot(o_loc, d_loc))
+        qc = float(np.dot(o_loc, o_loc)) - 1.0
+        disc = qb * qb - qa * qc
+        if (qa > 0.0) and (disc >= 0.0):
+          t_hit = (-qb - np.sqrt(disc)) / qa
+          if (t_hit < 0.0):
+            t_hit = (-qb + np.sqrt(disc)) / qa
+          if (0.0 <= t_hit < best_t):
+            best_t = t_hit
+            best_attr = attr
+
+      if (best_attr is not None):
+        a_idx = best_attr.get('atom_idx')
+        if (best_attr['type'] == 'NCP') and (a_idx is not None) and (0 <= int(a_idx) < len(self._show_names)):
+          self._show_names[int(a_idx)] = not self._show_names[int(a_idx)]
+          self.update_names()
+        elif (best_attr['type'] == 'NNA'):
+          cid = int(best_attr['cp_idx'])
+          nna_show[cid] = not bool(nna_show.get(cid, False))
+          self.update_names()
+      return
+
     hide_mm = self.hideMMAction.isChecked()
     shown = np.array(self._show_names, dtype=bool)
     if (rep == 0):
       radii = np.where(shown & (self._atom_r_vdw == 0.0), self._atom_r_nuc, self._atom_r_vdw)
     elif (rep == 1):
       radii = np.where(self._atom_has_basis, 0.075, self._atom_r_nuc)
-    elif (rep == 2):
+    elif (rep == 3):
       radii = self._atom_r_nuc.copy()
     else:
       radii = np.where(shown, self._atom_r_nuc, 0.0)
@@ -2762,15 +3115,6 @@ class MainWindow(QMainWindow):
       self.box.VisibilityOff()
       if (self.axes is not None):
         self.axes.VisibilityOff()
-    self.vtk_update()
-
-  def toggle_gradient(self):
-    if (self.gradient is None):
-      return
-    if (self.gradientBox.isChecked()):
-      self.gradient.VisibilityOn()
-    else:
-      self.gradient.VisibilityOff()
     self.vtk_update()
 
   def reset_type(self):
@@ -2908,27 +3252,28 @@ class MainWindow(QMainWindow):
           if (self.nosym):
             sym = ''
           else:
-            m = [o['sym'] for o in self.MO[:self.orbital]].count(orb['sym'])
+            m = orb.get('_sym_num')
+            if (m is None):
+              m = sum(1 for o in self.MO[:self.orbital] if (o['sym'] == orb['sym']))
             sym = ' [{0}, {1}]'.format(orb['sym'], m)
           text += '#{0}{1}   E: {2:.6f}   occ: {3:.4f}   {4}'.format(self.orbital, sym, orb['ene'], orb['occup'], tp)
     # Update the counts
     irrep = [i for i in self.orbitals.irrep if (i != 'z')]
     nsym = len(irrep)
+    sym_map = {s: idx for idx, s in enumerate(irrep)}
     types = {k:[0]*nsym for k in ['F', 'I', '1', '2', '3', 'S', 'D']}
     for o in self.MO:
-      try:
-        sym = irrep.index(o['sym'])
+      idx = sym_map.get(o['sym'])
+      if (idx is not None):
         tp = o.get('newtype', o['type'])
         if (tp in types):
-          types[tp][sym] += 1
-      except:
-        pass
+          types[tp][idx] += 1
     text += '\n' + '   '.join(['{0}: {1}'.format(i, ','.join(map(str, types[i]))) for i in ['F', 'I', '1', '2', '3', 'S', 'D'] if (sum(types[i]) > 0)])
     if (self.panel is None):
       self.panel = vtk.vtkTextActor()
       if (self.monoFont is not None):
         self.panel.GetTextProperty().SetFontFamily(vtk.VTK_FONT_FILE)
-        self.panel.GetTextProperty().SetFontFile('/usr/share/fonts/truetype/droid/DroidSansMono.ttf')
+        self.panel.GetTextProperty().SetFontFile(self.monoFont)
       self.panel.GetTextProperty().SetFontSize(12)
       self.panel.GetTextProperty().SetLineSpacing(1.2)
       self.panel.GetTextProperty().SetBackgroundOpacity(0.1)
@@ -2974,63 +3319,15 @@ class MainWindow(QMainWindow):
         self.gridPointsBox.setText('{0}'.format(self.gridPoints))
       self.gridPointsBox.blockSignals(False)
 
-  def toggle_gradient_options(self):
-    if (self.gradientGroup.isVisible()):
-       self.gradientGroup.hide()
-       self.showGradientButton.setArrowType(Qt.RightArrow)
-    else:
-       self.gradientGroup.show()
-       self.showGradientButton.setArrowType(Qt.LeftArrow)
-
-  def lineDensityBox_changed(self):
-    try:
-      value = int(self.lineDensityBox.text())
-      assert 2 <= value <= 50
-      self.lineDensity = value
-    except:
-      self.lineDensityBox.blockSignals(True)
-      if (self.lineDensity is None):
-        self.lineDensityBox.setText('')
-      else:
-        self.lineDensityBox.setText('{0}'.format(self.lineDensity))
-      self.lineDensityBox.blockSignals(False)
-
-  def startRadiusBox_changed(self):
-    try:
-      value = float(self.startRadiusBox.text())
-      assert 0 <= value
-      self.startRadius = value
-    except:
-      self.startRadiusBox.blockSignals(True)
-      if (self.startRadius is None):
-        self.startRadiusBox.setText('')
-      else:
-        self.startRadiusBox.setText('{0}'.format(self.startRadius))
-      self.startRadiusBox.blockSignals(False)
-
-  def maxStepsBox_changed(self):
-    try:
-      value = int(self.maxStepsBox.text())
-      assert 0 <= value
-      self.maxSteps = value
-    except:
-      self.maxStepsBox.blockSignals(True)
-      if (self.maxSteps is None):
-        self.maxStepsBox.setText('')
-      else:
-        self.maxStepsBox.setText('{0}'.format(self.maxSteps))
-      self.maxStepsBox.blockSignals(False)
-
-  def directionButtonGroup_changed(self):
-    sl = get_input_type(self.gradient.GetMapper(), vtk.vtkStreamTracer)
-    sl.SetIntegrationDirection(self.directionButtonGroup.checkedId())
-    self.vtk_update()
-
   def cancel(self):
-    if ((self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning()):
+    if ((self._qtaimMolWorker is not None) and self._qtaimMolWorker.isRunning()):
+      self._qtaimMolWorker.cancel()
+    elif ((self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning()):
       self.interrupt.put(True)
     elif ((self.mosaicWindow is not None) and self.mosaicWindow._computing):
       self.interrupt.put(True)
+    elif ((self.qtaimWindow is not None) and self.qtaimWindow.is_computing()):
+      self.qtaimWindow.cancel_computation()
 
   def write_hdf5(self, *args):
     if (self.orbitals.type != 'hdf5'):
@@ -3115,10 +3412,23 @@ class MainWindow(QMainWindow):
         for c in self.orbitals.centers:
           f.write('{0:5d} {0:11.6f} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(c['Z'], *c['xyz']))
         vol = numpy_support.vtk_to_numpy(data.GetPointData().GetScalars()).reshape(ngrid[::-1]).T
-        for x in vol:
+        nz = vol.shape[2]
+        full_end = (nz // 6) * 6
+        full_fmt = ('{:13.5E}' * 6 + '\n').format
+        rem_fmt = ('{:13.5E}' * (nz - full_end) + '\n').format if (full_end < nz) else None
+        out_chunks = []
+        append = out_chunks.append
+        for x in vol.tolist():
           for y in x:
-            f.write('\n'.join(wrap_list(y, 6, '{:13.5E}')))
-            f.write('\n')
+            for k in range(0, full_end, 6):
+              append(full_fmt(*y[k:k + 6]))
+            if (rem_fmt is not None):
+              append(rem_fmt(*y[full_end:nz]))
+          if (len(out_chunks) >= 4096):
+            f.write(''.join(out_chunks))
+            out_chunks.clear()
+        if out_chunks:
+          f.write(''.join(out_chunks))
     except Exception as e:
       error = 'Error writing cube file {0}:\n{1}'.format(filename, e)
       traceback.print_exc()
@@ -3294,19 +3604,6 @@ class MainWindow(QMainWindow):
     if (index >= 0):
       self.spinButton.setCurrentIndex(index)
 
-  def toggle_laplacian(self):
-    if (not self.orbitalButton.isEnabled()):
-      return
-    self.num_laplacian = not self.num_laplacian
-    item = self.orbitalButton.findData(-2)
-    if (item >= 0):
-      if (self.num_laplacian):
-        self.orbitalButton.setItemText(item, 'Laplacian (numerical)')
-      else:
-        self.orbitalButton.setItemText(item, 'Laplacian')
-    if (self.orbital == -2):
-      self.build_surface()
-
   def increase_isovalue(self, more=False):
     if (not self.isovalueSlider.isEnabled()):
       return
@@ -3315,7 +3612,7 @@ class MainWindow(QMainWindow):
       step = self.isovalueSlider.pageStep()
     else:
       step = self.isovalueSlider.singleStep()
-    self.isovalueSlider.setValue(value-step)
+    self.isovalueSlider.setValue(value+step)
 
   def decrease_isovalue(self, more=False):
     if (not self.isovalueSlider.isEnabled()):
@@ -3325,7 +3622,7 @@ class MainWindow(QMainWindow):
       step = self.isovalueSlider.pageStep()
     else:
       step = self.isovalueSlider.singleStep()
-    self.isovalueSlider.setValue(value+step)
+    self.isovalueSlider.setValue(value-step)
 
   def increase_opacity(self, more=False):
     if (not self.opacitySlider.isEnabled()):
@@ -3364,16 +3661,28 @@ class MainWindow(QMainWindow):
   def prev_molecule(self):
     if (not self.moleculeButton.isEnabled()):
       return
-    index = self.moleculeButton.currentIndex()
-    index = (index-1) % self.moleculeButton.count()
-    self.moleculeButton.setCurrentIndex(index)
+    cnt = self.moleculeButton.count()
+    cur = self.moleculeButton.currentIndex()
+    model = self.moleculeButton.model()
+    for step in range(1, cnt + 1):
+      idx = (cur - step) % cnt
+      it = model.item(idx) if (model is not None) else None
+      if (it is None) or it.isEnabled():
+        self.moleculeButton.setCurrentIndex(idx)
+        break
 
   def next_molecule(self):
     if (not self.moleculeButton.isEnabled()):
       return
-    index = self.moleculeButton.currentIndex()
-    index = (index+1) % self.moleculeButton.count()
-    self.moleculeButton.setCurrentIndex(index)
+    cnt = self.moleculeButton.count()
+    cur = self.moleculeButton.currentIndex()
+    model = self.moleculeButton.model()
+    for step in range(1, cnt + 1):
+      idx = (cur + step) % cnt
+      it = model.item(idx) if (model is not None) else None
+      if (it is None) or it.isEnabled():
+        self.moleculeButton.setCurrentIndex(idx)
+        break
 
   def show_keys(self):
     if (self.keymess is None):
@@ -3471,7 +3780,7 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def toggleMM(self, value):
-    if (value or (self.moleculeButton.currentIndex() == 3)):
+    if (value or (self.moleculeButton.currentIndex() in (2, 4))):
       self.mol_nb.VisibilityOff()
     else:
       self.mol_nb.VisibilityOn()
@@ -3483,12 +3792,13 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def toggle_axis_widget(self, value):
-    self.axisWidget.SetEnabled(value)
-    if (value):
-      try:
-        self.axisWidget.InteractiveOff()
-      except AttributeError:
-        pass
+    if (not getattr(self.vtkWidget, '_offscreen_noop', False)):
+      self.axisWidget.SetEnabled(value)
+      if (value):
+        try:
+          self.axisWidget.InteractiveOff()
+        except AttributeError:
+          pass
     self.vtk_update()
 
   def sync_mosaic_camera(self, obj=None, event=None):
@@ -3517,4 +3827,6 @@ class MainWindow(QMainWindow):
       self.vtkWidget.GetRenderWindow().Render()
       if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
         self.mosaicWindow.sync(live_only=True)
+      if ((self.qtaimWindow is not None) and self.qtaimWindow.isVisible()):
+        self.qtaimWindow.sync_scene_from_main()
 

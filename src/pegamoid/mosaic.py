@@ -9,18 +9,19 @@ import os.path
 import time
 from functools import partial
 import numpy as np
-import vtk
-from vtk.util import numpy_support
 
 from pegamoid.importqt import (
-  Qt, QTimer, QRectF, QColor, QCursor, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap,
+  Qt, QTimer, QRectF, QSize, QColor, QCursor, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap,
   QApplication, QWidget, QFrame, QLabel, QToolButton, QDialog, QDialogButtonBox, QFileDialog,
-  QHBoxLayout, QVBoxLayout, QSizePolicy, uic, exec_qt,
+  QHBoxLayout, QVBoxLayout, QSizePolicy, uic, exec_qt, qt_to_qsize,
 )
 from pegamoid.functions import background_color, qt_to_py, qt_to_bool, snap
 from pegamoid.compute import is_gpu_backend, needs_compilation, ensure_backend_ready
-from pegamoid.vtk_tools import AOIShader, vtkRenameArrayFilter, set_opacity_wrapper
+from pegamoid.vtk_tools import (
+  vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
+)
 from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox
+from pegamoid.qtaim import make_qtaim_representation_actors
 
 class MosaicActionButton(QToolButton):
 
@@ -228,7 +229,7 @@ class MosaicTile(QFrame):
       actor = vtk.vtkActor2D()
       actor.SetMapper(mapper)
       actor.SetPosition(0, 0)
-      ren.AddActor2D(actor)
+      ren.AddActor(actor)
       setattr(self, actor_attr, actor)
       setattr(self, img_attr, img)
     else:
@@ -1019,6 +1020,7 @@ class MosaicWindow(QDialog):
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
     self.pos = False
+    self._saved_size = None
     self.tile_size = 220
     self.max_initial_orbitals = 50
     self.selected_n_orbitals = self.max_initial_orbitals
@@ -1072,7 +1074,15 @@ class MosaicWindow(QDialog):
 
   def init_UI(self):
     uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'MosaicWindow.ui'), self)
+    self.setObjectName('PegamoidMosaicWindow')
+    self.setWindowRole('mosaic')
     self.setWindowFlags(Qt.Window)
+    p = self.parent()
+    if (p is not None) and hasattr(p, 'settings'):
+      sz = qt_to_qsize(p.settings.value('Mosaic/size'))
+      if (sz is not None):
+        self._saved_size = sz
+        self.resize(sz)
     self.grid.setAlignment(Qt.AlignLeading | Qt.AlignLeft | Qt.AlignTop)
     self.selectedMenu = MenuTT(self)
     self.generateSelectedAction = self.selectedMenu.addAction('&Generate/refresh snapshots')
@@ -1218,7 +1228,7 @@ class MosaicWindow(QDialog):
     transform = main.xyz.GetTransform()
     rev_cells = (transform.GetMatrix().Determinant() < 0)
 
-    c = vtk.vtkContourFilter()
+    c = make_image_contour_filter()
     try:
       c.SetInputData(points)
     except AttributeError:
@@ -1261,7 +1271,7 @@ class MosaicWindow(QDialog):
     surf.SetMapper(m)
     ren.AddActor(surf)
 
-    cn = vtk.vtkContourFilter()
+    cn = make_image_contour_filter()
     try:
       cn.SetInputData(points)
     except AttributeError:
@@ -1322,7 +1332,7 @@ class MosaicWindow(QDialog):
     lm.GetLabelTextProperty().SetVerticalJustificationToCentered()
     names = vtk.vtkActor2D()
     names.SetMapper(lm)
-    ren.AddActor2D(names)
+    ren.AddActor(names)
 
     return {
       'points': points,
@@ -1333,6 +1343,8 @@ class MosaicWindow(QDialog):
       'mol_nb': mol_nb,
       'box': box,
       'names': names,
+      'qtaim_actors': [],
+      'qtaim_data_id': None,
     }
 
   def capture_from_renderer(self, ren, rw):
@@ -1902,7 +1914,14 @@ class MosaicWindow(QDialog):
     if (main.xyz is None):
       return None
     bounds = list(main.xyz.GetOutput().GetBounds())
-    if (main.mol is not None):
+    if (main.moleculeButton.currentIndex() == 2):
+      for act in getattr(main, '_qtaim_mol_actors', []):
+        ab = act.GetBounds()
+        if (ab is not None) and (ab[0] <= ab[1]):
+          for i in range(0, 6, 2):
+            bounds[i] = min(bounds[i], ab[i])
+            bounds[i+1] = max(bounds[i+1], ab[i+1])
+    elif (main.mol is not None):
       mb = main.mol.GetBounds()
       for i in range(0, 6, 2):
         bounds[i] = min(bounds[i], mb[i])
@@ -2399,18 +2418,6 @@ class MosaicWindow(QDialog):
 
     sig = self._get_mo_signature()
     if (sig != self._mo_signature):
-      all_idx = self.get_eligible_indices()
-      prompt_key = id(mo_list)
-      if (self._pending_hidden_orbs is not None):
-        initial_hidden = set(self._pending_hidden_orbs)
-        self._pending_hidden_orbs = None
-      elif ((len(all_idx) > self.max_initial_orbitals) and (self._prompted_mo_id != prompt_key)):
-        hidden = self.prompt_orbital_selection(allow_cancel=False)
-        initial_hidden = set(hidden) if (hidden is not None) else set()
-        self._prompted_mo_id = prompt_key
-      else:
-        initial_hidden = None
-
       self._sym_counts = {}
       self._sym_counts_a = {}
       self._sym_counts_b = {}
@@ -2431,6 +2438,18 @@ class MosaicWindow(QDialog):
           s = o.get('sym')
           counts_by_sym[s] = counts_by_sym.get(s, 0) + 1
           self._sym_counts[i + 1] = counts_by_sym[s]
+
+      all_idx = self.get_eligible_indices()
+      prompt_key = id(mo_list)
+      if (self._pending_hidden_orbs is not None):
+        initial_hidden = set(self._pending_hidden_orbs)
+        self._pending_hidden_orbs = None
+      elif ((len(all_idx) > self.max_initial_orbitals) and (self._prompted_mo_id != prompt_key)):
+        hidden = self.prompt_orbital_selection(allow_cancel=False)
+        initial_hidden = set(hidden) if (hidden is not None) else set()
+        self._prompted_mo_id = prompt_key
+      else:
+        initial_hidden = None
 
       need_rebuild = (set(all_idx) != set(self.tiles.keys())) or any([(t.paired != is_trans) for t in self.tiles.values()])
       if (need_rebuild):
@@ -2537,31 +2556,49 @@ class MosaicWindow(QDialog):
 
     rep = main.moleculeButton.currentIndex()
     hide_mm = main.hideMMAction.isChecked()
-    if (rep == 3):
+    if (rep == 2):
       data['mol'].VisibilityOff()
       data['mol_nb'].VisibilityOff()
+      qdata = getattr(main, '_qtaim_mol_data', None)
+      qid = id(qdata) if (qdata is not None) else None
+      if (qid != data.get('qtaim_data_id')):
+        for old_act in data.get('qtaim_actors', []):
+          ren.RemoveActor(old_act)
+        new_acts = make_qtaim_representation_actors(qdata) if (qdata is not None) else []
+        for a in new_acts:
+          ren.AddActor(a)
+        data['qtaim_actors'] = new_acts
+        data['qtaim_data_id'] = qid
+      for a in data.get('qtaim_actors', []):
+        a.VisibilityOn()
     else:
-      data['mol'].VisibilityOn()
-      if (hide_mm):
+      for a in data.get('qtaim_actors', []):
+        a.VisibilityOff()
+      if (rep == 4):
+        data['mol'].VisibilityOff()
         data['mol_nb'].VisibilityOff()
       else:
-        data['mol_nb'].VisibilityOn()
-      mm = data['mol'].GetMapper()
-      mm_nb = data['mol_nb'].GetMapper()
-      if (rep == 0):
-        mm.SetAtomicRadiusTypeToVDWRadius()
-        mm.SetAtomicRadiusScaleFactor(0.3)
-        mm.SetRenderBonds(True)
-        mm_nb.SetAtomicRadiusTypeToVDWRadius()
-      elif (rep == 1):
-        mm.SetAtomicRadiusTypeToUnitRadius()
-        mm.SetAtomicRadiusScaleFactor(0.075)
-        mm.SetRenderBonds(True)
-        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
-      elif (rep == 2):
-        mm.SetAtomicRadiusTypeToCustomArrayRadius()
-        mm.SetRenderBonds(False)
-        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+        data['mol'].VisibilityOn()
+        if (hide_mm):
+          data['mol_nb'].VisibilityOff()
+        else:
+          data['mol_nb'].VisibilityOn()
+        mm = data['mol'].GetMapper()
+        mm_nb = data['mol_nb'].GetMapper()
+        if (rep == 0):
+          mm.SetAtomicRadiusTypeToVDWRadius()
+          mm.SetAtomicRadiusScaleFactor(0.3)
+          mm.SetRenderBonds(True)
+          mm_nb.SetAtomicRadiusTypeToVDWRadius()
+        elif (rep == 1):
+          mm.SetAtomicRadiusTypeToUnitRadius()
+          mm.SetAtomicRadiusScaleFactor(0.075)
+          mm.SetRenderBonds(True)
+          mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+        elif (rep == 3):
+          mm.SetAtomicRadiusTypeToCustomArrayRadius()
+          mm.SetRenderBonds(False)
+          mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
 
     c = data['contour']
     c.SetNumberOfContours(np.count_nonzero(val))
@@ -2628,20 +2665,46 @@ class MosaicWindow(QDialog):
       if (tile.is_live):
         tile.liveButton.setChecked(False)
 
+  def window_size_for_save(self):
+    if self.isVisible() and (not self.isMinimized()):
+      if self.isMaximized():
+        return qt_to_qsize(self.normalGeometry().size()) or self._saved_size or QSize(self.size())
+      return QSize(self.size())
+    return self._saved_size or QSize(self.size())
+
+  def save_window_settings(self):
+    main = self.parent()
+    if (main is not None) and hasattr(main, 'settings'):
+      sz = self.window_size_for_save()
+      if (sz is not None) and sz.isValid():
+        main.settings.beginGroup('Mosaic')
+        main.settings.setValue('size', sz)
+        main.settings.endGroup()
+
   def resizeEvent(self, *args):
     super().resizeEvent(*args)
+    if self.isVisible() and (not self.isMinimized()) and (not self.isMaximized()):
+      self._saved_size = QSize(self.size())
     self.update_layout()
 
   def showEvent(self, *args):
+    if (not self.isVisible()) and (self._saved_size is not None):
+      self.resize(self._saved_size)
     self.parent().mosaicButton.setChecked(True)
     super().showEvent(*args)
 
   def hideEvent(self, *args):
+    if (not self.isMinimized()):
+      self._saved_size = self.window_size_for_save()
+      self.save_window_settings()
     self.deactivate_all_live_tiles()
     self.parent().mosaicButton.setChecked(False)
     super().hideEvent(*args)
 
   def closeEvent(self, *args):
+    if (not self.isMinimized()):
+      self._saved_size = self.window_size_for_save()
+      self.save_window_settings()
     self.deactivate_all_live_tiles()
     self.parent().mosaicButton.setChecked(False)
     super().closeEvent(*args)

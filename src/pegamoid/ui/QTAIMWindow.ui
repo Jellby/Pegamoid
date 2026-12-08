@@ -1,0 +1,1327 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <customwidgets>
+  <customwidget>
+   <class>MenuTT</class>
+   <extends>QMenu</extends>
+   <header>pegamoid.widgets</header>
+  </customwidget>
+ </customwidgets>
+ <class>QTAIMWindow</class>
+ <widget class="QMainWindow" name="QTAIMWindow">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>880</width>
+    <height>890</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>Pegamoid – QTAIM Electron Density Analysis</string>
+  </property>
+  <widget class="QFrame" name="frame">
+   <property name="minimumSize">
+    <size>
+     <width>400</width>
+     <height>300</height>
+    </size>
+   </property>
+   <property name="frameShape">
+    <enum>QFrame::Panel</enum>
+   </property>
+   <property name="frameShadow">
+    <enum>QFrame::Sunken</enum>
+   </property>
+  </widget>
+  <widget class="QMenuBar" name="mainMenu">
+   <property name="nativeMenuBar">
+    <bool>false</bool>
+   </property>
+   <widget class="MenuTT" name="fileMenu">
+    <property name="title">
+     <string>&amp;File</string>
+    </property>
+    <addaction name="useInMainAction"/>
+    <addaction name="exportCsvAction"/>
+    <addaction name="screenshotAction"/>
+    <addaction name="separator"/>
+    <addaction name="closeAction"/>
+   </widget>
+   <widget class="MenuTT" name="viewMenu">
+    <property name="title">
+     <string>Vie&amp;w</string>
+    </property>
+    <addaction name="autoAlignAction"/>
+    <addaction name="orthographicAction"/>
+    <addaction name="fitViewAction"/>
+    <addaction name="resetCameraAction"/>
+    <addaction name="antialiasAction"/>
+    <addaction name="axisWidgetAction"/>
+   </widget>
+   <widget class="MenuTT" name="helpMenu">
+    <property name="title">
+     <string>&amp;Help</string>
+    </property>
+    <addaction name="helpAction"/>
+    <addaction name="widgetHelpAction"/>
+   </widget>
+   <addaction name="fileMenu"/>
+   <addaction name="viewMenu"/>
+   <addaction name="helpMenu"/>
+  </widget>
+  <widget class="QStatusBar" name="statusbar"/>
+  <widget class="QDockWidget" name="optionsDock">
+   <property name="whatsThis">
+    <string>This panel contains the density, accuracy, and display selectors for the QTAIM analysis window. The panel can be detached by dragging its top bar.</string>
+   </property>
+   <property name="features">
+    <set>QDockWidget::DockWidgetFloatable|QDockWidget::DockWidgetMovable</set>
+   </property>
+   <property name="windowTitle">
+    <string>Options</string>
+   </property>
+   <attribute name="dockWidgetArea">
+    <number>8</number>
+   </attribute>
+   <widget class="QWidget" name="optionsContainer">
+    <layout class="QVBoxLayout" name="optionsContainerLayout">
+     <property name="spacing">
+      <number>0</number>
+     </property>
+     <property name="leftMargin">
+      <number>0</number>
+     </property>
+     <property name="topMargin">
+      <number>0</number>
+     </property>
+     <property name="rightMargin">
+      <number>0</number>
+     </property>
+     <property name="bottomMargin">
+      <number>0</number>
+     </property>
+     <item>
+      <widget class="QWidget" name="optionsTitleBar" native="true">
+       <layout class="QVBoxLayout" name="optionsTitleLayout">
+        <property name="spacing">
+         <number>6</number>
+        </property>
+        <property name="leftMargin">
+         <number>6</number>
+        </property>
+        <property name="topMargin">
+         <number>6</number>
+        </property>
+        <property name="rightMargin">
+         <number>6</number>
+        </property>
+        <property name="bottomMargin">
+         <number>6</number>
+        </property>
+        <item>
+         <layout class="QHBoxLayout" name="densityAccRowLayout" stretch="0,0,0,0,1,0">
+          <property name="spacing">
+           <number>8</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="densitySelectLabel">
+            <property name="text">
+             <string>Density:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QComboBox" name="densityCombo">
+            <property name="toolTip">
+             <string>Select state-specific electron density for QTAIM analysis</string>
+            </property>
+            <property name="whatsThis">
+             <string>Select which state-specific electron density is analyzed and displayed (average, spin, difference, and transition densities are excluded).</string>
+            </property>
+            <property name="sizeAdjustPolicy">
+             <enum>QComboBox::AdjustToContents</enum>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="accuracyLabel">
+            <property name="text">
+             <string>Accuracy:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QComboBox" name="accuracyCombo">
+            <property name="toolTip">
+             <string>Select numerical accuracy vs. speed preset for CP seeding, Newton–Raphson tolerances, RK4 path steps, and IAS resolution</string>
+            </property>
+            <property name="whatsThis">
+             <string>Control the balance between computational speed and numerical precision across critical point seeding, Newton–Raphson convergence tolerances, RK4 integration step sizes, and zero-flux basin mesh resolution.</string>
+            </property>
+            <property name="currentIndex">
+             <number>1</number>
+            </property>
+            <property name="sizeAdjustPolicy">
+             <enum>QComboBox::AdjustToContents</enum>
+            </property>
+            <item>
+             <property name="text">
+              <string>Low (fast)</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>Medium</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>High</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>Ultra</string>
+             </property>
+            </item>
+           </widget>
+          </item>
+          <item>
+           <spacer name="densityAccSpacer">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QPushButton" name="useInMainButton">
+            <property name="enabled">
+             <bool>false</bool>
+            </property>
+            <property name="toolTip">
+             <string>Set the currently displayed QTAIM elements (critical points, paths, basin boundaries) as the QTAIM molecule representation in the main window</string>
+            </property>
+            <property name="whatsThis">
+             <string>Transfer the currently displayed QTAIM critical points, critical paths, and basin boundary surfaces (with their active size, clipping, and opacity settings) to the main window and select QTAIM as its molecule representation.</string>
+            </property>
+            <property name="text">
+             <string>Set in main view</string>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="summaryRowLayout" stretch="0,1,0,0">
+          <property name="spacing">
+           <number>8</number>
+          </property>
+          <item>
+           <widget class="QPushButton" name="recomputeButton">
+            <property name="toolTip">
+             <string>Force recomputation of currently enabled QTAIM elements</string>
+            </property>
+            <property name="text">
+             <string>Recompute</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="phLabel">
+            <property name="sizePolicy">
+             <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
+              <horstretch>1</horstretch>
+              <verstretch>0</verstretch>
+             </sizepolicy>
+            </property>
+            <property name="text">
+             <string/>
+            </property>
+            <property name="textInteractionFlags">
+             <set>Qt::TextSelectableByMouse</set>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="titleSpacer">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QPushButton" name="tableButton">
+            <property name="toolTip">
+             <string>Show/hide dockable table of critical point properties</string>
+            </property>
+            <property name="whatsThis">
+             <string>Open or close the dockable table showing critical point coordinates, density, Laplacian, ellipticity, eigenvalues, bond-path lengths, and energy densities.&lt;br&gt;Key: &lt;b&gt;Ctrl+L&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>CP table</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+L</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+       </layout>
+      </widget>
+     </item>
+     <item>
+      <widget class="QWidget" name="optionsBody" native="true">
+       <layout class="QVBoxLayout" name="optionsBodyLayout">
+        <property name="spacing">
+         <number>6</number>
+        </property>
+        <property name="leftMargin">
+         <number>6</number>
+        </property>
+        <property name="topMargin">
+         <number>0</number>
+        </property>
+        <property name="rightMargin">
+         <number>6</number>
+        </property>
+        <property name="bottomMargin">
+         <number>6</number>
+        </property>
+        <item>
+         <widget class="Line" name="optionsSeparatorLine">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="densityRowLayout" stretch="0,0,0,2,0,0,1,0">
+          <property name="spacing">
+           <number>8</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="surfaceLabel">
+            <property name="text">
+             <string>Surface:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="surfaceBox">
+            <property name="toolTip">
+             <string>Show/hide electron density isosurface</string>
+            </property>
+            <property name="text">
+             <string/>
+            </property>
+            <property name="checked">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="isovalueLabel">
+            <property name="text">
+             <string>&amp;Value:</string>
+            </property>
+            <property name="buddy">
+             <cstring>isovalueBox</cstring>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QSlider" name="isovalueSlider">
+            <property name="toolTip">
+             <string>Set electron density value for the isosurface and IAS clipping (inverse log scale)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Change the electron density value ρ (a.u.) for the displayed density isosurface and, when selected, for clipping zero-flux basin boundaries. Moving the slider to the right makes ρ smaller and the surface larger.&lt;br&gt;Keys: &lt;b&gt;(Shift+)+&lt;/b&gt;, &lt;b&gt;(Shift+)-&lt;/b&gt;</string>
+            </property>
+            <property name="maximum">
+             <number>1000</number>
+            </property>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="invertedAppearance">
+             <bool>true</bool>
+            </property>
+            <property name="invertedControls">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="isovalueBox">
+            <property name="minimumSize">
+             <size>
+              <width>80</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>80</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="toolTip">
+             <string>Electron density isovalue ρ (a.u.)</string>
+            </property>
+            <property name="text">
+             <string>0.05</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="opacityLabel">
+            <property name="text">
+             <string>&amp;Opacity:</string>
+            </property>
+            <property name="buddy">
+             <cstring>opacityBox</cstring>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QSlider" name="opacitySlider">
+            <property name="toolTip">
+             <string>Set opacity of the electron density isosurface</string>
+            </property>
+            <property name="maximum">
+             <number>1000</number>
+            </property>
+            <property name="value">
+             <number>400</number>
+            </property>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="opacityBox">
+            <property name="minimumSize">
+             <size>
+              <width>60</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>60</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="toolTip">
+             <string>Opacity of the electron density isosurface (0–1)</string>
+            </property>
+            <property name="text">
+             <string>0.40</string>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="laplacianRowLayout" stretch="0,0,0,0,2,0,0,1,0">
+          <property name="spacing">
+           <number>8</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="laplacianLabel">
+            <property name="text">
+             <string>Laplacian:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="laplacianBox">
+            <property name="toolTip">
+             <string>Compute and display Laplacian of the electron density (∇²ρ) isosurface</string>
+            </property>
+            <property name="whatsThis">
+             <string>Compute on demand and display the Laplacian of the electron density (∇²ρ) isosurface, using colors and shading synced from the main window's Texture settings. Press &lt;b&gt;Ctrl+Shift+L&lt;/b&gt; to toggle between analytical and numerical evaluation.&lt;br&gt;Key: &lt;b&gt;Ctrl+N&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string/>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+N</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QComboBox" name="laplacianSignCombo">
+            <property name="toolTip">
+             <string>Set which sign(s) of the Laplacian isosurface are displayed</string>
+            </property>
+            <property name="whatsThis">
+             <string>Select whether positive (+), negative (−, valence-shell charge concentration), or both (+ &amp;amp; −) parts of the Laplacian isosurface are displayed.&lt;br&gt;Keys: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
+            </property>
+            <property name="sizeAdjustPolicy">
+             <enum>QComboBox::AdjustToContents</enum>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="laplacianValueLabel">
+            <property name="text">
+             <string>Value:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QSlider" name="laplacianValueSlider">
+            <property name="toolTip">
+             <string>Set magnitude for the Laplacian isosurface (inverse log scale)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Change the magnitude |∇²ρ| (a.u.) for the displayed Laplacian isosurface. Moving the slider to the right makes the value smaller.</string>
+            </property>
+            <property name="maximum">
+             <number>1000</number>
+            </property>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="invertedAppearance">
+             <bool>true</bool>
+            </property>
+            <property name="invertedControls">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="laplacianValueBox">
+            <property name="minimumSize">
+             <size>
+              <width>80</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>80</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="toolTip">
+             <string>Laplacian isovalue |∇²ρ| (a.u.)</string>
+            </property>
+            <property name="text">
+             <string>0.5</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="laplacianOpacityLabel">
+            <property name="text">
+             <string>Opacity:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QSlider" name="laplacianOpacitySlider">
+            <property name="toolTip">
+             <string>Set opacity of the Laplacian isosurface</string>
+            </property>
+            <property name="maximum">
+             <number>1000</number>
+            </property>
+            <property name="value">
+             <number>1000</number>
+            </property>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="laplacianOpacityBox">
+            <property name="minimumSize">
+             <size>
+              <width>60</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>60</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="toolTip">
+             <string>Opacity of the Laplacian isosurface (0–1)</string>
+            </property>
+            <property name="text">
+             <string>1.00</string>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QGridLayout" name="cpPathGridLayout" columnstretch="0,0,0,0,0,0,0,0,0,0,0,1">
+          <property name="horizontalSpacing">
+           <number>0</number>
+          </property>
+          <property name="verticalSpacing">
+           <number>6</number>
+          </property>
+          <item row="0" column="0">
+           <widget class="QLabel" name="cpTitleLabel">
+            <property name="text">
+             <string>Critical points:</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="1" colspan="2">
+           <widget class="QCheckBox" name="ncpBox">
+            <property name="toolTip">
+             <string>Compute and display (3,-3) nuclear and non-nuclear attractors</string>
+            </property>
+            <property name="text">
+             <string>NCP/NNA</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="3" colspan="2">
+           <widget class="QCheckBox" name="bcpBox">
+            <property name="toolTip">
+             <string>Compute and display (3,-1) bond critical points</string>
+            </property>
+            <property name="text">
+             <string>BCP</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="5" colspan="2">
+           <widget class="QCheckBox" name="rcpBox">
+            <property name="toolTip">
+             <string>Compute and display (3,+1) ring critical points</string>
+            </property>
+            <property name="text">
+             <string>RCP</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="7">
+           <widget class="QCheckBox" name="ccpBox">
+            <property name="toolTip">
+             <string>Compute and display (3,+3) cage critical points</string>
+            </property>
+            <property name="text">
+             <string>CCP</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="8">
+           <widget class="QLabel" name="scaleTitleLabel">
+            <property name="text">
+             <string>Size:</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="9">
+           <widget class="QSlider" name="glyphScaleSlider">
+            <property name="minimumSize">
+             <size>
+              <width>85</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>95</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="toolTip">
+             <string>Scale critical point ellipsoids and critical path tube radii</string>
+            </property>
+            <property name="minimum">
+             <number>30</number>
+            </property>
+            <property name="maximum">
+             <number>220</number>
+            </property>
+            <property name="value">
+             <number>100</number>
+            </property>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="10">
+           <widget class="QCheckBox" name="cpLabelsBox">
+            <property name="toolTip">
+             <string>Show labels on visible critical points</string>
+            </property>
+            <property name="text">
+             <string>Labels</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="11">
+           <spacer name="cpSpacer">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>8</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item row="1" column="0">
+           <widget class="QLabel" name="pathsTitleLabel">
+            <property name="text">
+             <string>Paths:</string>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="2" colspan="2">
+           <widget class="QCheckBox" name="bondPathsBox">
+            <property name="toolTip">
+             <string>Compute and display bond paths connecting (3,-3) attractors and (3,-1) BCPs</string>
+            </property>
+            <property name="text">
+             <string>Bond</string>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="4" colspan="2">
+           <widget class="QCheckBox" name="ringPathsBox">
+            <property name="toolTip">
+             <string>Compute and display ring paths connecting (3,-1) BCPs and (3,+1) RCPs</string>
+            </property>
+            <property name="text">
+             <string>Ring</string>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="6" colspan="2">
+           <widget class="QCheckBox" name="cagePathsBox">
+            <property name="toolTip">
+             <string>Compute and display cage paths connecting (3,+1) RCPs and (3,+3) CCPs</string>
+            </property>
+            <property name="text">
+             <string>Cage</string>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="basinRowLayout" stretch="0,0,0,0,0,1,0,1,0">
+          <property name="spacing">
+           <number>8</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="basinsLabel">
+            <property name="text">
+             <string>Basin boundaries:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="basinsBox">
+            <property name="toolTip">
+             <string>Compute and display interatomic zero-flux surfaces (∇ρ · n = 0)</string>
+            </property>
+            <property name="text">
+             <string/>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="mergeBasinsBox">
+            <property name="toolTip">
+             <string>Merge coincident sections of zero-flux basin boundary surfaces and trim 2D extensions</string>
+            </property>
+            <property name="whatsThis">
+             <string>When checked, coincident outer portions of interatomic zero-flux surfaces (IAS) are merged into smooth single-sheet patches classified by their true flanking atomic basins, eliminating overlapping sheets and 2D fin extensions when highlighting an atomic basin.</string>
+            </property>
+            <property name="text">
+             <string>Merge coincident</string>
+            </property>
+            <property name="checked">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="boundByLabel">
+            <property name="text">
+             <string>Clip to:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QComboBox" name="boundModeCombo">
+            <property name="toolTip">
+             <string>Choose whether displayed basin boundary surfaces are clipped at the isodensity surface (Value) or shown up to the grid box</string>
+            </property>
+            <property name="sizeAdjustPolicy">
+             <enum>QComboBox::AdjustToContents</enum>
+            </property>
+            <item>
+             <property name="text">
+              <string>Isodensity surface</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>Grid box</string>
+             </property>
+            </item>
+           </widget>
+          </item>
+          <item>
+           <spacer name="basinSpacer">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>4</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QLabel" name="basinOpacityTitle">
+            <property name="text">
+             <string>Opacity:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QSlider" name="basinOpacitySlider">
+            <property name="minimumSize">
+             <size>
+              <width>90</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="toolTip">
+             <string>Set opacity of zero-flux basin boundary surfaces</string>
+            </property>
+            <property name="minimum">
+             <number>5</number>
+            </property>
+            <property name="maximum">
+             <number>100</number>
+            </property>
+            <property name="value">
+             <number>40</number>
+            </property>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="basinOpacityBox">
+            <property name="minimumSize">
+             <size>
+              <width>60</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>60</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="toolTip">
+             <string>Opacity of zero-flux basin boundary surfaces (0.05–1.00)</string>
+            </property>
+            <property name="text">
+             <string>0.40</string>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="gradientRowLayout" stretch="0,0,0,0,0,1">
+          <property name="spacing">
+           <number>8</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="gradientLabel">
+            <property name="text">
+             <string>Gradient:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="gradientBox">
+            <property name="toolTip">
+             <string>Compute and display electron density gradient stream lines</string>
+            </property>
+            <property name="whatsThis">
+             <string>If checked, stream lines representing the electron density gradient field (∇ρ) are displayed, with line density and integration steps controlled by the QTAIM Accuracy setting.&lt;br&gt;Key: &lt;b&gt;Ctrl+G&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string/>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+G</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QRadioButton" name="gradDownButton">
+            <property name="toolTip">
+             <string>Integrate gradient stream lines towards lower density (outwards)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Integrate gradient stream lines only towards lower density values from the seed spheres.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+D&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>Down</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+Shift+D</string>
+            </property>
+            <attribute name="buttonGroup">
+             <string notr="true">gradDirectionGroup</string>
+            </attribute>
+           </widget>
+          </item>
+          <item>
+           <widget class="QRadioButton" name="gradBothButton">
+            <property name="toolTip">
+             <string>Integrate gradient stream lines in both directions</string>
+            </property>
+            <property name="whatsThis">
+             <string>Integrate gradient stream lines in both directions from the seed spheres.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+B&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>Both</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+Shift+B</string>
+            </property>
+            <property name="checked">
+             <bool>true</bool>
+            </property>
+            <attribute name="buttonGroup">
+             <string notr="true">gradDirectionGroup</string>
+            </attribute>
+           </widget>
+          </item>
+          <item>
+           <widget class="QRadioButton" name="gradUpButton">
+            <property name="toolTip">
+             <string>Integrate gradient stream lines towards higher density (inwards)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Integrate gradient stream lines only towards higher density values from the seed spheres.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+U&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>Up</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+Shift+U</string>
+            </property>
+            <attribute name="buttonGroup">
+             <string notr="true">gradDirectionGroup</string>
+            </attribute>
+           </widget>
+          </item>
+          <item>
+           <spacer name="gradientSpacer">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>8</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </item>
+       </layout>
+      </widget>
+     </item>
+    </layout>
+   </widget>
+  </widget>
+  <widget class="QDockWidget" name="tableDock">
+   <property name="minimumSize">
+    <size>
+     <width>380</width>
+     <height>0</height>
+    </size>
+   </property>
+   <property name="features">
+    <set>QDockWidget::DockWidgetClosable|QDockWidget::DockWidgetFloatable|QDockWidget::DockWidgetMovable</set>
+   </property>
+   <property name="allowedAreas">
+    <set>Qt::AllDockWidgetAreas</set>
+   </property>
+   <property name="windowTitle">
+    <string>Critical Points</string>
+   </property>
+   <attribute name="dockWidgetArea">
+    <number>2</number>
+   </attribute>
+   <widget class="QFrame" name="tableDockContents">
+    <layout class="QVBoxLayout" name="tableDockLayout">
+     <property name="spacing">
+      <number>6</number>
+     </property>
+     <property name="leftMargin">
+      <number>6</number>
+     </property>
+     <property name="topMargin">
+      <number>6</number>
+     </property>
+     <property name="rightMargin">
+      <number>6</number>
+     </property>
+     <property name="bottomMargin">
+      <number>6</number>
+     </property>
+     <item>
+      <layout class="QHBoxLayout" name="filterRowLayout">
+       <property name="spacing">
+        <number>6</number>
+       </property>
+       <item>
+        <widget class="QLabel" name="filterLabel">
+         <property name="text">
+          <string>Filter:</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QComboBox" name="filterCombo">
+         <property name="sizeAdjustPolicy">
+          <enum>QComboBox::AdjustToContents</enum>
+         </property>
+         <item>
+          <property name="text">
+           <string>All critical points</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>NCP / NNA (3,-3)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>BCP (3,-1)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>RCP (3,+1)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>CCP (3,+3)</string>
+          </property>
+         </item>
+        </widget>
+       </item>
+       <item>
+        <spacer name="filterSpacer">
+         <property name="orientation">
+          <enum>Qt::Horizontal</enum>
+         </property>
+         <property name="sizeHint" stdset="0">
+          <size>
+           <width>10</width>
+           <height>0</height>
+          </size>
+         </property>
+        </spacer>
+       </item>
+       <item>
+        <widget class="QPushButton" name="clearSelButton">
+         <property name="text">
+          <string>Clear selection</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QPushButton" name="exportCsvButton">
+         <property name="toolTip">
+          <string>Export critical points table and properties to a CSV file</string>
+         </property>
+         <property name="text">
+          <string>Export CSV...</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </item>
+     <item>
+      <widget class="QTableWidget" name="cpTable">
+       <property name="editTriggers">
+        <set>QAbstractItemView::NoEditTriggers</set>
+       </property>
+       <property name="alternatingRowColors">
+        <bool>true</bool>
+       </property>
+       <property name="selectionMode">
+        <enum>QAbstractItemView::SingleSelection</enum>
+       </property>
+       <property name="selectionBehavior">
+        <enum>QAbstractItemView::SelectRows</enum>
+       </property>
+       <property name="sortingEnabled">
+        <bool>true</bool>
+       </property>
+       <column>
+        <property name="text">
+         <string>#</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>Type</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>Atoms / Conn.</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>ρ</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>∇²ρ</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>N(Ω)</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>ε</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>λ₁</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>λ₂</string>
+        </property>
+       </column>
+       <column>
+        <property name="text">
+         <string>λ₃</string>
+        </property>
+       </column>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="detailLabel">
+       <property name="minimumSize">
+        <size>
+         <width>0</width>
+         <height>56</height>
+        </size>
+       </property>
+       <property name="frameShape">
+        <enum>QFrame::StyledPanel</enum>
+       </property>
+       <property name="text">
+        <string>Select a critical point to view coordinates, path length, and energy densities.</string>
+       </property>
+       <property name="wordWrap">
+        <bool>true</bool>
+       </property>
+       <property name="textInteractionFlags">
+        <set>Qt::LinksAccessibleByMouse|Qt::TextSelectableByMouse</set>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </widget>
+  </widget>
+  <action name="useInMainAction">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Set as &amp;main molecule</string>
+   </property>
+   <property name="toolTip">
+    <string>Set the currently displayed QTAIM elements as the QTAIM molecule representation in the main window</string>
+   </property>
+  </action>
+  <action name="exportCsvAction">
+   <property name="text">
+    <string>Export &amp;CSV...</string>
+   </property>
+   <property name="toolTip">
+    <string>Export critical points table to a CSV file</string>
+   </property>
+  </action>
+  <action name="screenshotAction">
+   <property name="text">
+    <string>&amp;Save PNG image...</string>
+   </property>
+   <property name="toolTip">
+    <string>Save a PNG image of the QTAIM 3D view</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+S</string>
+   </property>
+  </action>
+  <action name="closeAction">
+   <property name="text">
+    <string>&amp;Close</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+Q</string>
+   </property>
+  </action>
+  <action name="autoAlignAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>&amp;Auto-align</string>
+   </property>
+   <property name="toolTip">
+    <string>Align view along principal inertia axes when resetting camera</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+I</string>
+   </property>
+  </action>
+  <action name="orthographicAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>&amp;Orthographic</string>
+   </property>
+   <property name="toolTip">
+    <string>Toggle between perspective and orthographic projection</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+P</string>
+   </property>
+  </action>
+  <action name="fitViewAction">
+   <property name="text">
+    <string>&amp;Fit view</string>
+   </property>
+   <property name="toolTip">
+    <string>Adjust zoom to fit the displayed objects</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+R</string>
+   </property>
+  </action>
+  <action name="resetCameraAction">
+   <property name="text">
+    <string>&amp;Reset camera</string>
+   </property>
+   <property name="toolTip">
+    <string>Reset camera orientation and fit view</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Shift+R</string>
+   </property>
+  </action>
+  <action name="antialiasAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>A&amp;ntialiasing</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+A</string>
+   </property>
+  </action>
+  <action name="axisWidgetAction">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>A&amp;xis widget</string>
+   </property>
+   <property name="toolTip">
+    <string>Show/hide interactive axis orientation widget</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+X</string>
+   </property>
+  </action>
+  <action name="helpAction">
+   <property name="text">
+    <string>QTAIM &amp;Help</string>
+   </property>
+  </action>
+  <action name="widgetHelpAction">
+   <property name="text">
+    <string>&amp;What's This?</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+F1</string>
+   </property>
+  </action>
+ </widget>
+ <resources/>
+ <connections/>
+ <buttongroups>
+  <buttongroup name="gradDirectionGroup"/>
+ </buttongroups>
+</ui>

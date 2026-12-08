@@ -8,6 +8,8 @@
 import os
 import sys
 import math
+import struct
+import hashlib
 import atexit
 import ctypes
 import tempfile
@@ -23,6 +25,11 @@ try:
 except ImportError:
   _threadpool_limits = None
 
+try:
+  from threadpoolctl import ThreadpoolController as _ThreadpoolController
+except ImportError:
+  _ThreadpoolController = None
+
 
 _BLAS_SYMBOLS = (
   ('openblas_get_num_threads64_', 'openblas_set_num_threads64_'),
@@ -35,6 +42,7 @@ _BLAS_SYMBOLS = (
 _blas_scanned_paths = set()
 _blas_seen_addrs = set()
 _blas_controllers = []
+_tp_controller = None
 _blas_last_mod_count = -1
 _blas_lock = threading.Lock()
 
@@ -84,7 +92,7 @@ def _iter_loaded_lib_paths():
 
 
 def _get_blas_controllers():
-  global _blas_last_mod_count
+  global _blas_last_mod_count, _tp_controller
   mod_count = len(sys.modules)
   if (mod_count == _blas_last_mod_count):
     return _blas_controllers
@@ -120,6 +128,11 @@ def _get_blas_controllers():
             _blas_controllers.append((gfn, sfn))
           except Exception:
             pass
+    if (_ThreadpoolController is not None):
+      try:
+        _tp_controller = _ThreadpoolController()
+      except Exception:
+        _tp_controller = None
     _blas_last_mod_count = mod_count
   return _blas_controllers
 
@@ -128,7 +141,8 @@ def _get_blas_controllers():
 def _limit_blas_threads(n):
   limit = max(1, int(n))
   saved = []
-  for gfn, sfn in _get_blas_controllers():
+  ctls = _get_blas_controllers()
+  for gfn, sfn in ctls:
     try:
       prev = int(gfn())
       if (prev != limit):
@@ -137,7 +151,12 @@ def _limit_blas_threads(n):
     except Exception:
       pass
   try:
-    if (_threadpool_limits is not None):
+    if ctls:
+      yield
+    elif (_tp_controller is not None):
+      with _tp_controller.limit(limits=limit):
+        yield
+    elif (_threadpool_limits is not None):
       with _threadpool_limits(limits=limit):
         yield
     else:
@@ -150,8 +169,16 @@ def _limit_blas_threads(n):
         pass
 
 
+_applied_thread_state = (None, -1)
+
+
 def _apply_global_thread_limits(threads):
+  global _applied_thread_state
   limit = max(1, int(threads))
+  mod_cnt = len(sys.modules)
+  if (_applied_thread_state == (limit, mod_cnt)):
+    return
+  _applied_thread_state = (limit, mod_cnt)
   for var in (
     'OMP_NUM_THREADS',
     'OPENBLAS_NUM_THREADS',
@@ -265,16 +292,14 @@ def _probe_cupy():
         cupy_dir = os.path.join(home, '.cupy')
         target_check = cupy_dir if os.path.exists(cupy_dir) else home
         if (not os.access(target_check, os.W_OK)):
-          scratch = _config.get('scratch_dir')
-          if scratch:
-            os.environ['CUPY_CACHE_DIR'] = os.path.join(scratch, 'cupy_cache')
-          else:
-            os.environ['CUPY_CACHE_DIR'] = os.path.join(tempfile.gettempdir(), 'pegamoid_cupy_{0}'.format(os.getuid() if hasattr(os, 'getuid') else 'cache'))
+          cupy_cache = os.path.join(tempfile.gettempdir(), 'pegamoid_cupy_{0}'.format(os.getuid() if hasattr(os, 'getuid') else 'cache'))
+          os.makedirs(cupy_cache, exist_ok=True)
+          os.environ['CUPY_CACHE_DIR'] = cupy_cache
       import cupy as cp
       if (cp.cuda.runtime.getDeviceCount() > 0):
         dev_id = cp.cuda.Device().id
-        buf = cp.empty(4, dtype=cp.float64).get()
-        if (buf.shape == (4,)):
+        buf = (cp.zeros(4, dtype=cp.float64) - 1.0).get()
+        if (buf.shape == (4,)) and np.allclose(buf, -1.0):
           props = cp.cuda.runtime.getDeviceProperties(dev_id)
           dev_name = props.get('name', b'GPU')
           if isinstance(dev_name, bytes):
@@ -865,8 +890,10 @@ def _numpy_eval_ao_slice(cb, x, y, z, todo_bf, der, out_ao, p0, p1):
       R0 = rad0
       if (der > 0):
         R1 = 2.0 * rad1
-        if (der > 1):
+        if (der == 2):
           R2 = (2.0 * (2 * l + 3)) * rad1 + 4.0 * r2[np.newaxis, :] * rad2
+        elif (der >= 3):
+          Q2 = 4.0 * rad2
 
       mono_lxyz = g['mono_lxyz']
       nmono = mono_lxyz.shape[0]
@@ -908,7 +935,7 @@ def _numpy_eval_ao_slice(cb, x, y, z, todo_bf, der, out_ao, p0, p1):
           ang_dy = np.dot(T_mat, Mdy)
           ang_dz = np.dot(T_mat, Mdz)
 
-        if (der > 1) and g['has_cart'] and (l >= 2):
+        if (der == 2) and g['has_cart'] and (l >= 2):
           Mlap = np.zeros((nmono, npts), dtype=np.float64)
           for q in range(nmono):
             lx, ly, lz = mono_lxyz[q]
@@ -922,6 +949,26 @@ def _numpy_eval_ao_slice(cb, x, y, z, todo_bf, der, out_ao, p0, p1):
           ang_lap_all[~g['ang_cart']] = 0.0
         else:
           ang_lap_all = None
+
+        if (der >= 3) and (l >= 2):
+          M2 = np.zeros((nmono, 6, npts), dtype=np.float64)
+          for q in range(nmono):
+            lx, ly, lz = mono_lxyz[q]
+            if (lx > 1):
+              M2[q, 0] = (lx * (lx - 1) * xp[lx - 2]) * (yp[ly] * zp[lz])
+            if (lx > 0) and (ly > 0):
+              M2[q, 1] = (lx * ly * xp[lx - 1]) * (yp[ly - 1] * zp[lz])
+            if (lx > 0) and (lz > 0):
+              M2[q, 2] = (lx * lz * xp[lx - 1]) * (yp[ly] * zp[lz - 1])
+            if (ly > 1):
+              M2[q, 3] = (ly * (ly - 1) * yp[ly - 2]) * (xp[lx] * zp[lz])
+            if (ly > 0) and (lz > 0):
+              M2[q, 4] = (ly * lz * yp[ly - 1]) * (xp[lx] * zp[lz - 1])
+            if (lz > 1):
+              M2[q, 5] = (lz * (lz - 1) * zp[lz - 2]) * (xp[lx] * yp[ly])
+          ang_d2 = np.dot(T_mat, M2.reshape(nmono, 6 * npts)).reshape(nang, 6, npts)
+        else:
+          ang_d2 = None
 
         if use_grid:
           a3 = ang0[:, np.newaxis, :]
@@ -940,12 +987,60 @@ def _numpy_eval_ao_slice(cb, x, y, z, todo_bf, der, out_ao, p0, p1):
             v1[:] = ang_dx[:, np.newaxis, :] * r0_3 + x0[np.newaxis, np.newaxis, :] * ar1
             v2[:] = ang_dy[:, np.newaxis, :] * r0_3 + y0[np.newaxis, np.newaxis, :] * ar1
             v3[:] = ang_dz[:, np.newaxis, :] * r0_3 + z0[np.newaxis, np.newaxis, :] * ar1
-          if (der > 1):
+          if (der == 2):
             v4 = _grid_view(out_ao, 4, f0, f1, p0, p1, nang, nsh, npts)
             if (ang_lap_all is not None):
               v4[:] = ang_lap_all[:, np.newaxis, :] * r0_3 + a3 * R2[np.newaxis, :, :]
             else:
               np.multiply(a3, R2[np.newaxis, :, :], out=v4, casting='same_kind')
+          elif (der >= 3):
+            v4 = _grid_view(out_ao, 4, f0, f1, p0, p1, nang, nsh, npts)
+            v5 = _grid_view(out_ao, 5, f0, f1, p0, p1, nang, nsh, npts)
+            v6 = _grid_view(out_ao, 6, f0, f1, p0, p1, nang, nsh, npts)
+            v7 = _grid_view(out_ao, 7, f0, f1, p0, p1, nang, nsh, npts)
+            v8 = _grid_view(out_ao, 8, f0, f1, p0, p1, nang, nsh, npts)
+            v9 = _grid_view(out_ao, 9, f0, f1, p0, p1, nang, nsh, npts)
+            r1_3 = R1[np.newaxis, :, :]
+            aq2 = a3 * Q2[np.newaxis, :, :]
+            xx3 = (x0 * x0)[np.newaxis, np.newaxis, :]
+            xy3 = (x0 * y0)[np.newaxis, np.newaxis, :]
+            xz3 = (x0 * z0)[np.newaxis, np.newaxis, :]
+            yy3 = (y0 * y0)[np.newaxis, np.newaxis, :]
+            yz3 = (y0 * z0)[np.newaxis, np.newaxis, :]
+            zz3 = (z0 * z0)[np.newaxis, np.newaxis, :]
+            if (l == 0):
+              v4[:] = ar1 + xx3 * aq2
+              v5[:] = xy3 * aq2
+              v6[:] = xz3 * aq2
+              v7[:] = ar1 + yy3 * aq2
+              v8[:] = yz3 * aq2
+              v9[:] = ar1 + zz3 * aq2
+            elif (l == 1):
+              x3 = x0[np.newaxis, np.newaxis, :]
+              y3 = y0[np.newaxis, np.newaxis, :]
+              z3 = z0[np.newaxis, np.newaxis, :]
+              adx3 = ang_dx[:, np.newaxis, :]
+              ady3 = ang_dy[:, np.newaxis, :]
+              adz3 = ang_dz[:, np.newaxis, :]
+              v4[:] = (2.0 * x3 * adx3 + a3) * r1_3 + xx3 * aq2
+              v5[:] = (y3 * adx3 + x3 * ady3) * r1_3 + xy3 * aq2
+              v6[:] = (z3 * adx3 + x3 * adz3) * r1_3 + xz3 * aq2
+              v7[:] = (2.0 * y3 * ady3 + a3) * r1_3 + yy3 * aq2
+              v8[:] = (z3 * ady3 + y3 * adz3) * r1_3 + yz3 * aq2
+              v9[:] = (2.0 * z3 * adz3 + a3) * r1_3 + zz3 * aq2
+            else:
+              x3 = x0[np.newaxis, np.newaxis, :]
+              y3 = y0[np.newaxis, np.newaxis, :]
+              z3 = z0[np.newaxis, np.newaxis, :]
+              adx3 = ang_dx[:, np.newaxis, :]
+              ady3 = ang_dy[:, np.newaxis, :]
+              adz3 = ang_dz[:, np.newaxis, :]
+              v4[:] = ang_d2[:, 0, np.newaxis, :] * r0_3 + (2.0 * x3 * adx3 + a3) * r1_3 + xx3 * aq2
+              v5[:] = ang_d2[:, 1, np.newaxis, :] * r0_3 + (y3 * adx3 + x3 * ady3) * r1_3 + xy3 * aq2
+              v6[:] = ang_d2[:, 2, np.newaxis, :] * r0_3 + (z3 * adx3 + x3 * adz3) * r1_3 + xz3 * aq2
+              v7[:] = ang_d2[:, 3, np.newaxis, :] * r0_3 + (2.0 * y3 * ady3 + a3) * r1_3 + yy3 * aq2
+              v8[:] = ang_d2[:, 4, np.newaxis, :] * r0_3 + (z3 * ady3 + y3 * adz3) * r1_3 + yz3 * aq2
+              v9[:] = ang_d2[:, 5, np.newaxis, :] * r0_3 + (2.0 * z3 * adz3 + a3) * r1_3 + zz3 * aq2
         else:
           for ia, is_sh, lf in g['bf_triples']:
             if (all_sub or sub_todo[lf]):
@@ -962,11 +1057,41 @@ def _numpy_eval_ao_slice(cb, x, y, z, todo_bf, der, out_ao, p0, p1):
                 out_ao[1, bf_idx, p0:p1] = ang_dx[ia] * r0v + x0 * ar1v
                 out_ao[2, bf_idx, p0:p1] = ang_dy[ia] * r0v + y0 * ar1v
                 out_ao[3, bf_idx, p0:p1] = ang_dz[ia] * r0v + z0 * ar1v
-              if (der > 1):
+              if (der == 2):
                 if (ang_lap_all is not None):
                   out_ao[4, bf_idx, p0:p1] = ang_lap_all[ia] * r0v + a0v * R2[is_sh]
                 else:
                   np.multiply(a0v, R2[is_sh], out=out_ao[4, bf_idx, p0:p1], casting='same_kind')
+              elif (der >= 3):
+                r1v = R1[is_sh]
+                aq2v = a0v * Q2[is_sh]
+                if (l == 0):
+                  out_ao[4, bf_idx, p0:p1] = ar1v + (x0 * x0) * aq2v
+                  out_ao[5, bf_idx, p0:p1] = (x0 * y0) * aq2v
+                  out_ao[6, bf_idx, p0:p1] = (x0 * z0) * aq2v
+                  out_ao[7, bf_idx, p0:p1] = ar1v + (y0 * y0) * aq2v
+                  out_ao[8, bf_idx, p0:p1] = (y0 * z0) * aq2v
+                  out_ao[9, bf_idx, p0:p1] = ar1v + (z0 * z0) * aq2v
+                elif (l == 1):
+                  adxv = ang_dx[ia]
+                  adyv = ang_dy[ia]
+                  adzv = ang_dz[ia]
+                  out_ao[4, bf_idx, p0:p1] = (2.0 * x0 * adxv + a0v) * r1v + (x0 * x0) * aq2v
+                  out_ao[5, bf_idx, p0:p1] = (y0 * adxv + x0 * adyv) * r1v + (x0 * y0) * aq2v
+                  out_ao[6, bf_idx, p0:p1] = (z0 * adxv + x0 * adzv) * r1v + (x0 * z0) * aq2v
+                  out_ao[7, bf_idx, p0:p1] = (2.0 * y0 * adyv + a0v) * r1v + (y0 * y0) * aq2v
+                  out_ao[8, bf_idx, p0:p1] = (z0 * adyv + y0 * adzv) * r1v + (y0 * z0) * aq2v
+                  out_ao[9, bf_idx, p0:p1] = (2.0 * z0 * adzv + a0v) * r1v + (z0 * z0) * aq2v
+                else:
+                  adxv = ang_dx[ia]
+                  adyv = ang_dy[ia]
+                  adzv = ang_dz[ia]
+                  out_ao[4, bf_idx, p0:p1] = ang_d2[ia, 0] * r0v + (2.0 * x0 * adxv + a0v) * r1v + (x0 * x0) * aq2v
+                  out_ao[5, bf_idx, p0:p1] = ang_d2[ia, 1] * r0v + (y0 * adxv + x0 * adyv) * r1v + (x0 * y0) * aq2v
+                  out_ao[6, bf_idx, p0:p1] = ang_d2[ia, 2] * r0v + (z0 * adxv + x0 * adzv) * r1v + (x0 * z0) * aq2v
+                  out_ao[7, bf_idx, p0:p1] = ang_d2[ia, 3] * r0v + (2.0 * y0 * adyv + a0v) * r1v + (y0 * y0) * aq2v
+                  out_ao[8, bf_idx, p0:p1] = ang_d2[ia, 4] * r0v + (z0 * adyv + y0 * adzv) * r1v + (y0 * z0) * aq2v
+                  out_ao[9, bf_idx, p0:p1] = ang_d2[ia, 5] * r0v + (2.0 * z0 * adzv + a0v) * r1v + (z0 * z0) * aq2v
 
 
 _shared_executor = None
@@ -988,22 +1113,29 @@ def _shutdown_shared_executor():
 atexit.register(_shutdown_shared_executor)
 
 
-def _run_numpy_slices(npts, nthreads, fn, interrupt=False, blk=None):
+def _run_numpy_slices(npts, nthreads, fn, interrupt=False, blk=None, use_blas=True):
   if (blk is None):
     blk = max(256, (npts + max(1, 2 * nthreads) - 1) // max(1, 2 * nthreads))
   ranges = [(s, min(s + blk, npts)) for s in range(0, npts, blk)]
   if ((nthreads <= 1) or (len(ranges) <= 1)):
-    with _limit_blas_threads(max(1, nthreads)):
+    if use_blas:
+      with _limit_blas_threads(max(1, nthreads)):
+        for p0, p1 in ranges:
+          if interrupt:
+            return False
+          fn(p0, p1)
+    else:
       for p0, p1 in ranges:
         if interrupt:
           return False
         fn(p0, p1)
     return True
-  workers = min(nthreads, len(ranges))
+  pool_workers = max(1, int(nthreads))
+  ctls = _get_blas_controllers() if use_blas else ()
 
   def _wrapped(p0, p1):
-    if (_threadpool_limits is not None):
-      with _threadpool_limits(limits=1):
+    if use_blas and (not ctls) and (_tp_controller is not None):
+      with _tp_controller.limit(limits=1):
         fn(p0, p1)
     else:
       fn(p0, p1)
@@ -1019,19 +1151,20 @@ def _run_numpy_slices(npts, nthreads, fn, interrupt=False, blk=None):
     return True
 
   global _shared_executor, _shared_executor_workers
-  with _limit_blas_threads(1):
+  ctx = _limit_blas_threads(1) if use_blas else contextlib.nullcontext()
+  with ctx:
     if _executor_lock.acquire(blocking=False):
       try:
-        if ((_shared_executor is None) or (_shared_executor_workers != workers)):
+        if ((_shared_executor is None) or (_shared_executor_workers != pool_workers)):
           if (_shared_executor is not None):
             _shared_executor.shutdown(wait=False)
-          _shared_executor = ThreadPoolExecutor(max_workers=workers)
-          _shared_executor_workers = workers
+          _shared_executor = ThreadPoolExecutor(max_workers=pool_workers)
+          _shared_executor_workers = pool_workers
         return _dispatch(_shared_executor)
       finally:
         _executor_lock.release()
     else:
-      with ThreadPoolExecutor(max_workers=workers) as ex:
+      with ThreadPoolExecutor(max_workers=min(pool_workers, len(ranges))) as ex:
         return _dispatch(ex)
 
 
@@ -1078,6 +1211,12 @@ def _get_numba_kernels():
     ang_dy = np.empty(BLOCK, dtype=np.float64)
     ang_dz = np.empty(BLOCK, dtype=np.float64)
     ang_lap = np.empty(BLOCK, dtype=np.float64)
+    ang_dxx = np.empty(BLOCK, dtype=np.float64)
+    ang_dxy = np.empty(BLOCK, dtype=np.float64)
+    ang_dxz = np.empty(BLOCK, dtype=np.float64)
+    ang_dyy = np.empty(BLOCK, dtype=np.float64)
+    ang_dyz = np.empty(BLOCK, dtype=np.float64)
+    ang_dzz = np.empty(BLOCK, dtype=np.float64)
 
     for p0 in range(p0_slice, p1_slice, BLOCK):
       p1 = p0 + BLOCK
@@ -1173,15 +1312,26 @@ def _get_numba_kernels():
             if (r2_min > prim_rcut2[gp_idx]):
               continue
             ek = prim_exp[gp_idx]
-            for p in range(blen):
-              gk = math.exp(-ek * r2[p])
-              for s in range(ns):
-                cs_idx = sh_c_start[sh0 + s] + kp
-                rad0[s, p] += sh_c0[cs_idx] * gk
-                if (der > 0):
+            if (der == 0):
+              for p in range(blen):
+                gk = math.exp(-ek * r2[p])
+                for s in range(ns):
+                  rad0[s, p] += sh_c0[sh_c_start[sh0 + s] + kp] * gk
+            elif (der == 1):
+              for p in range(blen):
+                gk = math.exp(-ek * r2[p])
+                for s in range(ns):
+                  cs_idx = sh_c_start[sh0 + s] + kp
+                  rad0[s, p] += sh_c0[cs_idx] * gk
                   rad1[s, p] += sh_c1[cs_idx] * gk
-                  if (der > 1):
-                    rad2[s, p] += sh_c2[cs_idx] * gk
+            else:
+              for p in range(blen):
+                gk = math.exp(-ek * r2[p])
+                for s in range(ns):
+                  cs_idx = sh_c_start[sh0 + s] + kp
+                  rad0[s, p] += sh_c0[cs_idx] * gk
+                  rad1[s, p] += sh_c1[cs_idx] * gk
+                  rad2[s, p] += sh_c2[cs_idx] * gk
 
           for s in range(ns):
             p_pow = sh_p[sh0 + s]
@@ -1209,12 +1359,19 @@ def _get_numba_kernels():
                 rad0[s, p] = prad * r0v
 
             if (der > 0):
-              fac_l = 2.0 * (2 * l + 3)
-              for p in range(blen):
-                r1v = rad1[s, p]
-                if (der > 1):
+              if (der == 2):
+                fac_l = 2.0 * (2 * l + 3)
+                for p in range(blen):
+                  r1v = rad1[s, p]
                   rad2[s, p] = fac_l * r1v + 4.0 * r2[p] * rad2[s, p]
-                rad1[s, p] = 2.0 * r1v
+                  rad1[s, p] = 2.0 * r1v
+              elif (der >= 3):
+                for p in range(blen):
+                  rad1[s, p] = 2.0 * rad1[s, p]
+                  rad2[s, p] = 4.0 * rad2[s, p]
+              else:
+                for p in range(blen):
+                  rad1[s, p] = 2.0 * rad1[s, p]
 
           for ia in range(a0_idx, a1_idx):
             any_ia = False
@@ -1234,31 +1391,64 @@ def _get_numba_kernels():
                 ang_dx[p] = 0.0
                 ang_dy[p] = 0.0
                 ang_dz[p] = 0.0
-                if (der > 1):
+                if (der == 2):
                   ang_lap[p] = 0.0
+                elif (der >= 3 and l >= 2):
+                  ang_dxx[p] = 0.0
+                  ang_dxy[p] = 0.0
+                  ang_dxz[p] = 0.0
+                  ang_dyy[p] = 0.0
+                  ang_dyz[p] = 0.0
+                  ang_dzz[p] = 0.0
 
             for t in range(t0, t1):
               tc = term_c[t]
               lx = term_lx[t]
               ly = term_ly[t]
               lz = term_lz[t]
-              for p in range(blen):
-                yz = yp[ly, p] * zp[lz, p]
-                ang0[p] += (tc * xp[lx, p]) * yz
-                if (der > 0):
+              if (der == 0):
+                for p in range(blen):
+                  ang0[p] += (tc * xp[lx, p]) * (yp[ly, p] * zp[lz, p])
+              elif (der == 1):
+                for p in range(blen):
+                  yz = yp[ly, p] * zp[lz, p]
+                  ang0[p] += (tc * xp[lx, p]) * yz
                   if (lx > 0):
                     ang_dx[p] += (tc * lx * xp[lx - 1, p]) * yz
                   if (ly > 0):
                     ang_dy[p] += (tc * ly * xp[lx, p]) * (yp[ly - 1, p] * zp[lz, p])
                   if (lz > 0):
                     ang_dz[p] += (tc * lz * xp[lx, p]) * (yp[ly, p] * zp[lz - 1, p])
-                  if (der > 1 and is_cart):
+              else:
+                for p in range(blen):
+                  yz = yp[ly, p] * zp[lz, p]
+                  ang0[p] += (tc * xp[lx, p]) * yz
+                  if (lx > 0):
+                    ang_dx[p] += (tc * lx * xp[lx - 1, p]) * yz
+                  if (ly > 0):
+                    ang_dy[p] += (tc * ly * xp[lx, p]) * (yp[ly - 1, p] * zp[lz, p])
+                  if (lz > 0):
+                    ang_dz[p] += (tc * lz * xp[lx, p]) * (yp[ly, p] * zp[lz - 1, p])
+                  if (der == 2 and is_cart):
                     if (lx > 1):
                       ang_lap[p] += (tc * lx * (lx - 1) * xp[lx - 2, p]) * yz
                     if (ly > 1):
                       ang_lap[p] += (tc * ly * (ly - 1) * xp[lx, p]) * (yp[ly - 2, p] * zp[lz, p])
                     if (lz > 1):
                       ang_lap[p] += (tc * lz * (lz - 1) * xp[lx, p]) * (yp[ly, p] * zp[lz - 2, p])
+                  elif (der >= 3 and l >= 2):
+                    if (lx > 1):
+                      ang_dxx[p] += (tc * lx * (lx - 1) * xp[lx - 2, p]) * yz
+                    if (lx > 0 and ly > 0):
+                      ang_dxy[p] += (tc * lx * ly * xp[lx - 1, p]) * (yp[ly - 1, p] * zp[lz, p])
+                    if (lx > 0 and lz > 0):
+                      ang_dxz[p] += (tc * lx * lz * xp[lx - 1, p]) * (yp[ly, p] * zp[lz - 1, p])
+                    if (ly > 1):
+                      ang_dyy[p] += (tc * ly * (ly - 1) * xp[lx, p]) * (yp[ly - 2, p] * zp[lz, p])
+                    if (ly > 0 and lz > 0):
+                      ang_dyz[p] += (tc * ly * lz * xp[lx, p]) * (yp[ly - 1, p] * zp[lz - 1, p])
+                    if (lz > 1):
+                      ang_dzz[p] += (tc * lz * (lz - 1) * xp[lx, p]) * (yp[ly, p] * zp[lz - 2, p])
 
             for s in range(ns):
               bf = ang_sh_bf[ia, s]
@@ -1266,7 +1456,7 @@ def _get_numba_kernels():
                 if (der == 0):
                   for p in range(blen):
                     out_ao[0, bf, p0 + p] = ang0[p] * rad0[s, p]
-                else:
+                elif (der == 1):
                   for p in range(blen):
                     a0v = ang0[p]
                     r0v = rad0[s, p]
@@ -1275,11 +1465,53 @@ def _get_numba_kernels():
                     out_ao[1, bf, p0 + p] = ang_dx[p] * r0v + dx[p] * ar1v
                     out_ao[2, bf, p0 + p] = ang_dy[p] * r0v + dy[p] * ar1v
                     out_ao[3, bf, p0 + p] = ang_dz[p] * r0v + dz[p] * ar1v
-                    if (der > 1):
+                else:
+                  for p in range(blen):
+                    a0v = ang0[p]
+                    r0v = rad0[s, p]
+                    r1v = rad1[s, p]
+                    ar1v = a0v * r1v
+                    vx = dx[p]
+                    vy = dy[p]
+                    vz = dz[p]
+                    out_ao[0, bf, p0 + p] = a0v * r0v
+                    out_ao[1, bf, p0 + p] = ang_dx[p] * r0v + vx * ar1v
+                    out_ao[2, bf, p0 + p] = ang_dy[p] * r0v + vy * ar1v
+                    out_ao[3, bf, p0 + p] = ang_dz[p] * r0v + vz * ar1v
+                    if (der == 2):
                       if is_cart:
                         out_ao[4, bf, p0 + p] = ang_lap[p] * r0v + a0v * rad2[s, p]
                       else:
                         out_ao[4, bf, p0 + p] = a0v * rad2[s, p]
+                    elif (der >= 3):
+                      aq2v = a0v * rad2[s, p]
+                      if (l == 0):
+                        out_ao[4, bf, p0 + p] = ar1v + vx * vx * aq2v
+                        out_ao[5, bf, p0 + p] = vx * vy * aq2v
+                        out_ao[6, bf, p0 + p] = vx * vz * aq2v
+                        out_ao[7, bf, p0 + p] = ar1v + vy * vy * aq2v
+                        out_ao[8, bf, p0 + p] = vy * vz * aq2v
+                        out_ao[9, bf, p0 + p] = ar1v + vz * vz * aq2v
+                      elif (l == 1):
+                        adxv = ang_dx[p]
+                        adyv = ang_dy[p]
+                        adzv = ang_dz[p]
+                        out_ao[4, bf, p0 + p] = (2.0 * vx * adxv + a0v) * r1v + vx * vx * aq2v
+                        out_ao[5, bf, p0 + p] = (vy * adxv + vx * adyv) * r1v + vx * vy * aq2v
+                        out_ao[6, bf, p0 + p] = (vz * adxv + vx * adzv) * r1v + vx * vz * aq2v
+                        out_ao[7, bf, p0 + p] = (2.0 * vy * adyv + a0v) * r1v + vy * vy * aq2v
+                        out_ao[8, bf, p0 + p] = (vz * adyv + vy * adzv) * r1v + vy * vz * aq2v
+                        out_ao[9, bf, p0 + p] = (2.0 * vz * adzv + a0v) * r1v + vz * vz * aq2v
+                      else:
+                        adxv = ang_dx[p]
+                        adyv = ang_dy[p]
+                        adzv = ang_dz[p]
+                        out_ao[4, bf, p0 + p] = ang_dxx[p] * r0v + (2.0 * vx * adxv + a0v) * r1v + vx * vx * aq2v
+                        out_ao[5, bf, p0 + p] = ang_dxy[p] * r0v + (vy * adxv + vx * adyv) * r1v + vx * vy * aq2v
+                        out_ao[6, bf, p0 + p] = ang_dxz[p] * r0v + (vz * adxv + vx * adzv) * r1v + vx * vz * aq2v
+                        out_ao[7, bf, p0 + p] = ang_dyy[p] * r0v + (2.0 * vy * adyv + a0v) * r1v + vy * vy * aq2v
+                        out_ao[8, bf, p0 + p] = ang_dyz[p] * r0v + (vz * adyv + vy * adzv) * r1v + vy * vz * aq2v
+                        out_ao[9, bf, p0 + p] = ang_dzz[p] * r0v + (2.0 * vz * adzv + a0v) * r1v + vz * vz * aq2v
 
   @numba.njit(nogil=True, fastmath=False)
   def nb_contract_mo_slice(coeffs_2d, nz_idx, ao_0, p0, p1, out_mos):
@@ -1307,18 +1539,50 @@ def _get_numba_kernels():
   return _numba_kernels
 
 
+def _get_center_active_mask(cb, todo_bf):
+  cache = getattr(cb, '_center_active_cache', None)
+  if (cache is None):
+    cache = {}
+    cb._center_active_cache = cache
+  key = todo_bf.tobytes()
+  res = cache.get(key)
+  if (res is None):
+    nc = cb.centers_xyz.shape[0]
+    res = np.zeros(nc, dtype=np.bool_)
+    for ic in range(nc):
+      cl0, cl1 = cb.center_cl_ranges[ic]
+      for cl_idx in range(cl0, cl1):
+        if np.any(todo_bf[cb.cl_groups[cl_idx]['bf_f']]):
+          res[ic] = True
+          break
+    if (len(cache) > 16):
+      cache.clear()
+    cache[key] = res
+  return res
+
+
 def _call_numba_eval_ao(cb, x_chunk, y_chunk, z_chunk, der, todo_bf, out_ao, threads, interrupt=False):
   nk = _get_numba_kernels()
-  nc = cb.centers_xyz.shape[0]
-  center_active = np.zeros(nc, dtype=np.bool_)
-  for ic in range(nc):
-    cl0, cl1 = cb.center_cl_ranges[ic]
-    for cl_idx in range(cl0, cl1):
-      if np.any(todo_bf[cb.cl_groups[cl_idx]['bf_f']]):
-        center_active[ic] = True
-        break
+  center_active = _get_center_active_mask(cb, todo_bf)
   npts = x_chunk.shape[0]
   fn = nk['eval_ao_slice']
+  nnz_act = max(1, int(np.count_nonzero(todo_bf)))
+  single_max = max(512, min(4096, (4096 * 128) // nnz_act))
+  if (npts <= single_max) or (threads <= 1):
+    if interrupt:
+      return False
+    fn(
+      x_chunk, y_chunk, z_chunk, 0, npts, int(der), todo_bf, center_active,
+      cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+      cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+      cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+      cb.nb_prim_exp, cb.nb_prim_rcut2,
+      cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1, cb.nb_sh_c2,
+      cb.nb_ang_cart, cb.nb_ang_t_start, cb.nb_ang_t_end,
+      cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+      cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), out_ao
+    )
+    return True
   return _run_numpy_slices(
     npts, threads,
     lambda p0, p1: fn(
@@ -1332,7 +1596,7 @@ def _call_numba_eval_ao(cb, x_chunk, y_chunk, z_chunk, der, todo_bf, out_ao, thr
       cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
       cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), out_ao
     ),
-    interrupt=interrupt
+    interrupt=interrupt, use_blas=False
   )
 
 
@@ -1378,6 +1642,18 @@ class _GPUAdapter(object):
   def exp(self, a):
     return self.xp.exp(a) if (self.kind == 'cupy') else self.torch.exp(a)
 
+  def stack(self, seq, axis=0):
+    return self.xp.stack(seq, axis=axis) if (self.kind == 'cupy') else self.torch.stack(seq, dim=axis)
+
+  def cat(self, seq, axis=0):
+    return self.xp.concatenate(seq, axis=axis) if (self.kind == 'cupy') else self.torch.cat(seq, dim=axis)
+
+  def swapaxes(self, a, ax0, ax1):
+    return self.xp.swapaxes(a, ax0, ax1) if (self.kind == 'cupy') else self.torch.transpose(a, ax0, ax1)
+
+  def contiguous(self, a):
+    return self.xp.ascontiguousarray(a) if (self.kind == 'cupy') else a.contiguous()
+
   def matmul(self, a, b):
     return self.xp.matmul(a, b) if (self.kind == 'cupy') else self.torch.matmul(a, b)
 
@@ -1397,13 +1673,61 @@ def _get_gpu_basis_tables(cb, gpu):
     return cb._gpu_data[gpu.kind]
   tables = []
   for g in cb.cl_groups:
+    mono = g['mono_lxyz']
+    lx = mono[:, 0].astype(np.int64) if (mono.shape[0] > 0) else np.zeros(0, dtype=np.int64)
+    ly = mono[:, 1].astype(np.int64) if (mono.shape[0] > 0) else np.zeros(0, dtype=np.int64)
+    lz = mono[:, 2].astype(np.int64) if (mono.shape[0] > 0) else np.zeros(0, dtype=np.int64)
+    lx1 = np.maximum(0, lx - 1)
+    ly1 = np.maximum(0, ly - 1)
+    lz1 = np.maximum(0, lz - 1)
+    lx2 = np.maximum(0, lx - 2)
+    ly2 = np.maximum(0, ly - 2)
+    lz2 = np.maximum(0, lz - 2)
+    c_dx = np.where(lx > 0, lx.astype(np.float64), 0.0)[:, np.newaxis]
+    c_dy = np.where(ly > 0, ly.astype(np.float64), 0.0)[:, np.newaxis]
+    c_dz = np.where(lz > 0, lz.astype(np.float64), 0.0)[:, np.newaxis]
+    c_dxx = np.where(lx > 1, (lx * (lx - 1)).astype(np.float64), 0.0)[:, np.newaxis]
+    c_dyy = np.where(ly > 1, (ly * (ly - 1)).astype(np.float64), 0.0)[:, np.newaxis]
+    c_dzz = np.where(lz > 1, (lz * (lz - 1)).astype(np.float64), 0.0)[:, np.newaxis]
+    c_dxy = np.where((lx > 0) & (ly > 0), (lx * ly).astype(np.float64), 0.0)[:, np.newaxis]
+    c_dxz = np.where((lx > 0) & (lz > 0), (lx * lz).astype(np.float64), 0.0)[:, np.newaxis]
+    c_dyz = np.where((ly > 0) & (lz > 0), (ly * lz).astype(np.float64), 0.0)[:, np.newaxis]
+
+    bf_f = g['bf_f']
+    f0, f1 = int(g['f0']), int(g['f1'])
+    contig_f = (bf_f.size == (f1 - f0)) and np.array_equal(bf_f, np.arange(f0, f1, dtype=bf_f.dtype))
+    idx_f_all = slice(f0, f1) if contig_f else gpu.asarray(bf_f, 'int64')
+
     tables.append({
+      'nang': int(g['T_mat'].shape[0]),
       'e_col': gpu.asarray(g['e_arr'][:, np.newaxis], 'float64'),
       'C0': gpu.asarray(g['C0'], 'float64'),
       'C1': gpu.asarray(g['C1'], 'float64'),
       'C2': gpu.asarray(g['C2'], 'float64'),
       'T_mat': gpu.asarray(g['T_mat'], 'float64'),
       'ang_cart_mask': gpu.asarray(g['ang_cart'].astype(np.float64)[:, np.newaxis], 'float64'),
+      'idx_f_all': idx_f_all,
+      'idx_a_all': gpu.asarray(g['bf_a'], 'int64'),
+      'idx_s_all': gpu.asarray(g['bf_s'], 'int64'),
+      'sub_cache': {},
+      'lx': gpu.asarray(lx, 'int64'),
+      'ly': gpu.asarray(ly, 'int64'),
+      'lz': gpu.asarray(lz, 'int64'),
+      'lx1': gpu.asarray(lx1, 'int64'),
+      'ly1': gpu.asarray(ly1, 'int64'),
+      'lz1': gpu.asarray(lz1, 'int64'),
+      'lx2': gpu.asarray(lx2, 'int64'),
+      'ly2': gpu.asarray(ly2, 'int64'),
+      'lz2': gpu.asarray(lz2, 'int64'),
+      'c_dx': gpu.asarray(c_dx, 'float64'),
+      'c_dy': gpu.asarray(c_dy, 'float64'),
+      'c_dz': gpu.asarray(c_dz, 'float64'),
+      'c_dxx': gpu.asarray(c_dxx, 'float64'),
+      'c_dxy': gpu.asarray(c_dxy, 'float64'),
+      'c_dxz': gpu.asarray(c_dxz, 'float64'),
+      'c_dyy': gpu.asarray(c_dyy, 'float64'),
+      'c_dyz': gpu.asarray(c_dyz, 'float64'),
+      'c_dzz': gpu.asarray(c_dzz, 'float64'),
     })
   cb._gpu_data[gpu.kind] = tables
   return tables
@@ -1412,16 +1736,14 @@ def _get_gpu_basis_tables(cb, gpu):
 def _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, out_ao_g):
   npts = int(xs_g.shape[0])
   tables = _get_gpu_basis_tables(cb, gpu)
+  center_active = _get_center_active_mask(cb, todo_bf)
+  all_todo = bool(todo_bf.all())
+  ones_1d = gpu.ones((npts,), 'float64')
 
   for ic in range(cb.centers_xyz.shape[0]):
-    cl0, cl1 = cb.center_cl_ranges[ic]
-    any_center = False
-    for cl_idx in range(cl0, cl1):
-      if np.any(todo_bf[cb.cl_groups[cl_idx]['bf_f']]):
-        any_center = True
-        break
-    if (not any_center):
+    if (not center_active[ic]):
       continue
+    cl0, cl1 = cb.center_cl_ranges[ic]
 
     cxyz = cb.centers_xyz[ic]
     x0 = xs_g - float(cxyz[0])
@@ -1432,38 +1754,71 @@ def _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, out_ao_g):
     max_lc = 0
     for cl_idx in range(cl0, cl1):
       g = cb.cl_groups[cl_idx]
-      if np.any(todo_bf[g['bf_f']]):
+      if all_todo or np.any(todo_bf[g['bf_f']]):
         if (g['l'] > max_lc):
           max_lc = g['l']
 
-    xp = [gpu.ones((npts,), 'float64')]
-    yp = [gpu.ones((npts,), 'float64')]
-    zp = [gpu.ones((npts,), 'float64')]
+    xp = [ones_1d]
+    yp = [ones_1d]
+    zp = [ones_1d]
     if (max_lc >= 1):
       xp.append(x0)
       yp.append(y0)
       zp.append(z0)
-      for k in range(2, max_lc + 1):
+      for _ in range(2, max_lc + 1):
         xp.append(xp[-1] * x0)
         yp.append(yp[-1] * y0)
         zp.append(zp[-1] * z0)
+    xp_g = gpu.stack(xp, axis=0)
+    yp_g = gpu.stack(yp, axis=0)
+    zp_g = gpu.stack(zp, axis=0)
+
+    x1 = x0[None, :] if (der >= 1) else None
+    y1 = y0[None, :] if (der >= 1) else None
+    z1 = z0[None, :] if (der >= 1) else None
+    if (der >= 3):
+      xx = (x0 * x0)[None, :]
+      xy = (x0 * y0)[None, :]
+      xz = (x0 * z0)[None, :]
+      yy = (y0 * y0)[None, :]
+      yz = (y0 * z0)[None, :]
+      zz = (z0 * z0)[None, :]
 
     for cl_idx in range(cl0, cl1):
       g = cb.cl_groups[cl_idx]
       gt = tables[cl_idx]
       bfs = g['bf_f']
-      mask = todo_bf[bfs]
-      if (not np.any(mask)):
-        continue
-      act_f = bfs[mask]
-      idx_f = gpu.asarray(act_f, 'int64')
+      if all_todo:
+        idx_f = gt['idx_f_all']
+        idx_a = gt['idx_a_all']
+        idx_s = gt['idx_s_all']
+      else:
+        mask = todo_bf[bfs]
+        if mask.all():
+          idx_f = gt['idx_f_all']
+          idx_a = gt['idx_a_all']
+          idx_s = gt['idx_s_all']
+        elif (not np.any(mask)):
+          continue
+        else:
+          mkey = mask.tobytes()
+          cached_sub = gt['sub_cache'].get(mkey)
+          if (cached_sub is None):
+            act_f = bfs[mask]
+            f_start, f_stop = int(act_f[0]), int(act_f[-1]) + 1
+            sub_f = slice(f_start, f_stop) if ((act_f.size == f_stop - f_start) and np.array_equal(act_f, np.arange(f_start, f_stop, dtype=act_f.dtype))) else gpu.asarray(act_f, 'int64')
+            cached_sub = (sub_f, gpu.asarray(g['bf_a'][mask], 'int64'), gpu.asarray(g['bf_s'][mask], 'int64'))
+            if (len(gt['sub_cache']) > 8):
+              gt['sub_cache'].clear()
+            gt['sub_cache'][mkey] = cached_sub
+          idx_f, idx_a, idx_s = cached_sub
+
       if (g['e_arr'].size == 0):
         out_ao_g[:, idx_f, :] = 0.0
         continue
 
       l = g['l']
-      idx_a = gpu.asarray(g['bf_a'][mask], 'int64')
-      idx_s = gpu.asarray(g['bf_s'][mask], 'int64')
+      nang = gt['nang']
 
       G_exp = gpu.exp(-gt['e_col'] * r2[None, :])
       rad0 = gpu.matmul(gt['C0'], G_exp)
@@ -1478,9 +1833,9 @@ def _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, out_ao_g):
           if (p_pow > 0):
             prad = r2 ** p_pow
             if (der > 0):
-              prad1 = p_pow * (r2 ** (p_pow - 1)) if (p_pow > 1) else gpu.ones((npts,), 'float64') * float(p_pow)
+              prad1 = p_pow * (r2 ** (p_pow - 1)) if (p_pow > 1) else ones_1d * float(p_pow)
               if (der > 1):
-                prad2 = (p_pow * (p_pow - 1)) * (r2 ** (p_pow - 2)) if (p_pow > 2) else (gpu.ones((npts,), 'float64') * 2.0 if (p_pow == 2) else 0.0)
+                prad2 = (p_pow * (p_pow - 1)) * (r2 ** (p_pow - 2)) if (p_pow > 2) else (ones_1d * 2.0 if (p_pow == 2) else 0.0)
                 rad2[s_idx] = prad2 * rad0[s_idx] + 2.0 * prad1 * rad1[s_idx] + prad * rad2[s_idx]
               rad1[s_idx] = prad1 * rad0[s_idx] + prad * rad1[s_idx]
             rad0[s_idx] = prad * rad0[s_idx]
@@ -1488,15 +1843,13 @@ def _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, out_ao_g):
       R0 = rad0
       if (der > 0):
         R1 = 2.0 * rad1
-        if (der > 1):
+        if (der == 2):
           R2 = float(2 * (2 * l + 3)) * rad1 + 4.0 * r2[None, :] * rad2
+        elif (der >= 3):
+          Q2 = 4.0 * rad2
 
-      mono_lxyz = g['mono_lxyz']
-      nmono = mono_lxyz.shape[0]
-      M0 = gpu.empty((nmono, npts), 'float64')
-      for q in range(nmono):
-        lx, ly, lz = mono_lxyz[q]
-        M0[q] = xp[lx] * yp[ly] * zp[lz]
+      lx_i, ly_i, lz_i = gt['lx'], gt['ly'], gt['lz']
+      M0 = xp_g[lx_i] * yp_g[ly_i] * zp_g[lz_i]
       ang0 = gpu.matmul(gt['T_mat'], M0)
 
       if (der == 0):
@@ -1504,46 +1857,75 @@ def _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, out_ao_g):
       else:
         a0 = ang0[idx_a]
         r0_sel = R0[idx_s]
-        ar1 = a0 * R1[idx_s]
+        r1_sel = R1[idx_s]
+        ar1 = a0 * r1_sel
         out_ao_g[0, idx_f, :] = a0 * r0_sel
         if (l == 0):
-          out_ao_g[1, idx_f, :] = x0[None, :] * ar1
-          out_ao_g[2, idx_f, :] = y0[None, :] * ar1
-          out_ao_g[3, idx_f, :] = z0[None, :] * ar1
+          out_ao_g[1, idx_f, :] = x1 * ar1
+          out_ao_g[2, idx_f, :] = y1 * ar1
+          out_ao_g[3, idx_f, :] = z1 * ar1
         else:
-          Mdx = gpu.zeros((nmono, npts), 'float64')
-          Mdy = gpu.zeros((nmono, npts), 'float64')
-          Mdz = gpu.zeros((nmono, npts), 'float64')
-          for q in range(nmono):
-            lx, ly, lz = mono_lxyz[q]
-            if (lx > 0):
-              Mdx[q] = float(lx) * xp[lx - 1] * yp[ly] * zp[lz]
-            if (ly > 0):
-              Mdy[q] = float(ly) * yp[ly - 1] * xp[lx] * zp[lz]
-            if (lz > 0):
-              Mdz[q] = float(lz) * zp[lz - 1] * xp[lx] * yp[ly]
-          ang_dx = gpu.matmul(gt['T_mat'], Mdx)[idx_a]
-          ang_dy = gpu.matmul(gt['T_mat'], Mdy)[idx_a]
-          ang_dz = gpu.matmul(gt['T_mat'], Mdz)[idx_a]
-          out_ao_g[1, idx_f, :] = ang_dx * r0_sel + x0[None, :] * ar1
-          out_ao_g[2, idx_f, :] = ang_dy * r0_sel + y0[None, :] * ar1
-          out_ao_g[3, idx_f, :] = ang_dz * r0_sel + z0[None, :] * ar1
+          lx1_i, ly1_i, lz1_i = gt['lx1'], gt['ly1'], gt['lz1']
+          Mdx = gt['c_dx'] * (xp_g[lx1_i] * yp_g[ly_i] * zp_g[lz_i])
+          Mdy = gt['c_dy'] * (yp_g[ly1_i] * xp_g[lx_i] * zp_g[lz_i])
+          Mdz = gt['c_dz'] * (zp_g[lz1_i] * xp_g[lx_i] * yp_g[ly_i])
+          Ad1 = gpu.matmul(gt['T_mat'], gpu.cat([Mdx, Mdy, Mdz], axis=1)).reshape((nang, 3, npts))
+          ang_dx = Ad1[idx_a, 0, :]
+          ang_dy = Ad1[idx_a, 1, :]
+          ang_dz = Ad1[idx_a, 2, :]
+          out_ao_g[1, idx_f, :] = ang_dx * r0_sel + x1 * ar1
+          out_ao_g[2, idx_f, :] = ang_dy * r0_sel + y1 * ar1
+          out_ao_g[3, idx_f, :] = ang_dz * r0_sel + z1 * ar1
 
-        if (der > 1):
+        if (der == 2):
           if (g['has_cart'] and (l >= 2)):
-            Mlap = gpu.zeros((nmono, npts), 'float64')
-            for q in range(nmono):
-              lx, ly, lz = mono_lxyz[q]
-              if (lx > 1):
-                Mlap[q] = Mlap[q] + float(lx * (lx - 1)) * xp[lx - 2] * yp[ly] * zp[lz]
-              if (ly > 1):
-                Mlap[q] = Mlap[q] + float(ly * (ly - 1)) * yp[ly - 2] * xp[lx] * zp[lz]
-              if (lz > 1):
-                Mlap[q] = Mlap[q] + float(lz * (lz - 1)) * zp[lz - 2] * xp[lx] * yp[ly]
+            lx2_i, ly2_i, lz2_i = gt['lx2'], gt['ly2'], gt['lz2']
+            Mlap = (
+              gt['c_dxx'] * (xp_g[lx2_i] * yp_g[ly_i] * zp_g[lz_i])
+              + gt['c_dyy'] * (yp_g[ly2_i] * xp_g[lx_i] * zp_g[lz_i])
+              + gt['c_dzz'] * (zp_g[lz2_i] * xp_g[lx_i] * yp_g[ly_i])
+            )
             ang_lap_all = gpu.matmul(gt['T_mat'], Mlap) * gt['ang_cart_mask']
             out_ao_g[4, idx_f, :] = ang_lap_all[idx_a] * r0_sel + a0 * R2[idx_s]
           else:
             out_ao_g[4, idx_f, :] = a0 * R2[idx_s]
+        elif (der >= 3):
+          aq2 = a0 * Q2[idx_s]
+          if (l == 0):
+            out_ao_g[4, idx_f, :] = ar1 + xx * aq2
+            out_ao_g[5, idx_f, :] = xy * aq2
+            out_ao_g[6, idx_f, :] = xz * aq2
+            out_ao_g[7, idx_f, :] = ar1 + yy * aq2
+            out_ao_g[8, idx_f, :] = yz * aq2
+            out_ao_g[9, idx_f, :] = ar1 + zz * aq2
+          elif (l == 1):
+            out_ao_g[4, idx_f, :] = (2.0 * x1 * ang_dx + a0) * r1_sel + xx * aq2
+            out_ao_g[5, idx_f, :] = (y1 * ang_dx + x1 * ang_dy) * r1_sel + xy * aq2
+            out_ao_g[6, idx_f, :] = (z1 * ang_dx + x1 * ang_dz) * r1_sel + xz * aq2
+            out_ao_g[7, idx_f, :] = (2.0 * y1 * ang_dy + a0) * r1_sel + yy * aq2
+            out_ao_g[8, idx_f, :] = (z1 * ang_dy + y1 * ang_dz) * r1_sel + yz * aq2
+            out_ao_g[9, idx_f, :] = (2.0 * z1 * ang_dz + a0) * r1_sel + zz * aq2
+          else:
+            lx2_i, ly2_i, lz2_i = gt['lx2'], gt['ly2'], gt['lz2']
+            Mdxx = gt['c_dxx'] * (xp_g[lx2_i] * yp_g[ly_i] * zp_g[lz_i])
+            Mdxy = gt['c_dxy'] * (xp_g[lx1_i] * yp_g[ly1_i] * zp_g[lz_i])
+            Mdxz = gt['c_dxz'] * (xp_g[lx1_i] * yp_g[ly_i] * zp_g[lz1_i])
+            Mdyy = gt['c_dyy'] * (yp_g[ly2_i] * xp_g[lx_i] * zp_g[lz_i])
+            Mdyz = gt['c_dyz'] * (yp_g[ly1_i] * xp_g[lx_i] * zp_g[lz1_i])
+            Mdzz = gt['c_dzz'] * (zp_g[lz2_i] * xp_g[lx_i] * yp_g[ly_i])
+            Ad2 = gpu.matmul(gt['T_mat'], gpu.cat([Mdxx, Mdxy, Mdxz, Mdyy, Mdyz, Mdzz], axis=1)).reshape((nang, 6, npts))
+            adxx = Ad2[idx_a, 0, :]
+            adxy = Ad2[idx_a, 1, :]
+            adxz = Ad2[idx_a, 2, :]
+            adyy = Ad2[idx_a, 3, :]
+            adyz = Ad2[idx_a, 4, :]
+            adzz = Ad2[idx_a, 5, :]
+            out_ao_g[4, idx_f, :] = adxx * r0_sel + (2.0 * x1 * ang_dx + a0) * r1_sel + xx * aq2
+            out_ao_g[5, idx_f, :] = adxy * r0_sel + (y1 * ang_dx + x1 * ang_dy) * r1_sel + xy * aq2
+            out_ao_g[6, idx_f, :] = adxz * r0_sel + (z1 * ang_dx + x1 * ang_dz) * r1_sel + xz * aq2
+            out_ao_g[7, idx_f, :] = adyy * r0_sel + (2.0 * y1 * ang_dy + a0) * r1_sel + yy * aq2
+            out_ao_g[8, idx_f, :] = adyz * r0_sel + (z1 * ang_dy + y1 * ang_dz) * r1_sel + yz * aq2
+            out_ao_g[9, idx_f, :] = adzz * r0_sel + (2.0 * z1 * ang_dz + a0) * r1_sel + zz * aq2
 
 
 # ==============================================================================
@@ -1618,9 +2000,19 @@ def ensure_backend_ready(orb, callback=None):
   return (backend, False)
 
 
+def _der_ncomp(der):
+  if (der <= 0):
+    return 1
+  if (der == 1):
+    return 4
+  if (der == 2):
+    return 5
+  return 10
+
+
 def eval_ao(orb, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callback=None, interrupt=False, der=0, chunk_info=None):
   npoints = x.size
-  ncomp = 1 if (der == 0) else (4 if (der == 1) else 5)
+  ncomp = _der_ncomp(der)
   nbas = sum(orb.N_bas)
   active_bf = np.asarray(active_bf, dtype=np.bool_)
 
@@ -1671,8 +2063,16 @@ def eval_ao(orb, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callbac
     if (use_cache and (fill_c0 is not None) and np.any(fill_c0) and (offset == 0)):
       cache_arr[0, fill_c0, 0] = np.nan
 
-  if (backend in ('cupy', 'torch')):
-    gpu = _GPUAdapter(backend)
+  has_nb = _probe_numba()['available']
+  gpu_min_pts = 16384 if has_nb else 4096
+  use_gpu_ao = (backend in ('cupy', 'torch')) and (npoints >= gpu_min_pts)
+  eff_backend = backend if use_gpu_ao else ('numba' if ((backend in ('cupy', 'torch')) and has_nb) else backend)
+  if (eff_backend == 'numba') and (not _compiled_ready.get('numba', False)):
+    _get_numba_kernels()
+    _compiled_ready['numba'] = True
+
+  if (eff_backend in ('cupy', 'torch')):
+    gpu = _GPUAdapter(eff_backend)
     for mi, m0 in enumerate(macro_starts):
       if interrupt:
         _restore_nan_on_interrupt()
@@ -1690,7 +2090,7 @@ def eval_ao(orb, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callbac
       _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, ao_g)
       ao_host = gpu.to_numpy(ao_g)
       ao[:, todo_bf, m0:m1] = ao_host[:, todo_bf, :]
-  elif (backend == 'numba'):
+  elif (eff_backend == 'numba'):
     for mi, m0 in enumerate(macro_starts):
       if interrupt:
         _restore_nan_on_interrupt()
@@ -1730,13 +2130,8 @@ def eval_ao(orb, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callbac
     _restore_nan_on_interrupt()
     return None
 
-  dirty = use_dcache
   if ((not use_dcache) and use_cache and (fill_c0 is not None) and np.any(fill_c0)):
     cache_arr[0, fill_c0, offset:offset + npoints] = ao[0, fill_c0, :]
-    dirty = True
-
-  if (dirty and (cache is not None) and (offset + npoints == cache.shape[2]) and hasattr(cache, 'flush')):
-    cache.flush()
 
   return ao
 
@@ -1769,7 +2164,7 @@ def _contract_mo_2d_cpu(coeffs_2d, nz_idx, ao_0, out_mos, backend, threads):
 def _eval_mo_coeffs_raw(orb, coeffs, x, y, z, cache=None, callback=None, interrupt=False, der=0):
   coeffs = np.asarray(coeffs, dtype=np.float64)
   single = (coeffs.ndim == 1)
-  ncomp = 1 if (der == 0) else (4 if (der == 1) else 5)
+  ncomp = _der_ncomp(der)
   npoints = x.size
   nbas = sum(orb.N_bas)
 
@@ -2020,10 +2415,28 @@ def eval_mo_coeffs(orb, coeffs, x, y, z, cache=None, precomp=None, callback=None
     slot = molist.pop(0)[2]
     mocache[slot, :] = out_miss[k]
     molist.append([kh, kb, slot])
-  if ((nsave > 0) and hasattr(mocache, 'flush')):
-    mocache.flush()
 
   return out_all[0].reshape(out_shape) if single else out_all
+
+
+def _compute_dens_hash(MO_list, mask, spin, trans, lapl):
+  h = hashlib.blake2b(digest_size=16)
+  h.update(struct.pack('<???', bool(spin), bool(trans), bool(lapl)))
+  if (mask is None):
+    h.update(b'\x00')
+  else:
+    h.update(b'\x01')
+    h.update(np.asarray(mask, dtype=np.uint8).tobytes())
+  pack_d = struct.Struct('<d').pack
+  for o in MO_list:
+    if (o is None):
+      h.update(b'\xff')
+    else:
+      h.update(b'\x01')
+      h.update(pack_d(float(o['occup'])))
+      c = o['coeff']
+      h.update((c if c.flags['C_CONTIGUOUS'] else np.ascontiguousarray(c)).data)
+  return h.digest()
 
 
 def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False, callback=None, interrupt=False):
@@ -2035,7 +2448,7 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
     MO_list = orb.MO
 
   if (precomp is not None):
-    denshash = hash(repr([[(o['coeff'], o['occup']) for o in MO_list], mask, spin, trans, lapl]))
+    denshash = _compute_dens_hash(MO_list, mask, spin, trans, lapl)
     denslist = precomp[0]
     try:
       idx = [i[0] for i in denslist].index(denshash)
@@ -2129,7 +2542,9 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
     _notify_status(callback, 'Computing (GPU) ...' if (backend in ('cupy', 'torch')) else 'Computing ...', force=True)
 
   # Direct GPU path
-  if (backend in ('cupy', 'torch')):
+  has_numba = _probe_numba()['available']
+  gpu_min_pts = 8192 if has_numba else 2048
+  if ((backend in ('cupy', 'torch')) and (npoints >= gpu_min_pts)):
     cb = get_compiled_basis(orb)
     gpu = _GPUAdapter(backend)
     c_g = gpu.asarray(coeffs_nz, 'float64')
@@ -2162,11 +2577,9 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
         d_g = (occ_g * mo_a_g * mo_b_g).sum(axis=0)
       elif lapl:
         ao_act = ao_g[:, act_g, :]
-        mo0 = gpu.matmul(c_g, ao_act[0])
-        mo1 = gpu.matmul(c_g, ao_act[1])
-        mo2 = gpu.matmul(c_g, ao_act[2])
-        mo3 = gpu.matmul(c_g, ao_act[3])
-        mo4 = gpu.matmul(c_g, ao_act[4])
+        ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((active_idx.size, 5 * blen))
+        M_g = gpu.matmul(c_g, ao_2d).reshape((coeffs_nz.shape[0], 5, blen))
+        mo0, mo1, mo2, mo3, mo4 = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :], M_g[:, 4, :]
         d_g = (occ_g * (mo0 * mo4 + mo1 * mo1 + mo2 * mo2 + mo3 * mo3)).sum(axis=0)
       else:
         ao0_g = ao_g[0, act_g, :]
@@ -2185,7 +2598,7 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
     return dens
 
   # Fused per-worker path for uncached NumPy density/Laplacian (avoids shared strided ao_buf)
-  if ((cache is None) and (backend == 'numpy')):
+  if ((cache is None) and ((backend == 'numpy') or ((backend in ('cupy', 'torch')) and (not has_numba)))):
     cb = get_compiled_basis(orb)
     w_lapl = (2.0 * occups) if lapl else None
     w_blk = min(32768, max(4096, (1024 * (2 ** 20)) // max(1, max(1, threads) * ncomp * nbas * 8)))
@@ -2281,7 +2694,7 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
 
     blen = end - start
     out_slice = dens_flat[start:end]
-    c_blk = max(1024, (blen + max(1, threads) - 1) // max(1, threads))
+    c_blk = min(16384, max(1024, (blen + max(1, threads) - 1) // max(1, threads)))
 
     if trans:
       def _tr_fn(p0, p1, _ao=ao[0], _out=out_slice):
@@ -2315,3 +2728,328 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
       denscache[pos[1], 1:] = dens
       denslist.append((denshash, pos[1]))
   return dens
+
+
+def eval_ao_hess(orb, x, y, z, active_bf, callback=None, interrupt=False):
+  x64 = np.asarray(x, dtype=np.float64)
+  y64 = np.asarray(y, dtype=np.float64)
+  z64 = np.asarray(z, dtype=np.float64)
+  return eval_ao(orb, x64, y64, z64, active_bf, cache=None, callback=callback, interrupt=interrupt, der=3)
+
+
+def _contract_qtaim_slice(ao_slice, active_idx, coeffs_nz, occups, need_hess, rho_out, grad_out, hess_out, g_out):
+  nbas = ao_slice.shape[1]
+  slen = ao_slice.shape[2]
+  if (slen <= 0):
+    return
+  nnz = active_idx.size
+  ao_act = ao_slice if (nnz == nbas) else ao_slice[:, active_idx, :]
+  w = occups[:, np.newaxis]
+  w2 = 2.0 * w
+  m0 = np.dot(coeffs_nz, ao_act[0])
+  mx = np.dot(coeffs_nz, ao_act[1])
+  my = np.dot(coeffs_nz, ao_act[2])
+  mz = np.dot(coeffs_nz, ao_act[3])
+  wm0 = w2 * m0
+  rho_out[:] = np.dot(occups, m0 * m0)
+  grad_out[:, 0] = np.sum(wm0 * mx, axis=0)
+  grad_out[:, 1] = np.sum(wm0 * my, axis=0)
+  grad_out[:, 2] = np.sum(wm0 * mz, axis=0)
+  if need_hess:
+    mxx = np.dot(coeffs_nz, ao_act[4])
+    mxy = np.dot(coeffs_nz, ao_act[5])
+    mxz = np.dot(coeffs_nz, ao_act[6])
+    myy = np.dot(coeffs_nz, ao_act[7])
+    myz = np.dot(coeffs_nz, ao_act[8])
+    mzz = np.dot(coeffs_nz, ao_act[9])
+    hxx = np.sum(w2 * mx * mx + wm0 * mxx, axis=0)
+    hxy = np.sum(w2 * mx * my + wm0 * mxy, axis=0)
+    hxz = np.sum(w2 * mx * mz + wm0 * mxz, axis=0)
+    hyy = np.sum(w2 * my * my + wm0 * myy, axis=0)
+    hyz = np.sum(w2 * my * mz + wm0 * myz, axis=0)
+    hzz = np.sum(w2 * mz * mz + wm0 * mzz, axis=0)
+    hess_out[:, 0, 0] = hxx
+    hess_out[:, 0, 1] = hxy
+    hess_out[:, 1, 0] = hxy
+    hess_out[:, 0, 2] = hxz
+    hess_out[:, 2, 0] = hxz
+    hess_out[:, 1, 1] = hyy
+    hess_out[:, 1, 2] = hyz
+    hess_out[:, 2, 1] = hyz
+    hess_out[:, 2, 2] = hzz
+    g_out[:] = 0.5 * np.sum(w * (mx * mx + my * my + mz * mz), axis=0)
+
+
+def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
+                     active_bf=None, active_idx=None, coeffs_nz=None,
+                     callback=None, interrupt=False):
+  pts_2d = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
+  npts = pts_2d.shape[0]
+  rho = np.zeros(npts, dtype=np.float64)
+  grad = np.zeros((npts, 3), dtype=np.float64)
+  hess = np.zeros((npts, 3, 3), dtype=np.float64) if need_hess else None
+  g_kin = np.zeros(npts, dtype=np.float64) if need_hess else None
+
+  if (npts == 0):
+    return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
+
+  occups = np.asarray(occups, dtype=np.float64)
+  if (occups.size == 0):
+    return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
+
+  if ((coeffs_nz is None) or (active_bf is None) or (active_idx is None)):
+    coeffs_arr = np.asarray(coeffs_sorted, dtype=np.float64)
+    active_bf = np.any(np.abs(coeffs_arr) > orb.eps, axis=0)
+    active_idx = np.flatnonzero(active_bf).astype(np.int32)
+    if (active_idx.size == 0):
+      return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
+    coeffs_nz = np.ascontiguousarray(coeffs_arr[:, active_idx], dtype=np.float64)
+  elif (active_idx.size == 0):
+    return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
+
+  der = 3 if need_hess else 1
+  ncomp = 10 if need_hess else 4
+  cb = get_compiled_basis(orb)
+  nbas = cb.nbas
+  nmo = coeffs_nz.shape[0]
+
+  backend, _ = ensure_backend_ready(orb, callback=callback)
+  threads = _config['threads']
+
+  x_flat = np.ascontiguousarray(pts_2d[:, 0], dtype=np.float64)
+  y_flat = np.ascontiguousarray(pts_2d[:, 1], dtype=np.float64)
+  z_flat = np.ascontiguousarray(pts_2d[:, 2], dtype=np.float64)
+
+  # Direct GPU path for medium/large point batches (scaled by active basis size nnz to balance PCIe/launch overhead)
+  has_numba = _probe_numba()['available']
+  nnz = max(1, int(active_idx.size))
+  qtaim_gpu_min_pts = max(1024, min(16384, (16384 * 96) // nnz)) if has_numba else max(512, min(4096, (4096 * 96) // nnz))
+  if ((backend in ('cupy', 'torch')) and (npts >= qtaim_gpu_min_pts)):
+    gpu = _GPUAdapter(backend)
+    c_g = gpu.asarray(coeffs_nz, 'float64')
+    w_g = gpu.asarray(occups, 'float64')[:, None]
+    w2_g = 2.0 * w_g
+    act_g = gpu.asarray(active_idx, 'int64')
+    nnz = active_idx.size
+    chunk_pts = max(4096, min(npts, (128 * (2 ** 20)) // max(1, (ncomp * nbas + ncomp * nmo) * 8)))
+    for p0 in range(0, npts, chunk_pts):
+      if interrupt:
+        break
+      p1 = min(p0 + chunk_pts, npts)
+      blen = p1 - p0
+      xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
+      ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
+      zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
+      ao_g = gpu.empty((ncomp, nbas, blen), 'float64')
+      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, active_bf, der, ao_g)
+      ao_act = ao_g if (nnz == nbas) else ao_g[:, act_g, :]
+      ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, ncomp * blen))
+      M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, ncomp, blen))
+      m0 = M_g[:, 0, :]
+      mx = M_g[:, 1, :]
+      my = M_g[:, 2, :]
+      mz = M_g[:, 3, :]
+      wm0 = w2_g * m0
+      r_g = (w_g * m0 * m0).sum(axis=0)
+      gx_g = (wm0 * mx).sum(axis=0)
+      gy_g = (wm0 * my).sum(axis=0)
+      gz_g = (wm0 * mz).sum(axis=0)
+      if need_hess:
+        mxx = M_g[:, 4, :]
+        mxy = M_g[:, 5, :]
+        mxz = M_g[:, 6, :]
+        myy = M_g[:, 7, :]
+        myz = M_g[:, 8, :]
+        mzz = M_g[:, 9, :]
+        hxx_g = (w2_g * mx * mx + wm0 * mxx).sum(axis=0)
+        hxy_g = (w2_g * mx * my + wm0 * mxy).sum(axis=0)
+        hxz_g = (w2_g * mx * mz + wm0 * mxz).sum(axis=0)
+        hyy_g = (w2_g * my * my + wm0 * myy).sum(axis=0)
+        hyz_g = (w2_g * my * mz + wm0 * myz).sum(axis=0)
+        hzz_g = (w2_g * mz * mz + wm0 * mzz).sum(axis=0)
+        gk_g = (0.5 * w_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
+        packed = gpu.to_numpy(gpu.stack([r_g, gx_g, gy_g, gz_g, hxx_g, hxy_g, hxz_g, hyy_g, hyz_g, hzz_g, gk_g], axis=0))
+        rho[p0:p1] = packed[0]
+        grad[p0:p1, 0] = packed[1]
+        grad[p0:p1, 1] = packed[2]
+        grad[p0:p1, 2] = packed[3]
+        hess[p0:p1, 0, 0] = packed[4]
+        hess[p0:p1, 0, 1] = packed[5]
+        hess[p0:p1, 1, 0] = packed[5]
+        hess[p0:p1, 0, 2] = packed[6]
+        hess[p0:p1, 2, 0] = packed[6]
+        hess[p0:p1, 1, 1] = packed[7]
+        hess[p0:p1, 1, 2] = packed[8]
+        hess[p0:p1, 2, 1] = packed[8]
+        hess[p0:p1, 2, 2] = packed[9]
+        g_kin[p0:p1] = packed[10]
+      else:
+        packed = gpu.to_numpy(gpu.stack([r_g, gx_g, gy_g, gz_g], axis=0))
+        rho[p0:p1] = packed[0]
+        grad[p0:p1, 0] = packed[1]
+        grad[p0:p1, 1] = packed[2]
+        grad[p0:p1, 2] = packed[3]
+    return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
+
+  # Numba CPU path (also handles < qtaim_gpu_min_pts point batches when GPU is active if Numba is installed)
+  if (backend == 'numba') or ((backend in ('cupy', 'torch')) and has_numba):
+    if (not _compiled_ready['numba']):
+      _notify_status(callback, 'Compiling Numba kernels ...', force=True)
+      _get_numba_kernels()
+      _compiled_ready['numba'] = True
+    cpu_budget = max(64, min(256, 32 * threads)) * (2 ** 20)
+    chunk_pts = max(2048, min(npts, cpu_budget // max(1, ncomp * nbas * 8)))
+    ao_buf = np.empty((ncomp, nbas, min(chunk_pts, npts)), dtype=np.float64)
+    for p0 in range(0, npts, chunk_pts):
+      if interrupt:
+        break
+      p1 = min(p0 + chunk_pts, npts)
+      blen = p1 - p0
+      ao_sub = ao_buf[:, :, :blen]
+      ok = _call_numba_eval_ao(cb, x_flat[p0:p1], y_flat[p0:p1], z_flat[p0:p1], der, active_bf, ao_sub, threads, interrupt=interrupt)
+      if (not ok):
+        break
+      single_c_max = max(512, min(4096, (4096 * 128) // nnz))
+      if ((blen <= single_c_max) or (threads <= 1)):
+        with _limit_blas_threads(1):
+          _contract_qtaim_slice(
+            ao_sub, active_idx, coeffs_nz, occups, need_hess,
+            rho[p0:p1], grad[p0:p1],
+            hess[p0:p1] if need_hess else None,
+            g_kin[p0:p1] if need_hess else None
+          )
+      else:
+        c_blk = max(512, (blen + max(1, threads) - 1) // max(1, threads))
+        def _nb_q_fn(s0, s1, _p0=p0, _ao=ao_sub):
+          g0 = _p0 + s0
+          g1 = _p0 + s1
+          _contract_qtaim_slice(
+            _ao[:, :, s0:s1], active_idx, coeffs_nz, occups, need_hess,
+            rho[g0:g1], grad[g0:g1],
+            hess[g0:g1] if need_hess else None,
+            g_kin[g0:g1] if need_hess else None
+          )
+        _run_numpy_slices(blen, threads, _nb_q_fn, interrupt=interrupt, blk=c_blk)
+    return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
+
+  # Fused per-worker NumPy CPU path (avoids GIL & Python loop thrashing on small/medium batches)
+  if ((npts <= 2048) or (threads <= 1)):
+    loc_ao = np.empty((ncomp, nbas, npts), dtype=np.float64)
+    with _limit_blas_threads(1):
+      _numpy_eval_ao_slice(cb, x_flat, y_flat, z_flat, active_bf, der, loc_ao, 0, npts)
+      _contract_qtaim_slice(
+        loc_ao, active_idx, coeffs_nz, occups, need_hess,
+        rho, grad, hess, g_kin
+      )
+    return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
+
+  w_blk = min(8192, max(512, (npts + max(1, threads) - 1) // max(1, threads)))
+  step_pts = max(w_blk * max(1, threads), 32768)
+  for p0 in range(0, npts, step_pts):
+    if interrupt:
+      break
+    p1 = min(p0 + step_pts, npts)
+    def _np_q_worker(s0, s1, _p0=p0):
+      g0 = _p0 + s0
+      g1 = _p0 + s1
+      slen = s1 - s0
+      loc_ao = np.empty((ncomp, nbas, slen), dtype=np.float64)
+      _numpy_eval_ao_slice(cb, x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], active_bf, der, loc_ao, 0, slen)
+      _contract_qtaim_slice(
+        loc_ao, active_idx, coeffs_nz, occups, need_hess,
+        rho[g0:g1], grad[g0:g1],
+        hess[g0:g1] if need_hess else None,
+        g_kin[g0:g1] if need_hess else None
+      )
+    ok = _run_numpy_slices(p1 - p0, threads, _np_q_worker, interrupt=interrupt, blk=w_blk)
+    if (not ok):
+      break
+
+  return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
+
+
+def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
+                           lapl=False, callback=None, interrupt=False):
+  pts_2d = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
+  npts = pts_2d.shape[0]
+  out = np.zeros(npts, dtype=np.float64)
+  if (npts == 0):
+    return out
+  occups = np.asarray(occups, dtype=np.float64)
+  if (occups.size == 0) or (active_idx.size == 0):
+    return out
+
+  der = 2 if lapl else 0
+  ncomp = 5 if lapl else 1
+  cb = get_compiled_basis(orb)
+  nbas = cb.nbas
+  nmo = coeffs_nz.shape[0]
+  nnz = active_idx.size
+
+  backend, _ = ensure_backend_ready(orb, callback=callback)
+  threads = _config['threads']
+  has_numba = _probe_numba()['available']
+  gpu_min_pts = 8192 if has_numba else 2048
+
+  x_flat = np.ascontiguousarray(pts_2d[:, 0], dtype=np.float64)
+  y_flat = np.ascontiguousarray(pts_2d[:, 1], dtype=np.float64)
+  z_flat = np.ascontiguousarray(pts_2d[:, 2], dtype=np.float64)
+
+  if ((backend in ('cupy', 'torch')) and (npts >= gpu_min_pts)):
+    gpu = _GPUAdapter(backend)
+    c_g = gpu.asarray(coeffs_nz, 'float64')
+    w_g = gpu.asarray((2.0 * occups) if lapl else occups, 'float64')[:, None]
+    act_g = gpu.asarray(active_idx, 'int64')
+    chunk_pts = max(8192, min(npts, (192 * (2 ** 20)) // max(1, (ncomp * nbas + ncomp * nmo) * 8)))
+    starts = list(range(0, npts, chunk_pts))
+    for ci, p0 in enumerate(starts):
+      if bool(interrupt):
+        break
+      p1 = min(p0 + chunk_pts, npts)
+      blen = p1 - p0
+      if (callback is not None):
+        lbl = 'Laplacian' if lapl else 'density'
+        callback('Computing {0} (GPU): {1}/{2} ...'.format(lbl, ci + 1, len(starts)))
+      xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
+      ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
+      zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
+      ao_g = gpu.empty((ncomp, nbas, blen), 'float64')
+      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, active_bf, der, ao_g)
+      if lapl:
+        ao_act = ao_g if (nnz == nbas) else ao_g[:, act_g, :]
+        ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 5 * blen))
+        M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, 5, blen))
+        m0, mx, my, mz, ml = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :], M_g[:, 4, :]
+        d_g = (w_g * (mx * mx + my * my + mz * mz + m0 * ml)).sum(axis=0)
+      else:
+        ao0_g = ao_g[0] if (nnz == nbas) else ao_g[0, act_g, :]
+        mo_g = gpu.matmul(c_g, ao0_g)
+        d_g = (w_g * mo_g * mo_g).sum(axis=0)
+      out[p0:p1] = gpu.to_numpy(d_g)
+    return out
+
+  w_vec = (2.0 * occups) if lapl else occups
+  chunk = 32768
+  nchunks = max(1, (npts + chunk - 1) // chunk)
+  for ci, start in enumerate(range(0, npts, chunk), 1):
+    if bool(interrupt):
+      break
+    if (callback is not None):
+      lbl = 'Laplacian' if lapl else 'density'
+      callback('Computing {0}: {1}/{2} ...'.format(lbl, ci, nchunks))
+    end = min(npts, start + chunk)
+    slen = end - start
+    ao = eval_ao(orb, x_flat[start:end], y_flat[start:end], z_flat[start:end], active_bf, cache=None, der=der, interrupt=interrupt)
+    if (ao is None):
+      break
+    if lapl:
+      ao_act = ao if (nnz == ao.shape[1]) else ao[:, active_idx, :]
+      ao_2d = np.ascontiguousarray(np.swapaxes(ao_act, 0, 1)).reshape(nnz, 5 * slen)
+      M = np.dot(coeffs_nz, ao_2d).reshape(nmo, 5, slen)
+      m0, mx, my, mz, ml = M[:, 0, :], M[:, 1, :], M[:, 2, :], M[:, 3, :], M[:, 4, :]
+      out[start:end] = np.dot(w_vec, mx * mx + my * my + mz * mz + m0 * ml)
+    else:
+      ao0 = ao[0] if (nnz == ao.shape[1]) else ao[0, active_idx, :]
+      mo_vals = np.dot(coeffs_nz, ao0)
+      out[start:end] = np.dot(w_vec, mo_vals * mo_vals)
+  return out

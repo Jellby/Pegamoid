@@ -28,6 +28,7 @@ class ListDock(QDockWidget):
     self.vbox.setAlignment(Qt.AlignTop)
     self.ready = True
     self.modified = False
+    self._list_dirty = False
     self.orbLabels = []
     self.orbCheckBoxes = []
     self.orbNotes = []
@@ -36,37 +37,61 @@ class ListDock(QDockWidget):
     self.activeButton.clicked.connect(self.select_active)
     self.noneButton.clicked.connect(self.select_none)
 
-  def set_list(self):
-    for i in self.orbLabels + self.orbCheckBoxes + self.orbNotes:
-      i.hide()
-      del i
+  def _clear_list_widgets(self):
     self.grid.removeWidget(self.spacer)
+    for w in self.orbLabels + self.orbCheckBoxes + self.orbNotes:
+      self.grid.removeWidget(w)
+      w.hide()
+      w.deleteLater()
     self.orbLabels = []
     self.orbCheckBoxes = []
     self.orbNotes = []
-    if (self.parent().notes is not None):
-      for i,orb in enumerate(self.parent().notes):
-        l = QLabel(orb['name'])
-        self.orbLabels.append(l)
-        c = QCheckBox()
-        c.setChecked(orb['density'])
-        c.stateChanged.connect(partial(self.density, i))
-        c.setToolTip('Include the orbital in density calculations?')
-        c.setWhatsThis('If checked, this orbital is included when computing the electron and spin density.')
-        if (self.parent().isGrid):
-          c.setEnabled(False)
-        self.orbCheckBoxes.append(c)
-        e = QLineEdit()
-        e.setText(orb['note'])
-        e.editingFinished.connect(partial(self.note, i))
-        e.setToolTip('Add free custom note to the orbital')
-        e.setWhatsThis('You can write any text as an annotation for the orbital, but this will not be saved.')
-        self.orbNotes.append(e)
-    for i,(l,c,n) in enumerate(zip(self.orbLabels, self.orbCheckBoxes, self.orbNotes)):
-      self.grid.addWidget(l, i+1, 0)
-      self.grid.addWidget(c, i+1, 1, Qt.AlignCenter)
-      self.grid.addWidget(n, i+1, 2)
-    self.grid.addWidget(self.spacer, len(self.orbLabels)+1, 0)
+
+  def _populate_list_widgets(self):
+    self._list_dirty = False
+    container = self.widget() or self
+    was_en = container.updatesEnabled()
+    if was_en:
+      container.setUpdatesEnabled(False)
+    try:
+      self._clear_list_widgets()
+      notes = self.parent().notes
+      if (notes is not None):
+        is_grid = self.parent().isGrid
+        align_center = Qt.AlignCenter
+        for i, orb in enumerate(notes):
+          l = QLabel(orb['name'])
+          self.orbLabels.append(l)
+          c = QCheckBox()
+          c.setChecked(orb['density'])
+          c.stateChanged.connect(partial(self.density, i))
+          c.setToolTip('Include the orbital in density calculations?')
+          c.setWhatsThis('If checked, this orbital is included when computing the electron and spin density.')
+          if is_grid:
+            c.setEnabled(False)
+          self.orbCheckBoxes.append(c)
+          e = QLineEdit()
+          e.setText(orb['note'])
+          e.editingFinished.connect(partial(self.note, i))
+          e.setToolTip('Add free custom note to the orbital')
+          e.setWhatsThis('You can write any text as an annotation for the orbital, but this will not be saved.')
+          self.orbNotes.append(e)
+          row = i + 1
+          self.grid.addWidget(l, row, 0)
+          self.grid.addWidget(c, row, 1, align_center)
+          self.grid.addWidget(e, row, 2)
+      self.grid.addWidget(self.spacer, len(self.orbLabels) + 1, 0)
+    finally:
+      if was_en:
+        container.setUpdatesEnabled(True)
+
+  def set_list(self):
+    if self.isVisible():
+      self._populate_list_widgets()
+    else:
+      if self.orbLabels:
+        self._clear_list_widgets()
+      self._list_dirty = True
 
   def density(self, num, new):
     self.parent().notes[num]['density'] = bool(new)
@@ -78,6 +103,8 @@ class ListDock(QDockWidget):
     self.parent().notes[num]['note'] = str(self.orbNotes[num].text())
 
   def select_all(self):
+    if self._list_dirty:
+      self._populate_list_widgets()
     self.modified = False
     self.ready = False
     for i in self.orbCheckBoxes:
@@ -88,6 +115,8 @@ class ListDock(QDockWidget):
       self.redraw()
 
   def select_active(self):
+    if self._list_dirty:
+      self._populate_list_widgets()
     self.modified = False
     self.ready = False
     if (self.parent().orbitals.MO_b):
@@ -108,6 +137,8 @@ class ListDock(QDockWidget):
       self.redraw()
 
   def select_none(self):
+    if self._list_dirty:
+      self._populate_list_widgets()
     self.modified = False
     self.ready = False
     for i in self.orbCheckBoxes:
@@ -120,9 +151,13 @@ class ListDock(QDockWidget):
   def redraw(self):
     if (self.parent().orbital < 1):
       self.parent().build_surface()
+    if ((getattr(self.parent(), 'qtaimWindow', None) is not None) and self.parent().qtaimWindow.isVisible()):
+      self.parent().qtaimWindow.sync()
     self.modified = False
 
   def showEvent(self, *args):
+    if self._list_dirty:
+      self._populate_list_widgets()
     self.parent().listButton.setChecked(True)
     super().showEvent(*args)
 
@@ -508,6 +543,12 @@ class TextureDock(QDockWidget):
       self.specColorButton.set_color(value)
     self.color_changed('spec', value, old)
 
+  def _notify_qtaim_texture(self):
+    p = self.parent()
+    qwin = getattr(p, 'qtaimWindow', None) if (p is not None) else None
+    if (qwin is not None) and qwin.isVisible() and hasattr(qwin, 'sync_laplacian_texture_from_main'):
+      qwin.sync_laplacian_texture_from_main(render=True)
+
   def _ambient_changed(self, new, old):
     if (new == old):
       return
@@ -517,6 +558,7 @@ class TextureDock(QDockWidget):
     self.ambientSlider.blockSignals(False)
     if (not self.ambientBox.hasFocus()):
       fix_box(self.ambientBox, '{0:.2f}'.format(new))
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetAmbient(new)
@@ -546,6 +588,7 @@ class TextureDock(QDockWidget):
     self.diffuseSlider.blockSignals(False)
     if (not self.diffuseBox.hasFocus()):
       fix_box(self.diffuseBox, '{0:.2f}'.format(new))
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetDiffuse(new)
@@ -575,6 +618,7 @@ class TextureDock(QDockWidget):
     self.dpowerSlider.blockSignals(False)
     if (not self.dpowerBox.hasFocus()):
       fix_box(self.dpowerBox, '{0:.2f}'.format(new))
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().vtk_update()
@@ -603,6 +647,7 @@ class TextureDock(QDockWidget):
     self.specularSlider.blockSignals(False)
     if (not self.specularBox.hasFocus()):
       fix_box(self.specularBox, '{0:.2f}'.format(new))
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetSpecular(new)
@@ -635,6 +680,7 @@ class TextureDock(QDockWidget):
     self.powerSlider.blockSignals(False)
     if (not self.powerBox.hasFocus()):
       fix_box(self.powerBox, '{0:.2f}'.format(new))
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetSpecularPower(new)
@@ -668,6 +714,7 @@ class TextureDock(QDockWidget):
     self.transparencySlider.blockSignals(False)
     if (not self.transparencyBox.hasFocus()):
       fix_box(self.transparencyBox, '{0:.2f}'.format(new))
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().vtk_update()
@@ -697,6 +744,7 @@ class TextureDock(QDockWidget):
     self.fresnelSlider.blockSignals(False)
     if (not self.fresnelBox.hasFocus()):
       fix_box(self.fresnelBox, '{0:.2f}'.format(new))
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().vtk_update()
@@ -725,6 +773,7 @@ class TextureDock(QDockWidget):
     self.shiftSlider.blockSignals(False)
     if (not self.shiftBox.hasFocus()):
       fix_box(self.shiftBox, '{0:.2f}'.format(new))
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().vtk_update()
@@ -750,6 +799,7 @@ class TextureDock(QDockWidget):
     self.interpolationButton.blockSignals(True)
     self.interpolationButton.setCurrentIndex(new)
     self.interpolationButton.blockSignals(False)
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetInterpolation(new)
@@ -767,6 +817,7 @@ class TextureDock(QDockWidget):
     self.representationButton.blockSignals(True)
     self.representationButton.setCurrentIndex(new)
     self.representationButton.blockSignals(False)
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetRepresentation(new)
@@ -781,6 +832,7 @@ class TextureDock(QDockWidget):
   def _size_changed(self, new, old):
     if (new == old):
       return
+    self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetLineWidth(new)
@@ -822,6 +874,7 @@ class TextureDock(QDockWidget):
           self.parent().surface.GetProperty().SetSpecularColor(new)
       except AttributeError:
         pass
+    self._notify_qtaim_texture()
     self.parent().vtk_update()
 
   def show_transparency_warning(self):

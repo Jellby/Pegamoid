@@ -15,13 +15,57 @@ from socket import gethostname
 from datetime import datetime
 from collections import OrderedDict
 from fractions import Fraction
-from itertools import zip_longest
+import contextlib
+from itertools import zip_longest, islice
 import h5py
 import numpy as np
 
 from pegamoid import __appname__, __version__
 from pegamoid.functions import wrap_list, isEmpty, list_pad, fortran_float
 from pegamoid.compute import eval_ao, eval_mo_coeffs, eval_dens
+
+_D_TO_E_BYTES = bytes.maketrans(b'dD', b'EE')
+_D_TO_E_STR = str.maketrans('dD', 'EE')
+_SPH_C_CACHE = {}
+_FORTRAN_NUMS_RE = re.compile(r'-?\d*\.\d*(?:[EeDd][+-]?\d+|[+-]\d+)(?!\.)')
+
+
+def _find_inporb_offset(f, start_pos):
+  f.seek(start_pos)
+  head = f.read(8)
+  if head.startswith(b'#INPORB'):
+    return start_pos
+  f.seek(max(0, start_pos - 1))
+  chunk_sz = 262144
+  needle = b'\n#INPORB'
+  overlap = b''
+  base_pos = f.tell()
+  while True:
+    buf = f.read(chunk_sz)
+    if (not buf):
+      return None
+    hay = overlap + buf
+    idx = hay.find(needle)
+    if (idx >= 0):
+      return base_pos - len(overlap) + idx + 1
+    base_pos += len(buf)
+    overlap = hay[-8:]
+
+
+def _parse_float_text_fast(txt, expected_n=None):
+  arr = np.fromstring(txt.translate(_D_TO_E_STR), dtype=np.float64, sep=' ')
+  if (expected_n is None) or (arr.size == expected_n):
+    return arr
+  if ('.' in txt):
+    toks = []
+    for line in txt.splitlines():
+      if re.search(r'\.[^ ]*\.', line):
+        toks.extend(_FORTRAN_NUMS_RE.findall(line))
+      else:
+        toks.extend(line.split())
+    if (expected_n is None) or (len(toks) == expected_n):
+      return np.array([fortran_float(t) for t in toks], dtype=np.float64)
+  return np.array([fortran_float(t) for t in txt.split()], dtype=np.float64)
 
 angstrom = 1.88972612590 # = 1 / 0.529177210544
 
@@ -72,17 +116,19 @@ class Orbitals(object):
     if (self.type == 'hdf5'):
       self.inporb = 'gen'
       self.h5file = self.file
-      self.read_h5_basis()
-      self.read_h5_MO()
-      self.get_orbitals('State', 0)
+      with h5py.File(self.file, 'r') as h5f:
+        self.read_h5_basis(_h5f=h5f)
+        self.read_h5_MO(_h5f=h5f)
+        self.get_orbitals('State', 0, _h5f=h5f)
     elif (self.type == 'molden'):
       self.read_molden_basis()
       self.read_molden_MO()
     self.normalize_rad()
 
   # Read basis set from an HDF5 file
-  def read_h5_basis(self):
-    with h5py.File(self.file, 'r') as f:
+  def read_h5_basis(self, _h5f=None):
+    ctx = contextlib.nullcontext(_h5f) if (_h5f is not None) else h5py.File(self.file, 'r')
+    with ctx as f:
       otype = f.attrs.get('ORBITAL_TYPE', b'').decode('ascii')
       mod = f.attrs.get('MOLCAS_MODULE', b'').decode('ascii')
       self.title = ': '.join([i for i in [mod, otype] if i])
@@ -118,8 +164,12 @@ class Orbitals(object):
         basis_function_ids = 'BASIS_FUNCTION_IDS'
       bf_id = np.rec.fromrecords(np.insert(f[basis_function_ids][:], 4, -1, axis=1), names='c, s, l, m, tl') # (center, shell, l, m, true-l)
       bf_cart = set([(b['c'], b['l'], b['s']) for b in bf_id if (b['l'] < 0)])
-      for i,c in enumerate(self.centers):
-        c['bf_ids'] = np.where(bf_id['c'] == i+1)[0].tolist()
+      bf_by_center = [[] for _ in range(len(self.centers))]
+      for idx_b, c_id in enumerate(bf_id['c'].tolist()):
+        if (1 <= c_id <= len(self.centers)):
+          bf_by_center[c_id - 1].append(idx_b)
+      for i, c in enumerate(self.centers):
+        c['bf_ids'] = bf_by_center[i]
       # Add contaminants, which are found as lower l basis functions after higher l ones
       # The "tl" field means the "l" from which exponents and coefficients are to be taken, or "true l"
       ii = [sum(self.N_bas[:i]) for i in range(len(self.N_bas))]
@@ -169,36 +219,41 @@ class Orbitals(object):
           error = 'Inconsistent basis function IDs. The file could have been created by a buggy or unsupported OpenMolcas version'
           raise Exception(error)
       # Maximum angular momentum in the whole basis set,
-      maxl = max([p[1] for p in prids])
+      prids_list = prids.tolist()
+      prims_list = prims.tolist()
+      maxl = max((p[1] for p in prids_list), default=0)
+      prim_map = {}
+      maxshell_map = {}
+      for (pc, pl, ps), pp in zip(prids_list, prims_list):
+        prim_map.setdefault((pc, pl, ps), []).append(pp)
+        if (ps > maxshell_map.get((pc, pl), 0)):
+          maxshell_map[(pc, pl)] = ps
+      cont_by_cl = {}
+      for idx_b in bf_id:
+        bc, bl, bs, btl = int(idx_b['c']), int(idx_b['l']), int(idx_b['s']), int(idx_b['tl'])
+        if (bl >= 0) and (bl != btl):
+          cont_by_cl.setdefault((bc, bl), set()).add((bl, btl, bs))
       for i,c in enumerate(self.centers):
+        cid = i + 1
         c['basis'] = []
         c['cart'] = {}
         for l in range(maxl+1):
           ll = []
           # number of shells for this l and center
-          maxshell = max([0] + [p[2] for p in prids if ((p[0] == i+1) and (p[1] == l))])
+          maxshell = maxshell_map.get((cid, l), 0)
           for s in range(maxshell):
-            # find out if this is a Cartesian shell (if the l is negative)
-            # note that Cartesian shells never have (nor are) contaminants,
-            # and since contaminants come after regular shells,
-            # it should be safe to save just l and s
-            if ((i+1, -l, s+1) in bf_cart):
+            if ((cid, -l, s+1) in bf_cart):
               c['cart'][(l, s)] = True
-            # get exponents and coefficients
-            ll.append([0, [pp.tolist() for p,pp in zip(prids, prims) if ((p[0] == i+1) and (p[1] == l) and (p[2] == s+1))]])
+            ll.append([0, [list(pp) for pp in prim_map.get((cid, l, s+1), ())]])
           c['basis'].append(ll)
         # Add contaminant shells, that is, additional shells for lower l, with exponents and coefficients
         # from a higher l, and with some power of r**2
         for l in range(maxl-1):
-          # find basis functions for this center and l, where l != tl
-          cont = [(b['l'],b['tl'],b['s']) for b in bf_id[np.logical_and(bf_id['c']==i+1, bf_id['l']==l)] if (b['l'] != b['tl'])]
-          # get a sorted unique set
-          cont = sorted(set(cont))
-          # copy the exponents and coefficients from the higher l and set the power of r**2
-          for j in cont:
-            new = deepcopy(c['basis'][j[1]][j[2]-1])
-            new[0] = (j[1]-j[0])//2
-            c['basis'][l].append(new)
+          cont_set = cont_by_cl.get((cid, l))
+          if cont_set:
+            for j in sorted(cont_set):
+              src_sh = c['basis'][j[1]][j[2]-1]
+              c['basis'][l].append([(j[1]-j[0])//2, [list(pp) for pp in src_sh[1]]])
       # At this point each center[i]['basis'] is a list of maxl items, one for each value of l,
       # each item is a list of shells,
       # each item is [power of r**2, primitives],
@@ -225,8 +280,9 @@ class Orbitals(object):
     self.current_orbs = None
 
   # Read molecular orbitals from an HDF5 file
-  def read_h5_MO(self):
-    with h5py.File(self.file, 'r') as f:
+  def read_h5_MO(self, _h5f=None):
+    ctx = contextlib.nullcontext(_h5f) if (_h5f is not None) else h5py.File(self.file, 'r')
+    with ctx as f:
       # Read the orbital properties
       if ('MO_ENERGIES' in f):
         mo_en = f['MO_ENERGIES'][:]
@@ -274,29 +330,29 @@ class Orbitals(object):
       self.base_MO[0] = [{'ene':e, 'occup':o, 'type':t} for e,o,t in zip(mo_en, mo_oc, mo_ti)]
       self.base_MO['a'] = [{'ene':e, 'occup':o, 'type':t} for e,o,t in zip(mo_en_a, mo_oc_a, mo_ti_a)]
       self.base_MO['b'] = [{'ene':e, 'occup':o, 'type':t} for e,o,t in zip(mo_en_b, mo_oc_b, mo_ti_b)]
-      # Read the coefficients
+      # Read and desymmetrize the coefficients per irrep block
+      tot_bas = int(sum(self.N_bas))
+      has_sym = (len(self.N_bas) > 1)
       ii = [sum(self.N_bas[:i]) for i in range(len(self.N_bas))]
       j = 0
-      for i,b,s in zip(ii, self.N_bas, self.irrep):
-        for orb,orb_a,orb_b in zip_longest(self.base_MO[0][i:i+b], self.base_MO['a'][i:i+b], self.base_MO['b'][i:i+b]):
-          if (orb):
-            orb['sym'] = s
-            orb['coeff'] = np.zeros(sum(self.N_bas))
-            orb['coeff'][i:i+b] = mo_cf[j:j+b]
-          if (orb_a):
-            orb_a['sym'] = s
-            orb_a['coeff'] = np.zeros(sum(self.N_bas))
-            orb_a['coeff'][i:i+b] = mo_cf_a[j:j+b]
-          if (orb_b):
-            orb_b['sym'] = s
-            orb_b['coeff'] = np.zeros(sum(self.N_bas))
-            orb_b['coeff'][i:i+b] = mo_cf_b[j:j+b]
-          j += b
-      # Desymmetrize the MOs
-      if (len(self.N_bas) > 1):
-        for orbs in self.base_MO.values():
-          for orb in orbs:
-            orb['coeff'] = np.dot(self.mat, orb['coeff'])
+      for i, b, s in zip(ii, self.N_bas, self.irrep):
+        b = int(b)
+        blk_len = b * b
+        if (b > 0):
+          mat_T_blk = np.ascontiguousarray(self.mat[:, i:i+b].T) if has_sym else None
+          for key_mo, cf_arr in ((0, mo_cf), ('a', mo_cf_a), ('b', mo_cf_b)):
+            orbs_sub = self.base_MO[key_mo][i:i+b]
+            if orbs_sub:
+              raw_2d = np.asarray(cf_arr[j:j+blk_len], dtype=np.float64).reshape(b, b)
+              if has_sym:
+                full_2d = np.dot(raw_2d, mat_T_blk)
+              else:
+                full_2d = np.zeros((b, tot_bas), dtype=np.float64)
+                full_2d[:, i:i+b] = raw_2d
+              for loc_k, orb in enumerate(orbs_sub):
+                orb['sym'] = s
+                orb['coeff'] = full_2d[loc_k].copy()
+        j += blk_len
       self.roots = [(0, 'Average')]
       self.sdm = None
       self.tdm = None
@@ -348,31 +404,17 @@ class Orbitals(object):
             self.tsdm = True
         # find out which transitions are actually nonzero (stored)
         self.have_tdm = np.zeros((len(ene), len(ene)), dtype=bool)
-        tdm = f['SFS_TRANSITION_DENSITIES']
-        step = get_step(tdm, 'TDMs')
-        for k_start in range(0,tdm.shape[2],step):
-          k_end = min(k_start+step,tdm.shape[2])
-          sub_block = tdm[:,:,k_start:k_end]
-          for j in range(len(ene)):
-            for i in range(j):
-              if self.have_tdm[i,j]:
-                continue
-              if np.any(np.abs(sub_block[i,j,:]) > 1e-8):
-                self.have_tdm[i,j] = True
-                self.have_tdm[j,i] = True
-        if ('SFS_TRANSITION_SPIN_DENSITIES' in f):
-          tsdm = f['SFS_TRANSITION_SPIN_DENSITIES']
-          step = get_step(tsdm, 'TSDMs')
-          for k_start in range(0,tsdm.shape[2],step):
-            k_end = min(k_start+step,tsdm.shape[2])
-            sub_block = tsdm[:,:,k_start:k_end]
-            for j in range(len(ene)):
-              for i in range(j):
-                if self.have_tdm[i,j]:
-                  continue
-                if np.any(np.abs(sub_block[i,j,:]) > 1e-8):
-                  self.have_tdm[i,j] = True
-                  self.have_tdm[j,i] = True
+        for ds_name in ('SFS_TRANSITION_DENSITIES', 'SFS_TRANSITION_SPIN_DENSITIES'):
+          if (ds_name in f):
+            ds = f[ds_name]
+            step = get_step(ds, 'TDMs' if (ds_name == 'SFS_TRANSITION_DENSITIES') else 'TSDMs')
+            for k_start in range(0, ds.shape[2], step):
+              if np.all(self.have_tdm | np.eye(len(ene), dtype=bool)):
+                break
+              k_end = min(k_start + step, ds.shape[2])
+              nz = np.any(np.abs(ds[:, :, k_start:k_end]) > 1e-8, axis=2)
+              self.have_tdm |= (nz | nz.T)
+        np.fill_diagonal(self.have_tdm, False)
         if (not np.any(self.have_tdm)):
           self.tdm = False
       else:
@@ -416,11 +458,12 @@ class Orbitals(object):
         self.notes = [str(i.decode('ascii')) for i in f['Pegamoid_notes'][:]]
 
   # Obtain a different type of MO orbitals (only for HDF5 files)
-  def get_orbitals(self, density, root):
+  def get_orbitals(self, density, root, _h5f=None):
     if (self.file != self.h5file):
       return
     if ((density, root) == self.current_orbs):
       return
+    _open_h5 = (lambda path: contextlib.nullcontext(_h5f)) if (_h5f is not None) else (lambda path: h5py.File(path, 'r'))
     # in a PT2 calculation, density matrices include all orbitals (not only active)
     fix_frozen = False
     if (self.wf == 'PT2'):
@@ -442,15 +485,15 @@ class Orbitals(object):
         if (self.wf == 'SI'):
           algo = 'eigsort'
           n = len(self.roots)-1
-          with h5py.File(self.file, 'r') as f:
+          with _open_h5(self.file) as f:
             tdm = f['SFS_TRANSITION_DENSITIES']
             step = get_step(tdm, 'TDMs')
             dm = np.zeros(tdm.shape[2])
+            diag_idx = np.arange(n)
             for k_start in range(0,tdm.shape[2],step):
               k_end = min(k_start+step,tdm.shape[2])
               sub_block = tdm[:,:,k_start:k_end]
-              for i in range(n):
-                dm[k_start:k_end] += sub_block[i,i,:]
+              dm[k_start:k_end] += np.sum(sub_block[diag_idx, diag_idx, :], axis=0)
             if (self.sdm):
               tsdm = f['SFS_TRANSITION_SPIN_DENSITIES']
               step = get_step(tsdm, 'TSDMs')
@@ -458,8 +501,7 @@ class Orbitals(object):
               for k_start in range(0,tsdm.shape[2],step):
                 k_end = min(k_start+step,tdm.shape[2])
                 sub_block = tsdm[:,:,k_start:k_end]
-                for i in range(n):
-                  sdm[k_start:k_end] += sub_block[i,i,:]
+                sdm[k_start:k_end] += np.sum(sub_block[diag_idx, diag_idx, :], axis=0)
           dm /= n
           if (self.sdm):
             sdm /= n
@@ -467,7 +509,7 @@ class Orbitals(object):
           if (self.sdm):
             algo = 'eig'
             dm = np.diag([o['occup'] for o in self.base_MO[0] if (o['type'] in tp_act)])
-            with h5py.File(self.file, 'r') as f:
+            with _open_h5(self.file) as f:
               sdm = np.mean(f['SPINDENSITY_MATRIX'], axis=0)
           else:
             algo = 'non'
@@ -634,8 +676,12 @@ class Orbitals(object):
             o['coeff'] = X[:,i]
           act = new_MO
         else:
-          new_MO = deepcopy(self.base_MO[0])
+          new_MO = [dict(o, coeff=o['coeff'].copy()) for o in self.base_MO[0]]
           act = [o for o in new_MO if (o['type'] in tp_act)]
+          if ((density == 'State') and (MO_ in ['MO_a', 'MO_b'])):
+            for o in new_MO:
+              if (o['type'] not in tp_act):
+                o['occup'] *= 0.5
         if (density in ['Difference', 'Spin']):
           for o in new_MO:
             o['hide'] = True
@@ -703,9 +749,10 @@ class Orbitals(object):
               if (np.abs(o['occup']) < 1e-6):
                 o['hide'] = True
         if (fix_frozen):
+          f_occ = 1.0 if (MO_ in ['MO_a', 'MO_b']) else 2.0
           for o in new_MO:
             if (o['type'] == 'F'):
-              o['occup'] = 2.0
+              o['occup'] = f_occ
         setattr(self, MO_, new_MO)
     # as singular vectors
     elif ('svd' in algo):
@@ -721,8 +768,8 @@ class Orbitals(object):
         act_l = new_MO_l
         act_r = new_MO_r
       else:
-        new_MO_l = deepcopy(self.base_MO[0])
-        new_MO_r = deepcopy(self.base_MO[0])
+        new_MO_l = [dict(o, coeff=o['coeff'].copy()) for o in self.base_MO[0]]
+        new_MO_r = [dict(o, coeff=o['coeff'].copy()) for o in self.base_MO[0]]
         act_l = [o for o in new_MO_l if (o['type'] in tp_act)]
         act_r = [o for o in new_MO_r if (o['type'] in tp_act)]
       for o in new_MO_l + new_MO_r:
@@ -780,7 +827,7 @@ class Orbitals(object):
           if (np.abs(o['occup']) < 1e-6):
             o['hide'] = True
       # reorder the right NTOs to match them with the left, since they may come from different symmetries
-      resort = deepcopy(new_MO_r)
+      resort = list(new_MO_r)
       for i in np.flatnonzero(rl_sort >=0):
         resort[i] = new_MO_r[rl_sort[i]]
       new_MO_r = resort
@@ -1066,7 +1113,7 @@ class Orbitals(object):
       if (o['sym'] not in self.irrep):
         self.irrep.append(o['sym'])
     if (not self.MO_b):
-      self.MO = deepcopy(self.MO_a)
+      self.MO = self.MO_a
       self.MO_a = []
 
   # Read molecular orbitals from an InpOrb file
@@ -1075,7 +1122,6 @@ class Orbitals(object):
       return 'Current file is not HDF5'
     self.file = infile
     self.inporb = 0
-    fortrannums = re.compile(r'-?\d*\.\d*[EeDd][+-]\d*(?!\.)')
     sections = {}
     with open(infile, 'r') as f:
       line = f.readline()
@@ -1090,145 +1136,128 @@ class Orbitals(object):
       N_bas = np.array([int(i) for i in f.readline().split()])
       nMO = np.array([int(i) for i in f.readline().split()])
       irrep = self.irrep
-      desymmetrized = False
       if (not np.array_equal(N_bas, self.N_bas)):
         # Allow files with desymmetrized orbitals (e.g. NTOrb.SO)
         if ((len(N_bas) == 1) and (N_bas[0] == sum(self.N_bas))):
-          desymmetrized = True
           irrep = ['?']
         else:
           return 'Incompatible InpOrb data'
+      tot_mo = int(sum(nMO))
+      tot_bas = int(sum(N_bas))
+      has_sym = (len(N_bas) > 1)
       # Clear orbitals and decide whether or not beta orbitals will be read
-      self.MO = [{} for i in range(sum(nMO))]
+      self.MO = [{} for _ in range(tot_mo)]
       if (uhf):
-        self.MO_b = deepcopy(self.MO)
+        self.MO_b = [{} for _ in range(tot_mo)]
       else:
         self.MO_a = []
         self.MO_b = []
-      ii = [sum(N_bas[:i]) for i in range(len(N_bas))]
-      jj = [sum(nMO[:i]) for i in range(len(nMO))]
+      ii = [int(sum(N_bas[:i])) for i in range(len(N_bas))]
+      jj = [int(sum(nMO[:i])) for i in range(len(nMO))]
+      occ_vals = None
+      uocc_vals = None
+      ene_vals = None
+      uene_vals = None
+
+      def _read_section_data_lines():
+        data_lines = []
+        append = data_lines.append
+        nxt = f.readline()
+        while (nxt != '') and (not nxt.startswith('#')):
+          if not nxt.lstrip().startswith('*'):
+            append(nxt)
+          nxt = f.readline()
+        return (''.join(data_lines), nxt)
+
+      def _assign_orb_blocks(target_mos, raw_txt, count_list):
+        expected = sum(int(b) * int(cnt) for b, cnt in zip(N_bas, count_list))
+        vals = _parse_float_text_fast(raw_txt, expected_n=expected)
+        pos = 0
+        for i_b, j_m, b_sz, cnt, sym_lbl in zip(ii, jj, N_bas, count_list, irrep):
+          b_sz = int(b_sz)
+          cnt = int(cnt)
+          blk_n = cnt * b_sz
+          if (cnt > 0):
+            if (b_sz > 0):
+              sub_2d = vals[pos:pos + blk_n].reshape(cnt, b_sz)
+              if has_sym:
+                full_2d = np.dot(sub_2d, np.ascontiguousarray(self.mat[:, i_b:i_b + b_sz].T))
+              else:
+                full_2d = np.zeros((cnt, tot_bas), dtype=np.float64)
+                full_2d[:, i_b:i_b + b_sz] = sub_2d
+              for loc_k, orb in enumerate(target_mos[j_m:j_m + cnt]):
+                orb['sym'] = sym_lbl
+                orb['coeff'] = full_2d[loc_k].copy()
+            else:
+              for orb in target_mos[j_m:j_m + cnt]:
+                orb['sym'] = sym_lbl
+                orb['coeff'] = np.zeros(tot_bas, dtype=np.float64)
+          pos += blk_n
+
+      line = f.readline()
       # Read until EOF
       while (line != ''):
-        # Find next section
         while ((not line.startswith('#')) and (line != '')):
           line = f.readline()
-        # Read orbital coefficients, only the non-zero (by symmetry)
-        # coefficients are written in the file
+        if (line == ''):
+          break
         if (line.startswith('#ORB')):
           sections['ORB'] = True
-          line = '\n'
-          for i,j,b,n,s in zip(ii, jj, N_bas, nMO, irrep):
-            for orb in self.MO[j:j+n]:
-              orb['sym'] = s
-              orb['coeff'] = np.zeros(sum(N_bas))
-              cff = []
-              f.readline()
-              while (len(cff) < b):
-                line = f.readline()
-                if (re.search(r'\.[^ ]*\.', line)):
-                  cff.extend(fortrannums.findall(line))
-                else:
-                  cff.extend(line.split())
-              orb['coeff'][i:i+b] = [fortran_float(c) for c in cff]
+          raw_txt, line = _read_section_data_lines()
+          _assign_orb_blocks(self.MO, raw_txt, nMO)
         elif (line.startswith('#UORB')):
           sections['UORB'] = True
-          line = '\n'
+          raw_txt, line = _read_section_data_lines()
           if (uhf):
-            for i,j,b,n,s in zip(ii, jj, N_bas, nMO, irrep):
-              for orb in self.MO_b[j:j+b]:
-                orb['sym'] = s
-                orb['coeff'] = np.zeros(sum(N_bas))
-                cff = []
-                f.readline()
-                while (len(cff) < b):
-                  line = f.readline()
-                  if (re.search(r'\.[^ ]*\.', line)):
-                    cff.extend(fortrannums.findall(line))
-                  else:
-                    cff.extend(line.split())
-                orb['coeff'][i:i+b] = [fortran_float(c) for c in cff]
-        # Read the occupations
+            _assign_orb_blocks(self.MO_b, raw_txt, nMO)
         elif (line.startswith('#OCC')):
           sections['OCC'] = True
-          line = '\n'
-          f.readline()
-          occ = []
-          for i,b,n in zip(jj, N_bas, nMO):
-            while (len(occ) < i+n):
-              line = f.readline()
-              if (re.search(r'\.[^ ]*\.', line)):
-                occ.extend(fortrannums.findall(line))
-              else:
-                occ.extend(line.split())
+          raw_txt, line = _read_section_data_lines()
+          occ_vals = _parse_float_text_fast(raw_txt, expected_n=tot_mo)
         elif (line.startswith('#UOCC')):
           sections['UOCC'] = True
-          line = '\n'
+          raw_txt, line = _read_section_data_lines()
           if (uhf):
-            f.readline()
-            for i,b,n in zip(jj, N_bas, nMO):
-              while (len(occ) < len(self.MO)+i+n):
-                line = f.readline()
-                if (re.search(r'\.[^ ]*\.', line)):
-                  occ.extend(fortrannums.findall(line))
-                else:
-                  occ.extend(line.split())
-        # Read the energies
+            uocc_vals = _parse_float_text_fast(raw_txt, expected_n=tot_mo)
         elif (line.startswith('#ONE')):
           sections['ONE'] = True
-          line = '\n'
-          f.readline()
-          ene = []
-          for i,b,n in zip(jj, N_bas, nMO):
-            while (len(ene) < i+n):
-              line = f.readline()
-              if (re.search(r'\.[^ ]*\.', line)):
-                ene.extend(fortrannums.findall(line))
-              else:
-                ene.extend(line.split())
+          raw_txt, line = _read_section_data_lines()
+          ene_vals = _parse_float_text_fast(raw_txt, expected_n=tot_mo)
         elif (line.startswith('#UONE')):
           sections['UONE'] = True
-          line = '\n'
+          raw_txt, line = _read_section_data_lines()
           if (uhf):
-            f.readline()
-            for i,b,n in zip(jj, N_bas, nMO):
-              while (len(ene) < len(self.MO)+i+n):
-                line = f.readline()
-                if (re.search(r'\.[^ ]*\.', line)):
-                  ene.extend(fortrannums.findall(line))
-                else:
-                  ene.extend(line.split())
-        # Read the orbital types (same for alpha and beta)
+            uene_vals = _parse_float_text_fast(raw_txt, expected_n=tot_mo)
         elif (line.startswith('#INDEX')):
           sections['INDEX'] = True
-          line = '\n'
           idx = ''
-          for i,b,n in zip(jj, N_bas, nMO):
-            line = f.readline()
-            while (len(idx) < i+n):
+          for i, b, n in zip(jj, N_bas, nMO):
+            f.readline()
+            while (len(idx) < i + n):
               idx += f.readline().split()[1]
-          for i,o in enumerate(self.MO):
+          for i, o in enumerate(self.MO):
             o['type'] = idx[i].upper()
             o.pop('newtype', None)
-          for i,o in enumerate(self.MO_b):
+          for i, o in enumerate(self.MO_b):
             o['type'] = idx[i].upper()
             o.pop('newtype', None)
-        elif (line.startswith('#')):
-          line = '\n'
-      # Desymmetrize the orbital coefficients
+          line = f.readline()
+        else:
+          line = f.readline()
       if (sections.get('ORB')):
         if (uhf and (not sections.get('UORB'))):
           return 'No UORB section'
-        if (len(N_bas) > 1):
-          for orb in self.MO + self.MO_b:
-            orb['coeff'] = np.dot(self.mat, orb['coeff'])
       else:
         return 'No ORB section'
       # Assign occupations
       if (sections.get('OCC')):
         if (uhf and (not sections.get('UOCC'))):
           return 'No UOCC section'
-        for i,o in enumerate(self.MO + self.MO_b):
-          o['occup'] = fortran_float(occ[i])
+        for o, v in zip(self.MO, occ_vals.tolist()):
+          o['occup'] = v
+        if (uhf):
+          for o, v in zip(self.MO_b, uocc_vals.tolist()):
+            o['occup'] = v
       else:
         for o in self.MO + self.MO_b:
           o['occup'] = 0.0
@@ -1236,8 +1265,11 @@ class Orbitals(object):
       if (sections.get('ONE')):
         if (uhf and (not sections.get('UONE'))):
           return 'No UONE section'
-        for i,o in enumerate(self.MO + self.MO_b):
-          o['ene'] = fortran_float(ene[i])
+        for o, v in zip(self.MO, ene_vals.tolist()):
+          o['ene'] = v
+        if (uhf):
+          for o, v in zip(self.MO_b, uene_vals.tolist()):
+            o['ene'] = v
       else:
         for o in self.MO + self.MO_b:
           o['ene'] = 0.0
@@ -1248,7 +1280,7 @@ class Orbitals(object):
         o.pop('newtype', None)
 
     if (self.MO_b):
-      self.MO_a = deepcopy(self.MO)
+      self.MO_a = self.MO
       self.MO = []
     self.roots = [(0, 'InpOrb')]
     self.sdm = None
@@ -1258,21 +1290,21 @@ class Orbitals(object):
 
   # Set the Cartesian coefficients for spherical harmonics
   def set_sph_c(self, maxl):
-    # Get the coefficients for each value of l,m
     self.sph_c = []
     for l in range(maxl+1):
-      s = {}
-      for m in range(-l, l+1):
-        s[m] = []
-        # Go through all possible lx+ly+lz=l
-        for lx in range(l+1):
-          for ly in range(l-lx+1):
-            lz = l - lx - ly
-            # Get the coefficient (c_sph returns the square as a fraction with the sign)
-            c = float(self._c_sph(l, m, lx, ly, lz))
-            c = np.sign(c)*np.sqrt(abs(c))
-            if (c != 0):
-              s[m].append([c, [lx, ly, lz]])
+      s = _SPH_C_CACHE.get(l)
+      if (s is None):
+        s = {}
+        for m in range(-l, l+1):
+          s[m] = []
+          for lx in range(l+1):
+            for ly in range(l-lx+1):
+              lz = l - lx - ly
+              c = float(self._c_sph(l, m, lx, ly, lz))
+              c = np.sign(c)*np.sqrt(abs(c))
+              if (c != 0):
+                s[m].append([c, [lx, ly, lz]])
+        _SPH_C_CACHE[l] = s
       self.sph_c.append(s)
     # Now sph_c is a list of items for each l,
     # each item is a dict for each m,
@@ -1429,6 +1461,30 @@ class Orbitals(object):
     return eval_dens(self, x, y, z, cache=cache, precomp=precomp, mask=mask,
                      spin=spin, trans=trans, lapl=lapl, callback=callback, interrupt=interrupt)
 
+  # Extract (occups, coeffs_sorted) for the active electron density
+  def extract_density_mos(self, mask=None):
+    if self.MO_b:
+      MO_list = [j for i in zip_longest(self.MO_a, self.MO_b) for j in i]
+    else:
+      MO_list = self.MO
+    occups = []
+    coeffs = []
+    j = 0
+    for mo_item in MO_list:
+      if (mo_item is None):
+        continue
+      if ((mask is None) or (len(mask) < j + 1) or mask[j]):
+        occup = float(mo_item['occup'])
+        if (abs(occup) > self.eps):
+          c = mo_item['coeff'][self.bf_sort].copy()
+          c[np.abs(c) <= self.eps] = 0.0
+          occups.append(occup)
+          coeffs.append(c)
+      j += 1
+    if (len(occups) == 0):
+      return (np.zeros(0, dtype=np.float64), np.zeros((0, int(sum(self.N_bas))), dtype=np.float64))
+    return (np.asarray(occups, dtype=np.float64), np.asarray(coeffs, dtype=np.float64))
+
   # Compute the Laplacian of a field by central finite differences
   def laplacian(self, box, field):
     n = field.shape
@@ -1547,25 +1603,28 @@ class Orbitals(object):
         fo.create_dataset(d, data=dsets[d][0])
         for i in dsets[d][1]:
           fo[d].attrs[i[0]] = i[1]
-      if (len(self.N_bas) > 1):
-        sym = np.linalg.inv(self.mat)
-      else:
-        sym = np.eye(sum(self.N_bas))
+      has_sym = (len(self.N_bas) > 1)
+      sym = np.linalg.inv(self.mat) if has_sym else None
       # Write orbital data from current orbitals
       # (could be loaded from InpOrb, selected from a root and/or have modified types)
       uhf = len(self.MO_b) > 0
       nMO = [(sum(self.N_bas[:i]), sum(self.N_bas[:i+1])) for i in range(len(self.N_bas))]
+
+      def _symmetrize_flat(mo_list):
+        blocks = []
+        for i, j in nMO:
+          if (j > i):
+            c_blk = np.array([mo_list[k]['coeff'] for k in range(i, j)], dtype=np.float64)
+            if has_sym:
+              s_blk = np.dot(c_blk, np.ascontiguousarray(sym[i:j, :].T))
+            else:
+              s_blk = c_blk[:, i:j]
+            blocks.append(s_blk.ravel())
+        return np.concatenate(blocks) if blocks else np.zeros(0, dtype=np.float64)
+
       if (uhf):
-        cff = []
-        for i,j in nMO:
-          for k in range(i,j):
-            cff.extend(np.dot(sym, self.MO_a[k]['coeff'])[i:j])
-        fo.create_dataset('MO_ALPHA_VECTORS', data=cff)
-        cff = []
-        for i,j in nMO:
-          for k in range(i,j):
-            cff.extend(np.dot(sym, self.MO_b[k]['coeff'])[i:j])
-        fo.create_dataset('MO_BETA_VECTORS', data=cff)
+        fo.create_dataset('MO_ALPHA_VECTORS', data=_symmetrize_flat(self.MO_a))
+        fo.create_dataset('MO_BETA_VECTORS', data=_symmetrize_flat(self.MO_b))
         fo.create_dataset('MO_ALPHA_OCCUPATIONS', data=[o['occup'] for o in self.MO_a])
         fo.create_dataset('MO_BETA_OCCUPATIONS', data=[o['occup'] for o in self.MO_b])
         fo.create_dataset('MO_ALPHA_ENERGIES', data=[o['ene'] for o in self.MO_a])
@@ -1581,11 +1640,7 @@ class Orbitals(object):
             tp[i] = 'I' if (o['occup'] > 0.5) else 'S'
         fo.create_dataset('MO_BETA_TYPEINDICES', data=np.array(tp, dtype=np.bytes_))
       if (len(self.MO) > 0):
-        cff = []
-        for i,j in nMO:
-          for k in range(i,j):
-            cff.extend(np.dot(sym, self.MO[k]['coeff'])[i:j])
-        fo.create_dataset('MO_VECTORS', data=cff)
+        fo.create_dataset('MO_VECTORS', data=_symmetrize_flat(self.MO))
         fo.create_dataset('MO_OCCUPATIONS', data=[o['occup'] for o in self.MO])
         fo.create_dataset('MO_ENERGIES', data=[o['ene'] for o in self.MO])
         tp = [o.get('newtype', o['type']) for o in self.MO]
@@ -1593,7 +1648,7 @@ class Orbitals(object):
           if (tp[i] == '?'):
             tp[i] = 'I' if (o['occup'] > 1.0) else 'S'
         fo.create_dataset('MO_TYPEINDICES', data=np.array(tp, dtype=np.bytes_))
-      if (self.notes is not None):
+      if (getattr(self, 'notes', None) is not None):
         fo.create_dataset('Pegamoid_notes', data=np.array(self.notes, dtype=np.bytes_))
 
   # Creates an InpOrb file from scratch
@@ -1612,11 +1667,37 @@ class Orbitals(object):
       if (error is not None):
         raise Exception(error)
       return
-    if (len(self.N_bas) > 1):
-      sym = np.linalg.inv(self.mat)
-    else:
-      sym = np.eye(sum(self.N_bas))
+    has_sym = (len(self.N_bas) > 1)
+    sym = np.linalg.inv(self.mat) if has_sym else None
     nMO = [(sum(self.N_bas[:i]), sum(self.N_bas[:i+1])) for i in range(len(self.N_bas))]
+    fmt5_full = (' ' + ' '.join(['{:21.14E}'] * 5) + '\n').format
+    hdr_orb_fmt = '* ORBITAL{0:5d}{1:5d}\n'.format
+
+    def _write_orb_section(fh, section_tag, mo_list):
+      fh.write(section_tag)
+      chunks = []
+      append = chunks.append
+      for s, (i, j) in enumerate(nMO):
+        b = j - i
+        if (b <= 0):
+          continue
+        c_blk = np.array([mo_list[k]['coeff'] for k in range(i, j)], dtype=np.float64)
+        s_blk = np.dot(c_blk, np.ascontiguousarray(sym[i:j, :].T)) if has_sym else c_blk[:, i:j]
+        full_end = (b // 5) * 5
+        rem_fmt = (' ' + ' '.join(['{:21.14E}'] * (b - full_end)) + '\n').format if (full_end < b) else None
+        s1 = s + 1
+        for loc_k, row in enumerate(s_blk.tolist(), 1):
+          append(hdr_orb_fmt(s1, loc_k))
+          for p in range(0, full_end, 5):
+            append(fmt5_full(*row[p:p + 5]))
+          if (rem_fmt is not None):
+            append(rem_fmt(*row[full_end:b]))
+          if (len(chunks) >= 4096):
+            fh.write(''.join(chunks))
+            chunks.clear()
+      if chunks:
+        fh.write(''.join(chunks))
+
     with open(filename, 'w') as f:
       f.write('#INPORB 2.2\n')
       f.write('#INFO\n')
@@ -1628,23 +1709,9 @@ class Orbitals(object):
       f.write(wrap_list(self.N_bas, 8, '{:8d}')[0])
       f.write('\n')
       f.write('*BC:HOST {0} PID {1} DATE {2}\n'.format(gethostname(), os.getpid(), datetime.now().ctime()))
-      f.write('#ORB\n')
-      for s,(i,j) in enumerate(nMO):
-        for k in range(i,j):
-          f.write('* ORBITAL{0:5d}{1:5d}\n'.format(s+1, k-i+1))
-          cff = alphaMO[k]['coeff']
-          cff = np.dot(sym, cff)
-          cff = wrap_list(cff[i:j], 5, '{:21.14E}', sep=' ')
-          f.write(' ' + '\n '.join(cff) + '\n')
+      _write_orb_section(f, '#ORB\n', alphaMO)
       if (uhf):
-        f.write('#UORB\n')
-        for s,(i,j) in enumerate(nMO):
-          for k in range(i,j):
-            f.write('* ORBITAL{0:5d}{1:5d}\n'.format(s+1, k-i+1))
-            cff = self.MO_b[k]['coeff']
-            cff = np.dot(sym, cff)
-            cff = wrap_list(cff[i:j], 5, '{:21.14E}', sep=' ')
-            f.write(' ' + '\n '.join(cff) + '\n')
+        _write_orb_section(f, '#UORB\n', self.MO_b)
       f.write('#OCC\n')
       f.write('* OCCUPATION NUMBERS\n')
       for i,j in nMO:
@@ -1826,15 +1893,8 @@ class Grid(object):
       self.MO.sort(key=lambda x: (x['sym'], x['num']))
       # Save the position after the header
       self.head = f.tell()
-      # Find inporb location
-      loc = f.tell()
-      line = f.readline()
-      while (line != b''):
-        loc = f.tell()
-        line = f.readline()
-        if (line.startswith(b'#INPORB')):
-          self.inporb = loc
-          break
+      # Find inporb location via fast binary chunk scan
+      self.inporb = _find_inporb_offset(f, self.head)
 
   # Read grid header from a Luscus format
   def read_luscus_header(self):
@@ -1898,71 +1958,96 @@ class Grid(object):
       f.readline()
       # Save the position after the header
       self.head = f.tell()
-      # Find inporb location
-      loc = f.tell()
-      line = f.readline()
-      while (line != ''):
-        loc = f.tell()
-        line = f.readline().decode('ascii', errors='replace')
-        if (line.startswith('#INPORB')):
-          self.inporb = loc
+      # Skip binary grid payload directly and find optional #INPORB trailer
+      f.seek(0, os.SEEK_END)
+      fsize = f.tell()
+      skip_to = self.head + int(np.prod(self.ngrid)) * int(self.nMO) * struct.calcsize('d')
+      self.inporb = _find_inporb_offset(f, skip_to if (skip_to <= fsize) else self.head)
+
+  def _read_cube_all_values(self, interrupt=False):
+    total_vals = int(self.ngrid[0]) * int(self.ngrid[1]) * int(self.lrec)
+    chunks = []
+    chunk_bytes = 4 * 1024 * 1024
+    with open(self.file, 'rb') as f:
+      f.seek(self.head)
+      while True:
+        if interrupt:
+          return None
+        buf = f.read(chunk_bytes)
+        if (not buf):
           break
+        chunks.append(buf)
+    raw = b''.join(chunks)
+    arr = np.fromstring(raw.translate(_D_TO_E_BYTES).decode('ascii', errors='ignore'), dtype=np.float64, sep=' ')
+    if (arr.size >= total_vals):
+      return arr[:total_vals].reshape((self.ngrid[0], self.ngrid[1], self.ngrid[2], self.nMO))
+    toks = raw.split()
+    vals = np.array([fortran_float(k) for k in toks[:total_vals]], dtype=np.float64)
+    if (vals.size < total_vals):
+      vals = np.resize(vals, total_vals)
+    return vals.reshape((self.ngrid[0], self.ngrid[1], self.ngrid[2], self.nMO))
 
   # Read and return precomputed MO values
   def mo(self, n, x, y, z, spin=None, cache=None, precomp=None, callback=None, interrupt=False):
     if (self.type == 'cube'):
-      # In Cube format, the nesting is x:y:z:MO
-      vol = np.empty(tuple(self.ngrid))
-      with open(self.file, 'rb') as f:
-        f.seek(self.head)
-        data = []
-        for i in range(self.ngrid[0]):
-          for j in range(self.ngrid[1]):
-            while len(data) < self.lrec:
-              if (interrupt):
-                return vol
-              data.extend(f.readline().split())
-            vol[i,j,:] = [fortran_float(k) for k in data[n:self.lrec:self.nMO]]
-            data = data[self.lrec:]
+      arr4 = self._read_cube_all_values(interrupt=interrupt)
+      if (arr4 is None):
+        return np.empty(tuple(self.ngrid), dtype=np.float64)
+      vol = np.ascontiguousarray(arr4[:, :, :, n], dtype=np.float64)
     elif (self.type == 'grid'):
-      # In Grid format, the nesting is MO:x:y:z, but divided in
-      # blocks of length bsize
-      data = []
+      # In Grid format, the nesting is MO:x:y:z, but divided in blocks of length bsize
       norb = self.MO[n]['idx']
+      num = int(np.prod(self.ngrid))
+      flat = np.empty(num, dtype=np.float64)
+      pos = 0
       with open(self.file, 'rb') as f:
         f.seek(self.head)
-        num = np.prod(self.ngrid)
-        while (len(data) < num):
-          lb = min(self.bsize, num-len(data))
+        while (pos < num):
+          if interrupt:
+            return np.reshape(flat, tuple(self.ngrid))
+          lb = min(self.bsize, num - pos)
           for o in range(self.nMO):
             f.readline()
-            for i in range(lb):
-              if (interrupt):
-                vol = np.resize(data, num)
-                return np.reshape(vol, tuple(self.ngrid))
-              if (o == norb):
-                data.append(fortran_float(f.readline()))
-              else:
-                f.readline()
-      vol = np.reshape(data, tuple(self.ngrid))
+            if (o == norb):
+              lines = list(islice(f, lb))
+              if interrupt:
+                return np.reshape(flat, tuple(self.ngrid))
+              raw_blk = b''.join(lines)
+              vals = np.fromstring(raw_blk.translate(_D_TO_E_BYTES).decode('ascii'), dtype=np.float64, sep=' ')
+              if (vals.size != lb):
+                vals = np.array([fortran_float(ln) for ln in lines], dtype=np.float64)
+              flat[pos:pos + lb] = vals
+            else:
+              # Consume lb lines in C via collections.deque(..., maxlen=0) or list(islice)
+              for _ in islice(f, lb):
+                pass
+              if interrupt:
+                return np.reshape(flat, tuple(self.ngrid))
+          pos += lb
+      vol = np.reshape(flat, tuple(self.ngrid))
     elif (self.type == 'luscus'):
-      # In Luscus format, the nesting is MO:x:y:z, but divided in
-      # blocks of length bsize, and in binary format
-      data = []
+      # In Luscus format, the nesting is MO:x:y:z, divided in binary float64 blocks of length bsize
       norb = self.MO[n]['idx']
+      num = int(np.prod(self.ngrid))
+      flat = np.empty(num, dtype=np.float64)
+      item_sz = struct.calcsize('d')
+      pos = 0
       with open(self.file, 'rb') as f:
         f.seek(self.head)
-        num = np.prod(self.ngrid)
-        while (len(data) < num):
-          if (interrupt):
-            vol = np.resize(data, num)
-            return np.reshape(vol, tuple(self.ngrid))
-          lb = min(self.bsize, num-len(data))
-          lbb = lb*struct.calcsize('d')
-          f.seek(norb*lbb, 1)
-          data.extend(list(struct.unpack(lb*'d', f.read(lbb))))
-          f.seek((self.nMO-norb-1)*lbb, 1)
-      vol = np.reshape(data, tuple(self.ngrid))
+        while (pos < num):
+          if interrupt:
+            return np.reshape(flat, tuple(self.ngrid))
+          lb = min(self.bsize, num - pos)
+          lbb = lb * item_sz
+          if (norb > 0):
+            f.seek(norb * lbb, 1)
+          buf = f.read(lbb)
+          flat[pos:pos + lb] = np.frombuffer(buf, dtype='d', count=lb)
+          rem_orbs = self.nMO - norb - 1
+          if (rem_orbs > 0):
+            f.seek(rem_orbs * lbb, 1)
+          pos += lb
+      vol = np.reshape(flat, tuple(self.ngrid))
     return vol
 
   # Read and return multiple precomputed MO grids in a single pass
@@ -1978,50 +2063,39 @@ class Grid(object):
           break
       return vols
     elif (self.type == 'cube'):
-      vols = [np.empty(tuple(self.ngrid)) for _ in indices]
-      with open(self.file, 'rb') as f:
-        f.seek(self.head)
-        data = []
-        for i in range(self.ngrid[0]):
-          for j in range(self.ngrid[1]):
-            while len(data) < self.lrec:
-              if (interrupt):
-                return vols
-              data.extend(f.readline().split())
-            rec = data[:self.lrec]
-            data = data[self.lrec:]
-            for m, n in enumerate(indices):
-              vols[m][i,j,:] = [fortran_float(k) for k in rec[n:self.lrec:self.nMO]]
-      return vols
+      arr4 = self._read_cube_all_values(interrupt=interrupt)
+      if (arr4 is None):
+        return [np.empty(tuple(self.ngrid), dtype=np.float64) for _ in indices]
+      return [np.ascontiguousarray(arr4[:, :, :, n], dtype=np.float64) for n in indices]
     elif (self.type == 'grid'):
       norb_to_slots = {}
       for m, n in enumerate(indices):
         norb_to_slots.setdefault(self.MO[n]['idx'], []).append(m)
-      datas = [[] for _ in indices]
-      num = np.prod(self.ngrid)
+      num = int(np.prod(self.ngrid))
+      flats = [np.empty(num, dtype=np.float64) for _ in indices]
       read_pts = 0
       with open(self.file, 'rb') as f:
         f.seek(self.head)
         while (read_pts < num):
           lb = min(self.bsize, num - read_pts)
           for o in range(self.nMO):
+            if interrupt:
+              return [np.reshape(fl, tuple(self.ngrid)) for fl in flats]
             f.readline()
             slots = norb_to_slots.get(o)
             if (slots is not None):
-              blk = []
-              for i in range(lb):
-                if (interrupt):
-                  return [np.reshape(np.resize(d, num), tuple(self.ngrid)) for d in datas]
-                blk.append(fortran_float(f.readline()))
+              lines = list(islice(f, lb))
+              raw_blk = b''.join(lines)
+              vals = np.fromstring(raw_blk.translate(_D_TO_E_BYTES).decode('ascii'), dtype=np.float64, sep=' ')
+              if (vals.size != lb):
+                vals = np.array([fortran_float(ln) for ln in lines], dtype=np.float64)
               for m in slots:
-                datas[m].extend(blk)
+                flats[m][read_pts:read_pts + lb] = vals
             else:
-              for i in range(lb):
-                if (interrupt):
-                  return [np.reshape(np.resize(d, num), tuple(self.ngrid)) for d in datas]
-                f.readline()
+              for _ in islice(f, lb):
+                pass
           read_pts += lb
-      return [np.reshape(d, tuple(self.ngrid)) for d in datas]
+      return [np.reshape(fl, tuple(self.ngrid)) for fl in flats]
     return [self.mo(n, None, None, None, interrupt=interrupt) for n in indices]
 
 #===============================================================================
@@ -2073,9 +2147,9 @@ def create_index(MO, MO_b, nMO, old=None):
 
 #===============================================================================
 
-# Return atomic number from atomic name
-def name_to_Z(name):
-  symbol = [                                              'X',
+_SYMBOL_TO_Z = {
+  sym: idx for idx, sym in enumerate([
+    'X',
     'H',  'HE', 'LI', 'BE', 'B',  'C',  'N',  'O',  'F',  'NE',
     'NA', 'MG', 'AL', 'SI', 'P',  'S',  'CL', 'AR', 'K',  'CA',
     'SC', 'TI', 'V',  'CR', 'MN', 'FE', 'CO', 'NI', 'CU', 'ZN',
@@ -2088,12 +2162,13 @@ def name_to_Z(name):
     'PA', 'U',  'NP', 'PU', 'AM', 'CM', 'BK', 'CF', 'ES', 'FM',
     'MD', 'NO', 'LR', 'RF', 'DB', 'SG', 'BH', 'HS', 'MT', 'DS',
     'RG', 'CN', 'NH', 'FL', 'MC', 'LV', 'TS', 'OG'
-  ]
+  ])
+}
+
+# Return atomic number from atomic name
+def name_to_Z(name):
   s = '{0:2.2}'.format(name.upper())
-  if (s[1] not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'):
+  if not ('A' <= s[1] <= 'Z'):
     s = s[0]
-  try:
-    return symbol.index(s)
-  except:
-    return 0
+  return _SYMBOL_TO_Z.get(s, 0)
 

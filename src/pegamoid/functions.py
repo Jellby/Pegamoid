@@ -5,6 +5,7 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+import math
 import re
 import numpy as np
 
@@ -37,13 +38,16 @@ def qt_to_bool(string):
 
 # Return a list, each element containing at most n items each with format f
 def wrap_list(data, n, f, sep=''):
-  text = []
-  ini = 0
-  while ini < len(data):
-    end = min(ini+n, len(data))
-    fmt = sep.join([f]*(end-ini))
-    text.append(fmt.format(*data[ini:end]))
-    ini = end
+  vals = data.tolist() if hasattr(data, 'tolist') else (data if isinstance(data, (list, tuple)) else list(data))
+  total = len(vals)
+  if (total == 0):
+    return []
+  full_fmt = sep.join([f] * n).format
+  full_end = (total // n) * n
+  text = [full_fmt(*vals[ini:ini + n]) for ini in range(0, full_end, n)]
+  if (full_end < total):
+    rem_fmt = sep.join([f] * (total - full_end)).format
+    text.append(rem_fmt(*vals[full_end:total]))
   return text
 
 
@@ -81,6 +85,16 @@ def list_pad(a, n, item=None):
 
 # Snap occupation numbers close to an integer (for sorting purposes)
 def snap(x):
+  if isinstance(x, (int, float, np.floating)):
+    xv = float(x)
+    if (not math.isfinite(xv)):
+      return xv
+    f, i = math.modf(xv)
+    if (abs(f) <= 1e-6):
+      return i
+    if (1.0 - abs(f) <= 1e-6):
+      return float(round(xv))
+    return xv
   f, _ = np.modf(x)
   return x if np.abs(f) > 1e-6 else np.rint(x)
 
@@ -90,11 +104,11 @@ def snap(x):
 fortfixexp = re.compile(r'([\d.])[dD]?(((?<=[dD])[+-]?|[+-])\d)')
 def fortran_float(num):
   try:
-    num = str(num.decode('ascii'))
-  except AttributeError:
-    pass
-  num = fortfixexp.sub(r'\1e\2', num)
-  return float(num)
+    return float(num)
+  except ValueError:
+    if isinstance(num, (bytes, bytearray)):
+      num = num.decode('ascii')
+    return float(fortfixexp.sub(r'\1e\2', num))
 
 
 def fix_box(box, text):

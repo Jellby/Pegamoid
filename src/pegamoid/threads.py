@@ -5,14 +5,17 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+import time
 import traceback
 from itertools import zip_longest
 import numpy as np
-from vtk.util import numpy_support
 
-from pegamoid.importqt import Qt, QThread, QApplication
+from pegamoid.importqt import Qt, QtCore, QThread, QApplication
+from pegamoid.vtk_tools import numpy_support
 from pegamoid.functions import list_pad
 from pegamoid.orbitals import Orbitals, Grid
+
+_Signal = getattr(QtCore, 'Signal', None) or getattr(QtCore, 'pyqtSignal')
 
 
 class Initializer(QThread):
@@ -70,17 +73,31 @@ class FileRead(Worker):
 
 
 class ComputeVolume(Worker):
+  status_msg = _Signal(str, bool)
+
   def __init__(self, *args, **kwargs):
     self.cache = kwargs.pop('cache', None)
     self.dens_type = kwargs.pop('dens_type', '')
     super().__init__(*args, **kwargs)
     self.data = None
+    self._last_status_t = 0.0
+
+  def _emit_status(self, text, force=False):
+    t = time.time()
+    if force or (t - self._last_status_t >= 0.05):
+      self._last_status_t = t
+      self.status_msg.emit(str(text), bool(force))
+
   def run(self):
-    if (self.parent() is None):
+    parent = self.parent()
+    if (parent is None) or bool(parent.interrupt):
       return
-    print_func = self.parent().setStatus
-    orb = self.parent().orbital
-    x, y, z = numpy_support.vtk_to_numpy(self.parent().xyz.GetOutput().GetPoints().GetData()).T
+    xyz_flt = parent.xyz
+    if (xyz_flt is None) or (xyz_flt.GetOutput() is None) or (xyz_flt.GetOutput().GetPoints() is None):
+      return
+    print_func = self._emit_status
+    orb = parent.orbital
+    x, y, z = numpy_support.vtk_to_numpy(xyz_flt.GetOutput().GetPoints().GetData()).T
     if (self.parent().MO is self.parent().orbitals.MO_b):
       spin = 'b'
     elif (self.parent().MO is self.parent().orbitals.MO_a):
@@ -128,26 +145,6 @@ class ComputeVolume(Worker):
         a_and_b = True
       self.data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
                                               mask=mask, spin=a_and_b, trans=trans, callback=print_func, interrupt=self.parent().interrupt)
-    elif (orb == -2):
-      if (self.parent().num_laplacian):
-        ngrid = [0, 0, 0]
-        self.parent().xyz.GetInput().GetDimensions(ngrid)
-        data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
-                                           mask=mask, callback=print_func, interrupt=self.parent().interrupt).reshape(ngrid[::-1])
-        # Get the actual lengths of the possibly transformed axes
-        c0 = np.array([x[0], y[0], z[0]])
-        n = ngrid[0]-1
-        c1 = np.array([x[n], y[n], z[n]])-c0
-        n = ngrid[0]*(ngrid[1]-1)
-        c2 = np.array([x[n], y[n], z[n]])-c0
-        n = ngrid[0]*ngrid[1]*(ngrid[2]-1)
-        c3 = np.array([x[n], y[n], z[n]])-c0
-        matrix = np.vstack((c3[::-1], c2[::-1], c1[::-1])).T
-        data = self.parent().orbitals.laplacian(matrix, data).T
-        self.data = data
-      else:
-        self.data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
-                                                mask=mask, lapl=True, callback=print_func, interrupt=self.parent().interrupt)
     else:
       mo_precomp = self.parent().get_mo_precomp()
       self.data = self.parent().orbitals.mo(orb-1, x, y, z, spin, self.cache, precomp=mo_precomp, callback=print_func, interrupt=self.parent().interrupt)

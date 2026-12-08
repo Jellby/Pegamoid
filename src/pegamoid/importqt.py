@@ -13,7 +13,7 @@ from pegamoid import __appname__
 
 tb = ''
 try:
-  from qtpy.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF
+  from qtpy.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, QSize
   import qtpy.QtCore as QtCore
   from qtpy.QtWidgets import *
   from qtpy.QtGui import *
@@ -29,21 +29,17 @@ try:
 except Exception:
   tb += traceback.format_exc()
   try:
-    from PyQt6.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, PYQT_VERSION_STR, QT_VERSION_STR
+    from PyQt6.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, QSize, PYQT_VERSION_STR, QT_VERSION_STR
     import PyQt6.QtCore as QtCore
     import PyQt6.QtWidgets as _QtWidgets
     import PyQt6.QtGui as _QtGui
     for _mod in (QtCore, _QtGui, _QtWidgets):
-      for _cls_name in dir(_mod):
-        if _cls_name.startswith('Q'):
-          _cls = getattr(_mod, _cls_name)
-          if isinstance(_cls, type):
-            for _attr_name in dir(_cls):
-              if _attr_name[0].isupper():
-                _attr = getattr(_cls, _attr_name)
-                if isinstance(_attr, enum.EnumMeta):
-                  for _ename, _eval in _attr.__members__.items():
-                    setattr(_cls, _ename, _eval)
+      for _cls_name, _cls in _mod.__dict__.items():
+        if _cls_name.startswith('Q') and isinstance(_cls, type):
+          for _attr_name, _attr in list(_cls.__dict__.items()):
+            if _attr_name and _attr_name[0].isupper() and isinstance(_attr, enum.EnumMeta):
+              for _ename, _eval in _attr.__members__.items():
+                setattr(_cls, _ename, _eval)
     _QtGui.QSinglePointEvent.pos = lambda self: self.position().toPoint()
     _QtGui.QSinglePointEvent.globalPos = lambda self: self.globalPosition().toPoint()
     from PyQt6.QtWidgets import *
@@ -54,7 +50,7 @@ except Exception:
   except ImportError:
     tb += traceback.format_exc()
     try:
-      from PyQt5.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, PYQT_VERSION_STR, QT_VERSION_STR
+      from PyQt5.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, QSize, PYQT_VERSION_STR, QT_VERSION_STR
       import PyQt5.QtCore as QtCore
       from PyQt5.QtWidgets import *
       from PyQt5.QtGui import *
@@ -64,7 +60,7 @@ except Exception:
     except ImportError:
       tb += traceback.format_exc()
       try:
-        from PyQt4.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, PYQT_VERSION_STR, QT_VERSION_STR
+        from PyQt4.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, QSize, PYQT_VERSION_STR, QT_VERSION_STR
         import PyQt4.QtCore as QtCore
         from PyQt4.QtGui import *
         from PyQt4 import uic
@@ -77,29 +73,36 @@ except Exception:
         print('Please install at least one of: qtpy, PyQt6, PyQt5, PyQt4, PySide6, PySide2')
         sys.exit(1)
 
-import vtk
-import vtk.qt
+from pegamoid.vtk_tools import vtk
 try:
   import vtkmodules.qt as _vtk_qt
+  _vtk_qt_alt = None
 except ImportError:
-  _vtk_qt = vtk.qt
+  import vtk.qt as _vtk_qt
+  _vtk_qt_alt = None
 
-vtk.qt.PyQtImpl = QtAPI
 _vtk_qt.PyQtImpl = QtAPI
-_gl_base = 'QOpenGLWidget' if (QtAPI in ('PyQt6', 'PySide6')) else 'QGLWidget'
+if ('vtk' in sys.modules) and hasattr(sys.modules['vtk'], 'qt'):
+  sys.modules['vtk'].qt.PyQtImpl = QtAPI
+_is_offscreen = (os.environ.get('QT_QPA_PLATFORM', '') == 'offscreen') and ('VTK_DEFAULT_OPENGL_WINDOW' not in os.environ)
+_gl_base = 'QWidget' if _is_offscreen else ('QOpenGLWidget' if (QtAPI in ('PyQt6', 'PySide6')) else 'QGLWidget')
 
 try:
-  if os.environ.get('PEGAMOID_NO_QGL', None):
+  if os.environ.get('PEGAMOID_NO_QGL', None) or _is_offscreen:
     raise ImportError
-  vtk.qt.QVTKRWIBase = _gl_base
   _vtk_qt.QVTKRWIBase = _gl_base
-  from vtk.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+  try:
+    from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+  except ImportError:
+    from vtk.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
   QtVersion += ' with QtOpenGL'
 except ImportError:
-  vtk.qt.QVTKRWIBase = 'QWidget'
   _vtk_qt.QVTKRWIBase = 'QWidget'
   try:
-    from vtk.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+    try:
+      from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+    except ImportError:
+      from vtk.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
   except ImportError:
     print(traceback.format_exc())
     print('VTK {0} does not support {1}.'.format(vtk.vtkVersion.GetVTKVersion(), QtAPI))
@@ -109,3 +112,17 @@ except ImportError:
 def exec_qt(obj, *args):
   fn = getattr(obj, 'exec', None) or getattr(obj, 'exec_')
   return fn(*args)
+
+
+def qt_to_qsize(value, min_w=200, min_h=200):
+  if (value is None):
+    return None
+  sz = value
+  if (not isinstance(sz, QSize)):
+    if hasattr(sz, 'toSize'):
+      sz = sz.toSize()
+    else:
+      return None
+  if (not sz.isValid()) or (sz.width() < min_w) or (sz.height() < min_h):
+    return None
+  return QSize(sz.width(), sz.height())

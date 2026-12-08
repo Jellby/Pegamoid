@@ -10,8 +10,8 @@ import os.path
 from copy import deepcopy
 from functools import partial
 import numpy as np
-import vtk
-from vtk.util import numpy_support
+
+from pegamoid.vtk_tools import vtk, numpy_support
 
 from pegamoid.importqt import (
   QTimer, QApplication, QDialog, QDialogButtonBox, QFileDialog, uic,
@@ -225,6 +225,8 @@ class TakeScreenshot(QDialog):
     orig_names_fs = None
     orig_surf_lw = None
     orig_surf_ps = None
+    orig_lapl_lw = None
+    orig_lapl_ps = None
     orig_grad_lw = None
     orig_box_lw = None
 
@@ -257,9 +259,16 @@ class TakeScreenshot(QDialog):
           orig_surf_ps = main.surface.GetProperty().GetPointSize()
           main.surface.GetProperty().SetLineWidth(max(1.0, orig_surf_lw * scale))
           main.surface.GetProperty().SetPointSize(max(1.0, orig_surf_ps * scale))
-        if (main.gradient is not None):
-          orig_grad_lw = main.gradient.GetProperty().GetLineWidth()
-          main.gradient.GetProperty().SetLineWidth(max(1.0, orig_grad_lw * scale))
+        lapl_surf = getattr(main, 'laplacian_surface', None)
+        if (lapl_surf is not None):
+          orig_lapl_lw = lapl_surf.GetProperty().GetLineWidth()
+          orig_lapl_ps = lapl_surf.GetProperty().GetPointSize()
+          lapl_surf.GetProperty().SetLineWidth(max(1.0, orig_lapl_lw * scale))
+          lapl_surf.GetProperty().SetPointSize(max(1.0, orig_lapl_ps * scale))
+        grad_act = getattr(main, 'gradient', None)
+        if (grad_act is not None):
+          orig_grad_lw = grad_act.GetProperty().GetLineWidth()
+          grad_act.GetProperty().SetLineWidth(max(1.0, orig_grad_lw * scale))
         if (main.box is not None):
           orig_box_lw = main.box.GetProperty().GetLineWidth()
           main.box.GetProperty().SetLineWidth(max(1.0, orig_box_lw * scale))
@@ -311,8 +320,15 @@ class TakeScreenshot(QDialog):
       if (orig_surf_lw is not None):
         main.surface.GetProperty().SetLineWidth(orig_surf_lw)
         main.surface.GetProperty().SetPointSize(orig_surf_ps)
+      if (orig_lapl_lw is not None):
+        lapl_surf = getattr(main, 'laplacian_surface', None)
+        if (lapl_surf is not None):
+          lapl_surf.GetProperty().SetLineWidth(orig_lapl_lw)
+          lapl_surf.GetProperty().SetPointSize(orig_lapl_ps)
       if (orig_grad_lw is not None):
-        main.gradient.GetProperty().SetLineWidth(orig_grad_lw)
+        grad_act = getattr(main, 'gradient', None)
+        if (grad_act is not None):
+          grad_act.GetProperty().SetLineWidth(orig_grad_lw)
       if (orig_box_lw is not None):
         main.box.GetProperty().SetLineWidth(orig_box_lw)
       if (panel_changed):

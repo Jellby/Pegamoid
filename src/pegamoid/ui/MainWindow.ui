@@ -272,7 +272,7 @@
          </layout>
         </item>
         <item>
-         <layout class="QHBoxLayout" stretch="0,0,0,0,0,1,0,0">
+         <layout class="QHBoxLayout" stretch="0,0,0,0,0,1,0,0,0">
           <property name="spacing">
            <number>10</number>
           </property>
@@ -453,6 +453,28 @@
              </size>
             </property>
            </spacer>
+          </item>
+          <item>
+           <widget class="QPushButton" name="qtaimButton">
+            <property name="enabled">
+             <bool>false</bool>
+            </property>
+            <property name="toolTip">
+             <string>Show/hide QTAIM electron density analysis window</string>
+            </property>
+            <property name="whatsThis">
+             <string>Open or close a window for Quantum Theory of Atoms in Molecules (QTAIM) analysis of the electron density, displaying critical points, critical paths, and zero-flux basin boundaries.&lt;br&gt;Key: &lt;b&gt;Shift+Q&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>QTAIM</string>
+            </property>
+            <property name="shortcut">
+             <string>Shift+Q</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+           </widget>
           </item>
           <item>
            <widget class="QPushButton" name="mosaicButton">
@@ -803,7 +825,7 @@
                 <string>Set molecule representation</string>
                </property>
                <property name="whatsThis">
-                <string>Select the type of representation used for the molecule: balls and sticks, sticks only, smaller nuclei, or none.&lt;br&gt;Key: &lt;b&gt;Ctrl+A&lt;/b&gt;</string>
+                <string>Select the type of representation used for the molecule: balls and sticks, sticks only, QTAIM critical points and paths (never saved as default), smaller nuclei, or none.&lt;br&gt;Key: &lt;b&gt;Ctrl+A&lt;/b&gt;</string>
                </property>
                <item>
                 <property name="text">
@@ -813,6 +835,11 @@
                <item>
                 <property name="text">
                  <string>Sticks</string>
+                </property>
+               </item>
+               <item>
+                <property name="text">
+                 <string>QTAIM</string>
                 </property>
                </item>
                <item>
@@ -897,6 +924,12 @@
                </property>
                <property name="orientation">
                 <enum>Qt::Horizontal</enum>
+               </property>
+               <property name="invertedAppearance">
+                <bool>true</bool>
+               </property>
+               <property name="invertedControls">
+                <bool>true</bool>
                </property>
               </widget>
              </item>
@@ -1227,304 +1260,6 @@
           </item>
          </layout>
         </item>
-        <item>
-         <layout class="QHBoxLayout" stretch="0,0,0,1">
-          <item>
-           <widget class="QCheckBox" name="gradientBox">
-            <property name="toolTip">
-             <string>Show/hide the gradient stream lines (slow)</string>
-            </property>
-            <property name="whatsThis">
-             <string>If checked, stream lines representing the gradient field of the current orbital or density are displayed. Note that this may be slow.&lt;br&gt;Key: &lt;b&gt;Ctrl+G&lt;/b&gt;</string>
-            </property>
-            <property name="layoutDirection">
-             <enum>Qt::RightToLeft</enum>
-            </property>
-            <property name="text">
-             <string>Gradient:</string>
-            </property>
-            <property name="shortcut">
-             <string>Ctrl+G</string>
-            </property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QFrame" name="gradientGroup">
-            <layout class="QHBoxLayout">
-             <property name="leftMargin">
-              <number>0</number>
-             </property>
-             <property name="topMargin">
-              <number>0</number>
-             </property>
-             <property name="rightMargin">
-              <number>0</number>
-             </property>
-             <property name="bottomMargin">
-              <number>0</number>
-             </property>
-             <item>
-              <widget class="QFrame" name="lineDensityGroup">
-               <layout class="QHBoxLayout">
-                <property name="spacing">
-                 <number>0</number>
-                </property>
-                <property name="leftMargin">
-                 <number>0</number>
-                </property>
-                <property name="topMargin">
-                 <number>0</number>
-                </property>
-                <property name="rightMargin">
-                 <number>0</number>
-                </property>
-                <property name="bottomMargin">
-                 <number>0</number>
-                </property>
-                <item>
-                 <widget class="QLabel" name="lineDensityLabel">
-                  <property name="text">
-                   <string>&amp;Line density:</string>
-                  </property>
-                  <property name="buddy">
-                   <cstring>lineDensityBox</cstring>
-                  </property>
-                 </widget>
-                </item>
-                <item>
-                 <widget class="QLineEdit" name="lineDensityBox">
-                  <property name="minimumSize">
-                   <size>
-                    <width>50</width>
-                    <height>0</height>
-                   </size>
-                  </property>
-                  <property name="maximumSize">
-                   <size>
-                    <width>50</width>
-                    <height>16777215</height>
-                   </size>
-                  </property>
-                  <property name="toolTip">
-                   <string>Set the density of gradient lines</string>
-                  </property>
-                  <property name="whatsThis">
-                   <string>Controls the number of lines generated. The number of starting points is the square of this number for each nucleus or center.</string>
-                  </property>
-                 </widget>
-                </item>
-               </layout>
-              </widget>
-             </item>
-             <item>
-              <widget class="QFrame" name="startRadiusGroup">
-               <layout class="QHBoxLayout">
-                <property name="spacing">
-                 <number>0</number>
-                </property>
-                <property name="leftMargin">
-                 <number>0</number>
-                </property>
-                <property name="topMargin">
-                 <number>0</number>
-                </property>
-                <property name="rightMargin">
-                 <number>0</number>
-                </property>
-                <property name="bottomMargin">
-                 <number>0</number>
-                </property>
-                <item>
-                 <widget class="QLabel" name="startRadiusLabel">
-                  <property name="text">
-                   <string>&amp;Start radius:</string>
-                  </property>
-                  <property name="buddy">
-                   <cstring>startRadiusBox</cstring>
-                  </property>
-                 </widget>
-                </item>
-                <item>
-                 <widget class="QLineEdit" name="startRadiusBox">
-                  <property name="minimumSize">
-                   <size>
-                    <width>50</width>
-                    <height>0</height>
-                   </size>
-                  </property>
-                  <property name="maximumSize">
-                   <size>
-                    <width>50</width>
-                    <height>16777215</height>
-                   </size>
-                  </property>
-                  <property name="toolTip">
-                   <string>Set the starting radius for the gradient lines</string>
-                  </property>
-                  <property name="whatsThis">
-                   <string>The lines start on a sphere of this radius (in bohr) around each nucleus or center.</string>
-                  </property>
-                 </widget>
-                </item>
-               </layout>
-              </widget>
-             </item>
-             <item>
-              <widget class="QFrame" name="maxStepsGroup">
-               <layout class="QHBoxLayout">
-                <property name="spacing">
-                 <number>0</number>
-                </property>
-                <property name="leftMargin">
-                 <number>0</number>
-                </property>
-                <property name="topMargin">
-                 <number>0</number>
-                </property>
-                <property name="rightMargin">
-                 <number>0</number>
-                </property>
-                <property name="bottomMargin">
-                 <number>0</number>
-                </property>
-                <item>
-                 <widget class="QLabel" name="maxStepsLabel">
-                  <property name="text">
-                   <string>&amp;Max. steps:</string>
-                  </property>
-                  <property name="buddy">
-                   <cstring>maxStepsBox</cstring>
-                  </property>
-                 </widget>
-                </item>
-                <item>
-                 <widget class="QLineEdit" name="maxStepsBox">
-                  <property name="minimumSize">
-                   <size>
-                    <width>50</width>
-                    <height>0</height>
-                   </size>
-                  </property>
-                  <property name="maximumSize">
-                   <size>
-                    <width>50</width>
-                    <height>16777215</height>
-                   </size>
-                  </property>
-                  <property name="toolTip">
-                   <string>Set the maximum number of steps for the gradient lines</string>
-                  </property>
-                  <property name="whatsThis">
-                   <string>Maximum number of steps in the integration of the gradient stream lines. Reduce to speed up.</string>
-                  </property>
-                 </widget>
-                </item>
-               </layout>
-              </widget>
-             </item>
-             <item>
-              <widget class="QRadioButton" name="downButton">
-               <property name="toolTip">
-                <string>Show only lines towards lower values</string>
-               </property>
-               <property name="whatsThis">
-                <string>Integrate the gradient stream lines only towards lower values from the starting points (outwards for the electron density).&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+D&lt;/b&gt;</string>
-               </property>
-               <property name="layoutDirection">
-                <enum>Qt::RightToLeft</enum>
-               </property>
-               <property name="text">
-                <string>Down</string>
-               </property>
-               <property name="shortcut">
-                <string>Ctrl+Shift+D</string>
-               </property>
-               <attribute name="buttonGroup">
-                <string notr="true">directionButtonGroup</string>
-               </attribute>
-              </widget>
-             </item>
-             <item>
-              <widget class="QRadioButton" name="bothButton">
-               <property name="toolTip">
-                <string>Show lines in both directions</string>
-               </property>
-               <property name="whatsThis">
-                <string>Integrate the gradient stream lines in both directions.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+B&lt;/b&gt;</string>
-               </property>
-               <property name="layoutDirection">
-                <enum>Qt::RightToLeft</enum>
-               </property>
-               <property name="text">
-                <string>Both</string>
-               </property>
-               <property name="shortcut">
-                <string>Ctrl+Shift+B</string>
-               </property>
-               <attribute name="buttonGroup">
-                <string notr="true">directionButtonGroup</string>
-               </attribute>
-              </widget>
-             </item>
-             <item>
-              <widget class="QRadioButton" name="upButton">
-               <property name="toolTip">
-                <string>Show only lines towards higher values</string>
-               </property>
-               <property name="whatsThis">
-                <string>Integrate the gradient stream lines only towards higher values from the starting points (inwards for the electron density).&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+U&lt;/b&gt;</string>
-               </property>
-               <property name="layoutDirection">
-                <enum>Qt::RightToLeft</enum>
-               </property>
-               <property name="text">
-                <string>Up</string>
-               </property>
-               <property name="shortcut">
-                <string>Ctrl+Shift+U</string>
-               </property>
-               <attribute name="buttonGroup">
-                <string notr="true">directionButtonGroup</string>
-               </attribute>
-              </widget>
-             </item>
-            </layout>
-           </widget>
-          </item>
-          <item>
-           <widget class="QToolButton" name="showGradientButton">
-            <property name="toolTip">
-             <string>Show/hide advanced options for gradient lines</string>
-            </property>
-            <property name="whatsThis">
-             <string>Show or hide additional options for the representation of the gradient stream lines.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+G&lt;/b&gt;</string>
-            </property>
-            <property name="shortcut">
-             <string>Ctrl+Shift+G</string>
-            </property>
-            <property name="autoRaise">
-             <bool>true</bool>
-            </property>
-            <property name="arrowType">
-             <enum>Qt::RightArrow</enum>
-            </property>
-           </widget>
-          </item>
-          <item>
-           <spacer>
-            <property name="orientation">
-             <enum>Qt::Horizontal</enum>
-            </property>
-            <property name="sizeHint" stdset="0">
-             <size>
-              <width>0</width>
-              <height>0</height>
-             </size>
-            </property>
-           </spacer>
-          </item>
-         </layout>
-        </item>
        </layout>
       </widget>
      </item>
@@ -1775,6 +1510,5 @@
  </widget>
  <buttongroups>
   <buttongroup name="typeButtonGroup"/>
-  <buttongroup name="directionButtonGroup"/>
  </buttongroups>
 </ui>
