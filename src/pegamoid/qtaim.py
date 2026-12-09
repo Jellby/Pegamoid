@@ -10,7 +10,7 @@ import math
 import numpy as np
 
 from pegamoid.compute import (
-  eval_qtaim_field, eval_qtaim_rho_or_lapl,
+  eval_qtaim_field, eval_qtaim_rho_or_lapl, eval_qtaim_elf_and_lol,
   _probe_numba, _run_numpy_slices, _config,
 )
 
@@ -932,7 +932,7 @@ def compute_main_density_signature(main, choice):
       m = tuple(bool(o.get('density', True)) for o in notes)
       if not all(m):
         eff_mask = m
-  return ('wf', id(orb), mode, int(key), eff_mask)
+  return ('wf', getattr(orb, 'file', ''), id(orb), mode, int(key), eff_mask)
 
 
 def build_field_for_choice(main, choice):
@@ -942,7 +942,7 @@ def build_field_for_choice(main, choice):
   if (mode == 'Grid'):
     return SplineGridDensityField.from_grid_object(main.orbitals, selected_idx=int(key))
   sig = compute_main_density_signature(main, choice)
-  eff_mask = sig[4] if (sig is not None) else None
+  eff_mask = sig[5] if (sig is not None) else None
   return AnalyticalDensityField.from_state_choice(
     main.orbitals, mode, key, label=lbl, mask=list(eff_mask) if (eff_mask is not None) else None
   )
@@ -953,12 +953,13 @@ class AnalyticalDensityField(object):
   is_analytical = True
   has_kinetic_density = True
 
-  def __init__(self, orb, occups=None, coeffs_sorted=None, mask=None, label='Electron density'):
+  def __init__(self, orb, occups=None, coeffs_sorted=None, mask=None, label='Electron density', spin_channels=None):
     self.orb = orb
     self.centers = orb.centers
     self.label = label
     if ((occups is None) or (coeffs_sorted is None)):
       occups, coeffs_sorted = orb.extract_density_mos(mask=mask)
+      spin_channels = orb.extract_spin_density_mos(mask=mask)
       if ((occups.size == 0) and ((mask is None) or all(mask)) and getattr(orb, 'roots', None)):
         saved = (orb.MO, orb.MO_a, orb.MO_b, getattr(orb, 'current_orbs', None))
         try:
@@ -968,6 +969,7 @@ class AnalyticalDensityField(object):
               occ_try, c_try = orb.extract_density_mos(mask=None)
               if (occ_try.size > 0) and (abs(float(np.sum(occ_try))) > orb.eps):
                 occups, coeffs_sorted = occ_try, c_try
+                spin_channels = orb.extract_spin_density_mos(mask=None)
                 label = 'Electron density ({0})'.format(r_lbl)
                 break
         finally:
@@ -975,6 +977,10 @@ class AnalyticalDensityField(object):
       self.label = label
     self.occups = np.asarray(occups, dtype=np.float64)
     self.coeffs_sorted = np.asarray(coeffs_sorted, dtype=np.float64)
+    if (spin_channels is None):
+      self.spin_channels = ((self.occups, self.coeffs_sorted), None, False)
+    else:
+      self.spin_channels = spin_channels
     self.total_electrons = float(np.sum(self.occups))
     if (self.occups.size > 0):
       self.active_bf = np.any(np.abs(self.coeffs_sorted) > orb.eps, axis=0)
@@ -1002,12 +1008,13 @@ class AnalyticalDensityField(object):
         if (len(eff_mask) != n_mo):
           eff_mask = None
       occups, coeffs_sorted = orb.extract_density_mos(mask=eff_mask)
+      spin_channels = orb.extract_spin_density_mos(mask=eff_mask)
     finally:
       orb.MO, orb.MO_a, orb.MO_b, orb.current_orbs = saved
     lbl = label or '{0} {1}'.format(mode, key)
     if (eff_mask is not None) and (not all(eff_mask)):
       lbl += ' [masked]'
-    return cls(orb, occups=occups, coeffs_sorted=coeffs_sorted, label=lbl)
+    return cls(orb, occups=occups, coeffs_sorted=coeffs_sorted, label=lbl, spin_channels=spin_channels)
 
   @classmethod
   def from_main(cls, main):
@@ -1077,6 +1084,17 @@ class AnalyticalDensityField(object):
     return eval_qtaim_rho_or_lapl(
       self.orb, pts, self.occups, self.active_bf, self.active_idx, self.coeffs_nz,
       lapl=True, callback=ao_cb, interrupt=interrupt
+    )
+
+  def evaluate_elf_and_lol(self, pts, progress_fn=None, interrupt=False):
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    npts = pts.shape[0]
+    if (self.occups.size == 0) or (npts == 0):
+      z = np.zeros(npts, dtype=np.float64)
+      return (z, z.copy())
+    ao_cb = (lambda txt, **kw: _emit_progress(progress_fn, str(txt))) if (progress_fn is not None) else None
+    return eval_qtaim_elf_and_lol(
+      self.orb, pts, self.spin_channels, callback=ao_cb, interrupt=interrupt
     )
 
 
@@ -5875,16 +5893,20 @@ def compute_molecular_graph(field, grid_info=None, accuracy='Medium', progress_f
 # ==============================================================================
 
 import csv
+import pickle
+import shutil
 import time
+from collections import OrderedDict
 from functools import partial
 
+from pegamoid import __appname__
 from pegamoid.importqt import (
   Qt, QtCore, QThread, QTimer, QSize, QColor, QBrush, QKeySequence,
   QApplication, QMainWindow, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
   QHeaderView, QMessageBox, QPushButton, QLabel, QShortcut, QTableWidgetItem,
   QVBoxLayout, QWhatsThis, uic, exec_qt, qt_to_qsize,
 )
-from pegamoid.functions import background_color, fix_box, qt_to_py, qt_to_bool
+from pegamoid.functions import background_color, fix_box, parse_size, qt_to_py, qt_to_bool
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper,
   get_input_type, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
@@ -5893,6 +5915,330 @@ from pegamoid.widgets import SimpleVTK, ScrollMessageBox
 from pegamoid.dialogs import TakeScreenshot
 
 _Signal = getattr(QtCore, 'Signal', None) or getattr(QtCore, 'pyqtSignal')
+
+
+def _to_cube_ascii(text):
+  s = str(text or '').replace('\r', ' ').replace('\n', ' ')
+  s = s.replace(u'–', '-').replace(u'—', '-').replace(u'−', '-').replace(u'→', '->')
+  return s.encode('ascii', 'replace').decode('ascii')
+
+
+def _dir_nbytes(dirpath):
+  if (not dirpath) or (not os.path.isdir(dirpath)):
+    return 0
+  tot = 0
+  for root_d, _, files in os.walk(dirpath):
+    for fn in files:
+      try:
+        tot += os.path.getsize(os.path.join(root_d, fn))
+      except OSError:
+        pass
+  return tot
+
+
+def _estimate_cache_nbytes(obj, _seen=None):
+  if (_seen is None):
+    _seen = set()
+  if isinstance(obj, np.ndarray):
+    base = obj.base if (isinstance(obj.base, np.ndarray)) else obj
+    bid = id(base)
+    if (bid in _seen):
+      return 64
+    _seen.add(bid)
+    return int(base.nbytes) + 64
+  if isinstance(obj, dict):
+    oid = id(obj)
+    if (oid in _seen):
+      return 0
+    _seen.add(oid)
+    return 64 + sum(_estimate_cache_nbytes(k, _seen) + _estimate_cache_nbytes(v, _seen) for k, v in obj.items())
+  if isinstance(obj, (list, tuple)):
+    oid = id(obj)
+    if (oid in _seen):
+      return 0
+    _seen.add(oid)
+    return 56 + sum(_estimate_cache_nbytes(v, _seen) for v in obj)
+  if isinstance(obj, (str, bytes)):
+    return len(obj) + 48
+  return 28
+
+
+def _clone_qtaim_state_shallow(st):
+  if (st is None):
+    return None
+  out = dict(st)
+  cp_list = st.get('cps')
+  if (cp_list is not None):
+    out['cps'] = [dict(c, connected_cps=list(c.get('connected_cps', ()))) for c in cp_list]
+  if (st.get('counts') is not None):
+    out['counts'] = dict(st['counts'])
+  if (st.get('basin_electrons') is not None):
+    out['basin_electrons'] = dict(st['basin_electrons'])
+  return out
+
+
+def _make_vtk_volume_from_3d(ngrid, origin, spacing, tr_or_mat4, arr_3d):
+  img = vtk.vtkImageData()
+  img.SetDimensions(*ngrid)
+  img.SetOrigin(*origin)
+  img.SetSpacing(*spacing)
+  flat = np.ascontiguousarray(np.asarray(arr_3d, dtype=np.float64).ravel(order='F'), dtype=np.float64)
+  vtk_arr = numpy_support.numpy_to_vtk(flat, deep=True, array_type=vtk.VTK_DOUBLE)
+  vtk_arr.SetName('Values')
+  img.GetPointData().SetScalars(vtk_arr)
+  tr = vtk.vtkTransform()
+  if isinstance(tr_or_mat4, np.ndarray):
+    mat = vtk.vtkMatrix4x4()
+    for r in range(4):
+      for c in range(4):
+        mat.SetElement(r, c, float(tr_or_mat4[r, c]))
+    tr.SetMatrix(mat)
+  else:
+    tr.DeepCopy(tr_or_mat4)
+  return (img, tr)
+
+
+def _extract_vtk_volume_geometry(img, tr):
+  ng = [0, 0, 0]
+  img.GetDimensions(ng)
+  orig = tuple(float(v) for v in img.GetOrigin())
+  spac = tuple(float(v) for v in img.GetSpacing())
+  m = tr.GetMatrix()
+  mat4 = np.array([[m.GetElement(r, c) for c in range(4)] for r in range(4)], dtype=np.float64)
+  return (tuple(int(n) for n in ng), orig, spac, mat4)
+
+
+class _AnalysisStateCache(object):
+  """Two-tier LRU cache (in-memory RAM + scratch disk spillover) for per-state Analysis results."""
+
+  def __init__(self, win):
+    self._win = win
+    self._orb_token = None
+    self._ram = OrderedDict()   # key -> (payload, nbytes)
+    self._disk = OrderedDict()  # key -> (filepath, nbytes)
+    self._ram_bytes = 0
+    self._disk_bytes = 0
+    self._seq = 0
+    self._test_ram_budget = None
+    self._test_disk_budget = None
+
+  def set_test_budgets(self, ram_bytes=None, disk_bytes=None):
+    self._test_ram_budget = ram_bytes
+    self._test_disk_budget = disk_bytes
+    self.enforce_budgets()
+
+  def _cache_dir(self, create=False):
+    main = self._win.parent() if (self._win is not None) else None
+    tmpdir = getattr(main, '_tmpdir', None) if (main is not None) else None
+    if (not tmpdir) or (not os.path.isdir(tmpdir)):
+      return None
+    cdir = os.path.join(tmpdir, 'analysis_cache')
+    if create and (not os.path.isdir(cdir)):
+      os.makedirs(cdir, exist_ok=True)
+      try:
+        os.chmod(cdir, 0o755)
+      except OSError:
+        pass
+    return cdir
+
+  def _ram_budget_bytes(self):
+    if (self._test_ram_budget is not None):
+      return max(0, int(self._test_ram_budget))
+    env_override = os.environ.get('PEGAMOID_ANALYSIS_RAM_CACHE', '').strip()
+    if env_override:
+      parsed = parse_size(env_override)
+      if (parsed is not None):
+        return max(0, int(parsed))
+    avail = None
+    try:
+      with open('/proc/meminfo', 'r') as f:
+        for line in f:
+          if line.startswith('MemAvailable:'):
+            avail = int(line.split()[1]) * 1024
+            break
+    except Exception:
+      pass
+    if (avail is None):
+      try:
+        avail = int(os.sysconf('SC_AVPHYS_PAGES')) * int(os.sysconf('SC_PAGE_SIZE'))
+      except Exception:
+        avail = 1024 * (2 ** 20)
+    reserve = 512 * (2 ** 20)
+    return min(512 * (2 ** 20), max(0, int(0.20 * max(0, avail - reserve))))
+
+  def _disk_budget_bytes(self):
+    if (self._test_disk_budget is not None):
+      return max(0, int(self._test_disk_budget))
+    main = self._win.parent() if (self._win is not None) else None
+    if (main is None) or (not getattr(main, 'use_scratch', False)):
+      return 0
+    tmpdir = getattr(main, '_tmpdir', None)
+    if (not tmpdir) or (not os.path.isdir(tmpdir)):
+      return 0
+    other_used = 0
+    for attr in ('_cache_file', '_mo_cache', '_dens_cache'):
+      mm = getattr(main, attr, None)
+      if (mm is not None):
+        other_used += int(mm.nbytes)
+    other_used += _dir_nbytes(os.path.join(tmpdir, 'cupy_cache'))
+    max_scratch = (getattr(main, 'scratchsize', None) or {}).get('max')
+    if (max_scratch is None):
+      return 0
+    quota_allow = max(0, int(max_scratch) - other_used)
+    try:
+      free_fs = int(shutil.disk_usage(tmpdir).free)
+      fs_allow = max(0, free_fs - 256 * (2 ** 20))
+    except Exception:
+      fs_allow = quota_allow
+    return min(quota_allow, fs_allow)
+
+  def ensure_orb_token(self, orb_token):
+    if (orb_token != self._orb_token):
+      self.clear()
+      self._orb_token = orb_token
+
+  def clear(self):
+    self._ram.clear()
+    self._ram_bytes = 0
+    self.purge_disk()
+    self._orb_token = None
+
+  def purge_disk(self):
+    for _, (fpath, _) in list(self._disk.items()):
+      try:
+        if os.path.isfile(fpath):
+          os.remove(fpath)
+      except OSError:
+        pass
+    self._disk.clear()
+    self._disk_bytes = 0
+    cdir = self._cache_dir(create=False)
+    if (cdir is not None) and os.path.isdir(cdir):
+      shutil.rmtree(cdir, ignore_errors=True)
+
+  def remove(self, key):
+    if (key in self._ram):
+      _, nb = self._ram.pop(key)
+      self._ram_bytes = max(0, self._ram_bytes - nb)
+    if (key in self._disk):
+      fpath, fnb = self._disk.pop(key)
+      self._disk_bytes = max(0, self._disk_bytes - fnb)
+      try:
+        if os.path.isfile(fpath):
+          os.remove(fpath)
+      except OSError:
+        pass
+
+  def _spill_to_disk(self, key, payload):
+    disk_budget = self._disk_budget_bytes()
+    if (disk_budget <= 0):
+      return False
+    cdir = self._cache_dir(create=True)
+    if (cdir is None):
+      return False
+    try:
+      blob = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+      return False
+    fnb = len(blob)
+    if (fnb > disk_budget):
+      return False
+    while self._disk and ((self._disk_bytes + fnb) > disk_budget):
+      old_k, (old_p, old_nb) = self._disk.popitem(last=False)
+      self._disk_bytes = max(0, self._disk_bytes - old_nb)
+      try:
+        if os.path.isfile(old_p):
+          os.remove(old_p)
+      except OSError:
+        pass
+    self._seq += 1
+    fpath = os.path.join(cdir, 'entry_{0}.pkl'.format(self._seq))
+    try:
+      with open(fpath, 'wb') as f:
+        f.write(blob)
+      try:
+        os.chmod(fpath, 0o644)
+      except OSError:
+        pass
+    except OSError:
+      return False
+    self._disk[key] = (fpath, fnb)
+    self._disk_bytes += fnb
+    return True
+
+  def enforce_budgets(self):
+    ram_budget = self._ram_budget_bytes()
+    while self._ram and (self._ram_bytes > ram_budget):
+      old_k, (old_payload, old_nb) = self._ram.popitem(last=False)
+      self._ram_bytes = max(0, self._ram_bytes - old_nb)
+      self._spill_to_disk(old_k, old_payload)
+    disk_budget = self._disk_budget_bytes()
+    if (disk_budget <= 0):
+      if self._disk:
+        self.purge_disk()
+    else:
+      while self._disk and (self._disk_bytes > disk_budget):
+        _, (old_p, old_nb) = self._disk.popitem(last=False)
+        self._disk_bytes = max(0, self._disk_bytes - old_nb)
+        try:
+          if os.path.isfile(old_p):
+            os.remove(old_p)
+        except OSError:
+          pass
+
+  def put(self, key, payload):
+    if (key is None) or (payload is None):
+      return
+    self.remove(key)
+    nb = _estimate_cache_nbytes(payload)
+    ram_budget = self._ram_budget_bytes()
+    if (nb <= ram_budget):
+      while self._ram and ((self._ram_bytes + nb) > ram_budget):
+        old_k, (old_payload, old_nb) = self._ram.popitem(last=False)
+        self._ram_bytes = max(0, self._ram_bytes - old_nb)
+        self._spill_to_disk(old_k, old_payload)
+      self._ram[key] = (payload, nb)
+      self._ram_bytes += nb
+      self.enforce_budgets()
+    else:
+      self._spill_to_disk(key, payload)
+
+  def get(self, key):
+    if (key is None):
+      return None
+    if (key in self._ram):
+      self._ram.move_to_end(key)
+      return self._ram[key][0]
+    if (key in self._disk):
+      fpath, fnb = self._disk.pop(key)
+      self._disk_bytes = max(0, self._disk_bytes - fnb)
+      payload = None
+      try:
+        with open(fpath, 'rb') as f:
+          payload = pickle.load(f)
+      except Exception:
+        payload = None
+      try:
+        if os.path.isfile(fpath):
+          os.remove(fpath)
+      except OSError:
+        pass
+      if (payload is not None):
+        self.put(key, payload)
+      return payload
+    return None
+
+  def find_any_topology(self, dens_sig, preferred_acc='Medium'):
+    if (dens_sig is None):
+      return None
+    pref_key = ('topo', dens_sig, preferred_acc)
+    hit = self.get(pref_key)
+    if (hit is not None):
+      return hit
+    for k in list(reversed(self._ram)) + list(reversed(self._disk)):
+      if isinstance(k, tuple) and (len(k) == 3) and (k[0] == 'topo') and (k[1] == dens_sig):
+        return self.get(k)
+    return None
 
 _CP_COLORS = {
   'NCP': (0.18, 0.38, 0.86),
@@ -7545,7 +7891,7 @@ class QTAIMWorker(QThread):
   def __init__(self, field, state=None, accuracy='Medium',
                need_density_grid=False, grid_points_xyz=None, grid_dims=None,
                ao_cache=None, quad_data=None,
-               need_laplacian_grid=False, num_laplacian=False,
+               need_laplacian_grid=False, num_laplacian=False, need_elf_lol_grid=False,
                need_cps=False, need_bond_paths=False, need_ring_paths=False,
                need_cage_paths=False, need_basins=False, merge_ias=True,
                grid_info=None, box_spec=None, parent=None):
@@ -7560,6 +7906,7 @@ class QTAIMWorker(QThread):
     self.quad_data = quad_data
     self.need_laplacian_grid = need_laplacian_grid
     self.num_laplacian = bool(num_laplacian)
+    self.need_elf_lol_grid = bool(need_elf_lol_grid)
     self.need_cps = need_cps
     self.need_bond_paths = need_bond_paths
     self.need_ring_paths = need_ring_paths
@@ -7639,6 +7986,18 @@ class QTAIMWorker(QThread):
           self.finished_result.emit(None, 'Interrupted.')
           return
 
+      elf_flat = None
+      lol_flat = None
+      if self.need_elf_lol_grid and (self.box_spec is not None) and getattr(self.field, 'is_analytical', False):
+        pts_el = self.grid_points_xyz if (self.grid_points_xyz is not None) else build_grid_points_from_box_spec(self.box_spec)
+        cancel_proxy = _BoolCancelProxy(self.is_interrupted)
+        elf_flat, lol_flat = self.field.evaluate_elf_and_lol(
+          pts_el, progress_fn=self._emit_progress_msg, interrupt=cancel_proxy
+        )
+        if self._interrupted:
+          self.finished_result.emit(None, 'Interrupted.')
+          return
+
       any_qtaim = (
         self.need_cps or self.need_bond_paths or self.need_ring_paths
         or self.need_cage_paths or self.need_basins
@@ -7686,6 +8045,8 @@ class QTAIMWorker(QThread):
         'quad_data': quad_data,
         'lapl_flat': lapl_flat,
         'lapl_is_num': lapl_is_num,
+        'elf_flat': elf_flat,
+        'lol_flat': lol_flat,
         'state': stage_res,
       }, '')
     except Exception as exc:
@@ -7779,7 +8140,10 @@ class QTAIMWindow(QMainWindow):
     self._has_saved_size = False
     self._applying_default_size = False
     if (parent is not None) and hasattr(parent, 'settings'):
-      sz = qt_to_qsize(parent.settings.value('QTAIM/size'))
+      raw_sz = parent.settings.value('Analysis/size')
+      if (raw_sz is None):
+        raw_sz = parent.settings.value('QTAIM/size')
+      sz = qt_to_qsize(raw_sz)
       if (sz is not None):
         self._saved_size = sz
         self._has_saved_size = True
@@ -7804,7 +8168,10 @@ class QTAIMWindow(QMainWindow):
     self._isovalue = 0.05
     self._opacity = 0.40
 
-    # Independent Laplacian isosurface properties (colors & shading synced from MainWindow.textureDock)
+    # Independent secondary scalar field (Laplacian / 1-RDM ELF / LOL) isosurface properties
+    # (colors & shading synced from MainWindow.textureDock)
+    self._sec_field = 'lapl'
+    self._sec_values = {'lapl': 0.5, 'elf': 0.75, 'lol': 0.55}
     self._lapl_minval = 1e-6
     self._lapl_maxval = 100.0
     self._lapl_isovalue = 0.5
@@ -7839,12 +8206,22 @@ class QTAIMWindow(QMainWindow):
     self._laplacian_img = None
     self._laplacian_transform = None
     self._laplacian_3d = None
+    self._lapl_ana_3d = None
+    self._lapl_num_3d = None
     self._laplacian_is_num = False
     self._laplacian_computed_num = None
+    self._elf_img = None
+    self._elf_transform = None
+    self._elf_3d = None
+    self._lol_img = None
+    self._lol_transform = None
+    self._lol_3d = None
+    self._built_sec_field_img_id = None
     self._quad_data = None
     self._box_spec = None
     self._field_label = ''
     self._total_electrons = 0.0
+    self._state_cache = _AnalysisStateCache(self)
 
     # Density surface pipeline & selected-attractor surface patch cache
     self._surf_normals_filter = None
@@ -7930,10 +8307,14 @@ class QTAIMWindow(QMainWindow):
     self.cancelButton.setEnabled(False)
     self.cancelButton.hide()
     self.cancelButton.setShortcut('Esc')
-    self.cancelButton.setToolTip('Interrupt current QTAIM calculation (Esc)')
+    self.cancelButton.setToolTip('Interrupt current calculation (Esc)')
     self.statusBar().addWidget(self.statusLabel)
     self.statusBar().addPermanentWidget(self.cancelButton)
     self.statusBar().setStyleSheet('QStatusBar::item{border:0};')
+
+    self.secondaryFieldCombo.setItemData(0, 'lapl')
+    self.secondaryFieldCombo.setItemData(1, 'elf')
+    self.secondaryFieldCombo.setItemData(2, 'lol')
 
     self.laplacianSignCombo.addItem('+', (True, False))
     self.laplacianSignCombo.addItem('−', (False, True))
@@ -8087,7 +8468,7 @@ class QTAIMWindow(QMainWindow):
 
     if (self._density_img is not None) and (self.surface is None):
       self._build_density_surface_actor()
-    if (self._laplacian_img is not None) and (self.laplacian_surface is None):
+    if (self._active_secondary_volume()[0] is not None) and (self.laplacian_surface is None):
       self._build_laplacian_surface_actor()
     if self.gradientBox.isChecked() and (self._density_img is not None) and (self.gradient is None):
       self._rebuild_or_update_gradient(render=False)
@@ -8179,6 +8560,7 @@ class QTAIMWindow(QMainWindow):
         self.surface = None
         self.laplacian_surface = None
         self._lapl_lut = None
+        self._built_sec_field_img_id = None
         self.gradient = None
         self._grad_built_sig = None
         self._panel_actor = None
@@ -8233,6 +8615,7 @@ class QTAIMWindow(QMainWindow):
 
     self.useInMainAction.triggered.connect(self.apply_to_main_window)
     self.exportCsvAction.triggered.connect(self.export_csv)
+    self.saveCubeAction.triggered.connect(self.save_cube)
     self.screenshotAction.triggered.connect(self.show_screenshot)
     self.closeAction.triggered.connect(self.close)
     self.orthographicAction.triggered.connect(self._toggle_orthographic)
@@ -8281,13 +8664,18 @@ class QTAIMWindow(QMainWindow):
     self.opacityBox.textChanged.connect(partial(self._on_opacity_box_changed, False))
     self.opacityBox.editingFinished.connect(partial(self._on_opacity_box_changed, True))
 
-    # Independent Laplacian isosurface controls & shortcuts
+    # Independent secondary scalar field (Laplacian / 1-RDM ELF / LOL) controls & shortcuts
     self.laplacianShortcut = QShortcut(QKeySequence('Ctrl+Shift+L'), self)
     self.laplacianShortcut.activated.connect(self.toggle_numerical_laplacian)
+    self.prevSecFieldShortcut = QShortcut(QKeySequence('Alt+PgUp'), self)
+    self.prevSecFieldShortcut.activated.connect(partial(self._cycle_secondary_field, -1))
+    self.nextSecFieldShortcut = QShortcut(QKeySequence('Alt+PgDown'), self)
+    self.nextSecFieldShortcut.activated.connect(partial(self._cycle_secondary_field, +1))
     self.prevLaplSignShortcut = QShortcut(QKeySequence('Ctrl+Shift+PgUp'), self)
     self.prevLaplSignShortcut.activated.connect(partial(self._cycle_laplacian_sign, -1))
     self.nextLaplSignShortcut = QShortcut(QKeySequence('Ctrl+Shift+PgDown'), self)
     self.nextLaplSignShortcut.activated.connect(partial(self._cycle_laplacian_sign, +1))
+    self.secondaryFieldCombo.currentIndexChanged.connect(self._on_secondary_field_changed)
     self.laplacianBox.toggled.connect(self._on_laplacian_toggled)
     self.laplacianSignCombo.currentIndexChanged.connect(self._on_laplacian_sign_changed)
     self.laplacianValueSlider.valueChanged.connect(self._on_lapl_value_slider_changed)
@@ -8435,7 +8823,7 @@ class QTAIMWindow(QMainWindow):
   def show_error(self, error):
     msg = QMessageBox(self)
     msg.setIcon(QMessageBox.Critical)
-    msg.setWindowTitle('QTAIM Error')
+    msg.setWindowTitle('Analysis Error')
     msg.setText(str(error))
     msg.setStandardButtons(QMessageBox.Ok)
     exec_qt(msg)
@@ -8460,11 +8848,12 @@ class QTAIMWindow(QMainWindow):
   def _populate_density_combo_for_file(self):
     main = self.parent()
     orb = getattr(main, 'orbitals', None) if (main is not None) else None
-    orb_id = id(orb) if (orb is not None) else None
-    if (orb_id == self._populated_orb_id):
+    orb_token = (id(orb), getattr(orb, 'file', ''), getattr(orb, 'inporb', None)) if (orb is not None) else None
+    self._state_cache.ensure_orb_token(orb_token)
+    if (orb_token == self._populated_orb_id):
       return
 
-    self._populated_orb_id = orb_id
+    self._populated_orb_id = orb_token
     is_grid = bool(getattr(main, 'isGrid', False)) if (main is not None) else False
     choices = list_state_densities(orb, is_grid=is_grid) if (orb is not None) else []
     self._density_choices = choices
@@ -8501,6 +8890,7 @@ class QTAIMWindow(QMainWindow):
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
     self.selected_cp_idx = None
+    self._restore_topology_from_cache(self._density_signature, self._box_spec)
     self._populate_table()
     self._update_summary_labels()
     self._update_surface_visibility_state(render=False)
@@ -8722,15 +9112,116 @@ class QTAIMWindow(QMainWindow):
     if render:
       self.vtk_update()
 
-  # --- Independent Laplacian Isosurface & Accuracy-Driven Gradient Streamlines ---
+  # --- Secondary Scalar Field (Laplacian / 1-RDM ELF / LOL) & Gradient Streamlines ---
+
+  def _current_secondary_field(self):
+    idx = self.secondaryFieldCombo.currentIndex()
+    if (idx == 1):
+      return 'elf'
+    if (idx == 2):
+      return 'lol'
+    return 'lapl'
+
+  def _active_secondary_volume(self):
+    sec = self._current_secondary_field()
+    if (sec == 'elf'):
+      return (self._elf_img, self._elf_transform, self._elf_3d, False)
+    if (sec == 'lol'):
+      return (self._lol_img, self._lol_transform, self._lol_3d, False)
+    return (self._laplacian_img, self._laplacian_transform, self._laplacian_3d, self._laplacian_is_num)
+
+  def _update_secondary_field_availability(self, is_analytical):
+    allow_kin = bool(is_analytical)
+    model = self.secondaryFieldCombo.model()
+    for idx, base_tip in (
+      (1, '1-RDM Electron Localization Function (Savin / Kohout–Savin kinetic formulation)'),
+      (2, 'Localized-Orbital Locator (Schmider–Becke 1-RDM kinetic formulation)'),
+    ):
+      it = model.item(idx) if (model is not None) else None
+      if (it is not None):
+        it.setEnabled(allow_kin)
+      tip = base_tip if allow_kin else (base_tip + ' — unavailable for precomputed grid files')
+      self.secondaryFieldCombo.setItemData(idx, tip, Qt.ToolTipRole)
+    if (not allow_kin) and (self.secondaryFieldCombo.currentIndex() != 0):
+      self.secondaryFieldCombo.setCurrentIndex(0)
+
+  def _cycle_secondary_field(self, step):
+    cnt = self.secondaryFieldCombo.count()
+    if (cnt <= 1) or (not self.secondaryFieldCombo.isEnabled()):
+      return
+    model = self.secondaryFieldCombo.model()
+    cur = self.secondaryFieldCombo.currentIndex()
+    for k in range(1, cnt + 1):
+      nxt = (cur + step * k) % cnt
+      it = model.item(nxt) if (model is not None) else None
+      if (it is None) or it.isEnabled():
+        if (nxt != cur):
+          self.secondaryFieldCombo.setCurrentIndex(nxt)
+        break
 
   def _update_laplacian_mode_label(self):
-    if self.num_laplacian:
-      self.laplacianLabel.setText('Laplacian (num.):')
-      self.laplacianBox.setToolTip('Compute and display numerical Laplacian (∇²ρ) isosurface (Ctrl+Shift+L for analytical)')
+    lapl_txt = 'Laplacian (num.)' if self.num_laplacian else 'Laplacian'
+    if (self.secondaryFieldCombo.itemText(0) != lapl_txt):
+      self.secondaryFieldCombo.setItemText(0, lapl_txt)
+    sec = self._current_secondary_field()
+    self._sec_field = sec
+    is_lapl = (sec == 'lapl')
+    self.laplacianSignCombo.setEnabled(is_lapl)
+    self.laplacianValueSlider.setInvertedAppearance(is_lapl)
+    self.laplacianValueSlider.setInvertedControls(is_lapl)
+    if is_lapl:
+      if self.num_laplacian:
+        self.laplacianBox.setToolTip('Compute and display numerical Laplacian (∇²ρ) isosurface (Ctrl+Shift+L for analytical)')
+        self.saveCubeAction.setToolTip('Save numerical Laplacian volume in cube format')
+      else:
+        self.laplacianBox.setToolTip('Compute and display analytical Laplacian (∇²ρ) isosurface (Ctrl+Shift+L for numerical)')
+        self.saveCubeAction.setToolTip('Save analytical Laplacian volume in cube format')
+      self.saveCubeAction.setText('Save Laplacian c&ube...')
+      self.laplacianValueSlider.setToolTip('Set magnitude for the Laplacian isosurface (inverse log scale)')
+      self.laplacianValueBox.setToolTip('Laplacian isovalue |∇²ρ| (a.u.)')
+    elif (sec == 'elf'):
+      self.laplacianBox.setToolTip('Compute and display 1-RDM Electron Localization Function (1-RDM ELF) isosurface')
+      self.saveCubeAction.setText('Save 1-RDM ELF c&ube...')
+      self.saveCubeAction.setToolTip('Save 1-RDM ELF volume in cube format')
+      self.laplacianValueSlider.setToolTip('Set 1-RDM ELF isovalue in [0, 1] (linear scale)')
+      self.laplacianValueBox.setToolTip('1-RDM ELF isovalue (0–1)')
     else:
-      self.laplacianLabel.setText('Laplacian:')
-      self.laplacianBox.setToolTip('Compute and display analytical Laplacian (∇²ρ) isosurface (Ctrl+Shift+L for numerical)')
+      self.laplacianBox.setToolTip('Compute and display Localized-Orbital Locator (LOL) isosurface')
+      self.saveCubeAction.setText('Save LOL c&ube...')
+      self.saveCubeAction.setToolTip('Save LOL volume in cube format')
+      self.laplacianValueSlider.setToolTip('Set LOL isovalue in [0, 1] (linear scale)')
+      self.laplacianValueBox.setToolTip('LOL isovalue (0–1)')
+    self._update_save_cube_enabled()
+
+  def _on_secondary_field_changed(self, _idx):
+    self._sec_field = self._current_secondary_field()
+    self._update_laplacian_mode_label()
+    self._sync_lapl_value_widgets()
+    if (not self.ready):
+      return
+    act_img, _, _, _ = self._active_secondary_volume()
+    need_recompute = (act_img is None) or (
+      (self._sec_field == 'lapl') and (self._laplacian_computed_num != bool(self.num_laplacian))
+    )
+    if self.laplacianBox.isChecked():
+      if need_recompute:
+        if (self.laplacian_surface is not None):
+          self.laplacian_surface.VisibilityOff()
+          self.vtk_update()
+        self._ensure_needed_stages()
+        return
+      if (self.laplacian_surface is None) or (self._built_sec_field_img_id != id(act_img)):
+        self._build_laplacian_surface_actor()
+      else:
+        self._apply_laplacian_contours(render=False)
+        self.laplacian_surface.SetVisibility(True)
+      self.vtk_update()
+    else:
+      if (self.laplacian_surface is not None) and ((act_img is None) or (self._built_sec_field_img_id != id(act_img))):
+        if (self.ren is not None):
+          self.ren.RemoveActor(self.laplacian_surface)
+        self.laplacian_surface = None
+        self._built_sec_field_img_id = None
 
   def toggle_numerical_laplacian(self):
     self.num_laplacian = not self.num_laplacian
@@ -8740,7 +9231,14 @@ class QTAIMWindow(QMainWindow):
     self._update_laplacian_mode_label()
     mode_txt = 'numerical' if self.num_laplacian else 'analytical'
     self.setStatus('Switched to {0} Laplacian.'.format(mode_txt), force=True)
-    if self.laplacianBox.isChecked():
+    want_num = bool(self.num_laplacian)
+    cached_l3d = self._lapl_num_3d if want_num else self._lapl_ana_3d
+    if (cached_l3d is not None) and (self._density_img is not None) and (self._density_transform is not None):
+      ng, orig, spac, mat4 = _extract_vtk_volume_geometry(self._density_img, self._density_transform)
+      l_img, l_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, cached_l3d)
+      self._install_laplacian_volume(l_img, l_tr, cached_l3d, is_numerical=want_num, save_cache=False)
+      return
+    if self.laplacianBox.isChecked() and (self._current_secondary_field() == 'lapl'):
       self._ensure_needed_stages()
 
   def _cycle_laplacian_sign(self, step):
@@ -8758,37 +9256,53 @@ class QTAIMWindow(QMainWindow):
 
   @property
   def lapl_isovalue(self):
-    return self._lapl_isovalue
+    sec = self._current_secondary_field()
+    return float(self._sec_values.get(sec, self._lapl_isovalue))
 
   @lapl_isovalue.setter
   def lapl_isovalue(self, value):
-    val = float(np.clip(value, self._lapl_minval, max(self._lapl_maxval, self._lapl_minval * 1.1)))
-    self._lapl_isovalue = val
+    sec = self._current_secondary_field()
+    if (sec == 'lapl'):
+      val = float(np.clip(value, self._lapl_minval, max(self._lapl_maxval, self._lapl_minval * 1.1)))
+      self._lapl_isovalue = val
+    else:
+      val = float(np.clip(value, 0.0, 1.0))
+    self._sec_values[sec] = val
     self._sync_lapl_value_widgets()
     self._apply_laplacian_contours(render=True)
 
   def _sync_lapl_value_widgets(self):
-    logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
-    reldist = np.clip(math.log(max(self._lapl_isovalue, self._lapl_minval) / max(self._lapl_minval, 1e-30)) / logrange, 0.0, 1.0)
+    sec = self._current_secondary_field()
+    cur_val = float(self._sec_values.get(sec, self._lapl_isovalue))
     smin = self.laplacianValueSlider.minimum()
     smax = self.laplacianValueSlider.maximum()
+    if (sec == 'lapl'):
+      logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
+      reldist = np.clip(math.log(max(cur_val, self._lapl_minval) / max(self._lapl_minval, 1e-30)) / logrange, 0.0, 1.0)
+    else:
+      reldist = float(np.clip(cur_val, 0.0, 1.0))
     sval = int(round(smin + reldist * (smax - smin)))
     self.laplacianValueSlider.blockSignals(True)
     self.laplacianValueSlider.setValue(sval)
     self.laplacianValueSlider.blockSignals(False)
     if (not self.laplacianValueBox.hasFocus()):
-      fix_box(self.laplacianValueBox, '{0:.4g}'.format(self._lapl_isovalue))
+      fix_box(self.laplacianValueBox, '{0:.4g}'.format(cur_val))
 
   def _apply_laplacian_contours(self, render=True):
     if (self.laplacian_surface is not None):
       contour = get_input_type(self.laplacian_surface.GetMapper(), IMAGE_CONTOUR_TYPES)
       if (contour is not None):
-        show_pos, show_neg = self._laplacian_sign_flags()
-        vals = []
-        if show_pos:
-          vals.append(+self._lapl_isovalue)
-        if show_neg:
-          vals.append(-self._lapl_isovalue)
+        sec = self._current_secondary_field()
+        cur_val = float(self._sec_values.get(sec, self._lapl_isovalue))
+        if (sec == 'lapl'):
+          show_pos, show_neg = self._laplacian_sign_flags()
+          vals = []
+          if show_pos:
+            vals.append(+cur_val)
+          if show_neg:
+            vals.append(-cur_val)
+        else:
+          vals = [+cur_val]
         contour.SetNumberOfContours(len(vals))
         for i, v in enumerate(vals):
           contour.SetValue(i, v)
@@ -8798,17 +9312,26 @@ class QTAIMWindow(QMainWindow):
   def _on_lapl_value_slider_changed(self, value):
     smin = self.laplacianValueSlider.minimum()
     smax = self.laplacianValueSlider.maximum()
-    logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
     reldist = float(value - smin) / max(1, smax - smin)
-    self.lapl_isovalue = self._lapl_minval * math.exp(reldist * logrange)
+    if (self._current_secondary_field() == 'lapl'):
+      logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
+      self.lapl_isovalue = self._lapl_minval * math.exp(reldist * logrange)
+    else:
+      self.lapl_isovalue = float(np.clip(reldist, 0.0, 1.0))
 
   def _on_lapl_value_box_changed(self, fix=False, _txt=None):
+    sec = self._current_secondary_field()
     try:
       val = float(self.laplacianValueBox.text())
-      if (val > 0.0) and (not fix):
-        self._lapl_isovalue = val
-        logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
-        reldist = np.clip(math.log(max(val, self._lapl_minval) / max(self._lapl_minval, 1e-30)) / logrange, 0.0, 1.0)
+      valid = (val > 0.0) if (sec == 'lapl') else (0.0 <= val <= 1.0)
+      if valid and (not fix):
+        self._sec_values[sec] = val
+        if (sec == 'lapl'):
+          self._lapl_isovalue = val
+          logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
+          reldist = np.clip(math.log(max(val, self._lapl_minval) / max(self._lapl_minval, 1e-30)) / logrange, 0.0, 1.0)
+        else:
+          reldist = float(np.clip(val, 0.0, 1.0))
         smin = self.laplacianValueSlider.minimum()
         smax = self.laplacianValueSlider.maximum()
         self.laplacianValueSlider.blockSignals(True)
@@ -8818,7 +9341,7 @@ class QTAIMWindow(QMainWindow):
     except Exception:
       pass
     if fix:
-      fix_box(self.laplacianValueBox, '{0:.4g}'.format(self._lapl_isovalue))
+      fix_box(self.laplacianValueBox, '{0:.4g}'.format(self.lapl_isovalue))
 
   @property
   def lapl_opacity(self):
@@ -8864,10 +9387,15 @@ class QTAIMWindow(QMainWindow):
 
   def _on_laplacian_toggled(self, checked):
     if checked:
-      if (self._laplacian_img is None) or (self._laplacian_computed_num != bool(self.num_laplacian)):
+      sec = self._current_secondary_field()
+      act_img, _, _, _ = self._active_secondary_volume()
+      need_recompute = (act_img is None) or (
+        (sec == 'lapl') and (self._laplacian_computed_num != bool(self.num_laplacian))
+      )
+      if need_recompute:
         self._ensure_needed_stages()
         return
-      if (self.laplacian_surface is None):
+      if (self.laplacian_surface is None) or (self._built_sec_field_img_id != id(act_img)):
         self._build_laplacian_surface_actor()
     if (self.laplacian_surface is not None):
       self.laplacian_surface.SetVisibility(bool(checked))
@@ -8914,15 +9442,30 @@ class QTAIMWindow(QMainWindow):
     self._laplacian_img = None
     self._laplacian_transform = None
     self._laplacian_3d = None
+    self._lapl_ana_3d = None
+    self._lapl_num_3d = None
     self._laplacian_is_num = False
     self._laplacian_computed_num = None
+    self._elf_img = None
+    self._elf_transform = None
+    self._elf_3d = None
+    self._lol_img = None
+    self._lol_transform = None
+    self._lol_3d = None
+    self._built_sec_field_img_id = None
+    self._update_save_cube_enabled()
 
-  def _install_laplacian_volume(self, img, tr, lapl_3d, is_numerical=False):
+  def _install_laplacian_volume(self, img, tr, lapl_3d, is_numerical=False, save_cache=True):
     self._laplacian_img = img
     self._laplacian_transform = tr
     self._laplacian_3d = lapl_3d
-    self._laplacian_is_num = bool(is_numerical)
-    self._laplacian_computed_num = bool(is_numerical)
+    is_num = bool(is_numerical)
+    self._laplacian_is_num = is_num
+    self._laplacian_computed_num = is_num
+    if is_num:
+      self._lapl_num_3d = lapl_3d
+    else:
+      self._lapl_ana_3d = lapl_3d
 
     arr = np.asarray(lapl_3d, dtype=np.float64)
     abs_vals = np.abs(arr[np.isfinite(arr)])
@@ -8938,18 +9481,39 @@ class QTAIMWindow(QMainWindow):
       maxval = minval * 10.0
     self._lapl_minval = minval
     self._lapl_maxval = maxval
-    self._lapl_isovalue = float(np.clip(self._lapl_isovalue, self._lapl_minval, self._lapl_maxval))
-    self._sync_lapl_value_widgets()
+    self._lapl_isovalue = float(np.clip(self._sec_values['lapl'], self._lapl_minval, self._lapl_maxval))
+    self._sec_values['lapl'] = self._lapl_isovalue
+    if save_cache:
+      self._save_current_volumes_to_cache()
+    self._update_save_cube_enabled()
+    if (self._current_secondary_field() == 'lapl'):
+      self._sync_lapl_value_widgets()
+      self._build_laplacian_surface_actor()
+      self.vtk_update()
 
-    self._build_laplacian_surface_actor()
-    self.vtk_update()
+  def _install_elf_lol_volumes(self, elf_img, elf_tr, elf_3d, lol_img, lol_tr, lol_3d, save_cache=True):
+    self._elf_img = elf_img
+    self._elf_transform = elf_tr
+    self._elf_3d = elf_3d
+    self._lol_img = lol_img
+    self._lol_transform = lol_tr
+    self._lol_3d = lol_3d
+    if save_cache:
+      self._save_current_volumes_to_cache()
+    self._update_save_cube_enabled()
+    if (self._current_secondary_field() in ('elf', 'lol')):
+      self._sync_lapl_value_widgets()
+      self._build_laplacian_surface_actor()
+      self.vtk_update()
 
   def _build_laplacian_surface_actor(self):
-    if (self.ren is None) or (self._laplacian_img is None) or (self._laplacian_transform is None):
+    act_img, act_tr, _, act_is_num = self._active_secondary_volume()
+    if (self.ren is None) or (act_img is None) or (act_tr is None):
       return
     if (self.laplacian_surface is not None):
       self.ren.RemoveActor(self.laplacian_surface)
       self.laplacian_surface = None
+    self._built_sec_field_img_id = id(act_img)
 
     main = self.parent()
     tex = getattr(main, 'textureDock', None) if (main is not None) else None
@@ -8965,42 +9529,51 @@ class QTAIMWindow(QMainWindow):
       self._lapl_lut.SetTableValue(1, 0.67, 0.74, 0.82)
       self._lapl_lut.SetTableValue(2, 0.80, 0.87, 0.24)
     eps_f = float(np.finfo(float).eps)
-    self._lapl_lut.SetTableRange(-eps_f, eps_f)
+    is_nonneg = (self._current_secondary_field() in ('elf', 'lol'))
+    if is_nonneg:
+      self._lapl_lut.SetTableRange(-3.0 * eps_f, -eps_f)
+    else:
+      self._lapl_lut.SetTableRange(-eps_f, eps_f)
     self._lapl_lut.SetNanColor(1, 1, 1, 1)
 
     c = make_image_contour_filter()
-    ext = list(self._laplacian_img.GetExtent())
-    if self._laplacian_is_num and ((ext[1] - ext[0]) >= 2) and ((ext[3] - ext[2]) >= 2) and ((ext[5] - ext[4]) >= 2):
+    ext = list(act_img.GetExtent())
+    if act_is_num and ((ext[1] - ext[0]) >= 2) and ((ext[3] - ext[2]) >= 2) and ((ext[5] - ext[4]) >= 2):
       voi = vtk.vtkExtractVOI()
-      _set_vtk_input(voi, self._laplacian_img)
+      _set_vtk_input(voi, act_img)
       voi.SetVOI([ext[0] + 1, ext[1] - 1, ext[2] + 1, ext[3] - 1, ext[4] + 1, ext[5] - 1])
       c.SetInputConnection(voi.GetOutputPort())
     else:
-      _set_vtk_input(c, self._laplacian_img)
+      _set_vtk_input(c, act_img)
 
     t = vtk.vtkTransformPolyDataFilter()
-    t.SetTransform(self._laplacian_transform)
+    t.SetTransform(act_tr)
     t.SetInputConnection(c.GetOutputPort())
 
-    pos = vtk.vtkClipPolyData()
-    pos.SetInputConnection(t.GetOutputPort())
-    neg = vtk.vtkClipPolyData()
-    neg.InsideOutOn()
-    neg.SetInputConnection(t.GetOutputPort())
-    rvneg = vtk.vtkReverseSense()
-    rvneg.SetInputConnection(neg.GetOutputPort())
-    rvneg.ReverseCellsOn()
-    rvneg.ReverseNormalsOn()
-    fix_normals = vtkRenameArrayFilter()
-    fix_normals.SetInputConnection(rvneg.GetOutputPort())
-    fix_normals.SetIndex(1)
-    fix_normals.SetName('Normals')
-    tot = vtk.vtkAppendPolyData()
-    tot.AddInputConnection(pos.GetOutputPort())
-    tot.AddInputConnection(fix_normals.GetOutputPort())
-    rv = vtk.vtkReverseSense()
-    rv.SetInputConnection(tot.GetOutputPort())
-    rv.SetReverseCells(self._laplacian_transform.GetMatrix().Determinant() < 0)
+    if is_nonneg:
+      rv = vtk.vtkReverseSense()
+      rv.SetInputConnection(t.GetOutputPort())
+      rv.SetReverseCells(act_tr.GetMatrix().Determinant() < 0)
+    else:
+      pos = vtk.vtkClipPolyData()
+      pos.SetInputConnection(t.GetOutputPort())
+      neg = vtk.vtkClipPolyData()
+      neg.InsideOutOn()
+      neg.SetInputConnection(t.GetOutputPort())
+      rvneg = vtk.vtkReverseSense()
+      rvneg.SetInputConnection(neg.GetOutputPort())
+      rvneg.ReverseCellsOn()
+      rvneg.ReverseNormalsOn()
+      fix_normals = vtkRenameArrayFilter()
+      fix_normals.SetInputConnection(rvneg.GetOutputPort())
+      fix_normals.SetIndex(1)
+      fix_normals.SetName('Normals')
+      tot = vtk.vtkAppendPolyData()
+      tot.AddInputConnection(pos.GetOutputPort())
+      tot.AddInputConnection(fix_normals.GetOutputPort())
+      rv = vtk.vtkReverseSense()
+      rv.SetInputConnection(tot.GetOutputPort())
+      rv.SetReverseCells(act_tr.GetMatrix().Determinant() < 0)
 
     self.laplacian_surface = vtk.vtkActor()
     sh = AOIShader(texture=tex)
@@ -9247,7 +9820,7 @@ class QTAIMWindow(QMainWindow):
     mode, key, _ = choice
     if (mode == 'Grid'):
       return ('grid', getattr(orb, 'file', ''), id(orb), int(key))
-    return ('wf', id(orb), mode, int(key), self._effective_main_mask(mode, key))
+    return ('wf', getattr(orb, 'file', ''), id(orb), mode, int(key), self._effective_main_mask(mode, key))
 
   def _extract_main_box_and_grid(self):
     main = self.parent()
@@ -9330,15 +9903,113 @@ class QTAIMWindow(QMainWindow):
     grid_template = (ngrid, orig, spacing, main.xyz.GetTransform())
     return (box_spec, None, (pts_xyz, grid_template))
 
-  def _compute_grid_signature(self, dens_sig, box_spec):
-    if (dens_sig is None) or (box_spec is None):
+  def _compute_box_only_signature(self, box_spec):
+    if (box_spec is None):
       return None
     return (
-      dens_sig,
       box_spec['ngrid'],
       tuple(np.round(box_spec['r0'], 8)),
       tuple(np.round(box_spec['A'].ravel(), 8)),
     )
+
+  def _compute_grid_signature(self, dens_sig, box_spec):
+    if (dens_sig is None) or (box_spec is None):
+      return None
+    return (dens_sig, *self._compute_box_only_signature(box_spec))
+
+  def clear_state_cache(self):
+    self._state_cache.clear()
+    self._populated_orb_id = None
+    self._density_signature = None
+    self._grid_signature = None
+
+  def purge_disk_cache(self):
+    self._state_cache.purge_disk()
+
+  def enforce_disk_budget(self):
+    self._state_cache.enforce_budgets()
+
+  def get_cached_qtaim_state(self, dens_sig):
+    if (dens_sig is None):
+      return None
+    if (dens_sig == self._density_signature) and (self.qtaim_state is not None):
+      return self.qtaim_state
+    hit = self._state_cache.find_any_topology(dens_sig, preferred_acc=self.current_accuracy())
+    if (hit is not None):
+      return hit.get('qtaim_state')
+    return None
+
+  def _save_current_volumes_to_cache(self):
+    if (self._grid_signature is None) or (self._density_img is None) or (self._density_transform is None) or (self._density_rho_3d is None):
+      return
+    ng, orig, spac, mat4 = _extract_vtk_volume_geometry(self._density_img, self._density_transform)
+    self._state_cache.put(('vol', self._grid_signature), {
+      'ngrid': ng,
+      'origin': orig,
+      'spacing': spac,
+      'matrix4x4': mat4,
+      'rho_3d': self._density_rho_3d,
+      'quad_data': self._quad_data,
+      'lapl_ana_3d': self._lapl_ana_3d,
+      'lapl_num_3d': self._lapl_num_3d,
+      'elf_3d': self._elf_3d,
+      'lol_3d': self._lol_3d,
+    })
+
+  def _save_current_topology_to_cache(self):
+    if (self._density_signature is None) or (self.qtaim_state is None) or (self.qtaim_state.get('cps') is None):
+      return
+    self._state_cache.put(
+      ('topo', self._density_signature, self.current_accuracy()),
+      {
+        'qtaim_state': _clone_qtaim_state_shallow(self.qtaim_state),
+        'box_only_sig': self._compute_box_only_signature(self._box_spec),
+      },
+    )
+
+  def _restore_volumes_from_cache(self, grid_sig):
+    cached_vol = self._state_cache.get(('vol', grid_sig))
+    if (cached_vol is None) or (cached_vol.get('rho_3d') is None):
+      return False
+    ng = cached_vol['ngrid']
+    orig = cached_vol['origin']
+    spac = cached_vol['spacing']
+    mat4 = cached_vol['matrix4x4']
+    d_img, d_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, cached_vol['rho_3d'])
+    self._install_density_volume(d_img, d_tr, cached_vol['rho_3d'], quad_data=cached_vol.get('quad_data'), save_cache=False)
+
+    self._lapl_ana_3d = cached_vol.get('lapl_ana_3d')
+    self._lapl_num_3d = cached_vol.get('lapl_num_3d')
+    want_num = bool(self.num_laplacian)
+    l3d = self._lapl_num_3d if want_num else self._lapl_ana_3d
+    if (l3d is not None):
+      l_img, l_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, l3d)
+      self._install_laplacian_volume(l_img, l_tr, l3d, is_numerical=want_num, save_cache=False)
+
+    elf_3d = cached_vol.get('elf_3d')
+    lol_3d = cached_vol.get('lol_3d')
+    if (elf_3d is not None) and (lol_3d is not None):
+      e_img, e_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, elf_3d)
+      o_img, o_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, lol_3d)
+      self._install_elf_lol_volumes(e_img, e_tr, elf_3d, o_img, o_tr, lol_3d, save_cache=False)
+    return True
+
+  def _restore_topology_from_cache(self, dens_sig, box_spec):
+    if (dens_sig is None):
+      return False
+    cached_topo = self._state_cache.get(('topo', dens_sig, self.current_accuracy()))
+    if (cached_topo is None) or (cached_topo.get('qtaim_state') is None):
+      return False
+    st = _clone_qtaim_state_shallow(cached_topo['qtaim_state'])
+    box_only_sig = self._compute_box_only_signature(box_spec)
+    if (cached_topo.get('box_only_sig') != box_only_sig):
+      st['basin_surfaces'] = None
+      st['basin_surfaces_raw'] = None
+      st['basin_surfaces_merged'] = None
+      st['grid_att'] = None
+      st['basin_electrons'] = None
+    self.qtaim_state = st
+    return True
 
   def _build_field(self):
     main = self.parent()
@@ -9397,6 +10068,7 @@ class QTAIMWindow(QMainWindow):
     else:
       b_map = compute_basin_electrons_from_partition(self._quad_data, ga, st['cps'])
       st['basin_electrons'] = b_map
+    self._save_current_topology_to_cache()
     return b_map
 
   def _update_summary_labels(self):
@@ -9487,7 +10159,9 @@ class QTAIMWindow(QMainWindow):
       self.surface = None
     self._surf_normals_filter = None
     self._surf_vert_att_cache = None
+    self._surf_split_pd_cache = {}
     self.qtaim_state = None
+    self._state_cache.clear()
     self._populated_orb_id = None
     self._density_choices = []
     self.densityCombo.blockSignals(True)
@@ -9572,6 +10246,7 @@ class QTAIMWindow(QMainWindow):
     if (field is not None):
       self._field_label = field.label
       self._total_electrons = field.total_electrons
+    self._update_secondary_field_availability((field is not None) and field.is_analytical)
 
     if grid_changed:
       self._clear_laplacian_data()
@@ -9580,15 +10255,26 @@ class QTAIMWindow(QMainWindow):
       self._density_transform = None
       self._density_rho_3d = None
       self._quad_data = None
-      if (ready_grid is not None):
+      restored_vol = False
+      if (not force_recompute):
+        restored_vol = self._restore_volumes_from_cache(grid_sig)
+      if (not restored_vol) and (ready_grid is not None):
         img, tr, rho_3d = ready_grid
         self._install_density_volume(img, tr, rho_3d)
+
+    if dens_changed and (not force_recompute):
+      if self._restore_topology_from_cache(dens_sig, box_spec):
+        self._populate_table()
 
     self._update_summary_labels()
     self._ensure_needed_stages(pending_eval=pending_eval if (self._density_img is None) else None)
 
   def recompute_enabled(self):
     self._cancel_active_worker()
+    if (self._grid_signature is not None):
+      self._state_cache.remove(('vol', self._grid_signature))
+    if (self._density_signature is not None):
+      self._state_cache.remove(('topo', self._density_signature, self.current_accuracy()))
     self._clear_qtaim_actors()
     self._clear_surface_split_actors(restore_full=True)
     self._clear_laplacian_data()
@@ -9609,7 +10295,7 @@ class QTAIMWindow(QMainWindow):
       self._quad_data = None
     self._ensure_needed_stages(pending_eval=pending_eval)
 
-  def _install_density_volume(self, img, tr, rho_3d, quad_data=None):
+  def _install_density_volume(self, img, tr, rho_3d, quad_data=None, save_cache=True):
     self._density_img = img
     self._density_transform = tr
     self._density_rho_3d = rho_3d
@@ -9624,6 +10310,9 @@ class QTAIMWindow(QMainWindow):
         self._quad_data = build_electron_quadrature(field, rho_3d, self._box_spec)
       else:
         self._quad_data = None
+
+    if save_cache:
+      self._save_current_volumes_to_cache()
 
     arr = np.asarray(rho_3d, dtype=np.float64)
     pos_vals = arr[arr > 0.0]
@@ -9718,8 +10407,12 @@ class QTAIMWindow(QMainWindow):
       elif (st.get('basin_surfaces_raw') is not None):
         self.qtaim_state['basin_surfaces'] = st['basin_surfaces_raw']
 
-    need_lapl = self.laplacianBox.isChecked() and (
+    sec_field = self._current_secondary_field()
+    need_lapl = self.laplacianBox.isChecked() and (sec_field == 'lapl') and (
       (self._laplacian_img is None) or (self._laplacian_computed_num != bool(self.num_laplacian))
+    )
+    need_elf_lol = self.laplacianBox.isChecked() and (sec_field in ('elf', 'lol')) and (
+      (self._elf_img is None) or (self._lol_img is None)
     )
     any_elem = (want_cps or want_bp or want_rp or want_cp or want_basins)
     miss_cps = any_elem and (st.get('cps') is None)
@@ -9733,7 +10426,7 @@ class QTAIMWindow(QMainWindow):
       or ((not want_merge) and (st.get('basin_surfaces_raw') is None))
     )
 
-    if (not need_grid) and (not need_lapl) and (not (miss_cps or miss_partition or miss_bp or miss_rp or miss_cp or miss_basins)):
+    if (not need_grid) and (not need_lapl) and (not need_elf_lol) and (not (miss_cps or miss_partition or miss_bp or miss_rp or miss_cp or miss_basins)):
       self._sync_qtaim_actors_and_visibility()
       self._update_use_in_main_enabled()
       return
@@ -9742,6 +10435,11 @@ class QTAIMWindow(QMainWindow):
     if self.is_computing():
       w = self._worker
       if (w.accuracy == self.current_accuracy()) and ((not (w.need_basins or miss_basins)) or (w.merge_ias == want_merge)):
+        if need_lapl:
+          w.need_laplacian_grid = True
+          w.num_laplacian = self.num_laplacian
+        if need_elf_lol:
+          w.need_elf_lol_grid = True
         if req_cps:
           w.need_cps = True
         if miss_bp:
@@ -9788,7 +10486,7 @@ class QTAIMWindow(QMainWindow):
 
     self._worker = QTAIMWorker(
       field,
-      state=self.qtaim_state,
+      state=_clone_qtaim_state_shallow(self.qtaim_state),
       accuracy=self.current_accuracy(),
       need_density_grid=need_grid,
       grid_points_xyz=pts_xyz,
@@ -9797,6 +10495,7 @@ class QTAIMWindow(QMainWindow):
       quad_data=self._quad_data,
       need_laplacian_grid=need_lapl,
       num_laplacian=self.num_laplacian,
+      need_elf_lol_grid=need_elf_lol,
       need_cps=(miss_cps or miss_partition),
       need_bond_paths=miss_bp,
       need_ring_paths=miss_rp,
@@ -9840,6 +10539,7 @@ class QTAIMWindow(QMainWindow):
     snap_state = payload.get('state')
     if (snap_state is not None):
       self.qtaim_state = snap_state
+      self._save_current_topology_to_cache()
       if (self.selected_cp_idx is None) and self.detailLabel.text().startswith('Computing'):
         self.detailLabel.setText('Select a critical point to view coordinates, path length, and energy densities.')
       self._update_summary_labels()
@@ -9904,9 +10604,40 @@ class QTAIMWindow(QMainWindow):
       lapl_3d = np.reshape(lapl_flat, ng_l, order='F')
       self._install_laplacian_volume(l_img, l_tr, lapl_3d, is_numerical=bool(payload.get('lapl_is_num', False)))
 
+    elf_flat = payload.get('elf_flat')
+    lol_flat = payload.get('lol_flat')
+    if (elf_flat is not None) and (lol_flat is not None) and (self._density_img is not None) and (self._density_transform is not None):
+      ng_e = [0, 0, 0]
+      self._density_img.GetDimensions(ng_e)
+      ng_e = tuple(int(n) for n in ng_e)
+      e_img = vtk.vtkImageData()
+      e_img.SetDimensions(*ng_e)
+      e_img.SetOrigin(*self._density_img.GetOrigin())
+      e_img.SetSpacing(*self._density_img.GetSpacing())
+      vtk_e = numpy_support.numpy_to_vtk(np.ascontiguousarray(elf_flat, dtype=np.float64), deep=True, array_type=vtk.VTK_DOUBLE)
+      vtk_e.SetName('Values')
+      e_img.GetPointData().SetScalars(vtk_e)
+      e_tr = vtk.vtkTransform()
+      e_tr.DeepCopy(self._density_transform)
+
+      o_img = vtk.vtkImageData()
+      o_img.SetDimensions(*ng_e)
+      o_img.SetOrigin(*self._density_img.GetOrigin())
+      o_img.SetSpacing(*self._density_img.GetSpacing())
+      vtk_o = numpy_support.numpy_to_vtk(np.ascontiguousarray(lol_flat, dtype=np.float64), deep=True, array_type=vtk.VTK_DOUBLE)
+      vtk_o.SetName('Values')
+      o_img.GetPointData().SetScalars(vtk_o)
+      o_tr = vtk.vtkTransform()
+      o_tr.DeepCopy(self._density_transform)
+
+      elf_3d = np.reshape(elf_flat, ng_e, order='F')
+      lol_3d = np.reshape(lol_flat, ng_e, order='F')
+      self._install_elf_lol_volumes(e_img, e_tr, elf_3d, o_img, o_tr, lol_3d)
+
     new_state = payload.get('state')
     if (new_state is not None):
       self.qtaim_state = new_state
+      self._save_current_topology_to_cache()
       if (self.selected_cp_idx is None) and self.detailLabel.text().startswith('Computing'):
         self.detailLabel.setText('Select a critical point to view coordinates, path length, and energy densities.')
 
@@ -9920,11 +10651,16 @@ class QTAIMWindow(QMainWindow):
     want_merge = self._want_merge_ias()
     st = self.qtaim_state or {}
     any_elem = (want_cps or want_bp or want_rp or want_cp or want_basins)
-    still_missing_lapl = self.laplacianBox.isChecked() and (
+    sec_now = self._current_secondary_field()
+    still_missing_lapl = self.laplacianBox.isChecked() and (sec_now == 'lapl') and (
       (self._laplacian_img is None) or (self._laplacian_computed_num != bool(self.num_laplacian))
+    )
+    still_missing_elf_lol = self.laplacianBox.isChecked() and (sec_now in ('elf', 'lol')) and (
+      (self._elf_img is None) or (self._lol_img is None)
     )
     still_missing = (
       still_missing_lapl
+      or still_missing_elf_lol
       or (any_elem and (st.get('cps') is None))
       or (any_elem and (st.get('grid_att') is None) and (self._density_rho_3d is not None))
       or ((want_bp or want_basins) and (st.get('bond_paths') is None))
@@ -10869,10 +11605,31 @@ class QTAIMWindow(QMainWindow):
       or (self.basinsBox.isChecked() and bool(st.get('basin_surfaces')))
     )
 
+  def _computed_secondary_volume(self, sec=None):
+    sec = sec if (sec in ('lapl', 'elf', 'lol')) else self._current_secondary_field()
+    if (sec == 'elf'):
+      return (self._elf_3d, False)
+    if (sec == 'lol'):
+      return (self._lol_3d, False)
+    want_num = bool(self.num_laplacian)
+    vol = self._lapl_num_3d if want_num else self._lapl_ana_3d
+    return (vol, want_num)
+
+  def _has_computed_secondary_volume(self, sec=None):
+    if self.is_computing() or (self._box_spec is None) or (not self._density_choices):
+      return False
+    vol, _ = self._computed_secondary_volume(sec)
+    return (vol is not None)
+
+  def _update_save_cube_enabled(self, force_disable=False):
+    can_cube = (not force_disable) and self._has_computed_secondary_volume()
+    self.saveCubeAction.setEnabled(can_cube)
+
   def _update_use_in_main_enabled(self, force_disable=False):
     ok = (not force_disable) and self._has_visible_graph_elements()
     self.useInMainButton.setEnabled(ok)
     self.useInMainAction.setEnabled(ok)
+    self._update_save_cube_enabled(force_disable=force_disable)
 
   def apply_to_main_window(self):
     main = self.parent()
@@ -10952,6 +11709,91 @@ class QTAIMWindow(QMainWindow):
           '' if (cp['H'] is None) else '{0:.8e}'.format(cp['H']),
         ])
 
+  def save_cube(self):
+    main = self.parent()
+    if (main is None) or (getattr(main, 'orbitals', None) is None) or (not self._has_computed_secondary_volume()):
+      return
+    sec = self._current_secondary_field()
+    dlg_titles = {
+      'lapl': 'Save Laplacian cube',
+      'elf': 'Save 1-RDM ELF cube',
+      'lol': 'Save LOL cube',
+    }
+    res_dlg = QFileDialog.getSaveFileName(
+      self, dlg_titles.get(sec, 'Save cube'), '', 'Cube files (*.cube *.cub);;All files (*)'
+    )
+    try:
+      filename, _ = res_dlg
+    except ValueError:
+      filename = res_dlg
+    if (not filename):
+      return
+    try:
+      self.write_secondary_cube_file(filename, sec_field=sec)
+    except Exception as e:
+      self.show_error('Error writing cube file {0}:\n{1}'.format(filename, e))
+
+  def write_secondary_cube_file(self, filename, sec_field=None):
+    main = self.parent()
+    if (main is None) or (getattr(main, 'orbitals', None) is None) or (self._box_spec is None):
+      return
+    sec = sec_field if (sec_field in ('lapl', 'elf', 'lol')) else self._current_secondary_field()
+    vol_3d, is_num = self._computed_secondary_volume(sec)
+    if (vol_3d is None):
+      raise RuntimeError('Selected secondary field has not been computed yet.')
+
+    r0_w = np.array(self._box_spec['r0'], dtype=np.float64)
+    A_w = np.array(self._box_spec['A'], dtype=np.float64)
+    vol_w = np.asarray(vol_3d, dtype=np.float64)
+    if is_num and (vol_w.shape[0] >= 3) and (vol_w.shape[1] >= 3) and (vol_w.shape[2] >= 3):
+      vol_w = vol_w[1:-1, 1:-1, 1:-1]
+      r0_w = r0_w + A_w[:, 0] + A_w[:, 1] + A_w[:, 2]
+    vol_w = np.nan_to_num(vol_w, nan=0.0, posinf=0.0, neginf=0.0)
+    ng_w = vol_w.shape
+
+    src_file = getattr(main, 'filename', None) or getattr(main.orbitals, 'file', '')
+    if (sec == 'lapl'):
+      field_title = 'Laplacian (numerical)' if is_num else 'Laplacian'
+    elif (sec == 'elf'):
+      field_title = '1-RDM ELF'
+    else:
+      field_title = 'LOL'
+    desc = '{0} [{1}]'.format(field_title, self._field_label) if self._field_label else field_title
+    centers = getattr(main.orbitals, 'centers', None) or []
+
+    with open(filename, 'w') as f:
+      f.write(_to_cube_ascii('File generated by {0} from {1}'.format(__appname__, src_file)) + '\n')
+      f.write(_to_cube_ascii(desc) + '\n')
+      f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(len(centers), float(r0_w[0]), float(r0_w[1]), float(r0_w[2])))
+      for i in range(3):
+        f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(int(ng_w[i]), float(A_w[0, i]), float(A_w[1, i]), float(A_w[2, i])))
+      for c in centers:
+        z_int = int(c.get('Z', 0))
+        cx, cy, cz = c['xyz']
+        f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f} {4:11.6f}\n'.format(z_int, float(z_int), float(cx), float(cy), float(cz)))
+      nz = int(ng_w[2])
+      full_end = (nz // 6) * 6
+      full_fmt = ('{:13.5E}' * 6 + '\n').format
+      rem_fmt = ('{:13.5E}' * (nz - full_end) + '\n').format if (full_end < nz) else None
+      out_chunks = []
+      append = out_chunks.append
+      for x in vol_w.tolist():
+        for y in x:
+          for k in range(0, full_end, 6):
+            append(full_fmt(*y[k:k + 6]))
+          if (rem_fmt is not None):
+            append(rem_fmt(*y[full_end:nz]))
+        if (len(out_chunks) >= 4096):
+          f.write(''.join(out_chunks))
+          out_chunks.clear()
+      if out_chunks:
+        f.write(''.join(out_chunks))
+    try:
+      os.chmod(filename, 0o644)
+    except OSError:
+      pass
+    self.setStatus('Saved {0} cube: {1}'.format(field_title, os.path.basename(str(filename))), force=True)
+
   def show_screenshot(self):
     if (self.vtkWidget is None):
       return
@@ -10971,15 +11813,21 @@ class QTAIMWindow(QMainWindow):
   def show_help(self):
     if (self.helpDialog is None):
       html = u'''
-      <h3>QTAIM Electron Density Analysis</h3>
-      <p>Computes Bader's <b>Quantum Theory of Atoms in Molecules (QTAIM)</b> topology of state-specific electron densities ρ(<b>r</b>)
+      <h3>Electron Density Analysis</h3>
+      <p>Computes real-space localization descriptors (<b>Laplacian</b>, <b>1-RDM ELF</b>, and <b>LOL</b>) and Bader's
+      <b>Quantum Theory of Atoms in Molecules (QTAIM)</b> topology of state-specific electron densities ρ(<b>r</b>)
       on demand as elements are enabled, using analytical density, gradient ∇ρ, and Hessian <b>H</b><sub>ρ</sub> evaluations
       (or <i>C</i><sup>2</sup> cubic B-spline interpolation for precomputed density grid files).</p>
       <p><b>Density, Accuracy &amp; Integrated Electrons</b>:<br>
-      &nbsp;&nbsp;• <b>Density</b>: Selects among state-specific electron densities in the loaded file (average, spin, difference, and transition densities are excluded).<br>
+      &nbsp;&nbsp;• <b>Density</b>: Selects among state-specific electron densities in the loaded file (average, spin, difference, and transition densities are excluded). Computed volumes and QTAIM results are cached automatically across electronic states when memory/scratch allow.<br>
       &nbsp;&nbsp;• <b>Accuracy</b>: Adjusts seed density, Newton–Raphson convergence tolerances, RK4 integration step sizes, and IAS mesh resolution (<i>Low</i>, <i>Medium</i>, <i>High</i>, <i>Ultra</i>).<br>
-      &nbsp;&nbsp;• <b>Isosurface / Basin electrons</b>: Reports the integrated electron count inside the displayed isodensity surface ρ(<b>r</b>) ≥ ρ<sub>iso</sub> and inside the currently selected atomic/NNA basin Ω (both bounded by ρ<sub>iso</sub> and unbounded total <i>N</i>(Ω); <i>N</i>(Ω) is also listed in the critical-point table).</p>
-      <p><b>Critical Points (ω, σ)</b>:<br>
+      &nbsp;&nbsp;• <b>Density surface &amp; Basin electrons</b>: Controls the electron density isosurface ρ(<b>r</b>) = ρ<sub>iso</sub> and reports the integrated electron count inside ρ(<b>r</b>) ≥ ρ<sub>iso</sub> and inside the currently selected atomic/NNA basin Ω (both bounded by ρ<sub>iso</sub> and unbounded total <i>N</i>(Ω); <i>N</i>(Ω) is also listed in the critical-point table).</p>
+      <p><b>Laplacian, 1-RDM ELF &amp; LOL</b> (<b>Alt+PgUp</b>/<b>PgDown</b> to switch, <b>Ctrl+N</b> to toggle):<br>
+      &nbsp;&nbsp;• <b>Laplacian (∇²ρ)</b>: Displays ∇²ρ isosurfaces (+, −, or + &amp; −; <b>Ctrl+Shift+PgUp</b>/<b>PgDown</b>) on an inverse log scale. Evaluated analytically by default (or via cubic B-spline on grid files); press <b>Ctrl+Shift+L</b> (or set <code>PEGAMOID_NUMERICAL_LAPLACIAN=1</code>) to toggle numerical finite-difference evaluation.<br>
+      &nbsp;&nbsp;• <b>1-RDM ELF</b>: Electron Localization Function evaluated from 1-RDM natural/canonical orbitals and occupations using the Savin / Kohout–Savin Pauli kinetic-energy formulation (exact for single-determinant wavefunctions, and a 1-RDM approximation for multiconfigurational wavefunctions where exact ELF requires the 2-RDM). Bounded in [0, 1] on a linear slider.<br>
+      &nbsp;&nbsp;• <b>LOL</b>: Schmider–Becke Localized-Orbital Locator, an exact 1-RDM kinetic-energy descriptor bounded in [0, 1] (0.5 corresponds to the uniform electron gas).<br>
+      Colors and shading of the selected secondary field are synced from the main window's <i>Texture</i> settings, and the selected secondary field volume can be exported via <b>File → Save ... cube...</b>.</p>
+      <p><b>QTAIM Critical Points (ω, σ)</b>:<br>
       &nbsp;&nbsp;• <b>NCP / NNA (3, −3)</b> (blue / magenta): Local maxima of ρ.<br>
       &nbsp;&nbsp;• <b>BCP (3, −1)</b> (red-orange): Bond critical points.<br>
       &nbsp;&nbsp;• <b>RCP (3, +1)</b> (yellow): Ring critical points.<br>
@@ -10993,11 +11841,10 @@ class QTAIMWindow(QMainWindow):
       When <b>Merge coincident</b> is checked, coincident outer IAS sheets are merged into smooth single-sheet patches without 2D extensions.<br>
       &nbsp;&nbsp;• Clicking an <b>NCP / NNA</b> maximum highlights its bounding IAS sheets together with the corresponding atomic basin section of the displayed density isosurface.<br>
       &nbsp;&nbsp;• <b>Set in main view</b> (or <b>File → Set as main molecule</b>): Uses the currently displayed QTAIM critical points, paths, and basin boundaries as the <i>QTAIM</i> molecule representation in the main window.</p>
-      <p><b>Laplacian &amp; Gradient Lines</b>:<br>
-      &nbsp;&nbsp;• <b>Laplacian</b> (<b>Ctrl+N</b>): Displays ∇²ρ isosurfaces (+, −, or + &amp; −; <b>Ctrl+Shift+PgUp</b>/<b>PgDown</b>) with colors and shading synced from the main window's <i>Texture</i> settings. Evaluated analytically by default (or via cubic B-spline on grid files); press <b>Ctrl+Shift+L</b> (or set <code>PEGAMOID_NUMERICAL_LAPLACIAN=1</code>) to toggle numerical finite-difference evaluation.<br>
+      <p><b>Gradient Lines</b>:<br>
       &nbsp;&nbsp;• <b>Gradient</b> (<b>Ctrl+G</b>): Displays ∇ρ stream lines (<i>Down</i> <b>Ctrl+Shift+D</b>, <i>Both</i> <b>Ctrl+Shift+B</b>, <i>Up</i> <b>Ctrl+Shift+U</b>), with seed density and RK45 integration parameters controlled by <b>Accuracy</b>.</p>
       '''
-      self.helpDialog = ScrollMessageBox(self, title='QTAIM Help', html=html, min_size=(540, 400))
+      self.helpDialog = ScrollMessageBox(self, title='Electron Density Analysis Help', html=html, min_size=(540, 420))
     self.helpDialog.show()
     self.helpDialog.raise_()
     self.helpDialog.activateWindow()
@@ -11014,7 +11861,7 @@ class QTAIMWindow(QMainWindow):
     if (main is not None) and hasattr(main, 'settings'):
       sz = self.window_size_for_save()
       if (sz is not None) and sz.isValid():
-        main.settings.beginGroup('QTAIM')
+        main.settings.beginGroup('Analysis')
         main.settings.setValue('size', sz)
         main.settings.endGroup()
 
@@ -11057,3 +11904,6 @@ class QTAIMWindow(QMainWindow):
         main.qtaimButton.setChecked(False)
         main.qtaimButton.blockSignals(False)
     super().hideEvent(event)
+
+
+AnalysisWindow = QTAIMWindow

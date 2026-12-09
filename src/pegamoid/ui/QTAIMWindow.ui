@@ -18,7 +18,7 @@
    </rect>
   </property>
   <property name="windowTitle">
-   <string>Pegamoid – QTAIM Electron Density Analysis</string>
+   <string>Pegamoid – Electron Density Analysis</string>
   </property>
   <widget class="QFrame" name="frame">
    <property name="minimumSize">
@@ -44,6 +44,7 @@
     </property>
     <addaction name="useInMainAction"/>
     <addaction name="exportCsvAction"/>
+    <addaction name="saveCubeAction"/>
     <addaction name="screenshotAction"/>
     <addaction name="separator"/>
     <addaction name="closeAction"/>
@@ -73,7 +74,7 @@
   <widget class="QStatusBar" name="statusbar"/>
   <widget class="QDockWidget" name="optionsDock">
    <property name="whatsThis">
-    <string>This panel contains the density, accuracy, and display selectors for the QTAIM analysis window. The panel can be detached by dragging its top bar.</string>
+    <string>This panel contains the density, accuracy, and display selectors for the electron density analysis window. The panel can be detached by dragging its top bar.</string>
    </property>
    <property name="features">
     <set>QDockWidget::DockWidgetFloatable|QDockWidget::DockWidgetMovable</set>
@@ -134,7 +135,7 @@
           <item>
            <widget class="QComboBox" name="densityCombo">
             <property name="toolTip">
-             <string>Select state-specific electron density for QTAIM analysis</string>
+             <string>Select state-specific electron density for analysis</string>
             </property>
             <property name="whatsThis">
              <string>Select which state-specific electron density is analyzed and displayed (average, spin, difference, and transition densities are excluded).</string>
@@ -226,7 +227,7 @@
           <item>
            <widget class="QPushButton" name="recomputeButton">
             <property name="toolTip">
-             <string>Force recomputation of currently enabled QTAIM elements</string>
+             <string>Force recomputation of currently enabled analysis elements</string>
             </property>
             <property name="text">
              <string>Recompute</string>
@@ -319,7 +320,7 @@
           <item>
            <widget class="QLabel" name="surfaceLabel">
             <property name="text">
-             <string>Surface:</string>
+             <string>Density surface:</string>
             </property>
            </widget>
           </item>
@@ -446,19 +447,40 @@
            <number>8</number>
           </property>
           <item>
-           <widget class="QLabel" name="laplacianLabel">
-            <property name="text">
-             <string>Laplacian:</string>
+           <widget class="QComboBox" name="secondaryFieldCombo">
+            <property name="toolTip">
+             <string>Select secondary real-space scalar field to display (Alt+PgUp / Alt+PgDown)</string>
             </property>
+            <property name="whatsThis">
+             <string>Select which real-space scalar field is displayed by this row's isosurface controls: Laplacian of the electron density (∇²ρ), 1-RDM Electron Localization Function (1-RDM ELF), or Localized-Orbital Locator (LOL).&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string>
+            </property>
+            <property name="sizeAdjustPolicy">
+             <enum>QComboBox::AdjustToContents</enum>
+            </property>
+            <item>
+             <property name="text">
+              <string>Laplacian</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>1-RDM ELF</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>LOL</string>
+             </property>
+            </item>
            </widget>
           </item>
           <item>
            <widget class="QCheckBox" name="laplacianBox">
             <property name="toolTip">
-             <string>Compute and display Laplacian of the electron density (∇²ρ) isosurface</string>
+             <string>Compute and display the selected secondary field (Laplacian, 1-RDM ELF, or LOL) isosurface</string>
             </property>
             <property name="whatsThis">
-             <string>Compute on demand and display the Laplacian of the electron density (∇²ρ) isosurface, using colors and shading synced from the main window's Texture settings. Press &lt;b&gt;Ctrl+Shift+L&lt;/b&gt; to toggle between analytical and numerical evaluation.&lt;br&gt;Key: &lt;b&gt;Ctrl+N&lt;/b&gt;</string>
+             <string>Compute on demand and display the selected secondary scalar field (Laplacian ∇²ρ, 1-RDM ELF, or LOL) isosurface, using colors and shading synced from the main window's Texture settings. When Laplacian is selected, press &lt;b&gt;Ctrl+Shift+L&lt;/b&gt; to toggle between analytical and numerical evaluation.&lt;br&gt;Key: &lt;b&gt;Ctrl+N&lt;/b&gt;</string>
             </property>
             <property name="text">
              <string/>
@@ -474,7 +496,7 @@
              <string>Set which sign(s) of the Laplacian isosurface are displayed</string>
             </property>
             <property name="whatsThis">
-             <string>Select whether positive (+), negative (−, valence-shell charge concentration), or both (+ &amp;amp; −) parts of the Laplacian isosurface are displayed.&lt;br&gt;Keys: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
+             <string>Select whether positive (+), negative (−, valence-shell charge concentration), or both (+ &amp;amp; −) parts of the Laplacian isosurface are displayed (enabled for Laplacian only; 1-RDM ELF and LOL are non-negative).&lt;br&gt;Keys: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
             </property>
             <property name="sizeAdjustPolicy">
              <enum>QComboBox::AdjustToContents</enum>
@@ -491,10 +513,10 @@
           <item>
            <widget class="QSlider" name="laplacianValueSlider">
             <property name="toolTip">
-             <string>Set magnitude for the Laplacian isosurface (inverse log scale)</string>
+             <string>Set isovalue for the selected secondary scalar field</string>
             </property>
             <property name="whatsThis">
-             <string>Change the magnitude |∇²ρ| (a.u.) for the displayed Laplacian isosurface. Moving the slider to the right makes the value smaller.</string>
+             <string>Change the isovalue for the selected secondary scalar field: inverse log scale of |∇²ρ| (a.u.) for Laplacian, or linear [0, 1] scale for 1-RDM ELF and LOL.</string>
             </property>
             <property name="maximum">
              <number>1000</number>
@@ -525,7 +547,7 @@
              </size>
             </property>
             <property name="toolTip">
-             <string>Laplacian isovalue |∇²ρ| (a.u.)</string>
+             <string>Isovalue of the selected secondary field</string>
             </property>
             <property name="text">
              <string>0.5</string>
@@ -542,7 +564,7 @@
           <item>
            <widget class="QSlider" name="laplacianOpacitySlider">
             <property name="toolTip">
-             <string>Set opacity of the Laplacian isosurface</string>
+             <string>Set opacity of the secondary field isosurface</string>
             </property>
             <property name="maximum">
              <number>1000</number>
@@ -570,7 +592,7 @@
              </size>
             </property>
             <property name="toolTip">
-             <string>Opacity of the Laplacian isosurface (0–1)</string>
+             <string>Opacity of the secondary field isosurface (0–1)</string>
             </property>
             <property name="text">
              <string>1.00</string>
@@ -1202,12 +1224,23 @@
     <string>Export critical points table to a CSV file</string>
    </property>
   </action>
+  <action name="saveCubeAction">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Save Laplacian c&amp;ube...</string>
+   </property>
+   <property name="toolTip">
+    <string>Save the selected secondary field (Laplacian, 1-RDM ELF, or LOL) volume in cube format</string>
+   </property>
+  </action>
   <action name="screenshotAction">
    <property name="text">
     <string>&amp;Save PNG image...</string>
    </property>
    <property name="toolTip">
-    <string>Save a PNG image of the QTAIM 3D view</string>
+    <string>Save a PNG image of the 3D analysis view</string>
    </property>
    <property name="shortcut">
     <string>Ctrl+S</string>
@@ -1218,7 +1251,7 @@
     <string>&amp;Close</string>
    </property>
    <property name="shortcut">
-    <string>Shift+Q</string>
+    <string>Shift+D</string>
    </property>
   </action>
   <action name="autoAlignAction">
@@ -1307,7 +1340,7 @@
   </action>
   <action name="helpAction">
    <property name="text">
-    <string>QTAIM &amp;Help</string>
+    <string>Analysis &amp;Help</string>
    </property>
   </action>
   <action name="widgetHelpAction">

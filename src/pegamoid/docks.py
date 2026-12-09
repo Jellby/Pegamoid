@@ -546,8 +546,8 @@ class TextureDock(QDockWidget):
   def _notify_qtaim_texture(self):
     p = self.parent()
     qwin = getattr(p, 'qtaimWindow', None) if (p is not None) else None
-    if (qwin is not None) and qwin.isVisible() and hasattr(qwin, 'sync_laplacian_texture_from_main'):
-      qwin.sync_laplacian_texture_from_main(render=True)
+    if (qwin is not None) and hasattr(qwin, 'sync_laplacian_texture_from_main'):
+      qwin.sync_laplacian_texture_from_main(render=bool(qwin.isVisible()))
 
   def _ambient_changed(self, new, old):
     if (new == old):

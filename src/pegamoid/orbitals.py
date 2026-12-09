@@ -1485,6 +1485,37 @@ class Orbitals(object):
       return (np.zeros(0, dtype=np.float64), np.zeros((0, int(sum(self.N_bas))), dtype=np.float64))
     return (np.asarray(occups, dtype=np.float64), np.asarray(coeffs, dtype=np.float64))
 
+  # Extract spin-resolved ((occ_a, coeffs_a), (occ_b, coeffs_b), is_spin_polarized) MOs for 1-RDM ELF & LOL
+  def extract_spin_density_mos(self, mask=None):
+    nbas = int(sum(self.N_bas))
+    if (not self.MO_b):
+      occ, cf = self.extract_density_mos(mask=mask)
+      return ((occ, cf), None, False)
+    occ_a, cf_a = [], []
+    occ_b, cf_b = [], []
+    j = 0
+    for oa, ob in zip_longest(self.MO_a, self.MO_b):
+      for mo_item, occ_dst, cf_dst in ((oa, occ_a, cf_a), (ob, occ_b, cf_b)):
+        if (mo_item is None):
+          continue
+        if ((mask is None) or (len(mask) < j + 1) or mask[j]):
+          occup = float(mo_item['occup'])
+          if (abs(occup) > self.eps):
+            c = mo_item['coeff'][self.bf_sort].copy()
+            c[np.abs(c) <= self.eps] = 0.0
+            occ_dst.append(occup)
+            cf_dst.append(c)
+        j += 1
+    arr_a = (
+      np.asarray(occ_a, dtype=np.float64),
+      np.asarray(cf_a, dtype=np.float64) if occ_a else np.zeros((0, nbas), dtype=np.float64),
+    )
+    arr_b = (
+      np.asarray(occ_b, dtype=np.float64),
+      np.asarray(cf_b, dtype=np.float64) if occ_b else np.zeros((0, nbas), dtype=np.float64),
+    )
+    return (arr_a, arr_b, True)
+
   # Compute the Laplacian of a field by central finite differences
   def laplacian(self, box, field):
     n = field.shape

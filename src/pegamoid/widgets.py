@@ -171,7 +171,7 @@ class ScrollMessageBox(QDialog):
              <p><b>Shift+S</b>: Toggle sorting of orbital list by occupation &amp; energy</p>
              <p><b>Ctrl+L</b>: Show/hide full list of orbitals</p>
              <p><b>Shift+L</b>: Show/hide mosaic of orbitals</p>
-             <p><b>Shift+Q</b>: Show/hide QTAIM electron density analysis window</p>
+             <p><b>Shift+D</b>: Show/hide electron density analysis window</p>
              <p><b>F</b>: Change orbital type to frozen</p>
              <p><b>I</b>: Change orbital type to inactive</p>
              <p><b>1</b>: Change orbital type to RAS1 (active)</p>

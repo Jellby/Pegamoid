@@ -214,7 +214,7 @@ class MainWindow(QMainWindow):
     mosaic_action.setChecked((self.mosaicWindow is not None) and self.mosaicWindow.isVisible())
     mosaic_action.setEnabled(self.mosaicButton.isEnabled())
     mosaic_action.triggered.connect(self.toggle_mosaic_from_menu)
-    qtaim_action = QAction('QTAIM', menu)
+    qtaim_action = QAction('Analysis', menu)
     qtaim_action.setCheckable(True)
     qtaim_action.setChecked((self.qtaimWindow is not None) and self.qtaimWindow.isVisible())
     qtaim_action.setEnabled(self.qtaimButton.isEnabled())
@@ -687,6 +687,8 @@ class MainWindow(QMainWindow):
 
   def _orbitals_changed(self, new):
     self._clear_qtaim_mol(revert_combo=True)
+    if (self.qtaimWindow is not None):
+      self.qtaimWindow.clear_state_cache()
     enabled = new is not None
     self.orbitalGroup.setEnabled(enabled)
     self.saveHDF5Action.setEnabled(enabled and (new.type == 'hdf5'))
@@ -2166,6 +2168,8 @@ class MainWindow(QMainWindow):
         self._dens_cache = np.memmap(os.path.join(self._tmpdir, '{0}.dens_cache'.format(__appname__.lower())), dtype=dtype, mode='w+', shape=(maxdens, full_npoints + 1))
         self._dens_cache[:, 0] = np.nan
         self._dens_list = [['', i] for i in range(maxdens)]
+    if (self.qtaimWindow is not None):
+      self.qtaimWindow.enforce_disk_budget()
 
   def scratchstring(self):
     if (self._cache_file is None):
@@ -2176,14 +2180,15 @@ class MainWindow(QMainWindow):
       s_act += self._mo_cache.nbytes / 2**20
     if (self._dens_cache is not None):
       s_act += self._dens_cache.nbytes / 2**20
-    cupy_cache = os.path.join(self._tmpdir, 'cupy_cache')
-    if os.path.isdir(cupy_cache):
-      for root_d, _, files in os.walk(cupy_cache):
-        for fn in files:
-          try:
-            s_act += os.path.getsize(os.path.join(root_d, fn)) / 2**20
-          except OSError:
-            pass
+    for sub_dir in ('cupy_cache', 'analysis_cache'):
+      c_dir = os.path.join(self._tmpdir, sub_dir)
+      if os.path.isdir(c_dir):
+        for root_d, _, files in os.walk(c_dir):
+          for fn in files:
+            try:
+              s_act += os.path.getsize(os.path.join(root_d, fn)) / 2**20
+            except OSError:
+              pass
     s_max = 0
     if (self.scratchsize['max'] is not None):
       s_max = self.scratchsize['max'] / 2**20
@@ -2231,6 +2236,8 @@ class MainWindow(QMainWindow):
       self._mo_list = None
       self._close_memmap('_dens_cache')
       self._dens_list = None
+      if (self.qtaimWindow is not None):
+        self.qtaimWindow.purge_disk_cache()
 
   def config_bgcolor(self):
     dialog = BGColorDialog(self)
@@ -2827,18 +2834,16 @@ class MainWindow(QMainWindow):
     # Reuse CPs and bond paths immediately if QTAIMWindow already computed this exact state density
     sig = qm.compute_main_density_signature(self, chosen)
     qw = self.qtaimWindow
+    cached_st = qw.get_cached_qtaim_state(sig) if (qw is not None) else None
     if (
-      (qw is not None)
-      and (qw._density_signature == sig)
-      and (qw.qtaim_state is not None)
-      and (qw.qtaim_state.get('cps') is not None)
-      and (qw.qtaim_state.get('bond_paths') is not None)
+      (cached_st is not None)
+      and (cached_st.get('cps') is not None)
+      and (cached_st.get('bond_paths') is not None)
     ):
-      st = qw.qtaim_state
       mol_data = qm.build_qtaim_representation_data(
-        st['cps'],
+        cached_st['cps'],
         visible_cp_types=('NCP', 'NNA', 'BCP'),
-        bond_paths=st['bond_paths'],
+        bond_paths=cached_st['bond_paths'],
       )
       self.set_qtaim_representation(mol_data)
       return

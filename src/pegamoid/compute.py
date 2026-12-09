@@ -3053,3 +3053,235 @@ def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
       mo_vals = np.dot(coeffs_nz, ao0)
       out[start:end] = np.dot(w_vec, mo_vals * mo_vals)
   return out
+
+
+_UEG_C_UNPOL = 0.3 * ((3.0 * (math.pi ** 2)) ** (2.0 / 3.0))
+_UEG_C_POL = 0.3 * ((6.0 * (math.pi ** 2)) ** (2.0 / 3.0))
+
+
+def _contract_spin_channel_slice(ao_act, coeffs_nz, occups):
+  slen = ao_act.shape[2]
+  if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
+    z = np.zeros(slen, dtype=np.float64)
+    return (z, z, z)
+  m0 = np.dot(coeffs_nz, ao_act[0])
+  mx = np.dot(coeffs_nz, ao_act[1])
+  my = np.dot(coeffs_nz, ao_act[2])
+  mz = np.dot(coeffs_nz, ao_act[3])
+  w2 = 2.0 * occups
+  rho_c = np.dot(occups, m0 * m0)
+  gx_c = np.dot(w2, m0 * mx)
+  gy_c = np.dot(w2, m0 * my)
+  gz_c = np.dot(w2, m0 * mz)
+  grad2_c = gx_c * gx_c + gy_c * gy_c + gz_c * gz_c
+  tau_c = 0.5 * np.dot(occups, mx * mx + my * my + mz * mz)
+  return (rho_c, grad2_c, tau_c)
+
+
+def _elf_lol_from_channel_summaries(rho_a, grad2_a, tau_a, rho_b, grad2_b, tau_b, is_polarized, elf_reg):
+  ra = np.maximum(rho_a, 0.0)
+  ta = np.maximum(tau_a, 0.0)
+  tw_a = np.zeros_like(ra)
+  ma = (ra > 1e-12)
+  tw_a[ma] = grad2_a[ma] / (8.0 * ra[ma])
+  da = np.maximum(0.0, ta - tw_a)
+
+  if is_polarized:
+    rb = np.maximum(rho_b, 0.0)
+    tb = np.maximum(tau_b, 0.0)
+    tw_b = np.zeros_like(rb)
+    mb = (rb > 1e-12)
+    tw_b[mb] = grad2_b[mb] / (8.0 * rb[mb])
+    db = np.maximum(0.0, tb - tw_b)
+    rho_tot = ra + rb
+    d_pauli = da + db
+    g_tot = ta + tb
+    d0 = _UEG_C_POL * (np.power(ra, 5.0 / 3.0) + np.power(rb, 5.0 / 3.0))
+  else:
+    rho_tot = ra
+    d_pauli = da
+    g_tot = ta
+    d0 = _UEG_C_UNPOL * np.power(ra, 5.0 / 3.0)
+
+  elf_out = np.zeros_like(rho_tot)
+  m_elf = (rho_tot > 1e-12) & (d0 > 1e-20)
+  if np.any(m_elf):
+    chi = (d_pauli[m_elf] + elf_reg) / d0[m_elf]
+    elf_out[m_elf] = 1.0 / (1.0 + chi * chi)
+
+  lol_out = np.zeros_like(rho_tot)
+  denom_lol = d0 + g_tot
+  m_lol = (rho_tot > 1e-12) & (denom_lol > 1e-20)
+  if np.any(m_lol):
+    lol_out[m_lol] = d0[m_lol] / denom_lol[m_lol]
+
+  return (np.clip(elf_out, 0.0, 1.0), np.clip(lol_out, 0.0, 1.0))
+
+
+def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None, interrupt=False):
+  pts_2d = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
+  npts = pts_2d.shape[0]
+  elf_out = np.zeros(npts, dtype=np.float64)
+  lol_out = np.zeros(npts, dtype=np.float64)
+  if (npts == 0) or (spin_channels is None):
+    return (elf_out, lol_out)
+
+  if (elf_reg is None):
+    env_reg = os.environ.get('PEGAMOID_ELF_REG', '').strip()
+    if env_reg:
+      try:
+        elf_reg = max(0.0, float(env_reg))
+      except ValueError:
+        elf_reg = 1e-5
+    else:
+      elf_reg = 1e-5
+  else:
+    elf_reg = max(0.0, float(elf_reg))
+
+  chan_a, chan_b, is_polarized = spin_channels
+  occ_a = np.asarray(chan_a[0], dtype=np.float64)
+  cf_a = np.asarray(chan_a[1], dtype=np.float64)
+  if is_polarized and (chan_b is not None):
+    occ_b = np.asarray(chan_b[0], dtype=np.float64)
+    cf_b = np.asarray(chan_b[1], dtype=np.float64)
+  else:
+    is_polarized = False
+    occ_b = np.zeros(0, dtype=np.float64)
+    cf_b = np.zeros((0, 0), dtype=np.float64)
+
+  if (occ_a.size == 0) and (occ_b.size == 0):
+    return (elf_out, lol_out)
+
+  cb = get_compiled_basis(orb)
+  nbas = cb.nbas
+  act_a = np.any(np.abs(cf_a) > orb.eps, axis=0) if (occ_a.size > 0) else np.zeros(nbas, dtype=np.bool_)
+  act_b = np.any(np.abs(cf_b) > orb.eps, axis=0) if (is_polarized and (occ_b.size > 0)) else np.zeros(nbas, dtype=np.bool_)
+  active_bf = act_a | act_b
+  active_idx = np.flatnonzero(active_bf).astype(np.int32)
+  nnz = int(active_idx.size)
+  if (nnz == 0):
+    return (elf_out, lol_out)
+
+  cf_a_nz = np.ascontiguousarray(cf_a[:, active_idx], dtype=np.float64) if (occ_a.size > 0) else np.zeros((0, nnz), dtype=np.float64)
+  cf_b_nz = np.ascontiguousarray(cf_b[:, active_idx], dtype=np.float64) if (is_polarized and (occ_b.size > 0)) else np.zeros((0, nnz), dtype=np.float64)
+
+  backend, _ = ensure_backend_ready(orb, callback=callback)
+  threads = _config['threads']
+  has_numba = _probe_numba()['available']
+  gpu_min_pts = max(1024, min(8192, (8192 * 96) // nnz)) if has_numba else max(512, min(2048, (2048 * 96) // nnz))
+
+  x_flat = np.ascontiguousarray(pts_2d[:, 0], dtype=np.float64)
+  y_flat = np.ascontiguousarray(pts_2d[:, 1], dtype=np.float64)
+  z_flat = np.ascontiguousarray(pts_2d[:, 2], dtype=np.float64)
+
+  if ((backend in ('cupy', 'torch')) and (npts >= gpu_min_pts)):
+    gpu = _GPUAdapter(backend)
+    act_g = gpu.asarray(active_idx, 'int64')
+    ca_g = gpu.asarray(cf_a_nz, 'float64') if (occ_a.size > 0) else None
+    wa_g = gpu.asarray(occ_a, 'float64')[:, None] if (occ_a.size > 0) else None
+    wa2_g = (2.0 * wa_g) if (wa_g is not None) else None
+    cb_g = gpu.asarray(cf_b_nz, 'float64') if (is_polarized and (occ_b.size > 0)) else None
+    wb_g = gpu.asarray(occ_b, 'float64')[:, None] if (is_polarized and (occ_b.size > 0)) else None
+    wb2_g = (2.0 * wb_g) if (wb_g is not None) else None
+    nmo_tot = int(cf_a_nz.shape[0] + cf_b_nz.shape[0])
+    chunk_pts = max(4096, min(npts, (160 * (2 ** 20)) // max(1, (4 * nbas + 4 * nmo_tot) * 8)))
+    starts = list(range(0, npts, chunk_pts))
+    for ci, p0 in enumerate(starts):
+      if bool(interrupt):
+        break
+      p1 = min(p0 + chunk_pts, npts)
+      blen = p1 - p0
+      if (callback is not None):
+        callback('Computing ELF/LOL (GPU): {0}/{1} ...'.format(ci + 1, len(starts)))
+      xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
+      ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
+      zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
+      ao_g = gpu.empty((4, nbas, blen), 'float64')
+      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, active_bf, 1, ao_g)
+      ao_act = ao_g if (nnz == nbas) else ao_g[:, act_g, :]
+      ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 4 * blen))
+
+      if (ca_g is not None):
+        Ma_g = gpu.matmul(ca_g, ao_2d).reshape((cf_a_nz.shape[0], 4, blen))
+        m0, mx, my, mz = Ma_g[:, 0, :], Ma_g[:, 1, :], Ma_g[:, 2, :], Ma_g[:, 3, :]
+        wm0 = wa2_g * m0
+        ra_g = (wa_g * m0 * m0).sum(axis=0)
+        gx_g = (wm0 * mx).sum(axis=0)
+        gy_g = (wm0 * my).sum(axis=0)
+        gz_g = (wm0 * mz).sum(axis=0)
+        g2a_g = gx_g * gx_g + gy_g * gy_g + gz_g * gz_g
+        ta_g = (0.5 * wa_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
+        pa = gpu.to_numpy(gpu.stack([ra_g, g2a_g, ta_g], axis=0))
+        ra_np, g2a_np, ta_np = pa[0], pa[1], pa[2]
+      else:
+        ra_np = np.zeros(blen, dtype=np.float64)
+        g2a_np = ra_np
+        ta_np = ra_np
+
+      if is_polarized:
+        if (cb_g is not None):
+          Mb_g = gpu.matmul(cb_g, ao_2d).reshape((cf_b_nz.shape[0], 4, blen))
+          m0, mx, my, mz = Mb_g[:, 0, :], Mb_g[:, 1, :], Mb_g[:, 2, :], Mb_g[:, 3, :]
+          wm0 = wb2_g * m0
+          rb_g = (wb_g * m0 * m0).sum(axis=0)
+          gx_g = (wm0 * mx).sum(axis=0)
+          gy_g = (wm0 * my).sum(axis=0)
+          gz_g = (wm0 * mz).sum(axis=0)
+          g2b_g = gx_g * gx_g + gy_g * gy_g + gz_g * gz_g
+          tb_g = (0.5 * wb_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
+          pb = gpu.to_numpy(gpu.stack([rb_g, g2b_g, tb_g], axis=0))
+          rb_np, g2b_np, tb_np = pb[0], pb[1], pb[2]
+        else:
+          rb_np = np.zeros(blen, dtype=np.float64)
+          g2b_np = rb_np
+          tb_np = rb_np
+      else:
+        rb_np = g2b_np = tb_np = None
+
+      elf_out[p0:p1], lol_out[p0:p1] = _elf_lol_from_channel_summaries(
+        ra_np, g2a_np, ta_np, rb_np, g2b_np, tb_np, is_polarized, elf_reg
+      )
+    return (elf_out, lol_out)
+
+  chunk = 32768
+  nchunks = max(1, (npts + chunk - 1) // chunk)
+  single_c_max = max(512, min(4096, (4096 * 128) // nnz))
+  for ci, start in enumerate(range(0, npts, chunk), 1):
+    if bool(interrupt):
+      break
+    if (callback is not None):
+      callback('Computing ELF/LOL: {0}/{1} ...'.format(ci, nchunks))
+    end = min(npts, start + chunk)
+    slen = end - start
+    ao = eval_ao(orb, x_flat[start:end], y_flat[start:end], z_flat[start:end], active_bf, cache=None, der=1, interrupt=interrupt)
+    if (ao is None):
+      break
+    ao_act = ao if (nnz == ao.shape[1]) else ao[:, active_idx, :]
+    if ((slen <= single_c_max) or (threads <= 1)):
+      with _limit_blas_threads(1):
+        ra_np, g2a_np, ta_np = _contract_spin_channel_slice(ao_act, cf_a_nz, occ_a)
+        if is_polarized:
+          rb_np, g2b_np, tb_np = _contract_spin_channel_slice(ao_act, cf_b_nz, occ_b)
+        else:
+          rb_np = g2b_np = tb_np = None
+    else:
+      ra_np = np.empty(slen, dtype=np.float64)
+      g2a_np = np.empty(slen, dtype=np.float64)
+      ta_np = np.empty(slen, dtype=np.float64)
+      if is_polarized:
+        rb_np = np.empty(slen, dtype=np.float64)
+        g2b_np = np.empty(slen, dtype=np.float64)
+        tb_np = np.empty(slen, dtype=np.float64)
+      else:
+        rb_np = g2b_np = tb_np = None
+      c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
+      def _c_fn(s0, s1, _ao=ao_act):
+        ra_np[s0:s1], g2a_np[s0:s1], ta_np[s0:s1] = _contract_spin_channel_slice(_ao[:, :, s0:s1], cf_a_nz, occ_a)
+        if is_polarized:
+          rb_np[s0:s1], g2b_np[s0:s1], tb_np[s0:s1] = _contract_spin_channel_slice(_ao[:, :, s0:s1], cf_b_nz, occ_b)
+      _run_numpy_slices(slen, threads, _c_fn, interrupt=interrupt, blk=c_blk)
+
+    elf_out[start:end], lol_out[start:end] = _elf_lol_from_channel_summaries(
+      ra_np, g2a_np, ta_np, rb_np, g2b_np, tb_np, is_polarized, elf_reg
+    )
+  return (elf_out, lol_out)

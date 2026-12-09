@@ -77,38 +77,46 @@ allowing orbital types to be cycled by clicking on tiles (when applicable),
 individual tiles to be switched to live synchronized 3D views, and the mosaic to
 be exported as a PNG image.
 
-A QTAIM electron density analysis window (Shift+Q) displays state-specific
-electron density isosurfaces (selecting among electronic states, excluding
-average, spin, difference, and transition densities) and computes topological
-and field elements on demand as they are enabled, with an accuracy/speed control
-(`Low`, `Medium`, `High`, `Ultra`):
+An electron density analysis window (Shift+D) displays state-specific electron
+density isosurfaces (selecting among electronic states, excluding average, spin,
+difference, and transition densities) and computes real-space localization
+fields and QTAIM topological elements on demand as they are enabled, with an
+accuracy/speed control (`Low`, `Medium`, `High`, `Ultra`):
 
-* Laplacian (`∇²ρ`) isosurfaces (`+`, `−`, or `+ & −`, with colors and shading
-  synced from the main window's `Texture` settings; computed analytically by
-  default, via cubic B-spline interpolation for grid files, or numerically with
-  Ctrl+Shift+L / `PEGAMOID_NUMERICAL_LAPLACIAN=1`).
+* Secondary scalar field isosurfaces (with colors and shading synced from the
+  main window's `Texture` settings, and exportable to `.cube` format):
+  - Laplacian (`∇²ρ`) isosurfaces (computed analytically by default, via cubic
+    B-spline interpolation for grid files, or numerically with Ctrl+Shift+L /
+    `PEGAMOID_NUMERICAL_LAPLACIAN=1`).
+  - 1-RDM Electron Localization Function (`1-RDM ELF`), evaluated analytically
+    from 1-RDM natural/canonical orbitals and occupations via the Savin /
+    Kohout–Savin Pauli kinetic-energy formulation.
+  - Localized-Orbital Locator (`LOL`), evaluated analytically from the 1-RDM
+    positive-definite kinetic energy density.
 
-* Critical points — nuclear/non-nuclear attractors `(3, -3)`, bond `(3, -1)`,
-  ring `(3, +1)`, and cage `(3, +3)` critical points, rendered as ellipsoids
-  shaped by their relative Hessian curvature magnitudes — together with bond,
-  ring, and cage critical paths, and a dockable critical-point property table
-  (with CSV export).
+* QTAIM critical points — nuclear/non-nuclear attractors `(3, -3)`, bond
+  `(3, -1)`, ring `(3, +1)`, and cage `(3, +3)` critical points, rendered as
+  ellipsoids shaped by their relative Hessian curvature magnitudes — together
+  with bond, ring, and cage critical paths, and a dockable critical-point
+  property table (with CSV export).
 
 * Interatomic zero-flux basin boundaries (`∇ρ · n = 0`, computed up to the grid
-  box and dynamically clipped to the displayed isodensity surface if chosen),
-  while reporting the integrated electron count inside the displayed isosurface
-  (total and for the selected basin). Clicking an attractor highlights both its
-  bounding interatomic surfaces and the corresponding atomic basin section of
-  the density isosurface.
+  box and dynamically clipped to the displayed isodensity surface if chosen,
+  with optional merging of coincident outer sheets), while reporting the
+  integrated electron count inside the displayed isosurface (total and for the
+  selected basin). Clicking an attractor highlights both its bounding
+  interatomic surfaces and the corresponding atomic basin section of the density
+  isosurface.
 
 * Electron density gradient stream lines (`Down`, `Both`, or `Up`, with seed
   density and integration steps controlled by `Accuracy`).
 
 Topological elements are evaluated analytically from the basis set (seeded using
 geometry and the discretized density grid), or via cubic B-spline interpolation
-for precomputed grid files, and the currently displayed QTAIM graph (critical
-points, paths, and basin boundaries) can be transferred to the main window as
-its `QTAIM` molecule representation.
+for precomputed grid files, cached across electronic states when memory and
+scratch space allow, and the currently displayed QTAIM graph (critical points,
+paths, and basin boundaries) can be transferred to the main window as its
+`QTAIM` molecule representation.
 
 The value, opacity, colors and texture properties used to display isosurfaces,
 as well as scene lights and background colors, can be adjusted and the display
@@ -120,8 +128,8 @@ of the following elements can be toggled:
 
 * Molecule representation: balls & sticks, sticks/licorice, QTAIM (displaying
   attractors, bond critical points, and bond paths computed for a state-specific
-  electron density, or a custom graph transferred from the QTAIM window), nuclei
-  only, or none.
+  electron density, or a custom graph transferred from the analysis window),
+  nuclei only, or none.
 
 * Atom labels (all at once, or individually by clicking on atoms).
 

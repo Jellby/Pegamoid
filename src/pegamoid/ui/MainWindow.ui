@@ -460,16 +460,16 @@
              <bool>false</bool>
             </property>
             <property name="toolTip">
-             <string>Show/hide QTAIM electron density analysis window</string>
+             <string>Show/hide electron density analysis window</string>
             </property>
             <property name="whatsThis">
-             <string>Open or close a window for Quantum Theory of Atoms in Molecules (QTAIM) analysis of the electron density, displaying critical points, critical paths, and zero-flux basin boundaries.&lt;br&gt;Key: &lt;b&gt;Shift+Q&lt;/b&gt;</string>
+             <string>Open or close a window for real-space electron density analysis (QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, LOL, and gradient stream lines).&lt;br&gt;Key: &lt;b&gt;Shift+D&lt;/b&gt;</string>
             </property>
             <property name="text">
-             <string>QTAIM</string>
+             <string>Analysis</string>
             </property>
             <property name="shortcut">
-             <string>Shift+Q</string>
+             <string>Shift+D</string>
             </property>
             <property name="checkable">
              <bool>true</bool>
