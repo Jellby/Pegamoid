@@ -57,17 +57,21 @@ class ListDock(QDockWidget):
       self._clear_list_widgets()
       notes = self.parent().notes
       if (notes is not None):
-        is_grid = self.parent().isGrid
+        is_ao = hasattr(self.parent(), 'is_ao_view') and self.parent().is_ao_view()
+        disable_dens = self.parent().isGrid or is_ao
+        self.allButton.setEnabled(not disable_dens)
+        self.activeButton.setEnabled(not disable_dens)
+        self.noneButton.setEnabled(not disable_dens)
         align_center = Qt.AlignCenter
         for i, orb in enumerate(notes):
           l = QLabel(orb['name'])
           self.orbLabels.append(l)
           c = QCheckBox()
-          c.setChecked(orb['density'])
+          c.setChecked(orb['density'] and (not is_ao))
           c.stateChanged.connect(partial(self.density, i))
           c.setToolTip('Include the orbital in density calculations?')
           c.setWhatsThis('If checked, this orbital is included when computing the electron and spin density.')
-          if is_grid:
+          if disable_dens:
             c.setEnabled(False)
           self.orbCheckBoxes.append(c)
           e = QLineEdit()

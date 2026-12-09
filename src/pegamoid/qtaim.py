@@ -858,12 +858,18 @@ def list_state_densities(orb, is_grid=False):
       if (r_id != 0):
         items.append(('State', int(r_id), '{0} {1}'.format(prefix, r_lbl)))
   else:
-    saved = (orb.MO, orb.MO_a, orb.MO_b, getattr(orb, 'current_orbs', None))
-    try:
-      if getattr(orb, 'h5file', None) and (orb.file == orb.h5file):
-        orb.get_orbitals('State', 0)
-      occ_try, _ = orb.extract_density_mos(mask=None)
-      if (occ_try.size > 0) and (float(np.sum(occ_try)) > orb.eps):
+    base_mo = getattr(orb, 'base_MO', None)
+    if isinstance(base_mo, dict):
+      mo_lists = (base_mo.get(0) or (), base_mo.get('a') or (), base_mo.get('b') or ())
+    else:
+      mo_lists = (getattr(orb, 'MO', None) or (), getattr(orb, 'MO_a', None) or (), getattr(orb, 'MO_b', None) or ())
+    occ_sum = sum(float(m.get('occup', 0.0)) for lst in mo_lists for m in lst if (abs(float(m.get('occup', 0.0))) > orb.eps))
+    if (occ_sum > orb.eps):
+      cache_key = getattr(orb, 'file', '')
+      cached_lbl = getattr(orb, '_cached_scf_lbl', None)
+      if isinstance(cached_lbl, tuple) and (cached_lbl[0] == cache_key):
+        scf_lbl = cached_lbl[1]
+      else:
         scf_lbl = 'SCF'
         try:
           if getattr(orb, 'h5file', None) and (orb.file == orb.h5file):
@@ -874,9 +880,8 @@ def list_state_densities(orb, is_grid=False):
                 scf_lbl = 'SCF: {0:.6f}'.format(e_val)
         except Exception:
           pass
-        items.append(('SCF', 0, scf_lbl))
-    finally:
-      orb.MO, orb.MO_a, orb.MO_b, orb.current_orbs = saved
+        orb._cached_scf_lbl = (cache_key, scf_lbl)
+      items.append(('SCF', 0, scf_lbl))
 
   wfa_orbs = getattr(orb, 'wfa_orbs', None) or []
   for idx, wlbl in enumerate(wfa_orbs):
@@ -927,7 +932,8 @@ def compute_main_density_signature(main, choice):
     return ('grid', getattr(orb, 'file', ''), id(orb), int(key))
   eff_mask = None
   if (mode == 'SCF') or ((mode == getattr(main, 'dens', '')) and (key == getattr(main, 'root', None))):
-    notes = getattr(main, 'notes', None)
+    in_ao = hasattr(main, 'is_ao_view') and main.is_ao_view()
+    notes = getattr(main, '_saved_mo_notes', None) if in_ao else getattr(main, 'notes', None)
     if notes:
       m = tuple(bool(o.get('density', True)) for o in notes)
       if not all(m):
@@ -1000,7 +1006,7 @@ class AnalyticalDensityField(object):
         orb.get_orbitals('State', int(key))
       elif (mode == 'WFA'):
         orb.get_orbitals('WFA', int(key))
-      elif (mode == 'SCF') and getattr(orb, 'h5file', None) and (orb.file == orb.h5file):
+      elif (mode == 'SCF') and hasattr(orb, 'get_orbitals'):
         orb.get_orbitals('State', 0)
       eff_mask = mask
       if (eff_mask is not None):
@@ -1020,7 +1026,8 @@ class AnalyticalDensityField(object):
   def from_main(cls, main):
     orb = main.orbitals
     choices = list_state_densities(orb, is_grid=False)
-    notes = getattr(main, 'notes', None)
+    in_ao = hasattr(main, 'is_ao_view') and main.is_ao_view()
+    notes = getattr(main, '_saved_mo_notes', None) if in_ao else getattr(main, 'notes', None)
     mask = [o.get('density', True) for o in notes] if notes else None
     if choices:
       dens_mode = getattr(main, 'dens', '') or ''

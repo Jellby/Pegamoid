@@ -53,6 +53,8 @@ are supported:
 
 * Natural average or state-specific orbitals.
 
+* Basis functions (atomic orbitals, AOs) and Löwdin-orthonormalized AOs.
+
 * Electron density.
 
 * Natural average or state-specific spin orbitals.
@@ -78,13 +80,11 @@ individual tiles to be switched to live synchronized 3D views, and the mosaic to
 be exported as a PNG image.
 
 An electron density analysis window (Shift+D) displays state-specific electron
-density isosurfaces (selecting among electronic states, excluding average, spin,
-difference, and transition densities) and computes real-space localization
-fields and QTAIM topological elements on demand as they are enabled, with an
-accuracy/speed control (`Low`, `Medium`, `High`, `Ultra`):
+density isosurfaces (selecting among electronic states) and computes real-space
+localization fields and QTAIM topological elements on demand as they are
+enabled, with an accuracy/speed control:
 
-* Secondary scalar field isosurfaces (with colors and shading synced from the
-  main window's `Texture` settings, and exportable to `.cube` format):
+* Secondary scalar field isosurfaces (exportable to `.cube` format):
   - Laplacian (`∇²ρ`) isosurfaces (computed analytically by default, via cubic
     B-spline interpolation for grid files, or numerically with Ctrl+Shift+L /
     `PEGAMOID_NUMERICAL_LAPLACIAN=1`).
@@ -100,23 +100,16 @@ accuracy/speed control (`Low`, `Medium`, `High`, `Ultra`):
   with bond, ring, and cage critical paths, and a dockable critical-point
   property table (with CSV export).
 
-* Interatomic zero-flux basin boundaries (`∇ρ · n = 0`, computed up to the grid
-  box and dynamically clipped to the displayed isodensity surface if chosen,
-  with optional merging of coincident outer sheets), while reporting the
-  integrated electron count inside the displayed isosurface (total and for the
-  selected basin). Clicking an attractor highlights both its bounding
-  interatomic surfaces and the corresponding atomic basin section of the density
-  isosurface.
+* Interatomic zero-flux basin boundaries (`∇ρ · n = 0`), while reporting the
+  integrated electron count inside the displayed isosurface.
 
-* Electron density gradient stream lines (`Down`, `Both`, or `Up`, with seed
-  density and integration steps controlled by `Accuracy`).
+* Electron density gradient stream lines.
 
 Topological elements are evaluated analytically from the basis set (seeded using
 geometry and the discretized density grid), or via cubic B-spline interpolation
-for precomputed grid files, cached across electronic states when memory and
-scratch space allow, and the currently displayed QTAIM graph (critical points,
-paths, and basin boundaries) can be transferred to the main window as its
-`QTAIM` molecule representation.
+for precomputed grid files, and the currently displayed QTAIM graph (critical
+points, paths, and basin boundaries) can be transferred to the main window as
+its `QTAIM` molecule representation.
 
 The value, opacity, colors and texture properties used to display isosurfaces,
 as well as scene lights and background colors, can be adjusted and the display

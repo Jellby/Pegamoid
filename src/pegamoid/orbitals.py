@@ -97,6 +97,67 @@ def get_step(data, name):
     step = 1000
   return step
 
+_ANG_LETTERS = 'spdfghiklmnoqrtuvwxyz'
+
+
+def _ang_letter(l):
+  if (0 <= l < len(_ANG_LETTERS)):
+    return _ANG_LETTERS[l]
+  return '({0})'.format(l)
+
+
+def _format_basis_shell_comp(s_1, l, m, tl, is_cart):
+  if (l == 0):
+    comp = ''
+  elif is_cart:
+    ly_t = int(np.floor((np.sqrt(8 * (m + l) + 1) - 1) / 2))
+    lz = m + l - ly_t * (ly_t + 1) // 2
+    lx = l - ly_t
+    ly = ly_t - lz
+    comp = ('x' * lx) + ('y' * ly) + ('z' * lz)
+  elif (l == 1):
+    comp = {-1: 'y', 0: 'z', 1: 'x'}.get(m, str(m))
+  else:
+    sgn = '+' if (m > 0) else ('-' if (m < 0) else '')
+    comp = '{0}{1}'.format(abs(m), sgn)
+  l_let = _ang_letter(l)
+  if (tl != l):
+    return '{0}{1}{2} ({0}{3})'.format(s_1 + tl, l_let, comp, _ang_letter(tl))
+  return '{0}{1}{2}'.format(s_1 + l, l_let, comp)
+
+
+def _clean_center_label(name):
+  return re.sub(r'\s*:\s*', ':', ' '.join(str(name).split()))
+
+
+def _matrix_inv_sqrt(S, rcond=1e-10):
+  S_sym = 0.5 * (S + S.T)
+  if (S_sym.shape[0] == 0):
+    return np.zeros((0, 0), dtype=np.float64)
+  w, v = np.linalg.eigh(S_sym)
+  max_w = float(np.max(w))
+  if (max_w <= 0.0):
+    return np.zeros_like(S_sym)
+  thr = rcond * max_w
+  inv_sqrt_w = np.where(w > thr, 1.0 / np.sqrt(np.maximum(w, thr)), 0.0)
+  X = np.dot(v * inv_sqrt_w[np.newaxis, :], v.T)
+  return 0.5 * (X + X.T)
+
+
+def _expand_r2_power(p):
+  if (p <= 0):
+    return [(1.0, 0, 0, 0)]
+  terms = []
+  p_fact = math.factorial(p)
+  for kx in range(p + 1):
+    fx = math.factorial(kx)
+    for ky in range(p - kx + 1):
+      kz = p - kx - ky
+      mult = float(p_fact // (fx * math.factorial(ky) * math.factorial(kz)))
+      terms.append((mult, 2 * kx, 2 * ky, 2 * kz))
+  return terms
+
+
 #===============================================================================
 # Class for orbitals defined in term of basis functions, which can be computed
 # at arbitrary points in space.
@@ -109,10 +170,19 @@ class Orbitals(object):
   def __init__(self, orbfile, ftype):
     self.inporb = None
     self.file = orbfile
+    self.h5file = None
     self.type = ftype
     self.eps = np.finfo(float).eps
     self.wf = 'SCF'
     self.title = ''
+    self.current_orbs = None
+    self.fact = None
+    self.bf_meta = []
+    self.sbf_meta = None
+    self.unique_center_names = []
+    self._overlap_cache = None
+    self._ao_sets_cache = {}
+    self._saved_non_ao = None
     if (self.type == 'hdf5'):
       self.inporb = 'gen'
       self.h5file = self.file
@@ -136,6 +206,8 @@ class Orbitals(object):
       self.N_bas = f.attrs['NBAS']
       self.irrep = [i.decode('ascii').strip() for i in f.attrs['IRREP_LABELS']]
       # First read the centers and their properties
+      unique_labels = f['CENTER_LABELS'][:]
+      self.unique_center_names = [_clean_center_label(l.decode('ascii')) for l in unique_labels]
       if (sym > 1):
         labels = f['DESYM_CENTER_LABELS'][:]
         try:
@@ -145,7 +217,7 @@ class Orbitals(object):
         coords = f['DESYM_CENTER_COORDINATES'][:]
         self.mat = np.reshape(f['DESYM_MATRIX'][:], (sum(self.N_bas), sum(self.N_bas))).T
       else:
-        labels = f['CENTER_LABELS'][:]
+        labels = unique_labels
         try:
           charges = f['CENTER_ATNUMS'][:]
         except KeyError:
@@ -258,6 +330,22 @@ class Orbitals(object):
       # each item is a list of shells,
       # each item is [power of r**2, primitives],
       # each "primitives" is a list of [exponent, coefficient]
+      # Record basis metadata for AO / Löwdin AO labels before inverting negative (Cartesian) l
+      self.bf_meta = [
+        (int(b['c']), int(b['s']), abs(int(b['l'])), int(b['m']), abs(int(b['tl'])), bool(b['l'] < 0))
+        for b in bf_id
+      ]
+      sbf_meta = []
+      for s_idx, (i0, nb) in enumerate(zip(ii, self.N_bas)):
+        for loc_idx, b in enumerate(sbf_id[i0:i0 + nb], start=1):
+          sbf_meta.append((
+            s_idx, loc_idx, int(b['c']), int(b['s']),
+            abs(int(b['l'])), int(b['m']), abs(int(b['tl'])), bool(b['l'] < 0)
+          ))
+      self.sbf_meta = sbf_meta
+      self.fact = np.ones(len(bf_id), dtype=np.float64)
+      self._overlap_cache = None
+      self._ao_sets_cache = {}
       # Now get the indices for sorting all the basis functions (2l+1 or (l+1)(l+2)/2 for each shell)
       # by center, l, m, "true l", shell
       # To get the correct sorting for Cartesian shells, invert l
@@ -278,6 +366,7 @@ class Orbitals(object):
     self.MO_a = None
     self.MO_b = None
     self.current_orbs = None
+    self._saved_non_ao = None
 
   # Read molecular orbitals from an HDF5 file
   def read_h5_MO(self, _h5f=None):
@@ -456,12 +545,323 @@ class Orbitals(object):
       # Read the optional notes
       if ('Pegamoid_notes' in f):
         self.notes = [str(i.decode('ascii')) for i in f['Pegamoid_notes'][:]]
+    self._saved_non_ao = None
 
-  # Obtain a different type of MO orbitals (only for HDF5 files)
+  def _disambiguated_center_labels(self, names):
+    cleaned = [_clean_center_label(nm) for nm in names]
+    counts = {}
+    for nm in cleaned:
+      counts[nm] = counts.get(nm, 0) + 1
+    out = []
+    for idx, nm in enumerate(cleaned):
+      if (counts[nm] > 1):
+        out.append('{0}({1})'.format(nm, idx + 1))
+      else:
+        out.append(nm)
+    return out
+
+  # Compute exact closed-form 3D Gaussian overlap matrix in internal AO basis order
+  def _compute_analytical_overlap(self):
+    nbas = int(sum(self.N_bas))
+    if (nbas == 0):
+      return np.zeros((0, 0), dtype=np.float64)
+    S_sorted = np.zeros((nbas, nbas), dtype=np.float64)
+    groups = []
+    f = 0
+    for c in self.centers:
+      c_xyz = np.asarray(c['xyz'], dtype=np.float64)
+      for l, ll in enumerate(c['basis']):
+        nshells = len(ll)
+        if (nshells == 0):
+          continue
+        bf_entries = []
+        poly_list = []
+        poly_map = {}
+        for m in range(-l, l * (l + 1) // 2 + 1):
+          for s, sh in enumerate(ll):
+            if ((l, s) in c['cart']):
+              cart = True
+            else:
+              cart = False
+              if (m > l):
+                continue
+            p_pow = int(sh[0])
+            pkey = (m, cart, p_pow)
+            if (pkey not in poly_map):
+              if cart:
+                ly_t = int(np.floor((np.sqrt(8 * (m + l) + 1) - 1) / 2))
+                lz = m + l - ly_t * (ly_t + 1) // 2
+                lx = l - ly_t
+                ly = ly_t - lz
+                ang_terms = [(math.sqrt(float(2 ** l)), lx, ly, lz)]
+              else:
+                ang_terms = [(float(ca), int(ex[0]), int(ex[1]), int(ex[2])) for ca, ex in self.sph_c[l][m]]
+              r2_terms = _expand_r2_power(p_pow)
+              comb = {}
+              for ca, ax, ay, az in ang_terms:
+                for cr, dx, dy, dz in r2_terms:
+                  k_exp = (ax + dx, ay + dy, az + dz)
+                  comb[k_exp] = comb.get(k_exp, 0.0) + ca * cr
+              poly_map[pkey] = len(poly_list)
+              poly_list.append([(val, kx, ky, kz) for (kx, ky, kz), val in comb.items() if (val != 0.0)])
+            bf_entries.append((f, s, poly_map[pkey]))
+            f += 1
+        if (not bf_entries):
+          continue
+        exp_list = []
+        exp_map = {}
+        for sh in ll:
+          for e, coeff in sh[1]:
+            if (coeff != 0.0):
+              ef = float(e)
+              if (ef not in exp_map):
+                exp_map[ef] = len(exp_list)
+                exp_list.append(ef)
+        e_arr = np.array(exp_list, dtype=np.float64)
+        C_rad = np.zeros((nshells, len(exp_list)), dtype=np.float64)
+        for s, sh in enumerate(ll):
+          p_pow = int(sh[0])
+          if (p_pow > 0):
+            m_frac = Fraction(2 * l + 1, 2 * l + 4 * p_pow + 1)
+            for ii_odd in range(2 * l + 1, 2 * l + 4 * p_pow, 2):
+              m_frac /= ii_odd
+            m_cont = math.sqrt(float(m_frac))
+          else:
+            m_cont = 1.0
+          for e, coeff in sh[1]:
+            if (coeff != 0.0):
+              ef = float(e)
+              norm = (((2.0 * ef) ** (3 + 2 * l)) / (np.pi ** 3)) ** 0.25
+              if (p_pow > 0):
+                norm *= m_cont * ((4.0 * ef) ** p_pow)
+              C_rad[s, exp_map[ef]] += float(coeff) * norm
+        max_deg = max(l + 2 * int(sh[0]) for sh in ll)
+        groups.append({
+          'xyz': c_xyz, 'e': e_arr, 'C': C_rad,
+          'polys': poly_list, 'bfs': bf_entries, 'deg': max_deg,
+        })
+
+    for ia, gA in enumerate(groups):
+      eA = gA['e']
+      if (eA.size == 0):
+        continue
+      A = gA['xyz']
+      degA = gA['deg']
+      nsA = gA['C'].shape[0]
+      for ib in range(ia, len(groups)):
+        gB = groups[ib]
+        eB = gB['e']
+        if (eB.size == 0):
+          continue
+        B = gB['xyz']
+        degB = gB['deg']
+        nsB = gB['C'].shape[0]
+        AB = A - B
+        AB2 = float(np.dot(AB, AB))
+        alpha = eA[:, np.newaxis]
+        beta = eB[np.newaxis, :]
+        zeta = (alpha + beta).ravel()
+        P = zeta.size
+        inv_2z = 0.5 / zeta
+        pref_exp = np.exp(-((alpha * beta).ravel() / zeta) * AB2)
+        Px = (alpha * A[0] + beta * B[0]).ravel() / zeta
+        Py = (alpha * A[1] + beta * B[1]).ravel() / zeta
+        Pz = (alpha * A[2] + beta * B[2]).ravel() / zeta
+        PA = np.stack([Px - A[0], Py - A[1], Pz - A[2]], axis=0)
+        PB = np.stack([Px - B[0], Py - B[1], Pz - B[2]], axis=0)
+
+        I1d = np.zeros((3, P, degA + 1, degB + 1), dtype=np.float64)
+        I1d[:, :, 0, 0] = np.sqrt(np.pi / zeta)[np.newaxis, :]
+        for a in range(1, degA + 1):
+          val = PA * I1d[:, :, a - 1, 0]
+          if (a > 1):
+            val = val + ((a - 1) * inv_2z[np.newaxis, :]) * I1d[:, :, a - 2, 0]
+          I1d[:, :, a, 0] = val
+        for b in range(1, degB + 1):
+          for a in range(degA + 1):
+            val = PB * I1d[:, :, a, b - 1]
+            if (a > 0):
+              val = val + (a * inv_2z[np.newaxis, :]) * I1d[:, :, a - 1, b - 1]
+            if (b > 1):
+              val = val + ((b - 1) * inv_2z[np.newaxis, :]) * I1d[:, :, a, b - 2]
+            I1d[:, :, a, b] = val
+
+        W_sh = (gA['C'][:, np.newaxis, :, np.newaxis] * gB['C'][np.newaxis, :, np.newaxis, :]).reshape(nsA, nsB, P)
+        W_sh *= pref_exp[np.newaxis, np.newaxis, :]
+
+        npolyA = len(gA['polys'])
+        npolyB = len(gB['polys'])
+        P_mat = np.zeros((npolyA, npolyB, P), dtype=np.float64)
+        for pa, termsA in enumerate(gA['polys']):
+          for pb, termsB in enumerate(gB['polys']):
+            acc = np.zeros(P, dtype=np.float64)
+            for ca, ax, ay, az in termsA:
+              Ix_a = I1d[0, :, ax, :]
+              Iy_a = I1d[1, :, ay, :]
+              Iz_a = I1d[2, :, az, :]
+              for cb, bx, by, bz in termsB:
+                acc += (ca * cb) * (Ix_a[:, bx] * Iy_a[:, by] * Iz_a[:, bz])
+            P_mat[pa, pb] = acc
+
+        M_sh_poly = np.tensordot(W_sh, P_mat, axes=([2], [2]))
+        for fA, sA, pa in gA['bfs']:
+          for fB, sB, pb in gB['bfs']:
+            if ((ia == ib) and (fB < fA)):
+              continue
+            val = float(M_sh_poly[sA, sB, pa, pb])
+            S_sorted[fA, fB] = val
+            S_sorted[fB, fA] = val
+
+    S_int = np.empty((nbas, nbas), dtype=np.float64)
+    S_int[np.ix_(self.bf_sort, self.bf_sort)] = S_sorted
+    return 0.5 * (S_int + S_int.T)
+
+  # Obtain symmetry-block and desymmetrized AO overlap matrices
+  def _get_overlap_matrices(self, _h5f=None):
+    if (self._overlap_cache is not None):
+      return self._overlap_cache
+    tot = int(sum(self.N_bas))
+    has_sym = (len(self.N_bas) > 1)
+    S_sym_blocks = None
+    S_desym = None
+    if ((self.type == 'hdf5') and (self.h5file is not None)):
+      _open_h5 = (lambda path: contextlib.nullcontext(_h5f)) if (_h5f is not None) else (lambda path: h5py.File(path, 'r'))
+      try:
+        with _open_h5(self.h5file) as f:
+          if ('AO_OVERLAP_MATRIX' in f):
+            ovl = np.asarray(f['AO_OVERLAP_MATRIX'][:], dtype=np.float64)
+            S_sym_blocks = []
+            pos = 0
+            for nb in self.N_bas:
+              nb_i = int(nb)
+              blk = np.reshape(ovl[pos:pos + nb_i * nb_i], (nb_i, nb_i))
+              S_sym_blocks.append(0.5 * (blk + blk.T))
+              pos += nb_i * nb_i
+      except Exception:
+        S_sym_blocks = None
+      if (S_sym_blocks is not None):
+        if has_sym:
+          S_sym_full = np.zeros((tot, tot), dtype=np.float64)
+          p0 = 0
+          for blk in S_sym_blocks:
+            nb_i = blk.shape[0]
+            S_sym_full[p0:p0 + nb_i, p0:p0 + nb_i] = blk
+            p0 += nb_i
+          inv_mat = np.linalg.inv(self.mat)
+          S_desym = np.dot(inv_mat.T, np.dot(S_sym_full, inv_mat))
+          S_desym = 0.5 * (S_desym + S_desym.T)
+        else:
+          S_desym = S_sym_blocks[0].copy()
+      else:
+        S_desym = self._compute_analytical_overlap()
+        if has_sym:
+          S_sym_full = np.dot(self.mat.T, np.dot(S_desym, self.mat))
+          S_sym_blocks = []
+          p0 = 0
+          for nb in self.N_bas:
+            nb_i = int(nb)
+            blk = S_sym_full[p0:p0 + nb_i, p0:p0 + nb_i]
+            S_sym_blocks.append(0.5 * (blk + blk.T))
+            p0 += nb_i
+        else:
+          S_sym_blocks = [S_desym.copy()]
+    else:
+      S_int = self._compute_analytical_overlap()
+      f_vec = self.fact if (self.fact is not None) else np.ones(tot, dtype=np.float64)
+      S_molden = (f_vec[:, np.newaxis] * S_int) * f_vec[np.newaxis, :]
+      S_molden = 0.5 * (S_molden + S_molden.T)
+      S_sym_blocks = [S_molden]
+      S_desym = S_molden
+    self._overlap_cache = (S_sym_blocks, S_desym)
+    return self._overlap_cache
+
+  # Construct raw AO or Löwdin-orthonormalized AO orbital entries
+  def _build_ao_orbitals(self, lowdin=False, sym_adapted=True, _h5f=None):
+    has_sym = (len(self.N_bas) > 1)
+    use_sym = bool(sym_adapted) and has_sym and (self.sbf_meta is not None)
+    key = (bool(lowdin), use_sym)
+    if (key in self._ao_sets_cache):
+      return [dict(o, coeff=o['coeff']) for o in self._ao_sets_cache[key]]
+
+    tot = int(sum(self.N_bas))
+    f_vec = self.fact if (self.fact is not None) else np.ones(tot, dtype=np.float64)
+    orbs = []
+
+    if use_sym:
+      uniq_names = self._disambiguated_center_labels(self.unique_center_names)
+      if lowdin:
+        S_sym_blocks, _ = self._get_overlap_matrices(_h5f=_h5f)
+        X_sym = np.zeros((tot, tot), dtype=np.float64)
+        p0 = 0
+        for blk in S_sym_blocks:
+          nb_i = blk.shape[0]
+          if (nb_i > 0):
+            X_sym[p0:p0 + nb_i, p0:p0 + nb_i] = _matrix_inv_sqrt(blk)
+          p0 += nb_i
+        C_eval = np.dot(X_sym.T, self.mat.T)
+      else:
+        C_eval = self.mat.T
+      for idx_0, meta in enumerate(self.sbf_meta):
+        s_idx, loc_idx, c_1, s_1, l, m, tl, is_cart = meta
+        irrep_lbl = self.irrep[s_idx]
+        cname = uniq_names[c_1 - 1] if (1 <= c_1 <= len(uniq_names)) else str(c_1)
+        sh_str = _format_basis_shell_comp(s_1, l, m, tl, is_cart)
+        lbl = '{0} [{1}, {2}]: {3} {4}'.format(idx_0 + 1, irrep_lbl, loc_idx, cname, sh_str)
+        orbs.append({
+          'ene': 0.0, 'occup': 0.0, 'sym': irrep_lbl, 'type': '?',
+          'label': lbl, 'coeff': C_eval[idx_0].copy(),
+        })
+    else:
+      atom_names = self._disambiguated_center_labels([c['name'] for c in self.centers])
+      order = np.argsort([m[0] for m in self.bf_meta], kind='mergesort')
+      if lowdin:
+        _, S_desym = self._get_overlap_matrices(_h5f=_h5f)
+        X_desym = _matrix_inv_sqrt(S_desym)
+      else:
+        X_desym = None
+      sym_tag = 'z' if has_sym else (self.irrep[0] if (len(self.irrep) == 1) else 'z')
+      for disp_i, raw_i in enumerate(order):
+        c_1, s_1, l, m, tl, is_cart = self.bf_meta[int(raw_i)]
+        cname = atom_names[c_1 - 1] if (1 <= c_1 <= len(atom_names)) else str(c_1)
+        sh_str = _format_basis_shell_comp(s_1, l, m, tl, is_cart)
+        lbl = '{0}: {1} {2}'.format(disp_i + 1, cname, sh_str)
+        if lowdin:
+          cf = f_vec * X_desym[:, int(raw_i)]
+        else:
+          cf = np.zeros(tot, dtype=np.float64)
+          cf[int(raw_i)] = f_vec[int(raw_i)]
+        orbs.append({
+          'ene': 0.0, 'occup': 0.0, 'sym': sym_tag, 'type': '?',
+          'label': lbl, 'coeff': cf,
+        })
+
+    self._ao_sets_cache[key] = orbs
+    return [dict(o, coeff=o['coeff']) for o in orbs]
+
+  # Obtain a different type of MO or AO/Löwdin AO orbitals
   def get_orbitals(self, density, root, _h5f=None):
-    if (self.file != self.h5file):
-      return
     if ((density, root) == self.current_orbs):
+      return
+    if (density in ('AO', 'Löwdin AO')):
+      if ((self.current_orbs is not None) and (self.current_orbs[0] not in ('AO', 'Löwdin AO'))):
+        self._saved_non_ao = (self.current_orbs, self.MO, self.MO_a, self.MO_b)
+      lowdin = (density == 'Löwdin AO')
+      sym_adapted = (root != 'atom') and (len(self.N_bas) > 1)
+      self.MO = self._build_ao_orbitals(lowdin=lowdin, sym_adapted=sym_adapted, _h5f=_h5f)
+      self.MO_a = []
+      self.MO_b = []
+      self.current_orbs = (density, root)
+      return
+    if ((self._saved_non_ao is not None) and (self._saved_non_ao[0] == (density, root))):
+      _, self.MO, self.MO_a, self.MO_b = self._saved_non_ao
+      self.current_orbs = (density, root)
+      return
+    if ((self.type != 'hdf5') or (self.file != self.h5file)):
+      if ((density == 'State') and (self.base_MO is not None)):
+        self.MO = self.base_MO[0]
+        self.MO_a = self.base_MO['a']
+        self.MO_b = self.base_MO['b']
+        self.current_orbs = (density, root)
       return
     _open_h5 = (lambda path: contextlib.nullcontext(_h5f)) if (_h5f is not None) else (lambda path: h5py.File(path, 'r'))
     # in a PT2 calculation, density matrices include all orbitals (not only active)
@@ -993,6 +1393,15 @@ class Orbitals(object):
       # N(0)=1, N(1)=1, N(2)=1*3, N(3)=1*3*5, ...
       self.fact = np.full(len(bf_id), 1.0)
       bf_id = np.rec.fromrecords(bf_id, names='c, s, l, m')
+      self.unique_center_names = [_clean_center_label(c['name']) for c in self.centers]
+      self.bf_meta = [
+        (int(b['c']), int(b['s']), abs(int(b['l'])), int(b['m']), abs(int(b['l'])), bool(b['l'] < 0))
+        for b in bf_id
+      ]
+      self.sbf_meta = None
+      self._overlap_cache = None
+      self._ao_sets_cache = {}
+      self._saved_non_ao = None
       for i,c in enumerate(self.centers):
         c['bf_ids'] = np.where(bf_id['c'] == i+1)[0].tolist()
       for i,b in enumerate(bf_id):
@@ -1115,6 +1524,9 @@ class Orbitals(object):
     if (not self.MO_b):
       self.MO = self.MO_a
       self.MO_a = []
+    self.base_MO = {0: self.MO, 'a': self.MO_a, 'b': self.MO_b}
+    self.current_orbs = ('State', 0)
+    self._saved_non_ao = None
 
   # Read molecular orbitals from an InpOrb file
   def read_inporb_MO(self, infile):
@@ -1285,6 +1697,10 @@ class Orbitals(object):
     self.roots = [(0, 'InpOrb')]
     self.sdm = None
     self.tdm = None
+    self.wfa_orbs = []
+    self.base_MO = {0: self.MO, 'a': self.MO_a, 'b': self.MO_b}
+    self.current_orbs = ('State', 0)
+    self._saved_non_ao = None
 
     return True
 
@@ -1622,7 +2038,7 @@ class Orbitals(object):
           attrs[a] = fi.attrs[a]
       for d in ['CENTER_LABELS', 'CENTER_ATNUMS', 'CENTER_CHARGES', 'CENTER_COORDINATES', 'BASIS_FUNCTION_IDS',
                 'DESYM_CENTER_LABELS', 'DESYM_CENTER_ATNUMS', 'DESYM_CENTER_CHARGES', 'DESYM_CENTER_COORDINATES', 'DESYM_BASIS_FUNCTION_IDS', 'DESYM_MATRIX',
-                'PRIMITIVES', 'PRIMITIVE_IDS']:
+                'PRIMITIVES', 'PRIMITIVE_IDS', 'AO_OVERLAP_MATRIX']:
         if (d in fi):
           dsets[d] = [fi[d][:], dict(fi[d].attrs).items()]
     # Then write in a new file, this allows overwriting the input file

@@ -236,17 +236,17 @@
              <item>
               <widget class="QLabel" name="densityTypeLabel">
                <property name="text">
-                <string>Density:</string>
+                <string>Set:</string>
                </property>
               </widget>
              </item>
              <item>
               <widget class="QComboBox" name="densityTypeButton">
                <property name="toolTip">
-                <string>Select type of density for natural orbitals</string>
+                <string>Select orbital or density set</string>
                </property>
                <property name="whatsThis">
-                <string>Select the type of density to compute natural orbitals for, out of those available.&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string>
+                <string>Select the set of orbitals to display (state, spin, difference, transition, WFA, atomic orbitals, or Löwdin-orthonormalized atomic orbitals).&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string>
                </property>
                <property name="sizeAdjustPolicy">
                 <enum>QComboBox::AdjustToContents</enum>

@@ -895,20 +895,28 @@ class OrbitalSelectionDialog(QDialog):
       self.bgroup.removeButton(self.rbOccup)
       self.rbOccup.hide()
 
+    self.no_ene_or_occ = bool(self.all_zero_ene and (len(occup_idx) == 0))
     self.lowest_id = 2
-    self.rbLowest.setText('Display only lowest {0} orbitals ({1} orbitals)'.format(init_n, len(lowest_n_idx)))
+    self.lowest_label_fmt = 'Display first {0} orbitals ({1} orbitals)' if self.no_ene_or_occ else 'Display only lowest {0} orbitals ({1} orbitals)'
+    self.rbLowest.setText(self.lowest_label_fmt.format(init_n, len(lowest_n_idx)))
     self.bgroup.setId(self.rbLowest, self.lowest_id)
     self.option_map[self.lowest_id] = ('lowest_n', lowest_n_idx)
     if ((default_btn is None) and (len(occup_idx) < init_n)):
       default_btn = self.rbLowest
 
-    self.zero_id = 3
-    self.zero_target_txt = '1.0 occupation' if self.all_zero_ene else 'zero energy'
-    self.rbZero.setText('Display {0} orbitals around {1} ({2} orbitals)'.format(init_n, self.zero_target_txt, len(around_zero_idx)))
-    self.bgroup.setId(self.rbZero, self.zero_id)
-    self.option_map[self.zero_id] = ('around_zero', around_zero_idx)
-    if (default_btn is None):
-      default_btn = self.rbZero
+    if self.no_ene_or_occ:
+      self.zero_id = -1
+      self.zero_target_txt = ''
+      self.bgroup.removeButton(self.rbZero)
+      self.rbZero.hide()
+    else:
+      self.zero_id = 3
+      self.zero_target_txt = '1.0 occupation' if self.all_zero_ene else 'zero energy'
+      self.rbZero.setText('Display {0} orbitals around {1} ({2} orbitals)'.format(init_n, self.zero_target_txt, len(around_zero_idx)))
+      self.bgroup.setId(self.rbZero, self.zero_id)
+      self.option_map[self.zero_id] = ('around_zero', around_zero_idx)
+      if (default_btn is None):
+        default_btn = self.rbZero
 
     self.range_id = -1
     if (not self.all_zero_ene):
@@ -994,9 +1002,10 @@ class OrbitalSelectionDialog(QDialog):
     ln_idx = sub['lowest_n']
     az_idx = sub['around_zero']
     self.option_map[self.lowest_id] = ('lowest_n', ln_idx)
-    self.rbLowest.setText('Display only lowest {0} orbitals ({1} orbitals)'.format(new_n, len(ln_idx)))
-    self.option_map[self.zero_id] = ('around_zero', az_idx)
-    self.rbZero.setText('Display {0} orbitals around {1} ({2} orbitals)'.format(new_n, self.zero_target_txt, len(az_idx)))
+    self.rbLowest.setText(self.lowest_label_fmt.format(new_n, len(ln_idx)))
+    if (self.zero_id >= 0):
+      self.option_map[self.zero_id] = ('around_zero', az_idx)
+      self.rbZero.setText('Display {0} orbitals around {1} ({2} orbitals)'.format(new_n, self.zero_target_txt, len(az_idx)))
     if (not self.all_zero_ene):
       az_e = [float(self.mo_list[i - 1]['ene']) for i in az_idx if np.isfinite(self.mo_list[i - 1].get('ene', np.nan))]
       if (len(az_e) > 0):
@@ -1186,7 +1195,7 @@ class MosaicWindow(QDialog):
     main = self.parent()
     if (self.is_transition()):
       return ('trans', id(main.xyz), id(main.orbitals.MO_b), id(main.orbitals.MO_a), len(main.orbitals.MO_b))
-    return ('single', id(main.xyz), id(main.MO), len(main.MO), self.is_diff_or_trans())
+    return ('single', id(main.xyz), id(main.MO), len(main.MO), self.is_diff_or_trans(), main.dens, main.root)
 
   def _ensure_capture_pipeline(self, render_size=None):
     main = self.parent()
@@ -2413,8 +2422,10 @@ class MosaicWindow(QDialog):
       self.cycleCombo.blockSignals(False)
 
     is_trans = self.is_transition()
-    self.cycleCombo.setEnabled(not is_trans)
-    self.cycleLabel.setEnabled(not is_trans)
+    is_ao = hasattr(main, 'is_ao_view') and main.is_ao_view()
+    can_cycle = (not is_trans) and (not is_ao)
+    self.cycleCombo.setEnabled(can_cycle)
+    self.cycleLabel.setEnabled(can_cycle)
 
     sig = self._get_mo_signature()
     if (sig != self._mo_signature):
@@ -2631,6 +2642,8 @@ class MosaicWindow(QDialog):
     if (self.is_transition()):
       return
     main = self.parent()
+    if (hasattr(main, 'is_ao_view') and main.is_ao_view()):
+      return
     if ((main.MO is None) or (idx > len(main.MO))):
       return
     orb = main.MO[idx - 1]

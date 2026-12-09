@@ -164,8 +164,8 @@ class ScrollMessageBox(QDialog):
              <p><b>{3}</b>: Show this window</p>
              <p><b>Ctrl+_</b>: Collapse/expand options panel</p>
              <p><b>PgUp</b>/<b>PgDown</b>: Switch to previous/next orbital</p>
-             <p><b>Alt+PgUp</b>/<b>Alt+PgDown</b>: Switch to previous/next density type</p>
-             <p><b>Shift+PgUp</b>/<b>Shift+PgDown</b>: Switch to previous/next root</p>
+             <p><b>Alt+PgUp</b>/<b>Alt+PgDown</b>: Switch to previous/next orbital set</p>
+             <p><b>Shift+PgUp</b>/<b>Shift+PgDown</b>: Switch to previous/next root or AO basis mode</p>
              <p><b>Ctrl+PgUp</b>/<b>Ctrl+PgDown</b>: Switch to previous/next irrep</p>
              <p><b>A</b>/<b>B</b>/<b>E</b>: Switch to alpha/hole, beta/particle or natural orbitals, respectively</p>
              <p><b>Shift+S</b>: Toggle sorting of orbital list by occupation &amp; energy</p>

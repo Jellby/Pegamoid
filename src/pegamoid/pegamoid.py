@@ -304,6 +304,9 @@ class MainWindow(QMainWindow):
     self._mosaic_sync_pending = False
     self._restored_size = None
     self._saved_window_size = None
+    self._saved_mo_notes = None
+    self._ao_notes_cache = {}
+    self._saved_sorted_checked = None
 
   def init_properties(self):
     self.otherfile = None
@@ -676,6 +679,61 @@ class MainWindow(QMainWindow):
   def isGrid(self):
     return isinstance(self.orbitals, Grid)
 
+  def is_ao_view(self):
+    return (self.dens in ('AO', 'Löwdin AO'))
+
+  def _update_ao_ui_state(self):
+    has_orb = (self.orbitals is not None)
+    in_ao = has_orb and self.is_ao_view()
+    can_h5 = has_orb and (not in_ao) and (self.orbitals.type == 'hdf5')
+    self.saveHDF5Action.setEnabled(can_h5)
+    self.overwriteAction.setEnabled(can_h5)
+    self.saveInpOrbAction.setEnabled(bool(self._haveInpOrb) and (not in_ao))
+    if in_ao:
+      if (self._saved_sorted_checked is None):
+        self._saved_sorted_checked = bool(self.sortedBox.isChecked())
+      if self.sortedBox.isChecked():
+        self.sortedBox.blockSignals(True)
+        self.sortedBox.setChecked(False)
+        self.sortedBox.blockSignals(False)
+      self.sortedBox.setEnabled(False)
+      self.type_setEnabled(False)
+    else:
+      self.sortedBox.setEnabled(True)
+      if (self._saved_sorted_checked is not None):
+        prev_sort = self._saved_sorted_checked
+        self._saved_sorted_checked = None
+        if (self.sortedBox.isChecked() != prev_sort):
+          self.sortedBox.blockSignals(True)
+          self.sortedBox.setChecked(prev_sort)
+          self.sortedBox.blockSignals(False)
+    if (not has_orb):
+      self.rootLabel.setText('Root:')
+      self.rootGroup.setEnabled(False)
+      self.rootGroup.hide()
+    elif in_ao:
+      has_sym = hasattr(self.orbitals, 'N_bas') and (len(self.orbitals.N_bas) > 1)
+      self.rootLabel.setText('Basis:')
+      self.rootButton.setToolTip('Select symmetry-adapted or atom-centered basis functions')
+      self.rootButton.setWhatsThis('Select whether to display symmetry-adapted basis functions (SOs, grouped by irrep) or desymmetrized atom-centered basis functions.<br>Keys: <b>Shift+PgUp</b>, <b>Shift+PgDown</b>')
+      self.rootGroup.setEnabled(has_sym)
+      if has_sym:
+        self.rootGroup.show()
+      else:
+        self.rootGroup.hide()
+    else:
+      self.rootLabel.setText('Root:')
+      self.rootButton.setToolTip('Select root for natural active orbitals')
+      self.rootButton.setWhatsThis('Select a root to compute the natural active orbitals for, if the file contains root-specific density matrices.<br>Keys: <b>Shift+PgUp</b>, <b>Shift+PgDown</b>')
+      roots = getattr(self.orbitals, 'roots', [(0, 'Average')])
+      has_wfa = hasattr(self.orbitals, 'wfa_orbs') and (len(self.orbitals.wfa_orbs) > 0)
+      show_root = (len(roots) > 2) or (getattr(self.orbitals, 'wf', '') == 'PT2') or has_wfa
+      self.rootGroup.setEnabled(show_root)
+      if show_root:
+        self.rootGroup.show()
+      else:
+        self.rootGroup.hide()
+
   @property
   def orbitals(self):
     return self._orbitals
@@ -689,6 +747,8 @@ class MainWindow(QMainWindow):
     self._clear_qtaim_mol(revert_combo=True)
     if (self.qtaimWindow is not None):
       self.qtaimWindow.clear_state_cache()
+    self._saved_mo_notes = None
+    self._ao_notes_cache = {}
     enabled = new is not None
     self.orbitalGroup.setEnabled(enabled)
     self.saveHDF5Action.setEnabled(enabled and (new.type == 'hdf5'))
@@ -704,7 +764,11 @@ class MainWindow(QMainWindow):
       self.rootButton.addItem(r[1], r[0])
     self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
     self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-    densities = ['State']
+    densities = []
+    if (enabled and isinstance(new, Orbitals)):
+      densities.append('AO')
+      densities.append('Löwdin AO')
+    densities.append('State')
     try:
       if (self.orbitals.sdm):
         densities.append('Spin')
@@ -725,9 +789,15 @@ class MainWindow(QMainWindow):
     else:
       self.rootGroup.setEnabled(False)
       self.rootGroup.hide()
+    self.densityTypeButton.blockSignals(True)
     self.densityTypeButton.clear()
     for d in densities:
       self.densityTypeButton.addItem(d)
+    state_idx = self.densityTypeButton.findText('State')
+    if (state_idx >= 0):
+      self.densityTypeButton.setCurrentIndex(state_idx)
+    self.densityTypeButton.blockSignals(False)
+    self.densityTypeButton_changed(self.densityTypeButton.currentIndex())
     self.densityTypeButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
     self.densityTypeButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     if (len(densities) > 1):
@@ -737,6 +807,7 @@ class MainWindow(QMainWindow):
       self.densityTypeGroup.setEnabled(False)
       self.densityTypeGroup.hide()
     if (not enabled):
+      self._update_ao_ui_state()
       self.orbital = None
       self.haveBasis = False
       self.haveInpOrb = False
@@ -755,6 +826,7 @@ class MainWindow(QMainWindow):
       return
     self.haveBasis = isinstance(new, Orbitals)
     self.haveInpOrb = new.inporb is not None
+    self._update_ao_ui_state()
     # Select initial orbital
     self.initial_orbital()
     # Generate list of irreps
@@ -1012,7 +1084,7 @@ class MainWindow(QMainWindow):
   @haveInpOrb.setter
   def haveInpOrb(self, value):
     self._haveInpOrb = value
-    self.saveInpOrbAction.setEnabled(value)
+    self.saveInpOrbAction.setEnabled(bool(value) and (not self.is_ao_view()))
 
   @property
   def dens(self):
@@ -1025,11 +1097,24 @@ class MainWindow(QMainWindow):
     self._dens_changed(value, old)
 
   def _dens_changed(self, new, old):
+    old_in_ao = (old in ('AO', 'Löwdin AO'))
+    new_in_ao = (new in ('AO', 'Löwdin AO'))
+    if ((self.orbitals is not None) and (self.MO is not None)):
+      if ((not old_in_ao) and new_in_ao):
+        self._saved_mo_notes = self.notes
+      elif (old_in_ao and (self.notes is not None)):
+        self._ao_notes_cache[(old, self.root)] = self.notes
     try:
       roots = self.orbitals.roots
     except AttributeError:
       roots = [(0, 'Average')]
-    if (new in ['State', 'Spin']):
+    if new_in_ao:
+      has_sym = (self.orbitals is not None) and hasattr(self.orbitals, 'N_bas') and (len(self.orbitals.N_bas) > 1)
+      if has_sym:
+        items = [('sym', 'Symmetry-adapted'), ('atom', 'Atom-centered')]
+      else:
+        items = [('atom', 'Atom-centered')]
+    elif (new in ['State', 'Spin']):
       items = roots
     elif (new.split()[0] in ['Difference', 'Transition']):
       rootids = []
@@ -1045,8 +1130,11 @@ class MainWindow(QMainWindow):
           items.append(((r1, r2), u'{0} → {1}'.format(r1, r2)))
     elif (new == 'WFA'):
       items = enumerate(self.orbitals.wfa_orbs)
+    else:
+      items = roots
     if (new != old):
       self._tainted = True
+    self._update_ao_ui_state()
     old_root = self.rootButton.currentText()
     self.rootButton.blockSignals(True)
     self.rootButton.clear()
@@ -1077,6 +1165,12 @@ class MainWindow(QMainWindow):
   def _root_changed(self, new, old):
     if (self.MO is None):
       return
+    if ((self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning()):
+      self.interrupt.put(True)
+      self._computeVolumeThread.wait()
+      self.interrupt.put(False)
+    if (self.is_ao_view() and (old in ('sym', 'atom')) and (old != new) and (self.notes is not None)):
+      self._ao_notes_cache[(self.dens, old)] = self.notes
     try:
       self.orbitals.get_orbitals(self.dens, new)
     except KeyError:
@@ -1092,7 +1186,22 @@ class MainWindow(QMainWindow):
         irreplist.append(s)
     if ('z' in irreplist):
       irreplist.remove('z')
-    self.irreplist = irreplist
+    self._updating_root = True
+    try:
+      self.irreplist = irreplist
+    finally:
+      self._updating_root = False
+    if self.is_ao_view():
+      n_key = (self.dens, new)
+      cached_notes = self._ao_notes_cache.get(n_key)
+      if ((cached_notes is not None) and (len(cached_notes) == len(self.orbitals.MO))):
+        self.notes = cached_notes
+      else:
+        self.build_ao_notes()
+        self._ao_notes_cache[n_key] = self.notes
+    elif (self._saved_mo_notes is not None):
+      self.notes = self._saved_mo_notes
+      self._saved_mo_notes = None
     if (self.dens.startswith('Transition')):
       spinlist = ['hole', 'particle']
     elif ((self.dens == 'WFA') and (len(self.orbitals.MO_a) > 0)):
@@ -1110,9 +1219,13 @@ class MainWindow(QMainWindow):
           spinlist = ['']
       except:
         spinlist = ['']
+    self._spin_selected_flag = False
     if (set(spinlist) != set(self.spinlist)):
       self.spinlist = spinlist
-    self.spin_select(self.spin)
+    if (not self._spin_selected_flag):
+      self.spin_select(self.spin)
+    if (self.ready and (self.surface is not None)):
+      self.set_panel()
 
   @property
   def irrep(self):
@@ -1124,7 +1237,7 @@ class MainWindow(QMainWindow):
     self._irrep = value
     if (value):
       self._prev_irrep = value
-    if (value != old):
+    if ((value != old) and (not getattr(self, '_updating_root', False))):
       self.populate_orbitals()
 
   @property
@@ -1161,6 +1274,7 @@ class MainWindow(QMainWindow):
     self.spin_select(value)
 
   def spin_select(self, value):
+    self._spin_selected_flag = True
     if (self.orbitals is None):
       return
     if (value in ['alpha', 'particle']):
@@ -1785,6 +1899,12 @@ class MainWindow(QMainWindow):
       except:
         pass
     self.notes = notes
+
+  def build_ao_notes(self):
+    self.notes = [
+      {'name': orb.get('label', '#{0}'.format(i + 1)), 'occup': 0.0, 'density': False, 'note': ''}
+      for i, orb in enumerate(self.orbitals.MO)
+    ]
 
   def initial_orbital(self):
     thr = 1e-6
@@ -2416,7 +2536,7 @@ class MainWindow(QMainWindow):
     self.toggle_surface()
     self.toggle_nodes()
     self.ready = True
-    enabled = (self.orbital is not None) and (self.orbital > 0)
+    enabled = (self.orbital is not None) and (self.orbital > 0) and (not self.isGrid) and (not self.is_ao_view())
     self.type_setEnabled(enabled)
     self.set_typeButtonGroup()
     self.set_panel()
@@ -3123,6 +3243,8 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def reset_type(self):
+    if self.is_ao_view():
+      return
     orb = self.MO[self.orbital-1]
     orb.pop('newtype', None)
     self.set_typeButtonGroup()
@@ -3140,7 +3262,7 @@ class MainWindow(QMainWindow):
     tp = tp.replace('&', '')
     if ((self.orbital is None) or (self.MO is None)):
       return
-    if (self.orbital > 0):
+    if ((self.orbital > 0) and (not self.is_ao_view())):
       orb = self.MO[self.orbital-1]
       item = self.orbitalButton.findData(self.orbital)
       old = orb['type']
@@ -3207,7 +3329,13 @@ class MainWindow(QMainWindow):
         modified = True
     except (TypeError, KeyError, AttributeError):
       modified = False
-    if (self.rootGroup.isEnabled()):
+    if self.is_ao_view():
+      if (hasattr(self.orbitals, 'N_bas') and (len(self.orbitals.N_bas) > 1)):
+        bmode = 'atom-centered' if (self.root == 'atom') else 'symmetry-adapted'
+        text = '{0} ({1})\n'.format(self.dens, bmode)
+      else:
+        text = '{0}\n'.format(self.dens)
+    elif (self.rootGroup.isEnabled()):
       if (self.orbitals.wf in ['PT2', 'SI']):
         state = 'State'
       else:
@@ -3335,7 +3463,7 @@ class MainWindow(QMainWindow):
       self.qtaimWindow.cancel_computation()
 
   def write_hdf5(self, *args):
-    if (self.orbitals.type != 'hdf5'):
+    if ((self.orbitals.type != 'hdf5') or self.is_ao_view()):
       return
     result = QFileDialog.getSaveFileName(self, 'Save HDF5')
     try:
@@ -3360,7 +3488,7 @@ class MainWindow(QMainWindow):
       self.show_error(error)
 
   def write_inporb(self, *args):
-    if (not self.haveInpOrb):
+    if ((not self.haveInpOrb) or self.is_ao_view()):
       return
     result = QFileDialog.getSaveFileName(self, 'Save InpOrb')
     try:
@@ -3440,7 +3568,7 @@ class MainWindow(QMainWindow):
       self.show_error(error)
 
   def overwrite(self):
-    if (self.orbitals.type != 'hdf5'):
+    if ((self.orbitals.type != 'hdf5') or self.is_ao_view()):
       return
     message = 'Are you sure you want to overwrite the current file?<br/>{}'.format(self.orbitals.file)
     if (QMessageBox.question(self, 'Overwrite?', message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes):

@@ -5,6 +5,7 @@
 
 New features:
 * Electron density analysis window (Shift+D) with QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, and LOL
+* View basis functions (`AO`) and Löwdin-orthonormalized basis functions (`Löwdin AO`), both symmetry-adapted and atom-centered
 * Orbital mosaic window for quick overview
 * Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation
 * Click on atoms to toggle their label
