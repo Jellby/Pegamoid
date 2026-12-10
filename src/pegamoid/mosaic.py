@@ -1655,7 +1655,7 @@ class MosaicWindow(QDialog):
           self.tiles[idx].set_pixmap(pix1)
 
       if (main.isGrid):
-        if (main.orbitals.type == 'luscus'):
+        if getattr(main.orbitals, 'random_access', False):
           batch_size = 1
         else:
           npoints = int(np.prod(main.orbitals.ngrid))

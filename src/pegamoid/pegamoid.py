@@ -15,8 +15,7 @@ from collections import OrderedDict
 from functools import partial
 from itertools import zip_longest
 from shutil import rmtree
-from tempfile import mkdtemp, TemporaryFile
-import h5py
+from tempfile import mkdtemp
 import numpy as np
 
 from pegamoid import __appname__, __author__, __copyright__, __version__
@@ -34,7 +33,14 @@ from pegamoid.vtk_tools import (
   vtk, numpy_support, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
   AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, get_input_type,
 )
-from pegamoid.orbitals import angstrom, Orbitals, Grid, create_index
+from pegamoid.orbitals import angstrom, Orbitals, Grid
+from pegamoid.fileio import (
+  WriterContext, VolumePayload,
+  detect_format as detect_file_format,
+  get_reader, get_readers, get_writer, get_writers,
+  read_file, get_overwrite_writer, can_overwrite,
+  get_open_dialog_filter, get_save_dialog_filter,
+)
 from pegamoid.compute import (
   default_threads, parse_threads, normalize_backend_name,
   set_compute_options, compute_summary,
@@ -288,6 +294,7 @@ class MainWindow(QMainWindow):
 
     self._fileReadThread = None
     self._computeVolumeThread = None
+    self._writer_actions = OrderedDict()
     self._newgrid = True
     self._tainted = True
     self._minval = 1e-10
@@ -516,9 +523,7 @@ class MainWindow(QMainWindow):
     # signals
     self.qApp.aboutToQuit.connect(self.deltmp)
     self.loadAction.triggered.connect(self.load_file)
-    self.saveHDF5Action.triggered.connect(self.write_hdf5)
-    self.saveInpOrbAction.triggered.connect(self.write_inporb)
-    self.saveCubeAction.triggered.connect(self.write_cube)
+    self.refresh_save_menu()
     self.screenshotAction.triggered.connect(self.show_screenshot)
     self.overwriteAction.triggered.connect(self.overwrite)
     self.clearAction.triggered.connect(self.clear)
@@ -734,16 +739,15 @@ class MainWindow(QMainWindow):
       error = 'File {0} not found'.format(new)
       self.show_error(error)
       return
-    elif (ftype == 'unknown'):
+    reader = get_reader(ftype)
+    if ((ftype == 'unknown') or (reader is None)):
       error = 'Format of {0} not recognized'.format(new)
       self.show_error(error)
       return
-    elif (ftype in ['inporb']):
-      try:
-        assert (self.orbitals.type == 'hdf5')
-      except (AssertionError, AttributeError):
-        error = 'The InpOrb format does not contain basis set information, it must be loaded after an HDF5 file (*.h5)'
-        self.show_error(error)
+    elif (reader.kind == 'overlay'):
+      ok, err = reader.can_overlay_on(self.orbitals)
+      if (not ok):
+        self.show_error(err)
         return
     self.setStatus('Reading...')
     if (self._fileReadThread is not None):
@@ -1265,9 +1269,9 @@ class MainWindow(QMainWindow):
 
   def load_external_color_grid(self, filepath=None, vol_idx=None):
     if (not isinstance(filepath, str)) or (not filepath):
+      grid_flt = get_open_dialog_filter(kind='grid', all_files_first=False)
       result = QFileDialog.getOpenFileName(
-        self, 'Load grid file for surface coloring', '',
-        'Grid files (*.cube *.cub *.grid *.lus);;All files (*)'
+        self, 'Load grid file for surface coloring', '', grid_flt
       )
       try:
         filepath, _ = result
@@ -1280,12 +1284,14 @@ class MainWindow(QMainWindow):
     if (ftype is None):
       self.show_error('File {0} not found'.format(filepath))
       return False
-    if (ftype not in ('cube', 'grid', 'luscus')):
-      self.show_error('Only volumetric grid files (cube, grid, luscus) can be used for surface coloring.')
+    reader = get_reader(ftype)
+    if ((reader is None) or (reader.kind != 'grid')):
+      grid_names = ', '.join([r.format_id for r in get_readers(kind='grid')])
+      self.show_error('Only volumetric grid files ({0}) can be used for surface coloring.'.format(grid_names))
       return False
     self.setStatus('Reading external grid...', force=True)
     try:
-      ext_grid = Grid(filepath, ftype)
+      ext_grid = read_file(filepath, ftype=ftype)
       nmo = int(getattr(ext_grid, 'nMO', len(ext_grid.MO)))
       if (nmo <= 0):
         self.show_error('No volumetric data found in {0}'.format(filepath))
@@ -1433,10 +1439,7 @@ class MainWindow(QMainWindow):
   def _update_ao_ui_state(self):
     has_orb = (self.orbitals is not None)
     in_ao = has_orb and self.is_ao_view()
-    can_h5 = has_orb and (not in_ao) and (self.orbitals.type == 'hdf5')
-    self.saveHDF5Action.setEnabled(can_h5)
-    self.overwriteAction.setEnabled(can_h5)
-    self.saveInpOrbAction.setEnabled(bool(self._haveInpOrb) and (not in_ao))
+    self._update_save_actions()
     if in_ao:
       if (self._saved_sorted_checked is None):
         self._saved_sorted_checked = bool(self.sortedBox.isChecked())
@@ -1513,8 +1516,7 @@ class MainWindow(QMainWindow):
           self._prev_color_source = 'none'
     enabled = new is not None
     self.orbitalGroup.setEnabled(enabled)
-    self.saveHDF5Action.setEnabled(enabled and (new.type == 'hdf5'))
-    self.overwriteAction.setEnabled(enabled and (new.type == 'hdf5'))
+    self._update_save_actions()
     self.MO = None
     self.xyz = None
     try:
@@ -1589,7 +1591,8 @@ class MainWindow(QMainWindow):
         self.qtaimWindow.clear_results()
       return
     self.haveBasis = isinstance(new, Orbitals)
-    self.haveInpOrb = new.inporb is not None
+    inporb_w = get_writer('inporb')
+    self.haveInpOrb = (inporb_w is not None) and inporb_w.can_write(new, WriterContext(in_ao_view=False))
     self._update_ao_ui_state()
     # Select initial orbital
     self.initial_orbital()
@@ -1623,7 +1626,7 @@ class MainWindow(QMainWindow):
     self.nodes = None
     self.new_box()
     self.toggle_names()
-    not_reset = (new.type == 'hdf5') and (type(new.inporb) is int)
+    not_reset = bool(new.source.is_overlay)
     if (self.box is not None):
       v = self.box.GetVisibility()
       self.box.VisibilityOn()
@@ -1720,7 +1723,7 @@ class MainWindow(QMainWindow):
     self.espMapGroup.setEnabled(enabled)
     if (not enabled):
       self._update_esp_bar_visibility()
-    self.saveCubeAction.setEnabled(enabled)
+    self._update_save_actions()
     self.screenshotAction.setEnabled(enabled)
 
   @property
@@ -1852,7 +1855,7 @@ class MainWindow(QMainWindow):
   @haveInpOrb.setter
   def haveInpOrb(self, value):
     self._haveInpOrb = value
-    self.saveInpOrbAction.setEnabled(bool(value) and (not self.is_ao_view()))
+    self._update_save_actions()
 
   @property
   def dens(self):
@@ -2446,7 +2449,8 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def load_file(self):
-    result = QFileDialog.getOpenFileName(self, 'Load file')
+    flt = get_open_dialog_filter(all_files_first=True)
+    result = QFileDialog.getOpenFileName(self, 'Load file', '', flt)
     try:
       filename, _ = result
     except ValueError:
@@ -2454,54 +2458,9 @@ class MainWindow(QMainWindow):
     if (filename):
       self.filename = str(filename)
 
-  # Detect the format of an input file
+  # Detect the format of an input file via the pluggable fileio registry
   def detect_format(self, infile):
-    if (not os.path.isfile(infile)):
-      return None
-    try:
-      with open(infile, 'rb') as f:
-        head = f.read(8)
-        if (head == b'\x89HDF\r\n\x1a\n'):
-          return 'hdf5'
-        f.seek(0)
-        line = f.readline().decode('ascii', errors='replace')
-        if (re.search(r'\[MOLDEN FORMAT\]', line, re.IGNORECASE)):
-          return 'molden'
-        elif (line.startswith('#INPORB')):
-          return 'inporb'
-        else:
-          try:
-            N = int(line)
-            line = f.readline()
-            for i in range(N):
-              line = f.readline().decode('ascii', errors='replace')
-            line = f.readline().decode('ascii', errors='replace')
-            assert (line.strip() == '<GRID>')
-            return 'luscus'
-          except Exception:
-            f.seek(0)
-            line = f.readline()
-            line = f.readline()
-            line = f.readline().decode('ascii', errors='replace')
-            if (line.startswith('Natom=')):
-              return 'grid'
-            else:
-              try:
-                data = line.split()
-                N = int(data[0])
-                for tok in data[1:4]:
-                  fortran_float(tok)
-                return 'cube'
-              except Exception:
-                pass
-    except OSError:
-      return None
-    try:
-      if h5py.is_hdf5(infile):
-        return 'hdf5'
-    except Exception:
-      pass
-    return 'unknown'
+    return detect_file_format(infile)
 
   def setStatus(self, text, force=False):
     t = time.time()
@@ -2755,7 +2714,7 @@ class MainWindow(QMainWindow):
       r = np.power(r, 1.0/3)
     r[r<0.5] = 0.5
     # Create VTK objects
-    not_reset = (self.orbitals.type == 'hdf5') and (type(self.orbitals.inporb) is int)
+    not_reset = bool(self.orbitals.source.is_overlay)
     if ((not not_reset) or (len(self._show_names) != len(self.orbitals.centers))):
       if (self.namesBox.checkState() == Qt.PartiallyChecked):
         self.namesBox.blockSignals(True)
@@ -4384,59 +4343,92 @@ class MainWindow(QMainWindow):
     elif ((self.qtaimWindow is not None) and self.qtaimWindow.is_computing()):
       self.qtaimWindow.cancel_computation()
 
-  def write_hdf5(self, *args):
-    if ((self.orbitals.type != 'hdf5') or self.is_ao_view()):
-      return
-    result = QFileDialog.getSaveFileName(self, 'Save HDF5')
-    try:
-      filename, _ = result
-    except ValueError:
-      filename = result
-    if (not filename):
-      return
-    self._write_hdf5(filename)
+  def _writer_context(self):
+    in_ao = (self.orbitals is not None) and self.is_ao_view()
+    has_vol = (self._surface_actor is not None)
+    return WriterContext(in_ao_view=in_ao, has_volume=has_vol)
 
-  def _write_hdf5(self, filename):
-    notes = [n['note'] for n in self.notes]
-    if (any(notes)):
-      self.orbitals.notes = notes
-    else:
-      self.orbitals.notes = None
-    try:
-      self.orbitals.write_hdf5(str(filename))
-    except Exception as e:
-      error = 'Error writing hdf5 file {0}:\n{1}'.format(filename, e)
-      traceback.print_exc()
-      self.show_error(error)
+  def _update_save_actions(self):
+    ctx = self._writer_context()
+    data = getattr(self, '_orbitals', None)
+    for fmt_id, act in self._writer_actions.items():
+      writer = get_writer(fmt_id)
+      act.setEnabled((writer is not None) and writer.can_write(data, ctx))
+    if hasattr(self, 'overwriteAction'):
+      self.overwriteAction.setEnabled(can_overwrite(data, ctx))
 
-  def write_inporb(self, *args):
-    if ((not self.haveInpOrb) or self.is_ao_view()):
-      return
-    result = QFileDialog.getSaveFileName(self, 'Save InpOrb')
-    try:
-      filename, _ = result
-    except ValueError:
-      filename = result
-    if (not filename):
-      return
-    self._write_inporb(filename)
-
-  def _write_inporb(self, filename):
-    try:
-      if (self.orbitals.inporb == 'gen'):
-        self.orbitals.create_inporb(filename, self.MO)
+  def refresh_save_menu(self):
+    sep_action = None
+    for act in list(self.saveMenu.actions()):
+      if act.isSeparator() or (act is self.screenshotAction):
+        sep_action = act
+        break
+      self.saveMenu.removeAction(act)
+    for act in self._writer_actions.values():
+      try:
+        act.triggered.disconnect()
+      except Exception:
+        pass
+    self._writer_actions = OrderedDict()
+    for writer in get_writers():
+      act = getattr(self, writer.legacy_action_attr, None) if writer.legacy_action_attr else None
+      if (act is None):
+        act = QAction(writer.menu_text, self)
+        if writer.shortcut:
+          act.setShortcut(QKeySequence(writer.shortcut))
       else:
-        self.patch_inporb(filename)
-    except Exception as e:
-      error = 'Error writing inporb file {0}:\n{1}'.format(filename, e)
-      traceback.print_exc()
-      self.show_error(error)
+        act.setText(writer.menu_text)
+      act.setToolTip(writer.tooltip)
+      act.triggered.connect(partial(self.save_as_format, writer.format_id))
+      if (sep_action is not None):
+        self.saveMenu.insertAction(sep_action, act)
+      else:
+        self.saveMenu.addAction(act)
+      self._writer_actions[writer.format_id] = act
+    self._update_save_actions()
 
-  def write_cube(self, filename=None):
-    if (self.surface is None):
+  def _extract_current_volume_payload(self):
+    data = self.xyz.GetInput()
+    ngrid = [0, 0, 0]
+    data.GetDimensions(ngrid)
+    spacing = data.GetSpacing()
+    orig = [float(v) for v in data.GetOrigin()] + [1.0]
+    transform = self.xyz.GetTransform().GetMatrix()
+    transform.MultiplyPoint(orig, orig)
+    origin = np.array(orig[0:3], dtype=np.float64)
+    step_matrix = np.zeros((3, 3), dtype=np.float64)
+    for i in range(3):
+      axis = [0.0, 0.0, 0.0, 0.0]
+      axis[i] = float(spacing[i])
+      axis = transform.MultiplyPoint(axis)
+      step_matrix[:, i] = axis[0:3]
+    if (self.orbital is not None) and (self.orbital > 0):
+      try:
+        note = ' {0}'.format(self.notes[self.orbital - 1]['note'])
+      except Exception:
+        note = ''
+    else:
+      note = ''
+    vol = numpy_support.vtk_to_numpy(data.GetPointData().GetScalars()).reshape(ngrid[::-1]).T
+    return VolumePayload(
+      centers=self.orbitals.centers,
+      origin=origin,
+      step_matrix=step_matrix,
+      volume=vol,
+      comment1='File generated by {0} from {1}'.format(__appname__, self.filename),
+      comment2='{0} {1}'.format(self.orbitalButton.currentText(), note),
+    )
+
+  def save_as_format(self, format_id, filename=None):
+    writer = get_writer(format_id)
+    if (writer is None):
+      return
+    ctx = self._writer_context()
+    if (not writer.can_write(self.orbitals, ctx)):
       return
     if (not isinstance(filename, str)) or (not filename):
-      result = QFileDialog.getSaveFileName(self, 'Save cube')
+      flt = get_save_dialog_filter(format_id, all_files_first=True)
+      result = QFileDialog.getSaveFileName(self, writer.dialog_title, '', flt)
       try:
         filename, _ = result
       except ValueError:
@@ -4444,127 +4436,46 @@ class MainWindow(QMainWindow):
     if (not filename):
       return
     try:
-      data = self.xyz.GetInput()
-      ngrid = [0, 0, 0]
-      data.GetDimensions(ngrid)
-      grid = data.GetSpacing()
-      orig = list(data.GetOrigin())
-      transform = self.xyz.GetTransform().GetMatrix()
-      if (self.orbital is not None) and (self.orbital > 0):
-        try:
-          note = ' {0}'.format(self.notes[self.orbital-1]['note'])
-        except Exception:
-          note = ''
+      if (writer.target_kind == 'volume'):
+        payload = self._extract_current_volume_payload()
+        writer.write(str(filename), payload, tmpdir=self._tmpdir)
       else:
-        note = ''
-      with open(filename, 'w') as f:
-        f.write('File generated by {0} from {1}\n'.format(__appname__, self.filename))
-        f.write('{0} {1}\n'.format(self.orbitalButton.currentText(), note))
-        orig.append(1.0)
-        transform.MultiplyPoint(orig, orig)
-        f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(len(self.orbitals.centers), *orig))
-        for i in range(3):
-          axis = [0, 0, 0, 0]
-          axis[i] = grid[i]
-          axis = transform.MultiplyPoint(axis)
-          f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(ngrid[i], *axis))
-        for c in self.orbitals.centers:
-          f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f} {4:11.6f}\n'.format(c['Z'], float(c.get('charge', c['Z'])), *c['xyz']))
-        vol = numpy_support.vtk_to_numpy(data.GetPointData().GetScalars()).reshape(ngrid[::-1]).T
-        nz = vol.shape[2]
-        full_end = (nz // 6) * 6
-        full_fmt = ('{:13.5E}' * 6 + '\n').format
-        rem_fmt = ('{:13.5E}' * (nz - full_end) + '\n').format if (full_end < nz) else None
-        out_chunks = []
-        append = out_chunks.append
-        for x in vol.tolist():
-          for y in x:
-            for k in range(0, full_end, 6):
-              append(full_fmt(*y[k:k + 6]))
-            if (rem_fmt is not None):
-              append(rem_fmt(*y[full_end:nz]))
-          if (len(out_chunks) >= 4096):
-            f.write(''.join(out_chunks))
-            out_chunks.clear()
-        if out_chunks:
-          f.write(''.join(out_chunks))
+        notes = [n['note'] for n in self.notes] if (self.notes is not None) else None
+        writer.write(
+          str(filename), self.orbitals,
+          notes=notes, active_mo=self.MO,
+          source_label=self.filename, tmpdir=self._tmpdir,
+        )
     except Exception as e:
-      error = 'Error writing cube file {0}:\n{1}'.format(filename, e)
+      error = 'Error writing {0} file {1}:\n{2}'.format(writer.format_id, filename, e)
       traceback.print_exc()
       self.show_error(error)
 
+  def write_hdf5(self, filename=None):
+    self.save_as_format('hdf5', filename=(filename if isinstance(filename, str) else None))
+
+  def _write_hdf5(self, filename):
+    self.save_as_format('hdf5', filename=str(filename))
+
+  def write_inporb(self, filename=None):
+    self.save_as_format('inporb', filename=(filename if isinstance(filename, str) else None))
+
+  def _write_inporb(self, filename):
+    self.save_as_format('inporb', filename=str(filename))
+
+  def write_cube(self, filename=None):
+    self.save_as_format('cube', filename=(filename if isinstance(filename, str) else None))
+
   def overwrite(self):
-    if ((self.orbitals.type != 'hdf5') or self.is_ao_view()):
+    ctx = self._writer_context()
+    writer = get_overwrite_writer(self.orbitals, ctx)
+    if (writer is None):
       return
-    message = 'Are you sure you want to overwrite the current file?<br/>{}'.format(self.orbitals.file)
+    target_path = self.orbitals.file
+    message = 'Are you sure you want to overwrite the current file?<br/>{}'.format(target_path)
     if (QMessageBox.question(self, 'Overwrite?', message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes):
       return
-    if (self.orbitals.file == self.orbitals.h5file):
-      self._write_hdf5(self.orbitals.file)
-    else:
-      self._write_inporb(self.orbitals.file)
-
-  # Copy an InpOrb file, changing header and index section
-  def patch_inporb(self, outfile):
-    with open(self.orbitals.file, 'r') as f:
-      f.seek(self.orbitals.inporb)
-      # Write to a temporary file if overwriting
-      if (outfile == self.orbitals.file):
-        fo = TemporaryFile(mode='w+', dir=self._tmpdir)
-      else:
-        fo = open(outfile, 'w')
-      line = f.readline()
-      while (line != ''):
-        fo.write(line)
-        line = f.readline()
-        # In the header, modify only the title, but read numbers of orbitals
-        if (line.startswith('#INFO')):
-          fo.write(line)
-          line = f.readline()
-          fo.write('* File generated by {0} from {1}\n'.format(__appname__, self.filename))
-          line = f.readline()
-          fo.write(line)
-          line = f.readline()
-          fo.write(line)
-          line = f.readline()
-          fo.write(line)
-          line = f.readline()
-          fo.write(line)
-          line = f.readline()
-        # Read the existing index section
-        if (line.startswith('#INDEX')):
-          fo.write(line)
-          index = []
-          line = f.readline()
-          while (line and (line.lstrip()[0] not in ['#', '<'])):
-            if (line[0] == '*'):
-              index.append('')
-            else:
-              index[-1] += line.split()[1]
-            line = f.readline()
-          nMO = OrderedDict()
-          for i,l in enumerate(index):
-            nMO[self.orbitals.irrep[i]] = len(l)
-          break
-      if (self.orbitals.MO_b):
-        alphaMO = self.orbitals.MO_a
-      else:
-        alphaMO = self.orbitals.MO
-      index, error = create_index(alphaMO, self.orbitals.MO_b, nMO, old=index)
-      if (index is None):
-        if (error is not None):
-          self.show_error(error)
-          return
-      # Write the new index section
-      fo.write('\n'.join(index))
-      fo.write('\n')
-    # Copy back from temporary file if overwriting
-    if (outfile == self.orbitals.file):
-      fo.seek(0)
-      with open(outfile, 'w') as ffo:
-        for line in fo:
-          ffo.write(line)
-    fo.close()
+    self.save_as_format(writer.format_id, filename=target_path)
 
   def prev_dens(self):
     if (not self.densityTypeButton.isEnabled()):

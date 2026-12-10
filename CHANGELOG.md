@@ -1,7 +1,7 @@
 **3.0.0** (xxxx-xx-xx)
-* Reorganized as a modular Python 3 package (`pyproject.toml`, separate modules and `.ui` files)
+* Reorganized as a modular Python 3 package (`pyproject.toml`, separate modules and `.ui` files), with file format readers/writers decoupled into `pegamoid.fileio`
 * Executable command `pegamoid` in addition to `pegamoid.py`
-* Improved compatibility with PyQt6, PySide6, and PySide2
+* Improved compatibility with PyQt6, PySide6, PySide2, and NumPy 2
 
 New features:
 * Electron density analysis window (Shift+D) with QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, and LOL

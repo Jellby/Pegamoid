@@ -14,7 +14,7 @@ def main():
   if os.environ.get('XDG_SESSION_TYPE') == 'wayland':
     os.environ['QT_QPA_PLATFORM'] = 'xcb'
 
-  import h5py
+  from pegamoid.fileio import order_cli_files
   from pegamoid.importqt import QApplication, exec_qt
   from pegamoid.pegamoid import MainWindow
 
@@ -31,12 +31,9 @@ def main():
   except IndexError:
     pass
   if f2:
-    if h5py.is_hdf5(f2):
-      win.filename = f2
-      win.otherfile = f1
-    else:
-      win.filename = f1
-      win.otherfile = f2
+    first, second = order_cli_files(f1, f2)
+    win.otherfile = second
+    win.filename = first
   else:
     win.filename = f1
   rc = exec_qt(app)

@@ -13,7 +13,7 @@ import numpy as np
 from pegamoid.importqt import Qt, QtCore, QThread, QApplication
 from pegamoid.vtk_tools import numpy_support
 from pegamoid.functions import list_pad
-from pegamoid.orbitals import Orbitals, Grid
+from pegamoid.fileio import FormatError, read_file
 
 _Signal = getattr(QtCore, 'Signal', None) or getattr(QtCore, 'pyqtSignal')
 
@@ -53,23 +53,15 @@ class FileRead(Worker):
   def run(self):
     if ((self.filename is None) or (self.ftype is None)):
       return
-    if (self.ftype in ['hdf5', 'molden']):
-      try:
-        self.orbitals = Orbitals(self.filename, self.ftype)
-      except Exception as e:
-        self.error = 'Error processing {0} file {1}:\n{2}'.format(self.ftype, self.filename, e)
-        traceback.print_exc()
-    elif (self.ftype in ['inporb']):
-      self.error = self.parent().orbitals.read_inporb_MO(self.filename)
-      if (self.error == True):
-        self.error = None
-        self.orbitals = self.parent().orbitals
-    elif (self.ftype in ['grid', 'luscus', 'cube']):
-      try:
-        self.orbitals = Grid(self.filename, self.ftype)
-      except Exception as e:
-        self.error = 'Error processing {0} file {1}:\n{2}'.format(self.ftype, self.filename, e)
-        traceback.print_exc()
+    parent = self.parent()
+    cur_orb = getattr(parent, 'orbitals', None) if (parent is not None) else None
+    try:
+      self.orbitals = read_file(self.filename, ftype=self.ftype, target=cur_orb)
+    except FormatError as e:
+      self.error = str(e)
+    except Exception as e:
+      self.error = 'Error processing {0} file {1}:\n{2}'.format(self.ftype, self.filename, e)
+      traceback.print_exc()
 
 
 class ComputeVolume(Worker):
