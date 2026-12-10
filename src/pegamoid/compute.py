@@ -261,6 +261,7 @@ _apply_global_thread_limits(_config['threads'])
 
 _probe_cache = {}
 _numba_kernels = None
+_ao_cuda_kernels = None
 _compiled_ready = {
   'numpy': True,
   'numba': False,
@@ -293,7 +294,11 @@ def _probe_cupy():
         target_check = cupy_dir if os.path.exists(cupy_dir) else home
         if (not os.access(target_check, os.W_OK)):
           cupy_cache = os.path.join(tempfile.gettempdir(), 'pegamoid_cupy_{0}'.format(os.getuid() if hasattr(os, 'getuid') else 'cache'))
-          os.makedirs(cupy_cache, exist_ok=True)
+          os.makedirs(cupy_cache, mode=0o755, exist_ok=True)
+          try:
+            os.chmod(cupy_cache, 0o755)
+          except OSError:
+            pass
           os.environ['CUPY_CACHE_DIR'] = cupy_cache
       import cupy as cp
       if (cp.cuda.runtime.getDeviceCount() > 0):
@@ -335,6 +340,18 @@ def _probe_numba():
   info = {'available': False, 'device': 'CPU', 'module': None}
   if (importlib.util.find_spec('numba') is not None):
     try:
+      if ('NUMBA_CACHE_DIR' not in os.environ):
+        pkg_dir = os.path.dirname(os.path.abspath(__file__))
+        pycache_dir = os.path.join(pkg_dir, '__pycache__')
+        target_check = pycache_dir if os.path.exists(pycache_dir) else pkg_dir
+        if (not os.access(target_check, os.W_OK)):
+          nb_cache = os.path.join(tempfile.gettempdir(), 'pegamoid_numba_{0}'.format(os.getuid() if hasattr(os, 'getuid') else 'cache'))
+          os.makedirs(nb_cache, mode=0o755, exist_ok=True)
+          try:
+            os.chmod(nb_cache, 0o755)
+          except OSError:
+            pass
+          os.environ['NUMBA_CACHE_DIR'] = nb_cache
       import numba
       info = {'available': True, 'device': 'CPU (Numba {0})'.format(numba.__version__), 'module': numba}
     except Exception:
@@ -1172,407 +1189,484 @@ def _run_numpy_slices(npts, nthreads, fn, interrupt=False, blk=None, use_blas=Tr
 # 2. Optional Parallel Numba JIT Backend (CPU only, never numba.cuda)
 # ==============================================================================
 
+def _ao_nb_eval_ao_slice(
+  x, y, z, p0_slice, p1_slice, der, center_active, cl_active, bf_out_map,
+  centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+  cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+  prim_exp, prim_rcut2,
+  sh_p, sh_c_start, sh_c0, sh_c1, sh_c2,
+  ang_cart, ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+  ang_sh_bf, max_l, max_shells, out_ao
+):
+  BLOCK = 256
+  nc = centers_xyz.shape[0]
+
+  dx = np.empty(BLOCK, dtype=np.float64)
+  dy = np.empty(BLOCK, dtype=np.float64)
+  dz = np.empty(BLOCK, dtype=np.float64)
+  r2 = np.empty(BLOCK, dtype=np.float64)
+  g_buf = np.empty(BLOCK, dtype=np.float64)
+  xp = np.empty((max_l + 1, BLOCK), dtype=np.float64)
+  yp = np.empty((max_l + 1, BLOCK), dtype=np.float64)
+  zp = np.empty((max_l + 1, BLOCK), dtype=np.float64)
+  xp[0, :] = 1.0
+  yp[0, :] = 1.0
+  zp[0, :] = 1.0
+
+  rad0 = np.empty((max_shells, BLOCK), dtype=np.float64)
+  rad1 = np.empty((max_shells, BLOCK), dtype=np.float64)
+  rad2 = np.empty((max_shells, BLOCK), dtype=np.float64)
+  ang0 = np.empty(BLOCK, dtype=np.float64)
+  ang_dx = np.empty(BLOCK, dtype=np.float64)
+  ang_dy = np.empty(BLOCK, dtype=np.float64)
+  ang_dz = np.empty(BLOCK, dtype=np.float64)
+  ang_lap = np.empty(BLOCK, dtype=np.float64)
+  ang_dxx = np.empty(BLOCK, dtype=np.float64)
+  ang_dxy = np.empty(BLOCK, dtype=np.float64)
+  ang_dxz = np.empty(BLOCK, dtype=np.float64)
+  ang_dyy = np.empty(BLOCK, dtype=np.float64)
+  ang_dyz = np.empty(BLOCK, dtype=np.float64)
+  ang_dzz = np.empty(BLOCK, dtype=np.float64)
+
+  for p0 in range(p0_slice, p1_slice, BLOCK):
+    p1 = p0 + BLOCK
+    if (p1 > p1_slice):
+      p1 = p1_slice
+    blen = p1 - p0
+
+    for ic in range(nc):
+      if (not center_active[ic]):
+        continue
+      cx = centers_xyz[ic, 0]
+      cy = centers_xyz[ic, 1]
+      cz = centers_xyz[ic, 2]
+      r2_min = 1e300
+      for p in range(blen):
+        vx = x[p0 + p] - cx
+        vy = y[p0 + p] - cy
+        vz = z[p0 + p] - cz
+        vr2 = vx * vx + vy * vy + vz * vz
+        dx[p] = vx
+        dy[p] = vy
+        dz[p] = vz
+        r2[p] = vr2
+        if (vr2 < r2_min):
+          r2_min = vr2
+
+      cl0 = center_cl_start[ic]
+      cl1 = center_cl_end[ic]
+      if (r2_min > center_rcut2[ic]):
+        for cl in range(cl0, cl1):
+          if (not cl_active[cl]):
+            continue
+          ns = cl_sh_end[cl] - cl_sh_start[cl]
+          for ia in range(cl_ang_start[cl], cl_ang_end[cl]):
+            for s in range(ns):
+              bf_raw = ang_sh_bf[ia, s]
+              if (bf_raw >= 0):
+                out_i = bf_out_map[bf_raw]
+                if (out_i >= 0):
+                  out_ao[:, out_i, p0:p1] = 0.0
+        continue
+
+      max_lc = 0
+      for cl in range(cl0, cl1):
+        if (cl_active[cl] and r2_min <= cl_rcut2[cl] and cl_l[cl] > max_lc):
+          max_lc = cl_l[cl]
+      if (max_lc >= 1):
+        for p in range(blen):
+          xp[1, p] = dx[p]
+          yp[1, p] = dy[p]
+          zp[1, p] = dz[p]
+        for k in range(2, max_lc + 1):
+          for p in range(blen):
+            xp[k, p] = xp[k - 1, p] * dx[p]
+            yp[k, p] = yp[k - 1, p] * dy[p]
+            zp[k, p] = zp[k - 1, p] * dz[p]
+
+      for cl in range(cl0, cl1):
+        if (not cl_active[cl]):
+          continue
+        sh0 = cl_sh_start[cl]
+        sh1 = cl_sh_end[cl]
+        ns = sh1 - sh0
+        a0_idx = cl_ang_start[cl]
+        a1_idx = cl_ang_end[cl]
+
+        if (r2_min > cl_rcut2[cl]):
+          for ia in range(a0_idx, a1_idx):
+            for s in range(ns):
+              bf_raw = ang_sh_bf[ia, s]
+              if (bf_raw >= 0):
+                out_i = bf_out_map[bf_raw]
+                if (out_i >= 0):
+                  out_ao[:, out_i, p0:p1] = 0.0
+          continue
+
+        l = cl_l[cl]
+        pr0 = cl_prim_start[cl]
+        pr1 = cl_prim_end[cl]
+        nprim = pr1 - pr0
+
+        for s in range(ns):
+          for p in range(blen):
+            rad0[s, p] = 0.0
+            if (der > 0):
+              rad1[s, p] = 0.0
+              if (der > 1):
+                rad2[s, p] = 0.0
+
+        for kp in range(nprim):
+          gp_idx = pr0 + kp
+          if (r2_min > prim_rcut2[gp_idx]):
+            continue
+          ek = prim_exp[gp_idx]
+          for p in range(blen):
+            g_buf[p] = math.exp(-ek * r2[p])
+          if (der == 0):
+            for s in range(ns):
+              c0 = sh_c0[sh_c_start[sh0 + s] + kp]
+              if (c0 != 0.0):
+                for p in range(blen):
+                  rad0[s, p] += c0 * g_buf[p]
+          elif (der == 1):
+            for s in range(ns):
+              cs_idx = sh_c_start[sh0 + s] + kp
+              c0 = sh_c0[cs_idx]
+              c1 = sh_c1[cs_idx]
+              if ((c0 != 0.0) or (c1 != 0.0)):
+                for p in range(blen):
+                  gv = g_buf[p]
+                  rad0[s, p] += c0 * gv
+                  rad1[s, p] += c1 * gv
+          else:
+            for s in range(ns):
+              cs_idx = sh_c_start[sh0 + s] + kp
+              c0 = sh_c0[cs_idx]
+              c1 = sh_c1[cs_idx]
+              c2 = sh_c2[cs_idx]
+              if ((c0 != 0.0) or (c1 != 0.0) or (c2 != 0.0)):
+                for p in range(blen):
+                  gv = g_buf[p]
+                  rad0[s, p] += c0 * gv
+                  rad1[s, p] += c1 * gv
+                  rad2[s, p] += c2 * gv
+
+        for s in range(ns):
+          p_pow = sh_p[sh0 + s]
+          if (p_pow > 0):
+            for p in range(blen):
+              vr2 = r2[p]
+              prad = 1.0
+              for _ in range(p_pow):
+                prad *= vr2
+              r0v = rad0[s, p]
+              if (der > 0):
+                prad1 = float(p_pow)
+                for _ in range(p_pow - 1):
+                  prad1 *= vr2
+                r1v = rad1[s, p]
+                if (der > 1):
+                  if (p_pow > 1):
+                    prad2 = float(p_pow * (p_pow - 1))
+                    for _ in range(p_pow - 2):
+                      prad2 *= vr2
+                  else:
+                    prad2 = 0.0
+                  rad2[s, p] = prad2 * r0v + 2.0 * prad1 * r1v + prad * rad2[s, p]
+                rad1[s, p] = prad1 * r0v + prad * r1v
+              rad0[s, p] = prad * r0v
+
+          if (der > 0):
+            if (der == 2):
+              fac_l = 2.0 * (2 * l + 3)
+              for p in range(blen):
+                r1v = rad1[s, p]
+                rad2[s, p] = fac_l * r1v + 4.0 * r2[p] * rad2[s, p]
+                rad1[s, p] = 2.0 * r1v
+            elif (der >= 3):
+              for p in range(blen):
+                rad1[s, p] = 2.0 * rad1[s, p]
+                rad2[s, p] = 4.0 * rad2[s, p]
+            else:
+              for p in range(blen):
+                rad1[s, p] = 2.0 * rad1[s, p]
+
+        for ia in range(a0_idx, a1_idx):
+          any_ia = False
+          for s in range(ns):
+            bf_raw = ang_sh_bf[ia, s]
+            if (bf_raw >= 0 and bf_out_map[bf_raw] >= 0):
+              any_ia = True
+              break
+          if (not any_ia):
+            continue
+
+          t0 = ang_t_start[ia]
+          t1 = ang_t_end[ia]
+          is_cart = ang_cart[ia]
+          for p in range(blen):
+            ang0[p] = 0.0
+            if (der > 0):
+              ang_dx[p] = 0.0
+              ang_dy[p] = 0.0
+              ang_dz[p] = 0.0
+              if (der == 2):
+                ang_lap[p] = 0.0
+              elif (der >= 3 and l >= 2):
+                ang_dxx[p] = 0.0
+                ang_dxy[p] = 0.0
+                ang_dxz[p] = 0.0
+                ang_dyy[p] = 0.0
+                ang_dyz[p] = 0.0
+                ang_dzz[p] = 0.0
+
+          for t in range(t0, t1):
+            tc = term_c[t]
+            lx = term_lx[t]
+            ly = term_ly[t]
+            lz = term_lz[t]
+            if (der == 0):
+              for p in range(blen):
+                ang0[p] += (tc * xp[lx, p]) * (yp[ly, p] * zp[lz, p])
+            elif (der == 1):
+              for p in range(blen):
+                yz = yp[ly, p] * zp[lz, p]
+                ang0[p] += (tc * xp[lx, p]) * yz
+                if (lx > 0):
+                  ang_dx[p] += (tc * lx * xp[lx - 1, p]) * yz
+                if (ly > 0):
+                  ang_dy[p] += (tc * ly * xp[lx, p]) * (yp[ly - 1, p] * zp[lz, p])
+                if (lz > 0):
+                  ang_dz[p] += (tc * lz * xp[lx, p]) * (yp[ly, p] * zp[lz - 1, p])
+            else:
+              for p in range(blen):
+                yz = yp[ly, p] * zp[lz, p]
+                ang0[p] += (tc * xp[lx, p]) * yz
+                if (lx > 0):
+                  ang_dx[p] += (tc * lx * xp[lx - 1, p]) * yz
+                if (ly > 0):
+                  ang_dy[p] += (tc * ly * xp[lx, p]) * (yp[ly - 1, p] * zp[lz, p])
+                if (lz > 0):
+                  ang_dz[p] += (tc * lz * xp[lx, p]) * (yp[ly, p] * zp[lz - 1, p])
+                if (der == 2 and is_cart):
+                  if (lx > 1):
+                    ang_lap[p] += (tc * lx * (lx - 1) * xp[lx - 2, p]) * yz
+                  if (ly > 1):
+                    ang_lap[p] += (tc * ly * (ly - 1) * xp[lx, p]) * (yp[ly - 2, p] * zp[lz, p])
+                  if (lz > 1):
+                    ang_lap[p] += (tc * lz * (lz - 1) * xp[lx, p]) * (yp[ly, p] * zp[lz - 2, p])
+                elif (der >= 3 and l >= 2):
+                  if (lx > 1):
+                    ang_dxx[p] += (tc * lx * (lx - 1) * xp[lx - 2, p]) * yz
+                  if (lx > 0 and ly > 0):
+                    ang_dxy[p] += (tc * lx * ly * xp[lx - 1, p]) * (yp[ly - 1, p] * zp[lz, p])
+                  if (lx > 0 and lz > 0):
+                    ang_dxz[p] += (tc * lx * lz * xp[lx - 1, p]) * (yp[ly, p] * zp[lz - 1, p])
+                  if (ly > 1):
+                    ang_dyy[p] += (tc * ly * (ly - 1) * xp[lx, p]) * (yp[ly - 2, p] * zp[lz, p])
+                  if (ly > 0 and lz > 0):
+                    ang_dyz[p] += (tc * ly * lz * xp[lx, p]) * (yp[ly - 1, p] * zp[lz - 1, p])
+                  if (lz > 1):
+                    ang_dzz[p] += (tc * lz * (lz - 1) * xp[lx, p]) * (yp[ly, p] * zp[lz - 2, p])
+
+          for s in range(ns):
+            bf_raw = ang_sh_bf[ia, s]
+            if (bf_raw < 0):
+              continue
+            bf = bf_out_map[bf_raw]
+            if (bf >= 0):
+              if (der == 0):
+                for p in range(blen):
+                  out_ao[0, bf, p0 + p] = ang0[p] * rad0[s, p]
+              elif (der == 1):
+                for p in range(blen):
+                  a0v = ang0[p]
+                  r0v = rad0[s, p]
+                  ar1v = a0v * rad1[s, p]
+                  out_ao[0, bf, p0 + p] = a0v * r0v
+                  out_ao[1, bf, p0 + p] = ang_dx[p] * r0v + dx[p] * ar1v
+                  out_ao[2, bf, p0 + p] = ang_dy[p] * r0v + dy[p] * ar1v
+                  out_ao[3, bf, p0 + p] = ang_dz[p] * r0v + dz[p] * ar1v
+              else:
+                for p in range(blen):
+                  a0v = ang0[p]
+                  r0v = rad0[s, p]
+                  r1v = rad1[s, p]
+                  ar1v = a0v * r1v
+                  vx = dx[p]
+                  vy = dy[p]
+                  vz = dz[p]
+                  out_ao[0, bf, p0 + p] = a0v * r0v
+                  out_ao[1, bf, p0 + p] = ang_dx[p] * r0v + vx * ar1v
+                  out_ao[2, bf, p0 + p] = ang_dy[p] * r0v + vy * ar1v
+                  out_ao[3, bf, p0 + p] = ang_dz[p] * r0v + vz * ar1v
+                  if (der == 2):
+                    if is_cart:
+                      out_ao[4, bf, p0 + p] = ang_lap[p] * r0v + a0v * rad2[s, p]
+                    else:
+                      out_ao[4, bf, p0 + p] = a0v * rad2[s, p]
+                  elif (der >= 3):
+                    aq2v = a0v * rad2[s, p]
+                    if (l == 0):
+                      out_ao[4, bf, p0 + p] = ar1v + vx * vx * aq2v
+                      out_ao[5, bf, p0 + p] = vx * vy * aq2v
+                      out_ao[6, bf, p0 + p] = vx * vz * aq2v
+                      out_ao[7, bf, p0 + p] = ar1v + vy * vy * aq2v
+                      out_ao[8, bf, p0 + p] = vy * vz * aq2v
+                      out_ao[9, bf, p0 + p] = ar1v + vz * vz * aq2v
+                    elif (l == 1):
+                      adxv = ang_dx[p]
+                      adyv = ang_dy[p]
+                      adzv = ang_dz[p]
+                      out_ao[4, bf, p0 + p] = (2.0 * vx * adxv + a0v) * r1v + vx * vx * aq2v
+                      out_ao[5, bf, p0 + p] = (vy * adxv + vx * adyv) * r1v + vx * vy * aq2v
+                      out_ao[6, bf, p0 + p] = (vz * adxv + vx * adzv) * r1v + vx * vz * aq2v
+                      out_ao[7, bf, p0 + p] = (2.0 * vy * adyv + a0v) * r1v + vy * vy * aq2v
+                      out_ao[8, bf, p0 + p] = (vz * adyv + vy * adzv) * r1v + vy * vz * aq2v
+                      out_ao[9, bf, p0 + p] = (2.0 * vz * adzv + a0v) * r1v + vz * vz * aq2v
+                    else:
+                      adxv = ang_dx[p]
+                      adyv = ang_dy[p]
+                      adzv = ang_dz[p]
+                      out_ao[4, bf, p0 + p] = ang_dxx[p] * r0v + (2.0 * vx * adxv + a0v) * r1v + vx * vx * aq2v
+                      out_ao[5, bf, p0 + p] = ang_dxy[p] * r0v + (vy * adxv + vx * adyv) * r1v + vx * vy * aq2v
+                      out_ao[6, bf, p0 + p] = ang_dxz[p] * r0v + (vz * adxv + vx * adzv) * r1v + vx * vz * aq2v
+                      out_ao[7, bf, p0 + p] = ang_dyy[p] * r0v + (2.0 * vy * adyv + a0v) * r1v + vy * vy * aq2v
+                      out_ao[8, bf, p0 + p] = ang_dyz[p] * r0v + (vz * adyv + vy * adzv) * r1v + vy * vz * aq2v
+                      out_ao[9, bf, p0 + p] = ang_dzz[p] * r0v + (2.0 * vz * adzv + a0v) * r1v + vz * vz * aq2v
+
+
+def _ao_nb_scatter_compact_ao(loc_ao, nz_idx, p0, out_ao):
+  ncomp = loc_ao.shape[0]
+  nnz = loc_ao.shape[1]
+  blen = loc_ao.shape[2]
+  for c in range(ncomp):
+    for k in range(nnz):
+      bf = nz_idx[k]
+      for p in range(blen):
+        out_ao[c, bf, p0 + p] = loc_ao[c, k, p]
+
+
+def _ao_nb_contract_mo_slice(coeffs_2d, nz_idx, ao_0, p0, p1, out_mos):
+  nmo = coeffs_2d.shape[0]
+  nnz = nz_idx.shape[0]
+  BLOCK = 512
+  for b0 in range(p0, p1, BLOCK):
+    b1 = b0 + BLOCK
+    if (b1 > p1):
+      b1 = p1
+    for imo in range(nmo):
+      for p in range(b0, b1):
+        out_mos[imo, p] = 0.0
+      for k in range(nnz):
+        cval = coeffs_2d[imo, k]
+        if (cval != 0.0):
+          bf = nz_idx[k]
+          for p in range(b0, b1):
+            out_mos[imo, p] += cval * ao_0[bf, p]
+
+
 def _get_numba_kernels():
   global _numba_kernels
   if (_numba_kernels is not None):
     return _numba_kernels
 
-  import numba
+  numba = _probe_numba()['module']
+  if (numba is None):
+    import numba
 
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_eval_ao_slice(
-    x, y, z, p0_slice, p1_slice, der, todo_bf, center_active,
-    centers_xyz, center_cl_start, center_cl_end, center_rcut2,
-    cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
-    prim_exp, prim_rcut2,
-    sh_p, sh_c_start, sh_c0, sh_c1, sh_c2,
-    ang_cart, ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
-    ang_sh_bf, max_l, max_shells, out_ao
-  ):
-    BLOCK = 256
-    nc = centers_xyz.shape[0]
-
-    dx = np.empty(BLOCK, dtype=np.float64)
-    dy = np.empty(BLOCK, dtype=np.float64)
-    dz = np.empty(BLOCK, dtype=np.float64)
-    r2 = np.empty(BLOCK, dtype=np.float64)
-    xp = np.empty((max_l + 1, BLOCK), dtype=np.float64)
-    yp = np.empty((max_l + 1, BLOCK), dtype=np.float64)
-    zp = np.empty((max_l + 1, BLOCK), dtype=np.float64)
-    xp[0, :] = 1.0
-    yp[0, :] = 1.0
-    zp[0, :] = 1.0
-
-    rad0 = np.empty((max_shells, BLOCK), dtype=np.float64)
-    rad1 = np.empty((max_shells, BLOCK), dtype=np.float64)
-    rad2 = np.empty((max_shells, BLOCK), dtype=np.float64)
-    ang0 = np.empty(BLOCK, dtype=np.float64)
-    ang_dx = np.empty(BLOCK, dtype=np.float64)
-    ang_dy = np.empty(BLOCK, dtype=np.float64)
-    ang_dz = np.empty(BLOCK, dtype=np.float64)
-    ang_lap = np.empty(BLOCK, dtype=np.float64)
-    ang_dxx = np.empty(BLOCK, dtype=np.float64)
-    ang_dxy = np.empty(BLOCK, dtype=np.float64)
-    ang_dxz = np.empty(BLOCK, dtype=np.float64)
-    ang_dyy = np.empty(BLOCK, dtype=np.float64)
-    ang_dyz = np.empty(BLOCK, dtype=np.float64)
-    ang_dzz = np.empty(BLOCK, dtype=np.float64)
-
-    for p0 in range(p0_slice, p1_slice, BLOCK):
-      p1 = p0 + BLOCK
-      if (p1 > p1_slice):
-        p1 = p1_slice
-      blen = p1 - p0
-
-      for ic in range(nc):
-        if (not center_active[ic]):
-          continue
-        cx = centers_xyz[ic, 0]
-        cy = centers_xyz[ic, 1]
-        cz = centers_xyz[ic, 2]
-        r2_min = 1e300
-        for p in range(blen):
-          vx = x[p0 + p] - cx
-          vy = y[p0 + p] - cy
-          vz = z[p0 + p] - cz
-          vr2 = vx * vx + vy * vy + vz * vz
-          dx[p] = vx
-          dy[p] = vy
-          dz[p] = vz
-          r2[p] = vr2
-          if (vr2 < r2_min):
-            r2_min = vr2
-
-        cl0 = center_cl_start[ic]
-        cl1 = center_cl_end[ic]
-        if (r2_min > center_rcut2[ic]):
-          for cl in range(cl0, cl1):
-            ns = cl_sh_end[cl] - cl_sh_start[cl]
-            for ia in range(cl_ang_start[cl], cl_ang_end[cl]):
-              for s in range(ns):
-                bf = ang_sh_bf[ia, s]
-                if (bf >= 0 and todo_bf[bf]):
-                  out_ao[:, bf, p0:p1] = 0.0
-          continue
-
-        max_lc = 0
-        for cl in range(cl0, cl1):
-          if (r2_min <= cl_rcut2[cl] and cl_l[cl] > max_lc):
-            max_lc = cl_l[cl]
-        if (max_lc >= 1):
-          for p in range(blen):
-            xp[1, p] = dx[p]
-            yp[1, p] = dy[p]
-            zp[1, p] = dz[p]
-          for k in range(2, max_lc + 1):
-            for p in range(blen):
-              xp[k, p] = xp[k - 1, p] * dx[p]
-              yp[k, p] = yp[k - 1, p] * dy[p]
-              zp[k, p] = zp[k - 1, p] * dz[p]
-
-        for cl in range(cl0, cl1):
-          sh0 = cl_sh_start[cl]
-          sh1 = cl_sh_end[cl]
-          ns = sh1 - sh0
-          a0_idx = cl_ang_start[cl]
-          a1_idx = cl_ang_end[cl]
-
-          any_cl = False
-          for ia in range(a0_idx, a1_idx):
-            for s in range(ns):
-              bf = ang_sh_bf[ia, s]
-              if (bf >= 0 and todo_bf[bf]):
-                any_cl = True
-          if (not any_cl):
-            continue
-
-          if (r2_min > cl_rcut2[cl]):
-            for ia in range(a0_idx, a1_idx):
-              for s in range(ns):
-                bf = ang_sh_bf[ia, s]
-                if (bf >= 0 and todo_bf[bf]):
-                  out_ao[:, bf, p0:p1] = 0.0
-            continue
-
-          l = cl_l[cl]
-          pr0 = cl_prim_start[cl]
-          pr1 = cl_prim_end[cl]
-          nprim = pr1 - pr0
-
-          for s in range(ns):
-            for p in range(blen):
-              rad0[s, p] = 0.0
-              if (der > 0):
-                rad1[s, p] = 0.0
-                if (der > 1):
-                  rad2[s, p] = 0.0
-
-          for kp in range(nprim):
-            gp_idx = pr0 + kp
-            if (r2_min > prim_rcut2[gp_idx]):
-              continue
-            ek = prim_exp[gp_idx]
-            if (der == 0):
-              for p in range(blen):
-                gk = math.exp(-ek * r2[p])
-                for s in range(ns):
-                  rad0[s, p] += sh_c0[sh_c_start[sh0 + s] + kp] * gk
-            elif (der == 1):
-              for p in range(blen):
-                gk = math.exp(-ek * r2[p])
-                for s in range(ns):
-                  cs_idx = sh_c_start[sh0 + s] + kp
-                  rad0[s, p] += sh_c0[cs_idx] * gk
-                  rad1[s, p] += sh_c1[cs_idx] * gk
-            else:
-              for p in range(blen):
-                gk = math.exp(-ek * r2[p])
-                for s in range(ns):
-                  cs_idx = sh_c_start[sh0 + s] + kp
-                  rad0[s, p] += sh_c0[cs_idx] * gk
-                  rad1[s, p] += sh_c1[cs_idx] * gk
-                  rad2[s, p] += sh_c2[cs_idx] * gk
-
-          for s in range(ns):
-            p_pow = sh_p[sh0 + s]
-            if (p_pow > 0):
-              for p in range(blen):
-                vr2 = r2[p]
-                prad = 1.0
-                for _ in range(p_pow):
-                  prad *= vr2
-                r0v = rad0[s, p]
-                if (der > 0):
-                  prad1 = float(p_pow)
-                  for _ in range(p_pow - 1):
-                    prad1 *= vr2
-                  r1v = rad1[s, p]
-                  if (der > 1):
-                    if (p_pow > 1):
-                      prad2 = float(p_pow * (p_pow - 1))
-                      for _ in range(p_pow - 2):
-                        prad2 *= vr2
-                    else:
-                      prad2 = 0.0
-                    rad2[s, p] = prad2 * r0v + 2.0 * prad1 * r1v + prad * rad2[s, p]
-                  rad1[s, p] = prad1 * r0v + prad * r1v
-                rad0[s, p] = prad * r0v
-
-            if (der > 0):
-              if (der == 2):
-                fac_l = 2.0 * (2 * l + 3)
-                for p in range(blen):
-                  r1v = rad1[s, p]
-                  rad2[s, p] = fac_l * r1v + 4.0 * r2[p] * rad2[s, p]
-                  rad1[s, p] = 2.0 * r1v
-              elif (der >= 3):
-                for p in range(blen):
-                  rad1[s, p] = 2.0 * rad1[s, p]
-                  rad2[s, p] = 4.0 * rad2[s, p]
-              else:
-                for p in range(blen):
-                  rad1[s, p] = 2.0 * rad1[s, p]
-
-          for ia in range(a0_idx, a1_idx):
-            any_ia = False
-            for s in range(ns):
-              bf = ang_sh_bf[ia, s]
-              if (bf >= 0 and todo_bf[bf]):
-                any_ia = True
-            if (not any_ia):
-              continue
-
-            t0 = ang_t_start[ia]
-            t1 = ang_t_end[ia]
-            is_cart = ang_cart[ia]
-            for p in range(blen):
-              ang0[p] = 0.0
-              if (der > 0):
-                ang_dx[p] = 0.0
-                ang_dy[p] = 0.0
-                ang_dz[p] = 0.0
-                if (der == 2):
-                  ang_lap[p] = 0.0
-                elif (der >= 3 and l >= 2):
-                  ang_dxx[p] = 0.0
-                  ang_dxy[p] = 0.0
-                  ang_dxz[p] = 0.0
-                  ang_dyy[p] = 0.0
-                  ang_dyz[p] = 0.0
-                  ang_dzz[p] = 0.0
-
-            for t in range(t0, t1):
-              tc = term_c[t]
-              lx = term_lx[t]
-              ly = term_ly[t]
-              lz = term_lz[t]
-              if (der == 0):
-                for p in range(blen):
-                  ang0[p] += (tc * xp[lx, p]) * (yp[ly, p] * zp[lz, p])
-              elif (der == 1):
-                for p in range(blen):
-                  yz = yp[ly, p] * zp[lz, p]
-                  ang0[p] += (tc * xp[lx, p]) * yz
-                  if (lx > 0):
-                    ang_dx[p] += (tc * lx * xp[lx - 1, p]) * yz
-                  if (ly > 0):
-                    ang_dy[p] += (tc * ly * xp[lx, p]) * (yp[ly - 1, p] * zp[lz, p])
-                  if (lz > 0):
-                    ang_dz[p] += (tc * lz * xp[lx, p]) * (yp[ly, p] * zp[lz - 1, p])
-              else:
-                for p in range(blen):
-                  yz = yp[ly, p] * zp[lz, p]
-                  ang0[p] += (tc * xp[lx, p]) * yz
-                  if (lx > 0):
-                    ang_dx[p] += (tc * lx * xp[lx - 1, p]) * yz
-                  if (ly > 0):
-                    ang_dy[p] += (tc * ly * xp[lx, p]) * (yp[ly - 1, p] * zp[lz, p])
-                  if (lz > 0):
-                    ang_dz[p] += (tc * lz * xp[lx, p]) * (yp[ly, p] * zp[lz - 1, p])
-                  if (der == 2 and is_cart):
-                    if (lx > 1):
-                      ang_lap[p] += (tc * lx * (lx - 1) * xp[lx - 2, p]) * yz
-                    if (ly > 1):
-                      ang_lap[p] += (tc * ly * (ly - 1) * xp[lx, p]) * (yp[ly - 2, p] * zp[lz, p])
-                    if (lz > 1):
-                      ang_lap[p] += (tc * lz * (lz - 1) * xp[lx, p]) * (yp[ly, p] * zp[lz - 2, p])
-                  elif (der >= 3 and l >= 2):
-                    if (lx > 1):
-                      ang_dxx[p] += (tc * lx * (lx - 1) * xp[lx - 2, p]) * yz
-                    if (lx > 0 and ly > 0):
-                      ang_dxy[p] += (tc * lx * ly * xp[lx - 1, p]) * (yp[ly - 1, p] * zp[lz, p])
-                    if (lx > 0 and lz > 0):
-                      ang_dxz[p] += (tc * lx * lz * xp[lx - 1, p]) * (yp[ly, p] * zp[lz - 1, p])
-                    if (ly > 1):
-                      ang_dyy[p] += (tc * ly * (ly - 1) * xp[lx, p]) * (yp[ly - 2, p] * zp[lz, p])
-                    if (ly > 0 and lz > 0):
-                      ang_dyz[p] += (tc * ly * lz * xp[lx, p]) * (yp[ly - 1, p] * zp[lz - 1, p])
-                    if (lz > 1):
-                      ang_dzz[p] += (tc * lz * (lz - 1) * xp[lx, p]) * (yp[ly, p] * zp[lz - 2, p])
-
-            for s in range(ns):
-              bf = ang_sh_bf[ia, s]
-              if (bf >= 0 and todo_bf[bf]):
-                if (der == 0):
-                  for p in range(blen):
-                    out_ao[0, bf, p0 + p] = ang0[p] * rad0[s, p]
-                elif (der == 1):
-                  for p in range(blen):
-                    a0v = ang0[p]
-                    r0v = rad0[s, p]
-                    ar1v = a0v * rad1[s, p]
-                    out_ao[0, bf, p0 + p] = a0v * r0v
-                    out_ao[1, bf, p0 + p] = ang_dx[p] * r0v + dx[p] * ar1v
-                    out_ao[2, bf, p0 + p] = ang_dy[p] * r0v + dy[p] * ar1v
-                    out_ao[3, bf, p0 + p] = ang_dz[p] * r0v + dz[p] * ar1v
-                else:
-                  for p in range(blen):
-                    a0v = ang0[p]
-                    r0v = rad0[s, p]
-                    r1v = rad1[s, p]
-                    ar1v = a0v * r1v
-                    vx = dx[p]
-                    vy = dy[p]
-                    vz = dz[p]
-                    out_ao[0, bf, p0 + p] = a0v * r0v
-                    out_ao[1, bf, p0 + p] = ang_dx[p] * r0v + vx * ar1v
-                    out_ao[2, bf, p0 + p] = ang_dy[p] * r0v + vy * ar1v
-                    out_ao[3, bf, p0 + p] = ang_dz[p] * r0v + vz * ar1v
-                    if (der == 2):
-                      if is_cart:
-                        out_ao[4, bf, p0 + p] = ang_lap[p] * r0v + a0v * rad2[s, p]
-                      else:
-                        out_ao[4, bf, p0 + p] = a0v * rad2[s, p]
-                    elif (der >= 3):
-                      aq2v = a0v * rad2[s, p]
-                      if (l == 0):
-                        out_ao[4, bf, p0 + p] = ar1v + vx * vx * aq2v
-                        out_ao[5, bf, p0 + p] = vx * vy * aq2v
-                        out_ao[6, bf, p0 + p] = vx * vz * aq2v
-                        out_ao[7, bf, p0 + p] = ar1v + vy * vy * aq2v
-                        out_ao[8, bf, p0 + p] = vy * vz * aq2v
-                        out_ao[9, bf, p0 + p] = ar1v + vz * vz * aq2v
-                      elif (l == 1):
-                        adxv = ang_dx[p]
-                        adyv = ang_dy[p]
-                        adzv = ang_dz[p]
-                        out_ao[4, bf, p0 + p] = (2.0 * vx * adxv + a0v) * r1v + vx * vx * aq2v
-                        out_ao[5, bf, p0 + p] = (vy * adxv + vx * adyv) * r1v + vx * vy * aq2v
-                        out_ao[6, bf, p0 + p] = (vz * adxv + vx * adzv) * r1v + vx * vz * aq2v
-                        out_ao[7, bf, p0 + p] = (2.0 * vy * adyv + a0v) * r1v + vy * vy * aq2v
-                        out_ao[8, bf, p0 + p] = (vz * adyv + vy * adzv) * r1v + vy * vz * aq2v
-                        out_ao[9, bf, p0 + p] = (2.0 * vz * adzv + a0v) * r1v + vz * vz * aq2v
-                      else:
-                        adxv = ang_dx[p]
-                        adyv = ang_dy[p]
-                        adzv = ang_dz[p]
-                        out_ao[4, bf, p0 + p] = ang_dxx[p] * r0v + (2.0 * vx * adxv + a0v) * r1v + vx * vx * aq2v
-                        out_ao[5, bf, p0 + p] = ang_dxy[p] * r0v + (vy * adxv + vx * adyv) * r1v + vx * vy * aq2v
-                        out_ao[6, bf, p0 + p] = ang_dxz[p] * r0v + (vz * adxv + vx * adzv) * r1v + vx * vz * aq2v
-                        out_ao[7, bf, p0 + p] = ang_dyy[p] * r0v + (2.0 * vy * adyv + a0v) * r1v + vy * vy * aq2v
-                        out_ao[8, bf, p0 + p] = ang_dyz[p] * r0v + (vz * adyv + vy * adzv) * r1v + vy * vz * aq2v
-                        out_ao[9, bf, p0 + p] = ang_dzz[p] * r0v + (2.0 * vz * adzv + a0v) * r1v + vz * vz * aq2v
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_contract_mo_slice(coeffs_2d, nz_idx, ao_0, p0, p1, out_mos):
-    nmo = coeffs_2d.shape[0]
-    nnz = nz_idx.shape[0]
-    BLOCK = 512
-    for b0 in range(p0, p1, BLOCK):
-      b1 = b0 + BLOCK
-      if (b1 > p1):
-        b1 = p1
-      for imo in range(nmo):
-        for p in range(b0, b1):
-          out_mos[imo, p] = 0.0
-        for k in range(nnz):
-          cval = coeffs_2d[imo, k]
-          if (cval != 0.0):
-            bf = nz_idx[k]
-            for p in range(b0, b1):
-              out_mos[imo, p] += cval * ao_0[bf, p]
+  def _jit_ao(fn):
+    try:
+      return numba.njit(nogil=True, fastmath=False, cache=True)(fn)
+    except Exception:
+      return numba.njit(nogil=True, fastmath=False, cache=False)(fn)
 
   _numba_kernels = {
-    'eval_ao_slice': nb_eval_ao_slice,
-    'contract_mo_slice': nb_contract_mo_slice,
+    'eval_ao_slice': _jit_ao(_ao_nb_eval_ao_slice),
+    'scatter_compact_ao': _jit_ao(_ao_nb_scatter_compact_ao),
+    'contract_mo_slice': _jit_ao(_ao_nb_contract_mo_slice),
   }
   return _numba_kernels
 
 
-def _get_center_active_mask(cb, todo_bf):
-  cache = getattr(cb, '_center_active_cache', None)
+def _get_ao_active_meta(cb, todo_bf):
+  cache = getattr(cb, '_active_meta_cache', None)
   if (cache is None):
     cache = {}
-    cb._center_active_cache = cache
+    cb._active_meta_cache = cache
   key = todo_bf.tobytes()
   res = cache.get(key)
   if (res is None):
     nc = cb.centers_xyz.shape[0]
-    res = np.zeros(nc, dtype=np.bool_)
+    ncl = len(cb.cl_groups)
+    center_active = np.zeros(nc, dtype=np.bool_)
+    cl_active = np.zeros(ncl, dtype=np.bool_)
     for ic in range(nc):
       cl0, cl1 = cb.center_cl_ranges[ic]
+      any_c = False
       for cl_idx in range(cl0, cl1):
         if np.any(todo_bf[cb.cl_groups[cl_idx]['bf_f']]):
-          res[ic] = True
-          break
+          cl_active[cl_idx] = True
+          any_c = True
+      if any_c:
+        center_active[ic] = True
+    nz_idx = np.flatnonzero(todo_bf).astype(np.int32)
+    id_bf_map = np.full(cb.nbas, -1, dtype=np.int32)
+    id_bf_map[nz_idx] = nz_idx
+    compact_bf_map = np.full(cb.nbas, -1, dtype=np.int32)
+    compact_bf_map[nz_idx] = np.arange(nz_idx.size, dtype=np.int32)
+    res = (center_active, cl_active, nz_idx, id_bf_map, compact_bf_map)
     if (len(cache) > 16):
       cache.clear()
     cache[key] = res
   return res
 
 
-def _call_numba_eval_ao(cb, x_chunk, y_chunk, z_chunk, der, todo_bf, out_ao, threads, interrupt=False):
+def _get_center_active_mask(cb, todo_bf):
+  return _get_ao_active_meta(cb, todo_bf)[0]
+
+
+def _call_numba_eval_ao(cb, x_chunk, y_chunk, z_chunk, der, todo_bf, out_ao, threads, interrupt=False, compact=False):
   nk = _get_numba_kernels()
-  center_active = _get_center_active_mask(cb, todo_bf)
+  center_active, cl_active, nz_idx, id_bf_map, compact_bf_map = _get_ao_active_meta(cb, todo_bf)
   npts = x_chunk.shape[0]
+  nnz_act = int(nz_idx.size)
+  if (nnz_act == 0) or (npts == 0):
+    return True
   fn = nk['eval_ao_slice']
-  nnz_act = max(1, int(np.count_nonzero(todo_bf)))
+  bf_map = compact_bf_map if compact else id_bf_map
+  ncomp = out_ao.shape[0]
+
+  # Avoid DTLB/cache-set thrashing when writing many basis rows into large-stride output buffers
+  use_buffered = (not compact) and (nnz_act > 32) and (out_ao.strides[1] > 32768)
+  if use_buffered:
+    scatter_fn = nk['scatter_compact_ao']
+    w_blk = max(256, min(2048, 393216 // max(1, ncomp * nnz_act)))
+    def _buf_worker(p0, p1):
+      blen = p1 - p0
+      loc_ao = np.empty((ncomp, nnz_act, blen), dtype=np.float64)
+      fn(
+        x_chunk[p0:p1], y_chunk[p0:p1], z_chunk[p0:p1], 0, blen, int(der),
+        center_active, cl_active, compact_bf_map,
+        cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+        cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+        cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+        cb.nb_prim_exp, cb.nb_prim_rcut2,
+        cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1, cb.nb_sh_c2,
+        cb.nb_ang_cart, cb.nb_ang_t_start, cb.nb_ang_t_end,
+        cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+        cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), loc_ao
+      )
+      scatter_fn(loc_ao, nz_idx, p0, out_ao)
+    return _run_numpy_slices(npts, threads, _buf_worker, interrupt=interrupt, blk=w_blk, use_blas=False)
+
   single_max = max(512, min(4096, (4096 * 128) // nnz_act))
   if (npts <= single_max) or (threads <= 1):
     if interrupt:
       return False
     fn(
-      x_chunk, y_chunk, z_chunk, 0, npts, int(der), todo_bf, center_active,
+      x_chunk, y_chunk, z_chunk, 0, npts, int(der), center_active, cl_active, bf_map,
       cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
       cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
       cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
@@ -1586,7 +1680,7 @@ def _call_numba_eval_ao(cb, x_chunk, y_chunk, z_chunk, der, todo_bf, out_ao, thr
   return _run_numpy_slices(
     npts, threads,
     lambda p0, p1: fn(
-      x_chunk, y_chunk, z_chunk, p0, p1, int(der), todo_bf, center_active,
+      x_chunk, y_chunk, z_chunk, p0, p1, int(der), center_active, cl_active, bf_map,
       cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
       cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
       cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
@@ -1641,6 +1735,19 @@ class _GPUAdapter(object):
 
   def exp(self, a):
     return self.xp.exp(a) if (self.kind == 'cupy') else self.torch.exp(a)
+
+  def sqrt(self, a):
+    return self.xp.sqrt(a) if (self.kind == 'cupy') else self.torch.sqrt(a)
+
+  def where(self, cond, x, y):
+    return self.xp.where(cond, x, y) if (self.kind == 'cupy') else self.torch.where(cond, x, y)
+
+  def maximum(self, a, b):
+    if (self.kind == 'cupy'):
+      return self.xp.maximum(a, b)
+    if isinstance(b, (int, float)):
+      return self.torch.clamp(a, min=float(b))
+    return self.torch.maximum(a, b)
 
   def stack(self, seq, axis=0):
     return self.xp.stack(seq, axis=axis) if (self.kind == 'cupy') else self.torch.stack(seq, dim=axis)
@@ -1734,6 +1841,16 @@ def _get_gpu_basis_tables(cb, gpu):
 
 
 def _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, out_ao_g):
+  if (gpu.kind == 'cupy') and _cupy_can_use_raw_ao(cb):
+    compact_g = _cupy_eval_ao_raw_compact(cb, gpu.xp, xs_g, ys_g, zs_g, todo_bf, der)
+    _, _, nz_idx, _, _ = _get_ao_active_meta(cb, todo_bf)
+    if (nz_idx.size == cb.nbas):
+      out_ao_g[:] = compact_g
+    elif (nz_idx.size > 0):
+      raw = _get_cupy_raw_basis(cb, gpu.xp)
+      nz_g = raw['meta_cache'][todo_bf.tobytes()][3]
+      out_ao_g[:, nz_g, :] = compact_g
+    return
   npts = int(xs_g.shape[0])
   tables = _get_gpu_basis_tables(cb, gpu)
   center_active = _get_center_active_mask(cb, todo_bf)
@@ -1928,6 +2045,519 @@ def _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, out_ao_g):
             out_ao_g[9, idx_f, :] = adzz * r0_sel + (2.0 * z1 * ang_dz + a0) * r1_sel + zz * aq2
 
 
+_AO_CUDA_SRC = r'''
+extern "C" __global__
+void eval_ao_der0_cuda(
+    const double* __restrict__ xs,
+    const double* __restrict__ ys,
+    const double* __restrict__ zs,
+    const int npts,
+    const int nc,
+    const int n_out,
+    const int max_shells,
+    const signed char* __restrict__ center_active,
+    const signed char* __restrict__ cl_active,
+    const int* __restrict__ bf_out_map,
+    const double* __restrict__ centers_xyz,
+    const int* __restrict__ center_cl_start,
+    const int* __restrict__ center_cl_end,
+    const double* __restrict__ center_rcut2,
+    const int* __restrict__ cl_l,
+    const double* __restrict__ cl_rcut2,
+    const int* __restrict__ cl_prim_start,
+    const int* __restrict__ cl_prim_end,
+    const int* __restrict__ cl_sh_start,
+    const int* __restrict__ cl_sh_end,
+    const int* __restrict__ cl_ang_start,
+    const int* __restrict__ cl_ang_end,
+    const double* __restrict__ prim_exp,
+    const double* __restrict__ prim_rcut2,
+    const int* __restrict__ sh_p,
+    const int* __restrict__ sh_c_start,
+    const double* __restrict__ sh_c0,
+    const int* __restrict__ ang_t_start,
+    const int* __restrict__ ang_t_end,
+    const double* __restrict__ term_c,
+    const int* __restrict__ term_lx,
+    const int* __restrict__ term_ly,
+    const int* __restrict__ term_lz,
+    const int* __restrict__ ang_sh_bf,
+    double* __restrict__ out_ao
+) {
+    const int p = blockDim.x * blockIdx.x + threadIdx.x;
+    if (p >= npts) return;
+
+    const double x_p = xs[p];
+    const double y_p = ys[p];
+    const double z_p = zs[p];
+
+    double xp[13];
+    double yp[13];
+    double zp[13];
+    double rad0[32];
+    xp[0] = 1.0;
+    yp[0] = 1.0;
+    zp[0] = 1.0;
+
+    for (int ic = 0; ic < nc; ++ic) {
+        if (!center_active[ic]) continue;
+        const double dx = x_p - centers_xyz[ic * 3 + 0];
+        const double dy = y_p - centers_xyz[ic * 3 + 1];
+        const double dz = z_p - centers_xyz[ic * 3 + 2];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        if (r2 > center_rcut2[ic]) continue;
+
+        const int cl0 = center_cl_start[ic];
+        const int cl1 = center_cl_end[ic];
+        int max_lc = 0;
+        for (int cl = cl0; cl < cl1; ++cl) {
+            if (cl_active[cl] && r2 <= cl_rcut2[cl]) {
+                int lv = cl_l[cl];
+                if (lv > max_lc) max_lc = lv;
+            }
+        }
+        if (max_lc >= 1) {
+            xp[1] = dx; yp[1] = dy; zp[1] = dz;
+            for (int k = 2; k <= max_lc; ++k) {
+                xp[k] = xp[k - 1] * dx;
+                yp[k] = yp[k - 1] * dy;
+                zp[k] = zp[k - 1] * dz;
+            }
+        }
+
+        for (int cl = cl0; cl < cl1; ++cl) {
+            if (!cl_active[cl] || r2 > cl_rcut2[cl]) continue;
+            const int sh0 = cl_sh_start[cl];
+            const int ns = cl_sh_end[cl] - sh0;
+            const int pr0 = cl_prim_start[cl];
+            const int nprim = cl_prim_end[cl] - pr0;
+
+            for (int s = 0; s < ns; ++s) rad0[s] = 0.0;
+            for (int kp = 0; kp < nprim; ++kp) {
+                const int gp = pr0 + kp;
+                if (r2 > prim_rcut2[gp]) continue;
+                const double gk = exp(-prim_exp[gp] * r2);
+                for (int s = 0; s < ns; ++s) {
+                    const double c0 = sh_c0[sh_c_start[sh0 + s] + kp];
+                    if (c0 != 0.0) rad0[s] += c0 * gk;
+                }
+            }
+            for (int s = 0; s < ns; ++s) {
+                const int p_pow = sh_p[sh0 + s];
+                if (p_pow > 0) {
+                    double prad = 1.0;
+                    for (int q = 0; q < p_pow; ++q) prad *= r2;
+                    rad0[s] *= prad;
+                }
+            }
+
+            const int a0_i = cl_ang_start[cl];
+            const int a1_i = cl_ang_end[cl];
+            for (int ia = a0_i; ia < a1_i; ++ia) {
+                bool any_ia = false;
+                const int row_base = ia * max_shells;
+                for (int s = 0; s < ns; ++s) {
+                    const int bf_raw = ang_sh_bf[row_base + s];
+                    if (bf_raw >= 0 && bf_out_map[bf_raw] >= 0) {
+                        any_ia = true;
+                        break;
+                    }
+                }
+                if (!any_ia) continue;
+
+                double a0v = 0.0;
+                const int t0 = ang_t_start[ia];
+                const int t1 = ang_t_end[ia];
+                for (int t = t0; t < t1; ++t) {
+                    a0v += (term_c[t] * xp[term_lx[t]]) * (yp[term_ly[t]] * zp[term_lz[t]]);
+                }
+                for (int s = 0; s < ns; ++s) {
+                    const int bf_raw = ang_sh_bf[row_base + s];
+                    if (bf_raw >= 0) {
+                        const int out_i = bf_out_map[bf_raw];
+                        if (out_i >= 0) {
+                            out_ao[(long long)out_i * (long long)npts + (long long)p] = a0v * rad0[s];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__
+void eval_ao_der_cuda(
+    const double* __restrict__ xs,
+    const double* __restrict__ ys,
+    const double* __restrict__ zs,
+    const int npts,
+    const int der,
+    const int nc,
+    const int n_out,
+    const int max_shells,
+    const signed char* __restrict__ center_active,
+    const signed char* __restrict__ cl_active,
+    const int* __restrict__ bf_out_map,
+    const double* __restrict__ centers_xyz,
+    const int* __restrict__ center_cl_start,
+    const int* __restrict__ center_cl_end,
+    const double* __restrict__ center_rcut2,
+    const int* __restrict__ cl_l,
+    const double* __restrict__ cl_rcut2,
+    const int* __restrict__ cl_prim_start,
+    const int* __restrict__ cl_prim_end,
+    const int* __restrict__ cl_sh_start,
+    const int* __restrict__ cl_sh_end,
+    const int* __restrict__ cl_ang_start,
+    const int* __restrict__ cl_ang_end,
+    const double* __restrict__ prim_exp,
+    const double* __restrict__ prim_rcut2,
+    const int* __restrict__ sh_p,
+    const int* __restrict__ sh_c_start,
+    const double* __restrict__ sh_c0,
+    const double* __restrict__ sh_c1,
+    const double* __restrict__ sh_c2,
+    const signed char* __restrict__ ang_cart,
+    const int* __restrict__ ang_t_start,
+    const int* __restrict__ ang_t_end,
+    const double* __restrict__ term_c,
+    const int* __restrict__ term_lx,
+    const int* __restrict__ term_ly,
+    const int* __restrict__ term_lz,
+    const int* __restrict__ ang_sh_bf,
+    double* __restrict__ out_ao
+) {
+    const int p = blockDim.x * blockIdx.x + threadIdx.x;
+    if (p >= npts) return;
+
+    const double x_p = xs[p];
+    const double y_p = ys[p];
+    const double z_p = zs[p];
+    const long long plane_stride = (long long)n_out * (long long)npts;
+
+    double xp[13];
+    double yp[13];
+    double zp[13];
+    double rad0[32];
+    double rad1[32];
+    double rad2[32];
+    xp[0] = 1.0;
+    yp[0] = 1.0;
+    zp[0] = 1.0;
+
+    for (int ic = 0; ic < nc; ++ic) {
+        if (!center_active[ic]) continue;
+        const double dx = x_p - centers_xyz[ic * 3 + 0];
+        const double dy = y_p - centers_xyz[ic * 3 + 1];
+        const double dz = z_p - centers_xyz[ic * 3 + 2];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        if (r2 > center_rcut2[ic]) continue;
+
+        const int cl0 = center_cl_start[ic];
+        const int cl1 = center_cl_end[ic];
+        int max_lc = 0;
+        for (int cl = cl0; cl < cl1; ++cl) {
+            if (cl_active[cl] && r2 <= cl_rcut2[cl]) {
+                int lv = cl_l[cl];
+                if (lv > max_lc) max_lc = lv;
+            }
+        }
+        if (max_lc >= 1) {
+            xp[1] = dx; yp[1] = dy; zp[1] = dz;
+            for (int k = 2; k <= max_lc; ++k) {
+                xp[k] = xp[k - 1] * dx;
+                yp[k] = yp[k - 1] * dy;
+                zp[k] = zp[k - 1] * dz;
+            }
+        }
+
+        for (int cl = cl0; cl < cl1; ++cl) {
+            if (!cl_active[cl] || r2 > cl_rcut2[cl]) continue;
+            const int l = cl_l[cl];
+            const int sh0 = cl_sh_start[cl];
+            const int ns = cl_sh_end[cl] - sh0;
+            const int pr0 = cl_prim_start[cl];
+            const int nprim = cl_prim_end[cl] - pr0;
+
+            for (int s = 0; s < ns; ++s) {
+                rad0[s] = 0.0;
+                rad1[s] = 0.0;
+                if (der > 1) rad2[s] = 0.0;
+            }
+            for (int kp = 0; kp < nprim; ++kp) {
+                const int gp = pr0 + kp;
+                if (r2 > prim_rcut2[gp]) continue;
+                const double gk = exp(-prim_exp[gp] * r2);
+                if (der == 1) {
+                    for (int s = 0; s < ns; ++s) {
+                        const int cs = sh_c_start[sh0 + s] + kp;
+                        rad0[s] += sh_c0[cs] * gk;
+                        rad1[s] += sh_c1[cs] * gk;
+                    }
+                } else {
+                    for (int s = 0; s < ns; ++s) {
+                        const int cs = sh_c_start[sh0 + s] + kp;
+                        rad0[s] += sh_c0[cs] * gk;
+                        rad1[s] += sh_c1[cs] * gk;
+                        rad2[s] += sh_c2[cs] * gk;
+                    }
+                }
+            }
+
+            for (int s = 0; s < ns; ++s) {
+                const int p_pow = sh_p[sh0 + s];
+                if (p_pow > 0) {
+                    double prad = 1.0;
+                    for (int q = 0; q < p_pow; ++q) prad *= r2;
+                    const double r0v = rad0[s];
+                    double prad1 = (double)p_pow;
+                    for (int q = 0; q < p_pow - 1; ++q) prad1 *= r2;
+                    const double r1v = rad1[s];
+                    if (der > 1) {
+                        double prad2 = 0.0;
+                        if (p_pow > 1) {
+                            prad2 = (double)(p_pow * (p_pow - 1));
+                            for (int q = 0; q < p_pow - 2; ++q) prad2 *= r2;
+                        }
+                        rad2[s] = prad2 * r0v + 2.0 * prad1 * r1v + prad * rad2[s];
+                    }
+                    rad1[s] = prad1 * r0v + prad * r1v;
+                    rad0[s] = prad * r0v;
+                }
+                if (der == 2) {
+                    const double r1v = rad1[s];
+                    rad2[s] = (double)(2 * (2 * l + 3)) * r1v + 4.0 * r2 * rad2[s];
+                    rad1[s] = 2.0 * r1v;
+                } else if (der >= 3) {
+                    rad1[s] *= 2.0;
+                    rad2[s] *= 4.0;
+                } else {
+                    rad1[s] *= 2.0;
+                }
+            }
+
+            const int a0_i = cl_ang_start[cl];
+            const int a1_i = cl_ang_end[cl];
+            for (int ia = a0_i; ia < a1_i; ++ia) {
+                bool any_ia = false;
+                const int row_base = ia * max_shells;
+                for (int s = 0; s < ns; ++s) {
+                    const int bf_raw = ang_sh_bf[row_base + s];
+                    if (bf_raw >= 0 && bf_out_map[bf_raw] >= 0) {
+                        any_ia = true;
+                        break;
+                    }
+                }
+                if (!any_ia) continue;
+
+                const bool is_cart = (ang_cart[ia] != 0);
+                double a0v = 0.0, adxv = 0.0, adyv = 0.0, adzv = 0.0;
+                double alap = 0.0;
+                double adxx = 0.0, adxy = 0.0, adxz = 0.0, adyy = 0.0, adyz = 0.0, adzz = 0.0;
+
+                const int t0 = ang_t_start[ia];
+                const int t1 = ang_t_end[ia];
+                for (int t = t0; t < t1; ++t) {
+                    const double tc = term_c[t];
+                    const int lx = term_lx[t];
+                    const int ly = term_ly[t];
+                    const int lz = term_lz[t];
+                    const double yz = yp[ly] * zp[lz];
+                    a0v += (tc * xp[lx]) * yz;
+                    if (lx > 0) adxv += (tc * (double)lx * xp[lx - 1]) * yz;
+                    if (ly > 0) adyv += (tc * (double)ly * xp[lx]) * (yp[ly - 1] * zp[lz]);
+                    if (lz > 0) adzv += (tc * (double)lz * xp[lx]) * (yp[ly] * zp[lz - 1]);
+                    if (der == 2 && is_cart) {
+                        if (lx > 1) alap += (tc * (double)(lx * (lx - 1)) * xp[lx - 2]) * yz;
+                        if (ly > 1) alap += (tc * (double)(ly * (ly - 1)) * xp[lx]) * (yp[ly - 2] * zp[lz]);
+                        if (lz > 1) alap += (tc * (double)(lz * (lz - 1)) * xp[lx]) * (yp[ly] * zp[lz - 2]);
+                    } else if (der >= 3 && l >= 2) {
+                        if (lx > 1) adxx += (tc * (double)(lx * (lx - 1)) * xp[lx - 2]) * yz;
+                        if (lx > 0 && ly > 0) adxy += (tc * (double)(lx * ly) * xp[lx - 1]) * (yp[ly - 1] * zp[lz]);
+                        if (lx > 0 && lz > 0) adxz += (tc * (double)(lx * lz) * xp[lx - 1]) * (yp[ly] * zp[lz - 1]);
+                        if (ly > 1) adyy += (tc * (double)(ly * (ly - 1)) * xp[lx]) * (yp[ly - 2] * zp[lz]);
+                        if (ly > 0 && lz > 0) adyz += (tc * (double)(ly * lz) * xp[lx]) * (yp[ly - 1] * zp[lz - 1]);
+                        if (lz > 1) adzz += (tc * (double)(lz * (lz - 1)) * xp[lx]) * (yp[ly] * zp[lz - 2]);
+                    }
+                }
+
+                for (int s = 0; s < ns; ++s) {
+                    const int bf_raw = ang_sh_bf[row_base + s];
+                    if (bf_raw < 0) continue;
+                    const int out_i = bf_out_map[bf_raw];
+                    if (out_i < 0) continue;
+                    const long long base = (long long)out_i * (long long)npts + (long long)p;
+                    const double r0v = rad0[s];
+                    const double r1v = rad1[s];
+                    const double ar1v = a0v * r1v;
+                    out_ao[base] = a0v * r0v;
+                    out_ao[plane_stride + base] = adxv * r0v + dx * ar1v;
+                    out_ao[2LL * plane_stride + base] = adyv * r0v + dy * ar1v;
+                    out_ao[3LL * plane_stride + base] = adzv * r0v + dz * ar1v;
+                    if (der == 2) {
+                        out_ao[4LL * plane_stride + base] = is_cart ? (alap * r0v + a0v * rad2[s]) : (a0v * rad2[s]);
+                    } else if (der >= 3) {
+                        const double aq2v = a0v * rad2[s];
+                        if (l == 0) {
+                            out_ao[4LL * plane_stride + base] = ar1v + dx * dx * aq2v;
+                            out_ao[5LL * plane_stride + base] = dx * dy * aq2v;
+                            out_ao[6LL * plane_stride + base] = dx * dz * aq2v;
+                            out_ao[7LL * plane_stride + base] = ar1v + dy * dy * aq2v;
+                            out_ao[8LL * plane_stride + base] = dy * dz * aq2v;
+                            out_ao[9LL * plane_stride + base] = ar1v + dz * dz * aq2v;
+                        } else if (l == 1) {
+                            out_ao[4LL * plane_stride + base] = (2.0 * dx * adxv + a0v) * r1v + dx * dx * aq2v;
+                            out_ao[5LL * plane_stride + base] = (dy * adxv + dx * adyv) * r1v + dx * dy * aq2v;
+                            out_ao[6LL * plane_stride + base] = (dz * adxv + dx * adzv) * r1v + dx * dz * aq2v;
+                            out_ao[7LL * plane_stride + base] = (2.0 * dy * adyv + a0v) * r1v + dy * dy * aq2v;
+                            out_ao[8LL * plane_stride + base] = (dz * adyv + dy * adzv) * r1v + dy * dz * aq2v;
+                            out_ao[9LL * plane_stride + base] = (2.0 * dz * adzv + a0v) * r1v + dz * dz * aq2v;
+                        } else {
+                            out_ao[4LL * plane_stride + base] = adxx * r0v + (2.0 * dx * adxv + a0v) * r1v + dx * dx * aq2v;
+                            out_ao[5LL * plane_stride + base] = adxy * r0v + (dy * adxv + dx * adyv) * r1v + dx * dy * aq2v;
+                            out_ao[6LL * plane_stride + base] = adxz * r0v + (dz * adxv + dx * adzv) * r1v + dx * dz * aq2v;
+                            out_ao[7LL * plane_stride + base] = adyy * r0v + (2.0 * dy * adyv + a0v) * r1v + dy * dy * aq2v;
+                            out_ao[8LL * plane_stride + base] = adyz * r0v + (dz * adyv + dy * adzv) * r1v + dy * dz * aq2v;
+                            out_ao[9LL * plane_stride + base] = adzz * r0v + (2.0 * dz * adzv + a0v) * r1v + dz * dz * aq2v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+'''
+
+
+def _get_ao_cuda_kernels(cp):
+  global _ao_cuda_kernels
+  if (_ao_cuda_kernels is not None):
+    return _ao_cuda_kernels
+  mod = cp.RawModule(code=_AO_CUDA_SRC)
+  k0 = mod.get_function('eval_ao_der0_cuda')
+  kd = mod.get_function('eval_ao_der_cuda')
+  _ao_cuda_kernels = (k0, kd)
+  return _ao_cuda_kernels
+
+
+def _get_cupy_raw_basis(cb, cp):
+  raw = cb._gpu_data.get('cupy_raw')
+  if (raw is not None):
+    return raw
+  raw = {
+    'centers_xyz': cp.asarray(np.ascontiguousarray(cb.centers_xyz, dtype=np.float64)),
+    'center_cl_start': cp.asarray(cb.nb_center_cl_start, dtype=cp.int32),
+    'center_cl_end': cp.asarray(cb.nb_center_cl_end, dtype=cp.int32),
+    'center_rcut2': cp.asarray(cb.center_rcut2, dtype=cp.float64),
+    'cl_l': cp.asarray(cb.nb_cl_l, dtype=cp.int32),
+    'cl_rcut2': cp.asarray(cb.nb_cl_rcut2, dtype=cp.float64),
+    'cl_prim_start': cp.asarray(cb.nb_cl_prim_start, dtype=cp.int32),
+    'cl_prim_end': cp.asarray(cb.nb_cl_prim_end, dtype=cp.int32),
+    'cl_sh_start': cp.asarray(cb.nb_cl_sh_start, dtype=cp.int32),
+    'cl_sh_end': cp.asarray(cb.nb_cl_sh_end, dtype=cp.int32),
+    'cl_ang_start': cp.asarray(cb.nb_cl_ang_start, dtype=cp.int32),
+    'cl_ang_end': cp.asarray(cb.nb_cl_ang_end, dtype=cp.int32),
+    'prim_exp': cp.asarray(cb.nb_prim_exp, dtype=cp.float64),
+    'prim_rcut2': cp.asarray(cb.nb_prim_rcut2, dtype=cp.float64),
+    'sh_p': cp.asarray(cb.nb_sh_p, dtype=cp.int32),
+    'sh_c_start': cp.asarray(cb.nb_sh_c_start, dtype=cp.int32),
+    'sh_c0': cp.asarray(cb.nb_sh_c0, dtype=cp.float64),
+    'sh_c1': cp.asarray(cb.nb_sh_c1, dtype=cp.float64),
+    'sh_c2': cp.asarray(cb.nb_sh_c2, dtype=cp.float64),
+    'ang_cart': cp.asarray(cb.nb_ang_cart.astype(np.int8), dtype=cp.int8),
+    'ang_t_start': cp.asarray(cb.nb_ang_t_start, dtype=cp.int32),
+    'ang_t_end': cp.asarray(cb.nb_ang_t_end, dtype=cp.int32),
+    'term_c': cp.asarray(cb.nb_term_c, dtype=cp.float64),
+    'term_lx': cp.asarray(cb.nb_term_lx, dtype=cp.int32),
+    'term_ly': cp.asarray(cb.nb_term_ly, dtype=cp.int32),
+    'term_lz': cp.asarray(cb.nb_term_lz, dtype=cp.int32),
+    'ang_sh_bf': cp.asarray(np.ascontiguousarray(cb.nb_ang_sh_bf, dtype=np.int32)),
+    'meta_cache': {},
+  }
+  cb._gpu_data['cupy_raw'] = raw
+  return raw
+
+
+def _cupy_can_use_raw_ao(cb):
+  return (int(cb.max_l) <= 12) and (int(cb.max_shells_per_cl) <= 32)
+
+
+def _cupy_eval_ao_raw_compact(cb, cp, xs_g, ys_g, zs_g, todo_bf, der):
+  npts = int(xs_g.shape[0])
+  ncomp = _der_ncomp(der)
+  center_active, cl_active, nz_idx, _, compact_bf_map = _get_ao_active_meta(cb, todo_bf)
+  nnz = int(nz_idx.size)
+  out_g = cp.zeros((ncomp, nnz, npts), dtype=cp.float64)
+  if (nnz == 0) or (npts == 0):
+    return out_g
+  k0, kd = _get_ao_cuda_kernels(cp)
+  raw = _get_cupy_raw_basis(cb, cp)
+  mkey = todo_bf.tobytes()
+  m_ent = raw['meta_cache'].get(mkey)
+  if (m_ent is None):
+    m_ent = (
+      cp.asarray(center_active.astype(np.int8), dtype=cp.int8),
+      cp.asarray(cl_active.astype(np.int8), dtype=cp.int8),
+      cp.asarray(compact_bf_map, dtype=cp.int32),
+      cp.asarray(nz_idx.astype(np.int64), dtype=cp.int64),
+    )
+    if (len(raw['meta_cache']) > 16):
+      raw['meta_cache'].clear()
+    raw['meta_cache'][mkey] = m_ent
+  cact_g, clact_g, bfmap_g, _ = m_ent
+
+  blk = 128
+  grd = (npts + blk - 1) // blk
+  nc = int(cb.centers_xyz.shape[0])
+  max_sh = int(cb.max_shells_per_cl)
+  if (der == 0):
+    k0(
+      (grd,), (blk,),
+      (
+        xs_g, ys_g, zs_g, np.int32(npts), np.int32(nc), np.int32(nnz), np.int32(max_sh),
+        cact_g, clact_g, bfmap_g,
+        raw['centers_xyz'], raw['center_cl_start'], raw['center_cl_end'], raw['center_rcut2'],
+        raw['cl_l'], raw['cl_rcut2'], raw['cl_prim_start'], raw['cl_prim_end'],
+        raw['cl_sh_start'], raw['cl_sh_end'], raw['cl_ang_start'], raw['cl_ang_end'],
+        raw['prim_exp'], raw['prim_rcut2'],
+        raw['sh_p'], raw['sh_c_start'], raw['sh_c0'],
+        raw['ang_t_start'], raw['ang_t_end'],
+        raw['term_c'], raw['term_lx'], raw['term_ly'], raw['term_lz'],
+        raw['ang_sh_bf'], out_g
+      )
+    )
+  else:
+    kd(
+      (grd,), (blk,),
+      (
+        xs_g, ys_g, zs_g, np.int32(npts), np.int32(der), np.int32(nc), np.int32(nnz), np.int32(max_sh),
+        cact_g, clact_g, bfmap_g,
+        raw['centers_xyz'], raw['center_cl_start'], raw['center_cl_end'], raw['center_rcut2'],
+        raw['cl_l'], raw['cl_rcut2'], raw['cl_prim_start'], raw['cl_prim_end'],
+        raw['cl_sh_start'], raw['cl_sh_end'], raw['cl_ang_start'], raw['cl_ang_end'],
+        raw['prim_exp'], raw['prim_rcut2'],
+        raw['sh_p'], raw['sh_c_start'], raw['sh_c0'], raw['sh_c1'], raw['sh_c2'],
+        raw['ang_cart'], raw['ang_t_start'], raw['ang_t_end'],
+        raw['term_c'], raw['term_lx'], raw['term_ly'], raw['term_lz'],
+        raw['ang_sh_bf'], out_g
+      )
+    )
+  return out_g
+
+
+def _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, todo_bf, active_idx, der):
+  if (gpu.kind == 'cupy') and _cupy_can_use_raw_ao(cb):
+    return _cupy_eval_ao_raw_compact(cb, gpu.xp, xs_g, ys_g, zs_g, todo_bf, der)
+  ncomp = _der_ncomp(der)
+  npts = int(xs_g.shape[0])
+  ao_full = gpu.empty((ncomp, cb.nbas, npts), 'float64')
+  _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, ao_full)
+  if (active_idx.size == cb.nbas):
+    return ao_full
+  act_g = gpu.asarray(active_idx, 'int64')
+  return ao_full[:, act_g, :]
+
+
 # ==============================================================================
 # 4. High-Level Dispatchers (eval_ao, eval_mo_coeffs, eval_dens)
 # ==============================================================================
@@ -1952,25 +2582,25 @@ def ensure_backend_ready(orb, callback=None):
     todo1 = np.zeros(cb.nbas, dtype=np.bool_)
     if (cb.nbas > 0):
       todo1[0] = True
-    cact1 = np.zeros(cb.centers_xyz.shape[0], dtype=np.bool_)
-    if (cact1.size > 0):
-      cact1[0] = True
-    ao1 = np.zeros((5, nbas, 1), dtype=np.float64)
-    nk['eval_ao_slice'](
-      x1, x1, x1, 0, 1, 2, todo1, cact1,
-      cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
-      cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
-      cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
-      cb.nb_prim_exp, cb.nb_prim_rcut2,
-      cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1, cb.nb_sh_c2,
-      cb.nb_ang_cart, cb.nb_ang_t_start, cb.nb_ang_t_end,
-      cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
-      cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), ao1
-    )
+    cact1, clact1, _, _, cmap1 = _get_ao_active_meta(cb, todo1)
+    ao1 = np.zeros((5, max(1, int(np.count_nonzero(todo1))), 1), dtype=np.float64)
+    if (cb.nbas > 0):
+      nk['eval_ao_slice'](
+        x1, x1, x1, 0, 1, 2, cact1, clact1, cmap1,
+        cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+        cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+        cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+        cb.nb_prim_exp, cb.nb_prim_rcut2,
+        cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1, cb.nb_sh_c2,
+        cb.nb_ang_cart, cb.nb_ang_t_start, cb.nb_ang_t_end,
+        cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+        cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), ao1
+      )
     c2d_1 = np.ones((1, 1), dtype=np.float64)
     nz1 = np.zeros(1, dtype=np.int32)
     mos1 = np.zeros((1, 1), dtype=np.float64)
     nk['contract_mo_slice'](c2d_1, nz1, ao1[0], 0, 1, mos1)
+    nk['scatter_compact_ao'](ao1, nz1, 0, np.zeros((5, nbas, 1), dtype=np.float64))
     _compiled_ready['numba'] = True
     return ('numba', True)
 
@@ -1982,12 +2612,14 @@ def ensure_backend_ready(orb, callback=None):
       todo2 = np.zeros(cb.nbas, dtype=np.bool_)
       if (cb.nbas > 0):
         todo2[0] = True
-      ao2 = gpu.zeros((5, nbas, 2), 'float64')
+      nz2 = np.flatnonzero(todo2).astype(np.int32)
       if (cb.nbas > 0):
-        _gpu_eval_ao_chunk(cb, gpu, xs2, xs2, xs2, todo2, 2, ao2)
+        _ = _gpu_eval_ao_compact(cb, gpu, xs2, xs2, xs2, todo2, nz2, 0)
+        ao2 = _gpu_eval_ao_compact(cb, gpu, xs2, xs2, xs2, todo2, nz2, 2)
+      else:
+        ao2 = gpu.zeros((5, 1, 2), 'float64')
       c1 = gpu.ones((1, 1), 'float64')
-      idx1 = gpu.zeros((1,), 'int64')
-      m1 = gpu.matmul(c1, ao2[0, idx1, :])
+      m1 = gpu.matmul(c1, ao2[0])
       s1 = (c1 * (m1 * m1 + m1)).sum(axis=0)
       _ = gpu.to_numpy(s1)
       _compiled_ready[backend] = True
@@ -2051,9 +2683,12 @@ def eval_ao(orb, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callbac
   y_flat = np.ascontiguousarray(y.ravel(), dtype=np.float64)
   z_flat = np.ascontiguousarray(z.ravel(), dtype=np.float64)
 
+  nz_todo = np.flatnonzero(todo_bf).astype(np.int32)
+  nnz_todo = max(1, int(nz_todo.size))
   cpu_budget = max(128, min(512, 64 * threads)) * (2 ** 20)
-  mem_budget = (128 * (2 ** 20)) if (backend in ('cupy', 'torch')) else cpu_budget
-  macro_pts = max(8192, min(npoints, mem_budget // max(1, ncomp * nbas * 8)))
+  mem_budget = (192 * (2 ** 20)) if (backend in ('cupy', 'torch')) else cpu_budget
+  eff_rows = nnz_todo if (backend == 'cupy') else nbas
+  macro_pts = max(8192, min(npoints, mem_budget // max(1, ncomp * eff_rows * 8)))
   macro_starts = list(range(0, npoints, macro_pts))
   nmacros = len(macro_starts)
 
@@ -2064,7 +2699,7 @@ def eval_ao(orb, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callbac
       cache_arr[0, fill_c0, 0] = np.nan
 
   has_nb = _probe_numba()['available']
-  gpu_min_pts = 16384 if has_nb else 4096
+  gpu_min_pts = 2048 if (backend == 'cupy') else (16384 if has_nb else 4096)
   use_gpu_ao = (backend in ('cupy', 'torch')) and (npoints >= gpu_min_pts)
   eff_backend = backend if use_gpu_ao else ('numba' if ((backend in ('cupy', 'torch')) and has_nb) else backend)
   if (eff_backend == 'numba') and (not _compiled_ready.get('numba', False)):
@@ -2073,23 +2708,41 @@ def eval_ao(orb, x, y, z, active_bf, cache=None, offset=0, fill_c0=None, callbac
 
   if (eff_backend in ('cupy', 'torch')):
     gpu = _GPUAdapter(eff_backend)
-    for mi, m0 in enumerate(macro_starts):
+    all_bf_active = (nz_todo.size == nbas)
+    if ((nmacros == 1) and (not use_dcache) and all_bf_active and (ao.dtype == np.float64)):
       if interrupt:
         _restore_nan_on_interrupt()
         return None
-      m1 = min(m0 + macro_pts, npoints)
       if (callback is not None):
         if (chunk_info is not None):
-          callback('Computing (GPU): {0}/{1} (chunk {2}/{3}) ...'.format(mi + 1, nmacros, chunk_info[0], chunk_info[1]))
+          callback('Computing (GPU): 1/1 (chunk {0}/{1}) ...'.format(chunk_info[0], chunk_info[1]))
         else:
-          callback('Computing (GPU): {0}/{1} ...'.format(mi + 1, nmacros))
-      xs_g = gpu.asarray(x_flat[m0:m1], 'float64')
-      ys_g = gpu.asarray(y_flat[m0:m1], 'float64')
-      zs_g = gpu.asarray(z_flat[m0:m1], 'float64')
-      ao_g = gpu.empty((ncomp, nbas, m1 - m0), 'float64')
-      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, todo_bf, der, ao_g)
-      ao_host = gpu.to_numpy(ao_g)
-      ao[:, todo_bf, m0:m1] = ao_host[:, todo_bf, :]
+          callback('Computing (GPU): 1/1 ...')
+      xs_g = gpu.asarray(x_flat, 'float64')
+      ys_g = gpu.asarray(y_flat, 'float64')
+      zs_g = gpu.asarray(z_flat, 'float64')
+      ao_act_g = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, todo_bf, nz_todo, der)
+      ao = gpu.to_numpy(ao_act_g)
+    else:
+      for mi, m0 in enumerate(macro_starts):
+        if interrupt:
+          _restore_nan_on_interrupt()
+          return None
+        m1 = min(m0 + macro_pts, npoints)
+        if (callback is not None):
+          if (chunk_info is not None):
+            callback('Computing (GPU): {0}/{1} (chunk {2}/{3}) ...'.format(mi + 1, nmacros, chunk_info[0], chunk_info[1]))
+          else:
+            callback('Computing (GPU): {0}/{1} ...'.format(mi + 1, nmacros))
+        xs_g = gpu.asarray(x_flat[m0:m1], 'float64')
+        ys_g = gpu.asarray(y_flat[m0:m1], 'float64')
+        zs_g = gpu.asarray(z_flat[m0:m1], 'float64')
+        ao_act_g = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, todo_bf, nz_todo, der)
+        ao_host = gpu.to_numpy(ao_act_g)
+        if all_bf_active:
+          ao[:, :, m0:m1] = ao_host
+        else:
+          ao[:, todo_bf, m0:m1] = ao_host
   elif (eff_backend == 'numba'):
     for mi, m0 in enumerate(macro_starts):
       if interrupt:
@@ -2190,13 +2843,13 @@ def _eval_mo_coeffs_raw(orb, coeffs, x, y, z, cache=None, callback=None, interru
   y_flat = np.ascontiguousarray(y.ravel(), dtype=np.float64)
   z_flat = np.ascontiguousarray(z.ravel(), dtype=np.float64)
 
-  # Direct GPU path: evaluate AOs + contract on GPU without disk memmap round-trips
+  # Direct GPU path: evaluate compact active AOs + contract on GPU without disk memmap round-trips
   if (backend in ('cupy', 'torch')):
     cb = get_compiled_basis(orb)
     gpu = _GPUAdapter(backend)
     c_nz_g = gpu.asarray(np.ascontiguousarray(c2d[:, nz_idx]), 'float64')
-    nz_g = gpu.asarray(nz_idx, 'int64')
-    chunk_pts = max(8192, min(npoints, (192 * 2**20) // max(1, ncomp * nbas * 8)))
+    eff_rows = max(1, int(nz_idx.size)) if (backend == 'cupy') else max(1, nbas)
+    chunk_pts = max(8192, min(npoints, (192 * 2**20) // max(1, (ncomp * eff_rows + c2d.shape[0]) * 8)))
     starts = list(range(0, npoints, chunk_pts))
     if (single and (der > 0)):
       out = np.zeros((ncomp, npoints), dtype=np.float64)
@@ -2212,15 +2865,14 @@ def _eval_mo_coeffs_raw(orb, coeffs, x, y, z, cache=None, callback=None, interru
       xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
-      ao_g = gpu.empty((ncomp, nbas, p1 - p0), 'float64')
-      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, active_bf, der, ao_g)
+      ao_act_g = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, nz_idx, der)
       if (single and (der > 0)):
         c1_g = c_nz_g[0]
         for comp in range(ncomp):
-          res_g = gpu.matmul(c1_g[None, :], ao_g[comp, nz_g, :])
+          res_g = gpu.matmul(c1_g[None, :], ao_act_g[comp])
           out[comp, p0:p1] = gpu.to_numpy(res_g)[0]
       else:
-        res_g = gpu.matmul(c_nz_g, ao_g[0, nz_g, :])
+        res_g = gpu.matmul(c_nz_g, ao_act_g[0])
         out[:, p0:p1] = gpu.to_numpy(res_g)
 
     if single:
@@ -2248,6 +2900,60 @@ def _eval_mo_coeffs_raw(orb, coeffs, x, y, z, cache=None, callback=None, interru
       out_mos = np.zeros((c2d.shape[0], npoints), dtype=np.float64)
       _contract_mo_2d_cpu(c2d, nz_idx, ao[0], out_mos, backend, threads)
       return out_mos[0].reshape(out_shape) if single else out_mos
+
+  # Fused per-worker L2-resident compact path for uncached Numba evaluation
+  if ((c_view is None) and (backend == 'numba')):
+    cb = get_compiled_basis(orb)
+    nk = _get_numba_kernels()
+    fn = nk['eval_ao_slice']
+    center_active, cl_active, _, _, compact_bf_map = _get_ao_active_meta(cb, active_bf)
+    nnz = int(nz_idx.size)
+    coeffs_nz = np.ascontiguousarray(c2d[:, nz_idx], dtype=np.float64)
+    out = np.zeros((ncomp, npoints) if (single and (der > 0)) else (c2d.shape[0], npoints), dtype=np.float64)
+    w_blk = max(256, min(8192, 393216 // max(1, ncomp * nnz)))
+    step_pts = max(w_blk * max(1, 2 * threads), 65536)
+    starts = list(range(0, npoints, step_pts))
+    for ci, p0 in enumerate(starts):
+      if interrupt:
+        return np.zeros(out_shape, dtype=x.dtype)
+      p1 = min(p0 + step_pts, npoints)
+      if (callback is not None):
+        if (len(starts) > 1):
+          callback('Computing: chunk {0}/{1} ...'.format(ci + 1, len(starts)))
+        else:
+          callback('Computing ...')
+      def _fused_nb_mo_worker(s0, s1, _p0=p0):
+        g0 = _p0 + s0
+        g1 = _p0 + s1
+        slen = s1 - s0
+        loc_ao = np.empty((ncomp, nnz, slen), dtype=np.float64)
+        fn(
+          x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], 0, slen, int(der),
+          center_active, cl_active, compact_bf_map,
+          cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+          cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+          cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+          cb.nb_prim_exp, cb.nb_prim_rcut2,
+          cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1, cb.nb_sh_c2,
+          cb.nb_ang_cart, cb.nb_ang_t_start, cb.nb_ang_t_end,
+          cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+          cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), loc_ao
+        )
+        if (nnz == 1):
+          c0_col = coeffs_nz[:, 0:1]
+          if (single and (der > 0)):
+            out[:, g0:g1] = coeffs_nz[0, 0] * loc_ao[:, 0, :]
+          else:
+            out[:, g0:g1] = c0_col * loc_ao[0, 0:1, :]
+        elif (single and (der > 0)):
+          for comp in range(ncomp):
+            out[comp:comp + 1, g0:g1] = np.dot(coeffs_nz, loc_ao[comp])
+        else:
+          out[:, g0:g1] = np.dot(coeffs_nz, loc_ao[0])
+      ok = _run_numpy_slices(p1 - p0, threads, _fused_nb_mo_worker, interrupt=interrupt, blk=w_blk)
+      if (not ok):
+        return np.zeros(out_shape, dtype=x.dtype)
+    return out.reshape(out_shape) if single else out
 
   # Fused per-worker path for uncached NumPy evaluation (avoids shared strided ao_buf)
   if ((c_view is None) and (backend == 'numpy')):
@@ -2419,9 +3125,18 @@ def eval_mo_coeffs(orb, coeffs, x, y, z, cache=None, precomp=None, callback=None
   return out_all[0].reshape(out_shape) if single else out_all
 
 
-def _compute_dens_hash(MO_list, mask, spin, trans, lapl):
+def _compute_dens_hash(MO_list, mask, spin, trans, lapl, esp=False, include_nuc=False, centers=None):
   h = hashlib.blake2b(digest_size=16)
   h.update(struct.pack('<???', bool(spin), bool(trans), bool(lapl)))
+  if esp:
+    h.update(struct.pack('<??', True, bool(include_nuc)))
+    if include_nuc and (centers is not None):
+      pack_4d = struct.Struct('<dddd').pack
+      for c in centers:
+        q = float(c.get('charge', c.get('Z', 0.0)))
+        if (q != 0.0):
+          xyz = c['xyz']
+          h.update(pack_4d(q, float(xyz[0]), float(xyz[1]), float(xyz[2])))
   if (mask is None):
     h.update(b'\x00')
   else:
@@ -2550,9 +3265,9 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
     c_g = gpu.asarray(coeffs_nz, 'float64')
     cb_g = gpu.asarray(coeffs_b_nz, 'float64') if trans else None
     occ_g = gpu.asarray((2.0 * occups) if lapl else occups, 'float64')[:, None]
-    act_g = gpu.asarray(active_idx, 'int64')
+    eff_rows = max(1, int(active_idx.size)) if (backend == 'cupy') else max(1, nbas)
 
-    chunk_pts = max(8192, min(npoints, (192 * 2**20) // max(1, (ncomp * nbas + ncomp * coeffs_nz.shape[0]) * 8)))
+    chunk_pts = max(8192, min(npoints, (192 * 2**20) // max(1, (ncomp * eff_rows + ncomp * coeffs_nz.shape[0]) * 8)))
     starts = list(range(0, npoints, chunk_pts))
     for ci, p0 in enumerate(starts):
       if interrupt:
@@ -2567,26 +3282,91 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
       xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
-      ao_g = gpu.empty((ncomp, nbas, blen), 'float64')
-      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, active_bf, der, ao_g)
+      ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, der)
 
       if trans:
-        ao0_g = ao_g[0, act_g, :]
+        ao0_g = ao_act[0]
         mo_a_g = gpu.matmul(c_g, ao0_g)
         mo_b_g = gpu.matmul(cb_g, ao0_g)
         d_g = (occ_g * mo_a_g * mo_b_g).sum(axis=0)
       elif lapl:
-        ao_act = ao_g[:, act_g, :]
         ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((active_idx.size, 5 * blen))
         M_g = gpu.matmul(c_g, ao_2d).reshape((coeffs_nz.shape[0], 5, blen))
         mo0, mo1, mo2, mo3, mo4 = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :], M_g[:, 4, :]
         d_g = (occ_g * (mo0 * mo4 + mo1 * mo1 + mo2 * mo2 + mo3 * mo3)).sum(axis=0)
       else:
-        ao0_g = ao_g[0, act_g, :]
+        ao0_g = ao_act[0]
         mo0_g = gpu.matmul(c_g, ao0_g)
         d_g = (occ_g * mo0_g * mo0_g).sum(axis=0)
       dens_flat[p0:p1] = gpu.to_numpy(d_g)
 
+    if (precomp is not None):
+      denslist = precomp[0]
+      denscache = precomp[1]
+      if (denscache.shape[0] > 0):
+        pos = denslist.pop(0)
+        denscache[pos[1], 0] = orb.total_occup
+        denscache[pos[1], 1:] = dens
+        denslist.append((denshash, pos[1]))
+    return dens
+
+  # Fused per-worker L2-resident compact path for uncached Numba density/Laplacian
+  if ((cache is None) and ((backend == 'numba') or ((backend in ('cupy', 'torch')) and has_numba))):
+    cb = get_compiled_basis(orb)
+    if (not _compiled_ready.get('numba', False)):
+      _get_numba_kernels()
+      _compiled_ready['numba'] = True
+    nk = _get_numba_kernels()
+    fn = nk['eval_ao_slice']
+    center_active, cl_active, _, _, compact_bf_map = _get_ao_active_meta(cb, active_bf)
+    nnz = int(active_idx.size)
+    w_lapl = (2.0 * occups) if lapl else None
+    w_blk = max(256, min(8192, 393216 // max(1, ncomp * nnz)))
+    step_pts = max(w_blk * max(1, 2 * threads), 65536)
+    starts = list(range(0, npoints, step_pts))
+    for ci, p0 in enumerate(starts):
+      if interrupt:
+        return dens
+      p1 = min(p0 + step_pts, npoints)
+      if (callback is not None):
+        if (len(starts) > 1):
+          callback('Computing: chunk {0}/{1} ...'.format(ci + 1, len(starts)))
+        else:
+          callback('Computing ...')
+      def _fused_nb_dens_worker(s0, s1, _p0=p0):
+        g0 = _p0 + s0
+        g1 = _p0 + s1
+        slen = s1 - s0
+        loc_ao = np.empty((ncomp, nnz, slen), dtype=np.float64)
+        fn(
+          x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], 0, slen, int(der),
+          center_active, cl_active, compact_bf_map,
+          cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+          cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+          cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+          cb.nb_prim_exp, cb.nb_prim_rcut2,
+          cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1, cb.nb_sh_c2,
+          cb.nb_ang_cart, cb.nb_ang_t_start, cb.nb_ang_t_end,
+          cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+          cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), loc_ao
+        )
+        if trans:
+          ma = np.dot(coeffs_nz, loc_ao[0])
+          mb = np.dot(coeffs_b_nz, loc_ao[0])
+          dens_flat[g0:g1] = np.sum(occups[:, np.newaxis] * ma * mb, axis=0)
+        elif lapl:
+          m0 = np.dot(coeffs_nz, loc_ao[0])
+          m1 = np.dot(coeffs_nz, loc_ao[1])
+          m2 = np.dot(coeffs_nz, loc_ao[2])
+          m3 = np.dot(coeffs_nz, loc_ao[3])
+          m4 = np.dot(coeffs_nz, loc_ao[4])
+          dens_flat[g0:g1] = np.sum(w_lapl[:, np.newaxis] * (m0 * m4 + m1 * m1 + m2 * m2 + m3 * m3), axis=0)
+        else:
+          m0 = np.dot(coeffs_nz, loc_ao[0])
+          dens_flat[g0:g1] = np.sum(occups[:, np.newaxis] * m0 * m0, axis=0)
+      ok = _run_numpy_slices(p1 - p0, threads, _fused_nb_dens_worker, interrupt=interrupt, blk=w_blk)
+      if (not ok):
+        return dens
     if (precomp is not None):
       denslist = precomp[0]
       denscache = precomp[1]
@@ -2829,9 +3609,9 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
     c_g = gpu.asarray(coeffs_nz, 'float64')
     w_g = gpu.asarray(occups, 'float64')[:, None]
     w2_g = 2.0 * w_g
-    act_g = gpu.asarray(active_idx, 'int64')
     nnz = active_idx.size
-    chunk_pts = max(4096, min(npts, (128 * (2 ** 20)) // max(1, (ncomp * nbas + ncomp * nmo) * 8)))
+    eff_rows = max(1, int(nnz)) if (backend == 'cupy') else max(1, nbas)
+    chunk_pts = max(4096, min(npts, (128 * (2 ** 20)) // max(1, (ncomp * eff_rows + ncomp * nmo) * 8)))
     for p0 in range(0, npts, chunk_pts):
       if interrupt:
         break
@@ -2840,9 +3620,7 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
       xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
-      ao_g = gpu.empty((ncomp, nbas, blen), 'float64')
-      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, active_bf, der, ao_g)
-      ao_act = ao_g if (nnz == nbas) else ao_g[:, act_g, :]
+      ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, der)
       ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, ncomp * blen))
       M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, ncomp, blen))
       m0 = M_g[:, 0, :]
@@ -2898,15 +3676,15 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
       _get_numba_kernels()
       _compiled_ready['numba'] = True
     cpu_budget = max(64, min(256, 32 * threads)) * (2 ** 20)
-    chunk_pts = max(2048, min(npts, cpu_budget // max(1, ncomp * nbas * 8)))
-    ao_buf = np.empty((ncomp, nbas, min(chunk_pts, npts)), dtype=np.float64)
+    chunk_pts = max(2048, min(npts, cpu_budget // max(1, ncomp * nnz * 8)))
+    ao_buf = np.empty((ncomp, nnz, min(chunk_pts, npts)), dtype=np.float64)
     for p0 in range(0, npts, chunk_pts):
       if interrupt:
         break
       p1 = min(p0 + chunk_pts, npts)
       blen = p1 - p0
       ao_sub = ao_buf[:, :, :blen]
-      ok = _call_numba_eval_ao(cb, x_flat[p0:p1], y_flat[p0:p1], z_flat[p0:p1], der, active_bf, ao_sub, threads, interrupt=interrupt)
+      ok = _call_numba_eval_ao(cb, x_flat[p0:p1], y_flat[p0:p1], z_flat[p0:p1], der, active_bf, ao_sub, threads, interrupt=interrupt, compact=True)
       if (not ok):
         break
       single_c_max = max(512, min(4096, (4096 * 128) // nnz))
@@ -2999,8 +3777,8 @@ def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
     gpu = _GPUAdapter(backend)
     c_g = gpu.asarray(coeffs_nz, 'float64')
     w_g = gpu.asarray((2.0 * occups) if lapl else occups, 'float64')[:, None]
-    act_g = gpu.asarray(active_idx, 'int64')
-    chunk_pts = max(8192, min(npts, (192 * (2 ** 20)) // max(1, (ncomp * nbas + ncomp * nmo) * 8)))
+    eff_rows = max(1, int(nnz)) if (backend == 'cupy') else max(1, nbas)
+    chunk_pts = max(8192, min(npts, (192 * (2 ** 20)) // max(1, (ncomp * eff_rows + ncomp * nmo) * 8)))
     starts = list(range(0, npts, chunk_pts))
     for ci, p0 in enumerate(starts):
       if bool(interrupt):
@@ -3013,16 +3791,14 @@ def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
       xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
-      ao_g = gpu.empty((ncomp, nbas, blen), 'float64')
-      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, active_bf, der, ao_g)
+      ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, der)
       if lapl:
-        ao_act = ao_g if (nnz == nbas) else ao_g[:, act_g, :]
         ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 5 * blen))
         M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, 5, blen))
         m0, mx, my, mz, ml = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :], M_g[:, 4, :]
         d_g = (w_g * (mx * mx + my * my + mz * mz + m0 * ml)).sum(axis=0)
       else:
-        ao0_g = ao_g[0] if (nnz == nbas) else ao_g[0, act_g, :]
+        ao0_g = ao_act[0]
         mo_g = gpu.matmul(c_g, ao0_g)
         d_g = (w_g * mo_g * mo_g).sum(axis=0)
       out[p0:p1] = gpu.to_numpy(d_g)
@@ -3176,7 +3952,6 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
 
   if ((backend in ('cupy', 'torch')) and (npts >= gpu_min_pts)):
     gpu = _GPUAdapter(backend)
-    act_g = gpu.asarray(active_idx, 'int64')
     ca_g = gpu.asarray(cf_a_nz, 'float64') if (occ_a.size > 0) else None
     wa_g = gpu.asarray(occ_a, 'float64')[:, None] if (occ_a.size > 0) else None
     wa2_g = (2.0 * wa_g) if (wa_g is not None) else None
@@ -3184,7 +3959,8 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
     wb_g = gpu.asarray(occ_b, 'float64')[:, None] if (is_polarized and (occ_b.size > 0)) else None
     wb2_g = (2.0 * wb_g) if (wb_g is not None) else None
     nmo_tot = int(cf_a_nz.shape[0] + cf_b_nz.shape[0])
-    chunk_pts = max(4096, min(npts, (160 * (2 ** 20)) // max(1, (4 * nbas + 4 * nmo_tot) * 8)))
+    eff_rows = max(1, int(nnz)) if (backend == 'cupy') else max(1, nbas)
+    chunk_pts = max(4096, min(npts, (160 * (2 ** 20)) // max(1, (4 * eff_rows + 4 * nmo_tot) * 8)))
     starts = list(range(0, npts, chunk_pts))
     for ci, p0 in enumerate(starts):
       if bool(interrupt):
@@ -3196,9 +3972,7 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
       xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
-      ao_g = gpu.empty((4, nbas, blen), 'float64')
-      _gpu_eval_ao_chunk(cb, gpu, xs_g, ys_g, zs_g, active_bf, 1, ao_g)
-      ao_act = ao_g if (nnz == nbas) else ao_g[:, act_g, :]
+      ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, 1)
       ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 4 * blen))
 
       if (ca_g is not None):
@@ -3285,3 +4059,2963 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
       ra_np, g2a_np, ta_np, rb_np, g2b_np, tb_np, is_polarized, elf_reg
     )
   return (elf_out, lol_out)
+
+
+# ==============================================================================
+# 5. Electrostatic Potential (McMurchie–Davidson Analytical & 3D FFT Grid)
+# ==============================================================================
+
+_BOYS_TMAX = 40.0
+_BOYS_DT = 0.05
+_BOYS_INV_DT = 20.0
+_BOYS_NSTEPS = 800
+_BOYS_TAYLOR_ORDER = 6
+_ESP_P_MULT = 6
+_boys_table_cache = {}
+_boys_lock = threading.Lock()
+_hermite_triples_cache = {}
+_deg_triples_cache = {}
+_poly_boys_spec_cache = {}
+_multipole_shift_cache = {}
+_esp_numba_kernels = None
+_esp_cuda_kernels = None
+
+
+def _get_hermite_triples(L):
+  res = _hermite_triples_cache.get(L)
+  if (res is not None):
+    return res
+  triples = []
+  for t in range(L + 1):
+    for u in range(L + 1 - t):
+      for v in range(L + 1 - t - u):
+        triples.append((t, u, v))
+  arr = np.array(triples, dtype=np.int32)
+  res = (triples, arr)
+  _hermite_triples_cache[L] = res
+  return res
+
+
+def _get_deg_ordered_triples(L):
+  res = _deg_triples_cache.get(L)
+  if (res is not None):
+    return res
+  triples = []
+  deg_offsets = [0]
+  for d in range(L + 1):
+    for lx in range(d, -1, -1):
+      for ly in range(d - lx, -1, -1):
+        triples.append((lx, ly, d - lx - ly))
+    deg_offsets.append(len(triples))
+  arr = np.array(triples, dtype=np.int32)
+  t2i = {tuv: idx for idx, tuv in enumerate(triples)}
+  std_triples, _ = _get_hermite_triples(L)
+  deg_to_std = np.array([t2i[tuv] for tuv in std_triples], dtype=np.intp)
+  std_to_deg = np.empty(len(triples), dtype=np.intp)
+  std_to_deg[deg_to_std] = np.arange(len(triples), dtype=np.intp)
+  res = (triples, arr, deg_offsets, t2i, deg_to_std, std_to_deg)
+  _deg_triples_cache[L] = res
+  return res
+
+
+def _get_poly_boys_spec(L):
+  spec = _poly_boys_spec_cache.get(L)
+  if (spec is not None):
+    return spec
+  monos, mono_lxyz, _, mono_t2i, _, _ = _get_deg_ordered_triples(L)
+  std_triples, _ = _get_hermite_triples(L)
+  nt = len(std_triples)
+
+  valid_pairs = []
+  pair_map = {}
+  n_starts = np.zeros(L + 2, dtype=np.int32)
+  for n_ord in range(L + 1):
+    for m_idx, (lx, ly, lz) in enumerate(monos):
+      d = lx + ly + lz
+      if (d <= n_ord) and ((2 * n_ord - d) <= L):
+        pkey = (n_ord, m_idx)
+        pair_map[pkey] = len(valid_pairs)
+        valid_pairs.append(pkey)
+    n_starts[n_ord + 1] = len(valid_pairs)
+
+  npairs = len(valid_pairs)
+  p_n = np.array([vp[0] for vp in valid_pairs], dtype=np.int32)
+  p_mono = np.array([vp[1] for vp in valid_pairs], dtype=np.int32)
+  p_kpow = np.array([2 * vp[0] - sum(monos[vp[1]]) for vp in valid_pairs], dtype=np.int32)
+
+  # Build sparse transformation matrix T_rules[n_ord] of shape (nt, npairs) so
+  # C_poly[:, p] = sum_{src} D[:, src] * comb * (-2*zeta)^n_ord
+  fact = [float(math.factorial(i)) for i in range(L + 1)]
+  M_by_n = np.zeros((L + 1, nt, npairs), dtype=np.float64)
+  for src_i, (t, u, v) in enumerate(std_triples):
+    s_tuv = t + u + v
+    for it in range(t // 2 + 1):
+      ct = fact[t] / ((2.0 ** it) * fact[it] * fact[t - 2 * it])
+      ax = t - 2 * it
+      for iu in range(u // 2 + 1):
+        ctu = ct * (fact[u] / ((2.0 ** iu) * fact[iu] * fact[u - 2 * iu]))
+        ay = u - 2 * iu
+        for iv in range(v // 2 + 1):
+          ctuv = ctu * (fact[v] / ((2.0 ** iv) * fact[iv] * fact[v - 2 * iv]))
+          az = v - 2 * iv
+          n_ord = s_tuv - (it + iu + iv)
+          p_idx = pair_map[(n_ord, mono_t2i[(ax, ay, az)])]
+          M_by_n[n_ord, src_i, p_idx] += ctuv
+
+  sqrt_pi = math.sqrt(math.pi)
+  dfact = [1.0] * (L + 1)
+  for n in range(1, L + 1):
+    dfact[n] = dfact[n - 1] * float(2 * n - 1)
+  far_n_const = np.array([(dfact[n] * sqrt_pi) / (2.0 ** (n + 1)) for n in range(L + 1)], dtype=np.float64)
+
+  spec = {
+    'L': int(L),
+    'npairs': int(npairs),
+    'nmono': int(len(monos)),
+    'monos': monos,
+    'mono_lxyz': mono_lxyz,
+    'n_starts': n_starts,
+    'p_n': p_n,
+    'p_mono': p_mono,
+    'p_kpow': p_kpow,
+    'M_by_n': M_by_n,
+    'far_n_const': far_n_const,
+  }
+  _poly_boys_spec_cache[L] = spec
+  return spec
+
+
+def _pretransform_poly_boys(L, zeta_arr, D_mat):
+  spec = _get_poly_boys_spec(L)
+  nc = zeta_arr.shape[0]
+  npairs = spec['npairs']
+  M_by_n = spec['M_by_n']
+  C_poly = np.zeros((nc, npairs), dtype=np.float64)
+  m2z = -2.0 * zeta_arr
+  pw = np.ones(nc, dtype=np.float64)
+  for n in range(L + 1):
+    ns0 = int(spec['n_starts'][n])
+    ns1 = int(spec['n_starts'][n + 1])
+    if (ns1 > ns0):
+      C_poly[:, ns0:ns1] = np.dot(D_mat, M_by_n[n, :, ns0:ns1]) * pw[:, np.newaxis]
+    pw = pw * m2z
+
+  # Far-field asymptotic coefficients A_far (valid for T = zeta * r^2 >= 40)
+  A_far = np.empty((nc, npairs), dtype=np.float64)
+  inv_sq_z = 1.0 / np.sqrt(zeta_arr)
+  inv_z = 1.0 / zeta_arr
+  z_pow = inv_sq_z.copy()
+  far_c = spec['far_n_const']
+  for n in range(L + 1):
+    ns0 = int(spec['n_starts'][n])
+    ns1 = int(spec['n_starts'][n + 1])
+    if (ns1 > ns0):
+      A_far[:, ns0:ns1] = C_poly[:, ns0:ns1] * (far_c[n] * z_pow)[:, np.newaxis]
+    z_pow = z_pow * inv_z
+
+  bound_by_pow = np.zeros((nc, L + 1), dtype=np.float64)
+  abs_A = np.abs(A_far)
+  p_kpow = spec['p_kpow']
+  for kp in range(L + 1):
+    cols = np.flatnonzero(p_kpow == kp)
+    if (cols.size > 0):
+      bound_by_pow[:, kp] = np.sum(abs_A[:, cols], axis=1)
+
+  return C_poly, A_far, bound_by_pow, spec
+
+
+def _get_multipole_shift_rules(P_mult):
+  rules = _multipole_shift_cache.get(P_mult)
+  if (rules is not None):
+    return rules
+  std_tr, _ = _get_hermite_triples(P_mult)
+  t2i = {tuv: idx for idx, tuv in enumerate(std_tr)}
+  x_rules = [[] for _ in range(P_mult + 1)]
+  y_rules = [[] for _ in range(P_mult + 1)]
+  z_rules = [[] for _ in range(P_mult + 1)]
+  for src_i, (t, u, v) in enumerate(std_tr):
+    rem = P_mult - (t + u + v)
+    for a in range(rem + 1):
+      x_rules[a].append((src_i, t2i[(t + a, u, v)]))
+    for b_i in range(rem + 1):
+      y_rules[b_i].append((src_i, t2i[(t, u + b_i, v)]))
+    for c_i in range(rem + 1):
+      z_rules[c_i].append((src_i, t2i[(t, u, v + c_i)]))
+  rules = (
+    std_tr, t2i,
+    [(a, np.array([r[0] for r in rl], dtype=np.intp), np.array([r[1] for r in rl], dtype=np.intp)) for a, rl in enumerate(x_rules) if rl],
+    [(b_i, np.array([r[0] for r in rl], dtype=np.intp), np.array([r[1] for r in rl], dtype=np.intp)) for b_i, rl in enumerate(y_rules) if rl],
+    [(c_i, np.array([r[0] for r in rl], dtype=np.intp), np.array([r[1] for r in rl], dtype=np.intp)) for c_i, rl in enumerate(z_rules) if rl],
+  )
+  _multipole_shift_cache[P_mult] = rules
+  return rules
+
+
+def _build_esp_eval_plan(hdata, cell_h=0.22, t_asym=40.0, z_min_pt=0.8, z_min_vx=1.0, eps_tol=1e-12):
+  plan = hdata.get('_eval_plan')
+  if (plan is not None):
+    return plan
+
+  buckets = hdata['buckets']
+  P_mult = _ESP_P_MULT
+  std_tr_M, t2i_M, x_rules, y_rules, z_rules = _get_multipole_shift_rules(P_mult)
+  nt_M = len(std_tr_M)
+  fact_M = np.array([float(math.factorial(i)) for i in range(P_mult + 2)], dtype=np.float64)
+
+  direct_raw = {}
+  cand_P = []
+  cand_z = []
+  cand_L = []
+  cand_idx = []
+
+  for L, b in sorted(buckets.items()):
+    Pb = b['P']
+    zb = b['zeta']
+    Db = b['D']
+    if (L > P_mult):
+      direct_raw[L] = (Pb, zb, Db)
+      continue
+    dir_m = (zb < z_min_pt)
+    if np.any(dir_m):
+      direct_raw[L] = (Pb[dir_m], zb[dir_m], Db[dir_m])
+    cl_m = ~dir_m
+    if np.any(cl_m):
+      idx_cl = np.flatnonzero(cl_m)
+      cand_P.append(Pb[idx_cl])
+      cand_z.append(zb[idx_cl])
+      cand_L.append(np.full(idx_cl.size, L, dtype=np.int32))
+      cand_idx.append(idx_cl)
+
+  def _append_back_to_direct(pos_arr, L_src, i_src):
+    if (pos_arr.size == 0):
+      return
+    L_sub = L_src[pos_arr]
+    for L_v in np.unique(L_sub):
+      L_int = int(L_v)
+      orig_rows = i_src[pos_arr[L_sub == L_v]]
+      b_orig = buckets[L_int]
+      if (L_int in direct_raw):
+        p0, z0, d0 = direct_raw[L_int]
+        direct_raw[L_int] = (
+          np.vstack((p0, b_orig['P'][orig_rows])),
+          np.concatenate((z0, b_orig['zeta'][orig_rows])),
+          np.vstack((d0, b_orig['D'][orig_rows])),
+        )
+      else:
+        direct_raw[L_int] = (b_orig['P'][orig_rows], b_orig['zeta'][orig_rows], b_orig['D'][orig_rows])
+
+  clusters_data = None
+  if cand_P:
+    P_all = np.vstack(cand_P)
+    z_all = np.concatenate(cand_z)
+    L_all = np.concatenate(cand_L)
+    i_all = np.concatenate(cand_idx)
+    n_cand = z_all.size
+
+    # Stage 1: Exact coincident-point clusters (e.g. atomic centers & symmetric midpoints: zero shift error for all L <= P_mult)
+    q_pt = np.rint(P_all * 1e8).astype(np.int64)
+    zt_pt = np.digitize(z_all, [2.0, 5.5, 16.0, 50.0, 160.0]).astype(np.int64)
+    ord_pt = np.lexsort((L_all, zt_pt, q_pt[:, 2], q_pt[:, 1], q_pt[:, 0]))
+    qp_s = q_pt[ord_pt]
+    zt_s = zt_pt[ord_pt]
+    diff_pt = (
+      (qp_s[1:, 0] != qp_s[:-1, 0])
+      | (qp_s[1:, 1] != qp_s[:-1, 1])
+      | (qp_s[1:, 2] != qp_s[:-1, 2])
+      | (zt_s[1:] != zt_s[:-1])
+    )
+    pt_starts = np.concatenate(([0], np.flatnonzero(diff_pt) + 1))
+    pt_ends = np.concatenate((pt_starts[1:], [n_cand]))
+    pt_lens = pt_ends - pt_starts
+    is_pt_cl = (pt_lens >= 3)
+    elem_is_pt = np.repeat(is_pt_cl, pt_lens)
+
+    pt_mem_pos = ord_pt[elem_is_pt]
+    pt_cl_counts = pt_lens[is_pt_cl]
+    rem_pos = ord_pt[~elem_is_pt]
+
+    # Stage 2: Spatial voxel clusters for remaining off-point centers with L <= 3 and zeta >= z_min_vx
+    vx_mem_pos = np.empty(0, dtype=np.intp)
+    vx_cl_counts = np.empty(0, dtype=np.intp)
+    if (rem_pos.size > 0):
+      ok_vx = (L_all[rem_pos] <= 3) & (z_all[rem_pos] >= z_min_vx)
+      dir_rem = rem_pos[~ok_vx]
+      if (dir_rem.size > 0):
+        _append_back_to_direct(dir_rem, L_all, i_all)
+      vx_cand = rem_pos[ok_vx]
+      if (vx_cand.size > 0):
+        P_vx = P_all[vx_cand]
+        z_vx = z_all[vx_cand]
+        L_vx = L_all[vx_cand]
+        zt_vx = np.digitize(z_vx, [2.5, 8.0, 24.0, 80.0, 256.0]).astype(np.int64)
+        vxyz = np.floor(P_vx / cell_h).astype(np.int64)
+        ord_vx = np.lexsort((L_vx, zt_vx, vxyz[:, 2], vxyz[:, 1], vxyz[:, 0]))
+        vx_s = vxyz[ord_vx]
+        ztv_s = zt_vx[ord_vx]
+        diff_vx = (
+          (vx_s[1:, 0] != vx_s[:-1, 0])
+          | (vx_s[1:, 1] != vx_s[:-1, 1])
+          | (vx_s[1:, 2] != vx_s[:-1, 2])
+          | (ztv_s[1:] != ztv_s[:-1])
+        )
+        vx_starts = np.concatenate(([0], np.flatnonzero(diff_vx) + 1))
+        vx_ends = np.concatenate((vx_starts[1:], [vx_cand.size]))
+        vx_lens = vx_ends - vx_starts
+        is_vx_cl = (vx_lens >= 4)
+        elem_is_vx = np.repeat(is_vx_cl, vx_lens)
+        vx_sm = vx_cand[ord_vx[~elem_is_vx]]
+        if (vx_sm.size > 0):
+          _append_back_to_direct(vx_sm, L_all, i_all)
+        vx_mem_pos = vx_cand[ord_vx[elem_is_vx]]
+        vx_cl_counts = vx_lens[is_vx_cl]
+
+    mem_pos = np.concatenate((pt_mem_pos, vx_mem_pos))
+    cl_counts = np.concatenate((pt_cl_counts, vx_cl_counts))
+
+    if (mem_pos.size > 0):
+      n_cl = int(cl_counts.size)
+      cl_starts = np.zeros(n_cl, dtype=np.intp)
+      if (n_cl > 1):
+        np.cumsum(cl_counts[:-1], out=cl_starts[1:])
+      P_mem = P_all[mem_pos]
+      z_mem = z_all[mem_pos]
+      L_mem = L_all[mem_pos]
+      i_mem = i_all[mem_pos]
+
+      cl_P = np.add.reduceat(P_mem, cl_starts, axis=0) / cl_counts[:, np.newaxis]
+      deltas = P_mem - np.repeat(cl_P, cl_counts, axis=0)
+      d_norm = np.sqrt(np.sum(deltas * deltas, axis=1))
+      # Zero out sub-1e-8 numerical jitter on exact coincident-point clusters
+      zero_d = (d_norm < 1e-8)
+      if np.any(zero_d):
+        deltas[zero_d] = 0.0
+        d_norm[zero_d] = 0.0
+      cl_rc = np.maximum.reduceat(d_norm, cl_starts)
+      cl_zmin = np.minimum.reduceat(z_mem, cl_starts)
+
+      # Build unshifted moments B0 = D / sqrt(zeta)
+      N_mem = P_mem.shape[0]
+      B0 = np.zeros((N_mem, nt_M), dtype=np.float64)
+      inv_sq_z = 1.0 / np.sqrt(z_mem)
+      for L_v in np.unique(L_mem):
+        L_int = int(L_v)
+        m_idx = np.flatnonzero(L_mem == L_v)
+        tr_L, _ = _get_hermite_triples(L_int)
+        dst_cols = np.array([t2i_M[tuv] for tuv in tr_L], dtype=np.intp)
+        D_sub = buckets[L_int]['D'][i_mem[m_idx]] * inv_sq_z[m_idx, np.newaxis]
+        tmp_b = np.zeros((m_idx.size, nt_M), dtype=np.float64)
+        tmp_b[:, dst_cols] = D_sub
+        B0[m_idx] = tmp_b
+
+      # Rigorous analytical Taylor remainder bound E_cl for target absolute error eps_tol
+      max_mem_L = int(np.max(L_mem))
+      E_mem = np.zeros(N_mem, dtype=np.float64)
+      nz_d = np.flatnonzero(d_norm > 0.0)
+      if (nz_d.size > 0):
+        dn_nz = d_norm[nz_d]
+        B0_abs = np.abs(B0[nz_d])
+        deg_tr_M = np.array([t + u + v for (t, u, v) in std_tr_M], dtype=np.int32)
+        e_nz = np.zeros(nz_d.size, dtype=np.float64)
+        for s_deg in range(min(max_mem_L, P_mult) + 1):
+          cols_s = np.flatnonzero(deg_tr_M == s_deg)
+          if (cols_s.size == 0):
+            continue
+          rem_ord = P_mult - s_deg + 1
+          pref_s = 2.0 * fact_M[P_mult + 1] / fact_M[rem_ord]
+          M_s = np.sum(B0_abs[:, cols_s], axis=1)
+          e_nz += (pref_s * M_s) * (dn_nz ** rem_ord)
+        E_mem[nz_d] = e_nz
+      E_cl = np.add.reduceat(E_mem, cl_starts)
+      r_mult = np.where(
+        E_cl > 1e-30,
+        np.maximum(2.0 * cl_rc, (E_cl / float(eps_tol)) ** (1.0 / float(P_mult + 2))),
+        0.0
+      )
+      cl_rcut = cl_rc + np.maximum(np.sqrt(t_asym / cl_zmin), r_mult)
+
+      # Separable X -> Y -> Z Taylor shift into cluster centroids
+      dxp = np.ones((N_mem, P_mult + 1), dtype=np.float64)
+      dyp = np.ones((N_mem, P_mult + 1), dtype=np.float64)
+      dzp = np.ones((N_mem, P_mult + 1), dtype=np.float64)
+      for a in range(1, P_mult + 1):
+        inv_fa = 1.0 / fact_M[a]
+        dxp[:, a] = (deltas[:, 0] ** a) * inv_fa
+        dyp[:, a] = (deltas[:, 1] ** a) * inv_fa
+        dzp[:, a] = (deltas[:, 2] ** a) * inv_fa
+
+      Bx = np.zeros_like(B0)
+      for a, s_cols, d_cols in x_rules:
+        if (a == 0):
+          Bx[:, d_cols] += B0[:, s_cols]
+        else:
+          Bx[:, d_cols] += B0[:, s_cols] * dxp[:, a:a + 1]
+      By = np.zeros_like(B0)
+      for b_i, s_cols, d_cols in y_rules:
+        if (b_i == 0):
+          By[:, d_cols] += Bx[:, s_cols]
+        else:
+          By[:, d_cols] += Bx[:, s_cols] * dyp[:, b_i:b_i + 1]
+      Bz = np.zeros_like(B0)
+      for c_i, s_cols, d_cols in z_rules:
+        if (c_i == 0):
+          Bz[:, d_cols] += By[:, s_cols]
+        else:
+          Bz[:, d_cols] += By[:, s_cols] * dzp[:, c_i:c_i + 1]
+
+      M_clusters = np.add.reduceat(Bz, cl_starts, axis=0)
+      _, cl_Afar, cl_bound, cl_spec = _pretransform_poly_boys(P_mult, np.ones(n_cl, dtype=np.float64), M_clusters)
+      cl_spec4 = _get_poly_boys_spec(4)
+      pair_map_P = {(int(cl_spec['p_n'][pi]), int(cl_spec['p_mono'][pi])): pi for pi in range(cl_spec['npairs'])}
+      idx4_in_P = np.array(
+        [pair_map_P[(int(cl_spec4['p_n'][pi]), int(cl_spec4['p_mono'][pi]))] for pi in range(cl_spec4['npairs'])],
+        dtype=np.intp
+      )
+      cl_Afar4 = np.ascontiguousarray(cl_Afar[:, idx4_in_P], dtype=np.float64)
+
+      cl_mem_ranges = np.zeros((n_cl, max_mem_L + 1, 2), dtype=np.int32)
+      mem_buckets = {}
+      for L_int in range(max_mem_L + 1):
+        m_mask = (L_mem == L_int)
+        if (not np.any(m_mask)):
+          continue
+        ind = m_mask.astype(np.int32)
+        cnt_cl = np.add.reduceat(ind, cl_starts)
+        st_cl = np.zeros(n_cl, dtype=np.int32)
+        if (n_cl > 1):
+          np.cumsum(cnt_cl[:-1], out=st_cl[1:])
+        cl_mem_ranges[:, L_int, 0] = st_cl
+        cl_mem_ranges[:, L_int, 1] = st_cl + cnt_cl
+        orig_rows = i_mem[m_mask]
+        b_orig = buckets[L_int]
+        Pm_L = np.ascontiguousarray(b_orig['P'][orig_rows], dtype=np.float64)
+        zm_L = np.ascontiguousarray(b_orig['zeta'][orig_rows], dtype=np.float64)
+        Dm_L = np.ascontiguousarray(b_orig['D'][orig_rows], dtype=np.float64)
+        Cm_L, Am_L, bm_L, sp_L = _pretransform_poly_boys(L_int, zm_L, Dm_L)
+        mem_buckets[L_int] = {
+          'P': Pm_L, 'zeta': zm_L, 'C_poly': Cm_L, 'A_far': Am_L, 'bound': bm_L, 'spec': sp_L,
+        }
+
+      clusters_data = {
+        'P_mult': P_mult,
+        'n_clusters': n_cl,
+        'cl_P': np.ascontiguousarray(cl_P, dtype=np.float64),
+        'cl_rcut': np.ascontiguousarray(cl_rcut, dtype=np.float64),
+        'cl_Afar': np.ascontiguousarray(cl_Afar, dtype=np.float64),
+        'cl_Afar4': cl_Afar4,
+        'cl_bound': np.ascontiguousarray(cl_bound, dtype=np.float64),
+        'cl_spec': cl_spec,
+        'cl_spec4': cl_spec4,
+        'max_mem_L': max_mem_L,
+        'cl_mem_ranges': cl_mem_ranges,
+        'mem_buckets': mem_buckets,
+      }
+
+  direct_buckets = {}
+  for L, (Pb, zb, Db) in sorted(direct_raw.items()):
+    if (zb.size == 0):
+      continue
+    Pb_c = np.ascontiguousarray(Pb, dtype=np.float64)
+    zb_c = np.ascontiguousarray(zb, dtype=np.float64)
+    Db_c = np.ascontiguousarray(Db, dtype=np.float64)
+    C_p, A_f, bnd, sp = _pretransform_poly_boys(int(L), zb_c, Db_c)
+    direct_buckets[int(L)] = {
+      'P': Pb_c, 'zeta': zb_c, 'C_poly': C_p, 'A_far': A_f, 'bound': bnd, 'spec': sp,
+    }
+
+  plan = {'direct': direct_buckets, 'clusters': clusters_data}
+  hdata['_eval_plan'] = plan
+  return plan
+
+
+def _morton3d_encode_u32(ix, iy, iz):
+  def _part1by2(v):
+    v = (v | (v << np.uint64(16))) & np.uint64(0x030000FF)
+    v = (v | (v << np.uint64(8))) & np.uint64(0x0300F00F)
+    v = (v | (v << np.uint64(4))) & np.uint64(0x030C30C3)
+    v = (v | (v << np.uint64(2))) & np.uint64(0x09249249)
+    return v
+  return _part1by2(ix) | (_part1by2(iy) << np.uint64(1)) | (_part1by2(iz) << np.uint64(2))
+
+
+def _build_3d_voxel_bricks(x_flat, y_flat, z_flat, target_pts=64, max_pts=64):
+  n = x_flat.size
+  if (n == 0):
+    return (None, np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32))
+  if (n <= max_pts):
+    return (None, np.array([0], dtype=np.int32), np.array([n], dtype=np.int32))
+  x0, x1 = float(np.min(x_flat)), float(np.max(x_flat))
+  y0, y1 = float(np.min(y_flat)), float(np.max(y_flat))
+  z0, z1 = float(np.min(z_flat)), float(np.max(z_flat))
+  vol = max((x1 - x0) * (y1 - y0) * (z1 - z0), 1e-6)
+  h_est = (vol / float(n)) ** (1.0 / 3.0)
+  cell_w = max(0.75, min(2.8, h_est * ((float(target_pts)) ** (1.0 / 3.0)) + 1e-6))
+  inv_c = 1.0 / cell_w
+  qx = np.clip(np.floor((x_flat - x0) * inv_c).astype(np.uint64), 0, 1023)
+  qy = np.clip(np.floor((y_flat - y0) * inv_c).astype(np.uint64), 0, 1023)
+  qz = np.clip(np.floor((z_flat - z0) * inv_c).astype(np.uint64), 0, 1023)
+  keys = _morton3d_encode_u32(qx, qy, qz)
+  perm = np.argsort(keys, kind='mergesort')
+  k_s = keys[perm]
+  c_starts = np.concatenate(([0], np.flatnonzero(k_s[1:] != k_s[:-1]) + 1))
+  c_ends = np.concatenate((c_starts[1:], [n]))
+
+  xs_p = x_flat[perm]
+  ys_p = y_flat[perm]
+  zs_p = z_flat[perm]
+  c_xmin = np.minimum.reduceat(xs_p, c_starts)
+  c_xmax = np.maximum.reduceat(xs_p, c_starts)
+  c_ymin = np.minimum.reduceat(ys_p, c_starts)
+  c_ymax = np.maximum.reduceat(ys_p, c_starts)
+  c_zmin = np.minimum.reduceat(zs_p, c_starts)
+  c_zmax = np.maximum.reduceat(zs_p, c_starts)
+
+  # Only coalesce under-filled boundary slivers while keeping bounding box <= 1.35 * cell_w
+  max_span = 1.35 * cell_w
+  min_fill = max(8, target_pts // 2)
+  b_st = []
+  b_en = []
+  nc = c_starts.size
+  i = 0
+  while (i < nc):
+    s = int(c_starts[i])
+    e = int(c_ends[i])
+    if (e - s > max_pts):
+      for sub_s in range(s, e, max_pts):
+        b_st.append(sub_s)
+        b_en.append(min(e, sub_s + max_pts))
+      i += 1
+      continue
+    b_xmin = float(c_xmin[i]); b_xmax = float(c_xmax[i])
+    b_ymin = float(c_ymin[i]); b_ymax = float(c_ymax[i])
+    b_zmin = float(c_zmin[i]); b_zmax = float(c_zmax[i])
+    j = i + 1
+    while ((e - s) < min_fill) and (j < nc):
+      e_nxt = int(c_ends[j])
+      if (e_nxt - s > max_pts):
+        break
+      nx0 = min(b_xmin, float(c_xmin[j])); nx1 = max(b_xmax, float(c_xmax[j]))
+      ny0 = min(b_ymin, float(c_ymin[j])); ny1 = max(b_ymax, float(c_ymax[j]))
+      nz0 = min(b_zmin, float(c_zmin[j])); nz1 = max(b_zmax, float(c_zmax[j]))
+      if ((nx1 - nx0) > max_span) or ((ny1 - ny0) > max_span) or ((nz1 - nz0) > max_span):
+        break
+      e = e_nxt
+      b_xmin, b_xmax = nx0, nx1
+      b_ymin, b_ymax = ny0, ny1
+      b_zmin, b_zmax = nz0, nz1
+      j += 1
+    b_st.append(s)
+    b_en.append(e)
+    i = j
+  return (perm, np.array(b_st, dtype=np.int32), np.array(b_en, dtype=np.int32))
+
+
+def _get_boys_table(max_n):
+  need_cols = int(max_n) + _BOYS_TAYLOR_ORDER + 2
+  with _boys_lock:
+    cur = _boys_table_cache.get('tab')
+    if (cur is not None) and (cur.shape[1] >= need_cols):
+      return cur
+    ncols = max(need_cols, 24)
+    tab = np.empty((_BOYS_NSTEPS + 1, ncols), dtype=np.float64)
+    sqrt_pi_half = 0.5 * math.sqrt(math.pi)
+    n_top = ncols + 24
+    for j in range(_BOYS_NSTEPS + 1):
+      T = j * _BOYS_DT
+      if (T == 0.0):
+        for n in range(ncols):
+          tab[j, n] = 1.0 / float(2 * n + 1)
+      elif (T >= 25.0):
+        st = math.sqrt(T)
+        e_neg = math.exp(-T)
+        inv_2t = 0.5 / T
+        f_cur = (sqrt_pi_half / st) * math.erf(st)
+        tab[j, 0] = f_cur
+        for n in range(ncols - 1):
+          f_cur = ((2 * n + 1) * f_cur - e_neg) * inv_2t
+          tab[j, n + 1] = f_cur
+      else:
+        e_neg = math.exp(-T)
+        two_t = 2.0 * T
+        term = 1.0 / float(2 * n_top + 1)
+        acc = term
+        for k in range(1, 140):
+          term *= two_t / float(2 * n_top + 2 * k + 1)
+          acc += term
+          if (term <= 1e-17 * acc):
+            break
+        f_cur = e_neg * acc
+        for n in range(n_top, 0, -1):
+          if (n < ncols):
+            tab[j, n] = f_cur
+          f_cur = (two_t * f_cur + e_neg) / float(2 * n - 1)
+        tab[j, 0] = f_cur
+    _boys_table_cache['tab'] = tab
+    return tab
+
+
+def _expand_r2_poly_esp(p):
+  if (p <= 0):
+    return [(1.0, 0, 0, 0)]
+  terms = []
+  pf = math.factorial(p)
+  for kx in range(p + 1):
+    fx = math.factorial(kx)
+    for ky in range(p - kx + 1):
+      kz = p - kx - ky
+      mult = float(pf // (fx * math.factorial(ky) * math.factorial(kz)))
+      terms.append((mult, 2 * kx, 2 * ky, 2 * kz))
+  return terms
+
+
+def _hermite_e_1d_batch(degA, degB, PA_1d, PB_1d, inv_2z):
+  P = inv_2z.size
+  L = degA + degB
+  E = np.zeros((P, degA + 1, degB + 1, L + 2), dtype=np.float64)
+  E[:, 0, 0, 0] = 1.0
+  t_idx = np.arange(1, L + 2, dtype=np.float64)[np.newaxis, :]
+  for a in range(degA):
+    prev = E[:, a, 0, :L + 1]
+    nxt = PA_1d[:, np.newaxis] * prev + t_idx[:, :L + 1] * E[:, a, 0, 1:L + 2]
+    nxt[:, 1:] += inv_2z[:, np.newaxis] * prev[:, :-1]
+    E[:, a + 1, 0, :L + 1] = nxt
+  for b in range(degB):
+    for a in range(degA + 1):
+      prev = E[:, a, b, :L + 1]
+      nxt = PB_1d[:, np.newaxis] * prev + t_idx[:, :L + 1] * E[:, a, b, 1:L + 2]
+      nxt[:, 1:] += inv_2z[:, np.newaxis] * prev[:, :-1]
+      E[:, a, b + 1, :L + 1] = nxt
+  return E[:, :, :, :L + 1]
+
+
+def build_esp_hermite_data(orb, occups, coeffs_sorted):
+  occ_arr = np.asarray(occups, dtype=np.float64)
+  cf_arr = np.asarray(coeffs_sorted, dtype=np.float64)
+  if (occ_arr.size == 0) or (cf_arr.size == 0) or (not np.any(np.abs(occ_arr) > orb.eps)):
+    return {'buckets': {}, 'max_L': 0, 'n_centers': 0}
+
+  h = hashlib.blake2b(digest_size=16)
+  h.update(np.ascontiguousarray(occ_arr).data)
+  h.update(np.ascontiguousarray(cf_arr).data)
+  sig = h.digest()
+
+  cache_dict = getattr(orb, '_esp_hermite_cache', None)
+  if (cache_dict is None):
+    cache_dict = OrderedDict() if ('OrderedDict' in globals()) else {}
+    orb._esp_hermite_cache = cache_dict
+  if (sig in cache_dict):
+    return cache_dict[sig]
+
+  active_bf = np.any(np.abs(cf_arr) > orb.eps, axis=0)
+  if (not np.any(active_bf)):
+    res = {'buckets': {}, 'max_L': 0, 'n_centers': 0}
+    cache_dict[sig] = res
+    return res
+
+  # Build active subshell groups in sorted f order
+  groups = []
+  f = 0
+  for c in orb.centers:
+    c_xyz = np.asarray(c['xyz'], dtype=np.float64)
+    for l, ll in enumerate(c['basis']):
+      nshells = len(ll)
+      if (nshells == 0):
+        continue
+      bf_all = []
+      poly_list = []
+      poly_map = {}
+      for m in range(-l, l * (l + 1) // 2 + 1):
+        for s, sh in enumerate(ll):
+          if ((l, s) in c['cart']):
+            cart = True
+          else:
+            cart = False
+            if (m > l):
+              continue
+          if active_bf[f]:
+            p_pow = int(sh[0])
+            pkey = (m, cart, p_pow)
+            if (pkey not in poly_map):
+              if cart:
+                ly_t = int(np.floor((np.sqrt(8 * (m + l) + 1) - 1) / 2))
+                lz = m + l - ly_t * (ly_t + 1) // 2
+                lx = l - ly_t
+                ly = ly_t - lz
+                ang_terms = [(math.sqrt(float(2 ** l)), lx, ly, lz)]
+              else:
+                ang_terms = [(float(ca), int(ex[0]), int(ex[1]), int(ex[2])) for ca, ex in orb.sph_c[l][m]]
+              r2_terms = _expand_r2_poly_esp(p_pow)
+              comb = {}
+              for ca, ax, ay, az in ang_terms:
+                for cr, dx, dy, dz in r2_terms:
+                  k_exp = (ax + dx, ay + dy, az + dz)
+                  comb[k_exp] = comb.get(k_exp, 0.0) + ca * cr
+              poly_map[pkey] = len(poly_list)
+              poly_list.append([(val, kx, ky, kz) for (kx, ky, kz), val in comb.items() if (val != 0.0)])
+            bf_all.append((f, s, poly_map[pkey]))
+          f += 1
+      if (not bf_all):
+        continue
+
+      exp_list = []
+      exp_map = {}
+      for sh in ll:
+        for e, coeff in sh[1]:
+          if (coeff != 0.0):
+            ef = float(e)
+            if (ef not in exp_map):
+              exp_map[ef] = len(exp_list)
+              exp_list.append(ef)
+      if (not exp_list):
+        continue
+      e_arr = np.array(exp_list, dtype=np.float64)
+      C_rad = np.zeros((nshells, len(exp_list)), dtype=np.float64)
+      for s, sh in enumerate(ll):
+        p_pow = int(sh[0])
+        if (p_pow > 0):
+          m_frac = Fraction(2 * l + 1, 2 * l + 4 * p_pow + 1)
+          for ii_odd in range(2 * l + 1, 2 * l + 4 * p_pow, 2):
+            m_frac /= ii_odd
+          m_cont = math.sqrt(float(m_frac))
+        else:
+          m_cont = 1.0
+        for e, coeff in sh[1]:
+          if (coeff != 0.0):
+            ef = float(e)
+            norm = (((2.0 * ef) ** (3 + 2 * l)) / (np.pi ** 3)) ** 0.25
+            if (p_pow > 0):
+              norm *= m_cont * ((4.0 * ef) ** p_pow)
+            C_rad[s, exp_map[ef]] += float(coeff) * norm
+
+      mono_list = []
+      mono_map = {}
+      for terms in poly_list:
+        for _, kx, ky, kz in terms:
+          mk = (kx, ky, kz)
+          if (mk not in mono_map):
+            mono_map[mk] = len(mono_list)
+            mono_list.append(mk)
+      nmono = len(mono_list)
+      nbf_g = len(bf_all)
+      f_indices = np.array([item[0] for item in bf_all], dtype=np.int64)
+      T_bm = np.zeros((nbf_g, nshells, nmono), dtype=np.float64)
+      for b_loc, (_, s_idx, p_idx) in enumerate(bf_all):
+        for val, kx, ky, kz in poly_list[p_idx]:
+          T_bm[b_loc, s_idx, mono_map[(kx, ky, kz)]] += val
+      T_bm_2d = np.ascontiguousarray(T_bm.reshape(nbf_g, nshells * nmono), dtype=np.float64)
+      monos_arr = np.array(mono_list, dtype=np.int32).reshape(nmono, 3)
+      max_deg = max(kx + ky + kz for kx, ky, kz in mono_list)
+      groups.append({
+        'xyz': c_xyz, 'e': e_arr, 'C': C_rad, 'ns': nshells, 'f_idx': f_indices,
+        'T_bm_2d': T_bm_2d, 'monos': mono_list, 'monos_arr': monos_arr, 'nmono': nmono, 'deg': max_deg,
+      })
+
+  nk_esp = _get_esp_numba_kernels()
+  nb_herm_fn = nk_esp['contract_hermite_pairs'] if (nk_esp is not None) else None
+
+  w_cf = cf_arr * occ_arr[:, np.newaxis]
+  raw_chunks = []
+  max_L_raw = 0
+
+  for ia, gA in enumerate(groups):
+    cf_A = cf_arr[:, gA['f_idx']]
+    w_cf_A = w_cf[:, gA['f_idx']]
+    A = gA['xyz']
+    eA = gA['e']
+    CA = gA['C']
+    nsA = gA['ns']
+    degA = gA['deg']
+    monosA = gA['monos']
+    monosA_arr = gA['monos_arr']
+    nmonoA = gA['nmono']
+    T_A = gA['T_bm_2d']
+
+    for ib in range(ia, len(groups)):
+      gB = groups[ib]
+      P_sub = np.dot(w_cf_A.T, cf_arr[:, gB['f_idx']])
+      if (ia < ib):
+        P_sub = P_sub + np.dot(cf_A.T, w_cf[:, gB['f_idx']])
+      if (float(np.max(np.abs(P_sub))) <= 1e-15):
+        continue
+
+      B = gB['xyz']
+      eB = gB['e']
+      nB = eB.size
+      AB = A - B
+      AB2 = float(AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2])
+
+      alpha_2d = eA[:, np.newaxis]
+      beta_2d = eB[np.newaxis, :]
+      zeta_all = (alpha_2d + beta_2d).ravel()
+      mu_ab2 = ((alpha_2d * beta_2d).ravel() / zeta_all) * AB2
+      keep = np.flatnonzero(mu_ab2 < 38.0)
+      if (keep.size == 0):
+        continue
+
+      nsB = gB['ns']
+      nmonoB = gB['nmono']
+      Q_sm = np.dot(np.dot(T_A.T, P_sub), gB['T_bm_2d']).reshape(nsA, nmonoA, nsB, nmonoB)
+      if (float(np.max(np.abs(Q_sm))) <= 1e-15):
+        continue
+      Q_2d = np.ascontiguousarray(np.swapaxes(Q_sm, 1, 2)).reshape(nsA * nsB, nmonoA * nmonoB)
+
+      ka = keep // nB
+      kb = keep - ka * nB
+      W_ab = (CA[:, ka][:, np.newaxis, :] * gB['C'][:, kb][np.newaxis, :, :]).reshape(nsA * nsB, keep.size)
+      M_pair = np.dot(W_ab.T, Q_2d).reshape(keep.size, nmonoA, nmonoB)
+
+      pair_max = np.max(np.abs(M_pair), axis=(1, 2))
+      zeta_k = zeta_all[keep]
+      pref_k = np.exp(-mu_ab2[keep]) * (2.0 * np.pi / zeta_k)
+      nz_p = np.flatnonzero(pair_max * pref_k > 1e-15)
+      if (nz_p.size == 0):
+        continue
+
+      ka = ka[nz_p]
+      kb = kb[nz_p]
+      M_pair = np.ascontiguousarray(M_pair[nz_p] * pref_k[nz_p, np.newaxis, np.newaxis], dtype=np.float64)
+      zeta_k = zeta_k[nz_p]
+      inv_2z = 0.5 / zeta_k
+      a_k = eA[ka]
+      b_k = eB[kb]
+      Px = (a_k * A[0] + b_k * B[0]) / zeta_k
+      Py = (a_k * A[1] + b_k * B[1]) / zeta_k
+      Pz = (a_k * A[2] + b_k * B[2]) / zeta_k
+
+      degB = gB['deg']
+      Ex = _hermite_e_1d_batch(degA, degB, Px - A[0], Px - B[0], inv_2z)
+      Ey = _hermite_e_1d_batch(degA, degB, Py - A[1], Py - B[1], inv_2z)
+      Ez = _hermite_e_1d_batch(degA, degB, Pz - A[2], Pz - B[2], inv_2z)
+
+      L_ab = degA + degB
+      _, tuv_deg_ab, _, _, _, _ = _get_deg_ordered_triples(L_ab)
+      K_act = zeta_k.size
+      if (nb_herm_fn is not None):
+        D_pair = np.zeros((K_act, tuv_deg_ab.shape[0]), dtype=np.float64)
+        nb_herm_fn(M_pair, monosA_arr, gB['monos_arr'], Ex, Ey, Ez, tuv_deg_ab, D_pair)
+      else:
+        D_cube = np.zeros((K_act, L_ab + 1, L_ab + 1, L_ab + 1), dtype=np.float64)
+        monosB = gB['monos']
+        for ma, (ax, ay, az) in enumerate(monosA):
+          for mb, (bx, by, bz) in enumerate(monosB):
+            w_m = M_pair[:, ma, mb]
+            if (not np.any(np.abs(w_m) > 1e-16)):
+              continue
+            tx = ax + bx + 1
+            ty = ay + by + 1
+            tz = az + bz + 1
+            wx = w_m[:, np.newaxis] * Ex[:, ax, bx, :tx]
+            D_cube[:, :tx, :ty, :tz] += (
+              wx[:, :, np.newaxis, np.newaxis]
+              * Ey[:, ay, by, np.newaxis, :ty, np.newaxis]
+              * Ez[:, az, bz, np.newaxis, np.newaxis, :tz]
+            )
+        D_pair = D_cube[:, tuv_deg_ab[:, 0], tuv_deg_ab[:, 1], tuv_deg_ab[:, 2]]
+
+      nz_rows = np.flatnonzero(np.max(np.abs(D_pair), axis=1) > 1e-15)
+      if (nz_rows.size > 0):
+        if (L_ab > max_L_raw):
+          max_L_raw = L_ab
+        raw_chunks.append((L_ab, Px[nz_rows], Py[nz_rows], Pz[nz_rows], zeta_k[nz_rows], D_pair[nz_rows]))
+
+  buckets = {}
+  max_L = 0
+  n_centers = 0
+
+  if raw_chunks:
+    _, _, deg_offsets, _, _, _ = _get_deg_ordered_triples(max_L_raw)
+    nt_max = deg_offsets[-1]
+    n_raw = sum(ch[1].size for ch in raw_chunks)
+    Px_all = np.empty(n_raw, dtype=np.float64)
+    Py_all = np.empty(n_raw, dtype=np.float64)
+    Pz_all = np.empty(n_raw, dtype=np.float64)
+    zt_all = np.empty(n_raw, dtype=np.float64)
+    D_all = np.zeros((n_raw, nt_max), dtype=np.float64)
+
+    pos = 0
+    for L_ab, px_c, py_c, pz_c, zt_c, d_c in raw_chunks:
+      m_c = px_c.size
+      Px_all[pos:pos + m_c] = px_c
+      Py_all[pos:pos + m_c] = py_c
+      Pz_all[pos:pos + m_c] = pz_c
+      zt_all[pos:pos + m_c] = zt_c
+      D_all[pos:pos + m_c, :d_c.shape[1]] = d_c
+      pos += m_c
+
+    qx = np.rint(Px_all * 1e11).astype(np.int64)
+    qy = np.rint(Py_all * 1e11).astype(np.int64)
+    qz = np.rint(Pz_all * 1e11).astype(np.int64)
+    qzt = np.rint(zt_all * 1e10).astype(np.int64)
+
+    order = np.lexsort((qzt, qz, qy, qx))
+    qx_s = qx[order]
+    qy_s = qy[order]
+    qz_s = qz[order]
+    qzt_s = qzt[order]
+    diff = (
+      (qx_s[1:] != qx_s[:-1])
+      | (qy_s[1:] != qy_s[:-1])
+      | (qz_s[1:] != qz_s[:-1])
+      | (qzt_s[1:] != qzt_s[:-1])
+    )
+    starts = np.concatenate(([0], np.flatnonzero(diff) + 1))
+    first_idx = order[starts]
+    P_merged = np.column_stack((Px_all[first_idx], Py_all[first_idx], Pz_all[first_idx]))
+    z_merged = zt_all[first_idx]
+    D_merged = np.add.reduceat(D_all[order], starts, axis=0)
+    D_merged[np.abs(D_merged) <= 1e-16] = 0.0
+
+    L_eff_arr = np.full(z_merged.size, -1, dtype=np.int32)
+    for d in range(max_L_raw + 1):
+      d0 = deg_offsets[d]
+      d1 = deg_offsets[d + 1]
+      has_d = np.any(np.abs(D_merged[:, d0:d1]) > 1e-15, axis=1)
+      L_eff_arr[has_d] = d
+
+    for L_eff in range(max_L_raw + 1):
+      sel = np.flatnonzero(L_eff_arr == L_eff)
+      if (sel.size == 0):
+        continue
+      if (L_eff > max_L):
+        max_L = L_eff
+      n_centers += int(sel.size)
+      _, _, _, _, deg_to_std, _ = _get_deg_ordered_triples(L_eff)
+      D_sub = np.ascontiguousarray(D_merged[sel][:, deg_to_std], dtype=np.float64)
+      D_sub[np.abs(D_sub) <= 1e-15] = 0.0
+      buckets[L_eff] = {
+        'P': np.ascontiguousarray(P_merged[sel], dtype=np.float64),
+        'zeta': np.ascontiguousarray(z_merged[sel], dtype=np.float64),
+        'D': D_sub,
+      }
+
+  res = {'buckets': buckets, 'max_L': max_L, 'n_centers': n_centers}
+  if buckets:
+    _build_esp_eval_plan(res)
+  if (len(cache_dict) >= 8):
+    cache_dict.pop(next(iter(cache_dict)))
+  cache_dict[sig] = res
+  return res
+
+
+def _eval_boys_batch_np(T, max_n, tab):
+  # T: 2D float64 array (K, M), returns F: (max_n + 1, K, M)
+  K, M = T.shape
+  F = np.empty((max_n + 1, K, M), dtype=np.float64)
+  far = (T >= _BOYS_TMAX)
+  if np.all(far):
+    f0 = (0.5 * math.sqrt(math.pi)) / np.sqrt(T)
+    F[0] = f0
+    if (max_n > 0):
+      inv_2t = 0.5 / T
+      fc = f0
+      for n in range(max_n):
+        fc = float(2 * n + 1) * inv_2t * fc
+        F[n + 1] = fc
+    return F
+
+  near = ~far
+  if np.any(far):
+    Tf = T[far]
+    f0 = (0.5 * math.sqrt(math.pi)) / np.sqrt(Tf)
+    F[0, far] = f0
+    if (max_n > 0):
+      inv_2t = 0.5 / Tf
+      fc = f0
+      for n in range(max_n):
+        fc = float(2 * n + 1) * inv_2t * fc
+        F[n + 1, far] = fc
+
+  if np.all(near):
+    idx = np.minimum(_BOYS_NSTEPS, (T * _BOYS_INV_DT + 0.5).astype(np.int64))
+    md = -(T - idx.astype(np.float64) * _BOYS_DT)
+    c = tab[idx, max_n + 6] * (1.0 / 720.0)
+    c = tab[idx, max_n + 5] * (1.0 / 120.0) + md * c
+    c = tab[idx, max_n + 4] * (1.0 / 24.0) + md * c
+    c = tab[idx, max_n + 3] * (1.0 / 6.0) + md * c
+    c = tab[idx, max_n + 2] * 0.5 + md * c
+    c = tab[idx, max_n + 1] + md * c
+    f_cur = tab[idx, max_n] + md * c
+    F[max_n] = f_cur
+    if (max_n > 0):
+      e_neg = np.exp(-T)
+      two_t = 2.0 * T
+      for n in range(max_n, 0, -1):
+        f_cur = (two_t * f_cur + e_neg) * (1.0 / float(2 * n - 1))
+        F[n - 1] = f_cur
+  elif np.any(near):
+    Tn = T[near]
+    idx = np.minimum(_BOYS_NSTEPS, (Tn * _BOYS_INV_DT + 0.5).astype(np.int64))
+    md = -(Tn - idx.astype(np.float64) * _BOYS_DT)
+    c = tab[idx, max_n + 6] * (1.0 / 720.0)
+    c = tab[idx, max_n + 5] * (1.0 / 120.0) + md * c
+    c = tab[idx, max_n + 4] * (1.0 / 24.0) + md * c
+    c = tab[idx, max_n + 3] * (1.0 / 6.0) + md * c
+    c = tab[idx, max_n + 2] * 0.5 + md * c
+    c = tab[idx, max_n + 1] + md * c
+    f_cur = tab[idx, max_n] + md * c
+    F[max_n, near] = f_cur
+    if (max_n > 0):
+      e_neg = np.exp(-Tn)
+      two_t = 2.0 * Tn
+      for n in range(max_n, 0, -1):
+        f_cur = (two_t * f_cur + e_neg) * (1.0 / float(2 * n - 1))
+        F[n - 1, near] = f_cur
+
+  return F
+
+
+def _eval_boys_batch_gpu(gpu, T_g, max_n, tab_g):
+  # T_g: (K, M), returns list of max_n + 1 tensors of shape (K, M)
+  far = (T_g >= _BOYS_TMAX)
+  T_safe = gpu.maximum(T_g, 1e-30)
+  f0_far = (0.5 * math.sqrt(math.pi)) / gpu.sqrt(T_safe)
+
+  T_clamped = gpu.where(far, gpu.zeros((1, 1), dtype='float64'), T_g)
+  if (gpu.kind == 'cupy'):
+    idx = gpu.xp.minimum(_BOYS_NSTEPS, (T_clamped * _BOYS_INV_DT + 0.5).astype(gpu.xp.int64))
+    idx_f = idx.astype(gpu.xp.float64)
+  else:
+    idx = gpu.torch.clamp((T_clamped * _BOYS_INV_DT + 0.5).to(gpu.torch.int64), min=0, max=_BOYS_NSTEPS)
+    idx_f = idx.to(gpu.torch.float64)
+  md = -(T_clamped - idx_f * _BOYS_DT)
+
+  c = tab_g[idx, max_n + 6] * (1.0 / 720.0)
+  c = tab_g[idx, max_n + 5] * (1.0 / 120.0) + md * c
+  c = tab_g[idx, max_n + 4] * (1.0 / 24.0) + md * c
+  c = tab_g[idx, max_n + 3] * (1.0 / 6.0) + md * c
+  c = tab_g[idx, max_n + 2] * 0.5 + md * c
+  c = tab_g[idx, max_n + 1] + md * c
+  f_near_cur = tab_g[idx, max_n] + md * c
+
+  near_list = [None] * (max_n + 1)
+  near_list[max_n] = f_near_cur
+  if (max_n > 0):
+    e_neg = gpu.exp(-T_clamped)
+    two_t = 2.0 * T_clamped
+    for n in range(max_n, 0, -1):
+      f_near_cur = (two_t * f_near_cur + e_neg) * (1.0 / float(2 * n - 1))
+      near_list[n - 1] = f_near_cur
+
+  out = [gpu.where(far, f0_far, near_list[0])]
+  if (max_n > 0):
+    inv_2t = 0.5 / T_safe
+    fc = f0_far
+    for n in range(max_n):
+      fc = float(2 * n + 1) * inv_2t * fc
+      out.append(gpu.where(far, fc, near_list[n + 1]))
+  return out
+
+
+_ESP_CUDA_SRC = r'''
+__device__ __forceinline__
+double eval_poly_boys_unrolled_dev(
+    const int L,
+    const double Rx,
+    const double Ry,
+    const double Rz,
+    const double* __restrict__ Ck,
+    const double* __restrict__ F_loc,
+    const int* __restrict__ n_starts,
+    const int* __restrict__ p_mono,
+    const int* __restrict__ mono_lxyz
+) {
+    if (L == 0) {
+        return Ck[0] * F_loc[0];
+    }
+    if (L == 1) {
+        return Ck[0] * F_loc[0] + (Ck[1] * Rx + Ck[2] * Ry + Ck[3] * Rz) * F_loc[1];
+    }
+    const double m4 = Rx * Rx;
+    const double m5 = Rx * Ry;
+    const double m6 = Rx * Rz;
+    const double m7 = Ry * Ry;
+    const double m8 = Ry * Rz;
+    const double m9 = Rz * Rz;
+    if (L == 2) {
+        return Ck[0] * F_loc[0]
+             + (Ck[1] + Ck[2] * Rx + Ck[3] * Ry + Ck[4] * Rz) * F_loc[1]
+             + (Ck[5] * m4 + Ck[6] * m5 + Ck[7] * m6 + Ck[8] * m7 + Ck[9] * m8 + Ck[10] * m9) * F_loc[2];
+    }
+    const double m10 = m4 * Rx;
+    const double m11 = m4 * Ry;
+    const double m12 = m4 * Rz;
+    const double m13 = Rx * m7;
+    const double m14 = m5 * Rz;
+    const double m15 = Rx * m9;
+    const double m16 = m7 * Ry;
+    const double m17 = m7 * Rz;
+    const double m18 = Ry * m9;
+    const double m19 = m9 * Rz;
+    if (L == 3) {
+        return Ck[0] * F_loc[0]
+             + (Ck[1] + Ck[2] * Rx + Ck[3] * Ry + Ck[4] * Rz) * F_loc[1]
+             + (Ck[5] * Rx + Ck[6] * Ry + Ck[7] * Rz
+                + Ck[8] * m4 + Ck[9] * m5 + Ck[10] * m6 + Ck[11] * m7 + Ck[12] * m8 + Ck[13] * m9) * F_loc[2]
+             + (Ck[14] * m10 + Ck[15] * m11 + Ck[16] * m12 + Ck[17] * m13 + Ck[18] * m14
+                + Ck[19] * m15 + Ck[20] * m16 + Ck[21] * m17 + Ck[22] * m18 + Ck[23] * m19) * F_loc[3];
+    }
+    if (L == 4) {
+        const double m20 = m10 * Rx;
+        const double m21 = m10 * Ry;
+        const double m22 = m10 * Rz;
+        const double m23 = m4 * m7;
+        const double m24 = m4 * m8;
+        const double m25 = m4 * m9;
+        const double m26 = Rx * m16;
+        const double m27 = Rx * m17;
+        const double m28 = Rx * m18;
+        const double m29 = Rx * m19;
+        const double m30 = m7 * m7;
+        const double m31 = m16 * Rz;
+        const double m32 = m7 * m9;
+        const double m33 = Ry * m19;
+        const double m34 = m9 * m9;
+        return Ck[0] * F_loc[0]
+             + (Ck[1] + Ck[2] * Rx + Ck[3] * Ry + Ck[4] * Rz) * F_loc[1]
+             + (Ck[5] + Ck[6] * Rx + Ck[7] * Ry + Ck[8] * Rz
+                + Ck[9] * m4 + Ck[10] * m5 + Ck[11] * m6 + Ck[12] * m7 + Ck[13] * m8 + Ck[14] * m9) * F_loc[2]
+             + (Ck[15] * m4 + Ck[16] * m5 + Ck[17] * m6 + Ck[18] * m7 + Ck[19] * m8 + Ck[20] * m9
+                + Ck[21] * m10 + Ck[22] * m11 + Ck[23] * m12 + Ck[24] * m13 + Ck[25] * m14
+                + Ck[26] * m15 + Ck[27] * m16 + Ck[28] * m17 + Ck[29] * m18 + Ck[30] * m19) * F_loc[3]
+             + (Ck[31] * m20 + Ck[32] * m21 + Ck[33] * m22 + Ck[34] * m23 + Ck[35] * m24
+                + Ck[36] * m25 + Ck[37] * m26 + Ck[38] * m27 + Ck[39] * m28 + Ck[40] * m29
+                + Ck[41] * m30 + Ck[42] * m31 + Ck[43] * m32 + Ck[44] * m33 + Ck[45] * m34) * F_loc[4];
+    }
+    double rxp[13], ryp[13], rzp[13];
+    rxp[0] = 1.0; ryp[0] = 1.0; rzp[0] = 1.0;
+    for (int a = 1; a <= L; ++a) {
+        rxp[a] = rxp[a - 1] * Rx;
+        ryp[a] = ryp[a - 1] * Ry;
+        rzp[a] = rzp[a - 1] * Rz;
+    }
+    double acc = 0.0;
+    for (int n = 0; n <= L; ++n) {
+        const int ps = n_starts[n];
+        const int pe = n_starts[n + 1];
+        double s_n = 0.0;
+        for (int pi = ps; pi < pe; ++pi) {
+            const int mi = p_mono[pi];
+            const int lx = mono_lxyz[mi * 3 + 0];
+            const int ly = mono_lxyz[mi * 3 + 1];
+            const int lz = mono_lxyz[mi * 3 + 2];
+            s_n += Ck[pi] * (rxp[lx] * ryp[ly] * rzp[lz]);
+        }
+        acc += s_n * F_loc[n];
+    }
+    return acc;
+}
+
+__device__ __forceinline__
+void eval_boys_dev(
+    const int L,
+    const double T,
+    const double* __restrict__ tab,
+    const int tab_cols,
+    double* __restrict__ F_loc
+) {
+    const double sqrt_pi_half = 0.88622692545275801365;
+    if (T >= 40.0) {
+        double f0 = sqrt_pi_half * rsqrt(T);
+        F_loc[0] = f0;
+        if (L > 0) {
+            const double inv_2t = 0.5 / T;
+            double fc = f0;
+            for (int n = 0; n < L; ++n) {
+                fc *= (double)(2 * n + 1) * inv_2t;
+                F_loc[n + 1] = fc;
+            }
+        }
+    } else {
+        int idx = (int)(T * 20.0 + 0.5);
+        if (idx > 800) idx = 800;
+        const double md = -(T - (double)idx * 0.05);
+        const double* row = tab + idx * tab_cols;
+        double c = row[L + 6] * (1.0 / 720.0);
+        c = row[L + 5] * (1.0 / 120.0) + md * c;
+        c = row[L + 4] * (1.0 / 24.0) + md * c;
+        c = row[L + 3] * (1.0 / 6.0) + md * c;
+        c = row[L + 2] * 0.5 + md * c;
+        c = row[L + 1] + md * c;
+        double fc = row[L] + md * c;
+        F_loc[L] = fc;
+        if (L > 0) {
+            const double e_neg = exp(-T);
+            const double two_t = 2.0 * T;
+            if (L == 1) {
+                F_loc[0] = two_t * fc + e_neg;
+            } else if (L == 2) {
+                fc = (two_t * fc + e_neg) * (1.0 / 3.0);
+                F_loc[1] = fc;
+                F_loc[0] = two_t * fc + e_neg;
+            } else if (L == 3) {
+                fc = (two_t * fc + e_neg) * 0.2;
+                F_loc[2] = fc;
+                fc = (two_t * fc + e_neg) * (1.0 / 3.0);
+                F_loc[1] = fc;
+                F_loc[0] = two_t * fc + e_neg;
+            } else if (L == 4) {
+                fc = (two_t * fc + e_neg) * (1.0 / 7.0);
+                F_loc[3] = fc;
+                fc = (two_t * fc + e_neg) * 0.2;
+                F_loc[2] = fc;
+                fc = (two_t * fc + e_neg) * (1.0 / 3.0);
+                F_loc[1] = fc;
+                F_loc[0] = two_t * fc + e_neg;
+            } else {
+                for (int n = L; n > 0; --n) {
+                    fc = (two_t * fc + e_neg) / (double)(2 * n - 1);
+                    F_loc[n - 1] = fc;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__
+void eval_esp_poly_cuda(
+    const double* __restrict__ xs,
+    const double* __restrict__ ys,
+    const double* __restrict__ zs,
+    const int npts,
+    const int L,
+    const int nc,
+    const int npairs,
+    const int nmono,
+    const double* __restrict__ P_xyz,
+    const double* __restrict__ zeta_arr,
+    const double* __restrict__ C_poly,
+    const int* __restrict__ n_starts,
+    const int* __restrict__ p_mono,
+    const int* __restrict__ mono_lxyz,
+    const double* __restrict__ tab,
+    const int tab_cols,
+    double* __restrict__ out_velec
+) {
+    const int p = blockDim.x * blockIdx.x + threadIdx.x;
+    const bool active = (p < npts);
+    const double xp = active ? xs[p] : 0.0;
+    const double yp = active ? ys[p] : 0.0;
+    const double zp = active ? zs[p] : 0.0;
+    double acc_p = 0.0;
+
+    __shared__ double sh_P[64 * 3];
+    __shared__ double sh_z[64];
+    __shared__ double sh_C[3200];
+    __shared__ int sh_nstarts[16];
+    __shared__ int sh_lxyz[260 * 3];
+    __shared__ int sh_pmono[320];
+
+    if (L >= 5) {
+        if (threadIdx.x <= L + 1 && threadIdx.x < 16) sh_nstarts[threadIdx.x] = n_starts[threadIdx.x];
+        for (int i = threadIdx.x; i < nmono * 3 && i < 780; i += blockDim.x) sh_lxyz[i] = mono_lxyz[i];
+        for (int i = threadIdx.x; i < npairs && i < 320; i += blockDim.x) sh_pmono[i] = p_mono[i];
+    }
+    __syncthreads();
+
+    int tile_k = (npairs > 0 && npairs <= 3200) ? (3200 / npairs) : 1;
+    if (tile_k > 64) tile_k = 64;
+    const bool use_sh_c = (npairs * tile_k <= 3200);
+    double F_loc[13];
+
+    const int* ns_ptr = (L >= 5 && L + 2 <= 16) ? sh_nstarts : n_starts;
+    const int* pm_ptr = (L >= 5 && npairs <= 320) ? sh_pmono : p_mono;
+    const int* ml_ptr = (L >= 5 && nmono <= 260) ? sh_lxyz : mono_lxyz;
+
+    for (int k0 = 0; k0 < nc; k0 += tile_k) {
+        const int kend = (k0 + tile_k < nc) ? (k0 + tile_k) : nc;
+        const int klen = kend - k0;
+        if (threadIdx.x < klen) {
+            const int k = k0 + threadIdx.x;
+            sh_P[threadIdx.x * 3 + 0] = P_xyz[k * 3 + 0];
+            sh_P[threadIdx.x * 3 + 1] = P_xyz[k * 3 + 1];
+            sh_P[threadIdx.x * 3 + 2] = P_xyz[k * 3 + 2];
+            sh_z[threadIdx.x] = zeta_arr[k];
+        }
+        if (use_sh_c) {
+            const double* c_base = C_poly + (long long)k0 * (long long)npairs;
+            const int tot_c = klen * npairs;
+            for (int i = threadIdx.x; i < tot_c; i += blockDim.x) {
+                sh_C[i] = c_base[i];
+            }
+        }
+        __syncthreads();
+
+        if (active) {
+            for (int j = 0; j < klen; ++j) {
+                const double Rx = sh_P[j * 3 + 0] - xp;
+                const double Ry = sh_P[j * 3 + 1] - yp;
+                const double Rz = sh_P[j * 3 + 2] - zp;
+                const double zt = sh_z[j];
+                const double T = zt * (Rx * Rx + Ry * Ry + Rz * Rz);
+                eval_boys_dev(L, T, tab, tab_cols, F_loc);
+                const double* Ck = use_sh_c ? (sh_C + j * npairs) : (C_poly + (long long)(k0 + j) * (long long)npairs);
+                acc_p += eval_poly_boys_unrolled_dev(L, Rx, Ry, Rz, Ck, F_loc, ns_ptr, pm_ptr, ml_ptr);
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        out_velec[p] -= acc_p;
+    }
+}
+
+__device__ __forceinline__
+double eval_far4_maxpow_dev(
+    const int max_pow,
+    const double Rx,
+    const double Ry,
+    const double Rz,
+    const double* __restrict__ Ck4,
+    const double inv_r
+) {
+    if (max_pow == 0) {
+        return Ck4[0] * inv_r;
+    }
+    const double inv_r2 = inv_r * inv_r;
+    const double f1 = inv_r * inv_r2;
+    if (max_pow == 1) {
+        return Ck4[0] * inv_r + (Ck4[2] * Rx + Ck4[3] * Ry + Ck4[4] * Rz) * f1;
+    }
+    const double f2 = f1 * inv_r2;
+    const double m4 = Rx * Rx;
+    const double m5 = Rx * Ry;
+    const double m6 = Rx * Rz;
+    const double m7 = Ry * Ry;
+    const double m8 = Ry * Rz;
+    const double m9 = Rz * Rz;
+    if (max_pow == 2) {
+        return Ck4[0] * inv_r
+             + (Ck4[1] + Ck4[2] * Rx + Ck4[3] * Ry + Ck4[4] * Rz) * f1
+             + (Ck4[9] * m4 + Ck4[10] * m5 + Ck4[11] * m6 + Ck4[12] * m7 + Ck4[13] * m8 + Ck4[14] * m9) * f2;
+    }
+    const double f3 = f2 * inv_r2;
+    const double m10 = m4 * Rx;
+    const double m11 = m4 * Ry;
+    const double m12 = m4 * Rz;
+    const double m13 = Rx * m7;
+    const double m14 = m5 * Rz;
+    const double m15 = Rx * m9;
+    const double m16 = m7 * Ry;
+    const double m17 = m7 * Rz;
+    const double m18 = Ry * m9;
+    const double m19 = m9 * Rz;
+    if (max_pow == 3) {
+        return Ck4[0] * inv_r
+             + (Ck4[1] + Ck4[2] * Rx + Ck4[3] * Ry + Ck4[4] * Rz) * f1
+             + (Ck4[6] * Rx + Ck4[7] * Ry + Ck4[8] * Rz
+                + Ck4[9] * m4 + Ck4[10] * m5 + Ck4[11] * m6 + Ck4[12] * m7 + Ck4[13] * m8 + Ck4[14] * m9) * f2
+             + (Ck4[21] * m10 + Ck4[22] * m11 + Ck4[23] * m12 + Ck4[24] * m13 + Ck4[25] * m14
+                + Ck4[26] * m15 + Ck4[27] * m16 + Ck4[28] * m17 + Ck4[29] * m18 + Ck4[30] * m19) * f3;
+    }
+    const double f4 = f3 * inv_r2;
+    return Ck4[0] * inv_r
+         + (Ck4[1] + Ck4[2] * Rx + Ck4[3] * Ry + Ck4[4] * Rz) * f1
+         + (Ck4[5] + Ck4[6] * Rx + Ck4[7] * Ry + Ck4[8] * Rz
+            + Ck4[9] * m4 + Ck4[10] * m5 + Ck4[11] * m6 + Ck4[12] * m7 + Ck4[13] * m8 + Ck4[14] * m9) * f2
+         + (Ck4[15] * m4 + Ck4[16] * m5 + Ck4[17] * m6 + Ck4[18] * m7 + Ck4[19] * m8 + Ck4[20] * m9
+            + Ck4[21] * m10 + Ck4[22] * m11 + Ck4[23] * m12 + Ck4[24] * m13 + Ck4[25] * m14
+            + Ck4[26] * m15 + Ck4[27] * m16 + Ck4[28] * m17 + Ck4[29] * m18 + Ck4[30] * m19) * f3
+         + (Ck4[31] * m10 * Rx + Ck4[32] * m10 * Ry + Ck4[33] * m10 * Rz + Ck4[34] * m4 * m7 + Ck4[35] * m4 * m8
+            + Ck4[36] * m4 * m9 + Ck4[37] * Rx * m16 + Ck4[38] * Rx * m17 + Ck4[39] * Rx * m18 + Ck4[40] * Rx * m19
+            + Ck4[41] * m7 * m7 + Ck4[42] * m16 * Rz + Ck4[43] * m7 * m9 + Ck4[44] * Ry * m19 + Ck4[45] * m9 * m9) * f4;
+}
+
+extern "C" __global__
+void eval_esp_clusters_cuda(
+    const double* __restrict__ xs,
+    const double* __restrict__ ys,
+    const double* __restrict__ zs,
+    const int* __restrict__ b_starts,
+    const int* __restrict__ b_ends,
+    const int P_mult,
+    const int n_clusters,
+    const int cl_npairs,
+    const int cl_nmono,
+    const double* __restrict__ cl_P,
+    const double* __restrict__ cl_rcut,
+    const double* __restrict__ cl_Afar,
+    const double* __restrict__ cl_Afar4,
+    const double* __restrict__ cl_bound,
+    const int* __restrict__ cl_n_starts,
+    const int* __restrict__ cl_p_mono,
+    const int* __restrict__ cl_mono_lxyz,
+    const int max_mem_L,
+    const int* __restrict__ cl_mem_ranges,
+    const double* const* __restrict__ mem_P_ptrs,
+    const double* const* __restrict__ mem_z_ptrs,
+    const double* const* __restrict__ mem_C_ptrs,
+    const int* __restrict__ mem_npairs_arr,
+    const int* const* __restrict__ mem_nstarts_ptrs,
+    const int* const* __restrict__ mem_pmono_ptrs,
+    const int* const* __restrict__ mem_lxyz_ptrs,
+    const double* __restrict__ tab,
+    const int tab_cols,
+    double* __restrict__ out_velec
+) {
+    const int b0 = b_starts[blockIdx.x];
+    const int b1 = b_ends[blockIdx.x];
+    const int blen = b1 - b0;
+    if (blen <= 0) return;
+    const bool active = ((int)threadIdx.x < blen);
+    const int p = b0 + threadIdx.x;
+
+    const double xp = active ? xs[p] : 0.0;
+    const double yp = active ? ys[p] : 0.0;
+    const double zp = active ? zs[p] : 0.0;
+
+    // Cooperative block bounding sphere in shared memory
+    __shared__ double sh_red[128 * 3];
+    __shared__ double sh_bbox[4]; // xc, yc, zc, r_blk
+    __shared__ int sh_cl_nstarts[16];
+    __shared__ int sh_cl_pmono[256];
+    __shared__ int sh_cl_lxyz[130 * 3];
+    __shared__ double sh_P[16 * 3];
+    __shared__ double sh_rcut[16];
+    __shared__ double sh_bnd[16 * 8];
+    __shared__ double sh_C4[16 * 46];
+    __shared__ double sh_C[2200];
+
+    sh_red[threadIdx.x * 3 + 0] = active ? xp : 0.0;
+    sh_red[threadIdx.x * 3 + 1] = active ? yp : 0.0;
+    sh_red[threadIdx.x * 3 + 2] = active ? zp : 0.0;
+    if (threadIdx.x <= P_mult + 1 && threadIdx.x < 16) sh_cl_nstarts[threadIdx.x] = cl_n_starts[threadIdx.x];
+    for (int i = threadIdx.x; i < cl_npairs && i < 256; i += blockDim.x) sh_cl_pmono[i] = cl_p_mono[i];
+    for (int i = threadIdx.x; i < cl_nmono * 3 && i < 390; i += blockDim.x) sh_cl_lxyz[i] = cl_mono_lxyz[i];
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        double sx = 0.0, sy = 0.0, sz = 0.0;
+        for (int i = 0; i < blen; ++i) {
+            sx += sh_red[i * 3 + 0];
+            sy += sh_red[i * 3 + 1];
+            sz += sh_red[i * 3 + 2];
+        }
+        const double inv_b = 1.0 / (double)blen;
+        sx *= inv_b; sy *= inv_b; sz *= inv_b;
+        sh_bbox[0] = sx; sh_bbox[1] = sy; sh_bbox[2] = sz;
+    }
+    __syncthreads();
+
+    sh_red[threadIdx.x] = active ? (
+        (xp - sh_bbox[0]) * (xp - sh_bbox[0])
+      + (yp - sh_bbox[1]) * (yp - sh_bbox[1])
+      + (zp - sh_bbox[2]) * (zp - sh_bbox[2])
+    ) : 0.0;
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        double rmax2 = 0.0;
+        for (int i = 0; i < blen; ++i) {
+            if (sh_red[i] > rmax2) rmax2 = sh_red[i];
+        }
+        sh_bbox[3] = sqrt(rmax2);
+    }
+    __syncthreads();
+
+    const double xc = sh_bbox[0];
+    const double yc = sh_bbox[1];
+    const double zc = sh_bbox[2];
+    const double r_blk = sh_bbox[3];
+
+    double acc_p = 0.0;
+    double inv_r_odd[13];
+    double F_loc[13];
+    const int cl_tile = (cl_npairs <= 135) ? 16 : 8;
+    const int bnd_cols = P_mult + 1;
+
+    for (int c0 = 0; c0 < n_clusters; c0 += cl_tile) {
+        const int cend = (c0 + cl_tile < n_clusters) ? (c0 + cl_tile) : n_clusters;
+        const int clen = cend - c0;
+        if (threadIdx.x < clen) {
+            const int c = c0 + threadIdx.x;
+            sh_P[threadIdx.x * 3 + 0] = cl_P[c * 3 + 0];
+            sh_P[threadIdx.x * 3 + 1] = cl_P[c * 3 + 1];
+            sh_P[threadIdx.x * 3 + 2] = cl_P[c * 3 + 2];
+            sh_rcut[threadIdx.x] = cl_rcut[c];
+        }
+        const double* bnd_base = cl_bound + (long long)c0 * (long long)bnd_cols;
+        const int tot_bnd = clen * bnd_cols;
+        for (int i = threadIdx.x; i < tot_bnd; i += blockDim.x) {
+            sh_bnd[i] = bnd_base[i];
+        }
+        const double* af4_base = cl_Afar4 + (long long)c0 * 46LL;
+        const int tot_af4 = clen * 46;
+        for (int i = threadIdx.x; i < tot_af4; i += blockDim.x) {
+            sh_C4[i] = af4_base[i];
+        }
+        const double* af_base = cl_Afar + (long long)c0 * (long long)cl_npairs;
+        const int tot_af = clen * cl_npairs;
+        for (int i = threadIdx.x; i < tot_af; i += blockDim.x) {
+            sh_C[i] = af_base[i];
+        }
+        __syncthreads();
+
+        for (int j = 0; j < clen; ++j) {
+            const double dcx = sh_P[j * 3 + 0] - xc;
+            const double dcy = sh_P[j * 3 + 1] - yc;
+            const double dcz = sh_P[j * 3 + 2] - zc;
+            const double d_min = sqrt(dcx * dcx + dcy * dcy + dcz * dcz) - r_blk;
+            if (d_min >= sh_rcut[j]) {
+                const double inv_d = 1.0 / d_min;
+                double inv_dp = inv_d;
+                double tot_b = 0.0;
+                int max_pow = -1;
+                const double* bj = sh_bnd + j * bnd_cols;
+                for (int kp = 0; kp <= P_mult; ++kp) {
+                    const double tb = bj[kp] * inv_dp;
+                    tot_b += tb;
+                    if (tb > 1e-13) max_pow = kp;
+                    inv_dp *= inv_d;
+                }
+                if (tot_b <= 1e-13 || max_pow < 0) continue;
+                if (active) {
+                    const double Rx = sh_P[j * 3 + 0] - xp;
+                    const double Ry = sh_P[j * 3 + 1] - yp;
+                    const double Rz = sh_P[j * 3 + 2] - zp;
+                    const double r2 = Rx * Rx + Ry * Ry + Rz * Rz;
+                    const double inv_r = rsqrt(r2);
+                    if (max_pow <= 4) {
+                        acc_p += eval_far4_maxpow_dev(max_pow, Rx, Ry, Rz, sh_C4 + j * 46, inv_r);
+                    } else {
+                        const double inv_r2 = inv_r * inv_r;
+                        inv_r_odd[0] = inv_r;
+                        for (int n = 1; n <= P_mult; ++n) inv_r_odd[n] = inv_r_odd[n - 1] * inv_r2;
+                        acc_p += eval_poly_boys_unrolled_dev(
+                            P_mult, Rx, Ry, Rz, sh_C + j * cl_npairs, inv_r_odd,
+                            sh_cl_nstarts, sh_cl_pmono, sh_cl_lxyz
+                        );
+                    }
+                }
+            } else {
+                const int c = c0 + j;
+                const int r_base = c * (max_mem_L + 1) * 2;
+                if (active) {
+                    for (int Lm = 0; Lm <= max_mem_L; ++Lm) {
+                        const int ms = cl_mem_ranges[r_base + Lm * 2 + 0];
+                        const int me = cl_mem_ranges[r_base + Lm * 2 + 1];
+                        if (me <= ms) continue;
+                        const double* Pm = mem_P_ptrs[Lm];
+                        const double* zm = mem_z_ptrs[Lm];
+                        const double* Cm = mem_C_ptrs[Lm];
+                        const int np_m = mem_npairs_arr[Lm];
+                        const int* ns_m = mem_nstarts_ptrs[Lm];
+                        const int* pm_m = mem_pmono_ptrs[Lm];
+                        const int* ml_m = mem_lxyz_ptrs[Lm];
+                        for (int mk = ms; mk < me; ++mk) {
+                            const double Rx = Pm[mk * 3 + 0] - xp;
+                            const double Ry = Pm[mk * 3 + 1] - yp;
+                            const double Rz = Pm[mk * 3 + 2] - zp;
+                            const double T = zm[mk] * (Rx * Rx + Ry * Ry + Rz * Rz);
+                            eval_boys_dev(Lm, T, tab, tab_cols, F_loc);
+                            acc_p += eval_poly_boys_unrolled_dev(
+                                Lm, Rx, Ry, Rz, Cm + (long long)mk * (long long)np_m,
+                                F_loc, ns_m, pm_m, ml_m
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        out_velec[p] -= acc_p;
+    }
+}
+'''
+
+
+def _get_esp_cuda_kernels(cp):
+  global _esp_cuda_kernels
+  if (_esp_cuda_kernels is not None):
+    return _esp_cuda_kernels
+  mod = cp.RawModule(code=_ESP_CUDA_SRC)
+  k_poly = mod.get_function('eval_esp_poly_cuda')
+  k_clus = mod.get_function('eval_esp_clusters_cuda')
+  _esp_cuda_kernels = (k_poly, k_clus)
+  return _esp_cuda_kernels
+
+
+def _get_cupy_esp_plan(hdata, cp, tab):
+  g_cache = hdata.setdefault('_gpu_cache', {})
+  cached = g_cache.get('cupy_raw')
+  if (cached is not None):
+    return cached
+  plan = _build_esp_eval_plan(hdata)
+  tab_g = cp.asarray(tab, dtype=cp.float64)
+
+  dir_gpu = []
+  for L, b in sorted(plan['direct'].items()):
+    sp = b['spec']
+    dir_gpu.append((
+      int(L), int(b['zeta'].size), int(sp['npairs']), int(sp['nmono']),
+      cp.asarray(b['P'], dtype=cp.float64),
+      cp.asarray(b['zeta'], dtype=cp.float64),
+      cp.asarray(b['C_poly'], dtype=cp.float64),
+      cp.asarray(sp['n_starts'], dtype=cp.int32),
+      cp.asarray(sp['p_mono'], dtype=cp.int32),
+      cp.asarray(sp['mono_lxyz'], dtype=cp.int32),
+    ))
+
+  cl_gpu = None
+  cl = plan['clusters']
+  if (cl is not None) and (cl['n_clusters'] > 0):
+    cl_sp = cl['cl_spec']
+    max_mL = int(cl['max_mem_L'])
+    keep_refs = []
+    P_ptrs = np.zeros(max_mL + 1, dtype=np.uint64)
+    z_ptrs = np.zeros(max_mL + 1, dtype=np.uint64)
+    C_ptrs = np.zeros(max_mL + 1, dtype=np.uint64)
+    npairs_arr = np.zeros(max_mL + 1, dtype=np.int32)
+    ns_ptrs = np.zeros(max_mL + 1, dtype=np.uint64)
+    pm_ptrs = np.zeros(max_mL + 1, dtype=np.uint64)
+    ml_ptrs = np.zeros(max_mL + 1, dtype=np.uint64)
+
+    for Lm, mb in cl['mem_buckets'].items():
+      msp = mb['spec']
+      Pg = cp.asarray(mb['P'], dtype=cp.float64)
+      zg = cp.asarray(mb['zeta'], dtype=cp.float64)
+      Cg = cp.asarray(mb['C_poly'], dtype=cp.float64)
+      nsg = cp.asarray(msp['n_starts'], dtype=cp.int32)
+      pmg = cp.asarray(msp['p_mono'], dtype=cp.int32)
+      mlg = cp.asarray(msp['mono_lxyz'], dtype=cp.int32)
+      keep_refs.extend((Pg, zg, Cg, nsg, pmg, mlg))
+      P_ptrs[Lm] = int(Pg.data.ptr)
+      z_ptrs[Lm] = int(zg.data.ptr)
+      C_ptrs[Lm] = int(Cg.data.ptr)
+      npairs_arr[Lm] = int(msp['npairs'])
+      ns_ptrs[Lm] = int(nsg.data.ptr)
+      pm_ptrs[Lm] = int(pmg.data.ptr)
+      ml_ptrs[Lm] = int(mlg.data.ptr)
+
+    cl_gpu = {
+      'P_mult': int(cl['P_mult']),
+      'n_clusters': int(cl['n_clusters']),
+      'cl_npairs': int(cl_sp['npairs']),
+      'cl_nmono': int(cl_sp['nmono']),
+      'cl_P': cp.asarray(cl['cl_P'], dtype=cp.float64),
+      'cl_rcut': cp.asarray(cl['cl_rcut'], dtype=cp.float64),
+      'cl_Afar': cp.asarray(cl['cl_Afar'], dtype=cp.float64),
+      'cl_Afar4': cp.asarray(cl['cl_Afar4'], dtype=cp.float64),
+      'cl_bound': cp.asarray(cl['cl_bound'], dtype=cp.float64),
+      'cl_n_starts': cp.asarray(cl_sp['n_starts'], dtype=cp.int32),
+      'cl_p_mono': cp.asarray(cl_sp['p_mono'], dtype=cp.int32),
+      'cl_mono_lxyz': cp.asarray(cl_sp['mono_lxyz'], dtype=cp.int32),
+      'max_mem_L': max_mL,
+      'cl_mem_ranges': cp.asarray(np.ascontiguousarray(cl['cl_mem_ranges']), dtype=cp.int32),
+      'mem_P_ptrs': cp.asarray(P_ptrs, dtype=cp.uint64),
+      'mem_z_ptrs': cp.asarray(z_ptrs, dtype=cp.uint64),
+      'mem_C_ptrs': cp.asarray(C_ptrs, dtype=cp.uint64),
+      'mem_npairs_arr': cp.asarray(npairs_arr, dtype=cp.int32),
+      'mem_nstarts_ptrs': cp.asarray(ns_ptrs, dtype=cp.uint64),
+      'mem_pmono_ptrs': cp.asarray(pm_ptrs, dtype=cp.uint64),
+      'mem_lxyz_ptrs': cp.asarray(ml_ptrs, dtype=cp.uint64),
+      '_refs': keep_refs,
+    }
+
+  cached = (tab_g, dir_gpu, cl_gpu)
+  g_cache['cupy_raw'] = cached
+  return cached
+
+
+def _esp_nb_contract_hermite_pairs(M_pair, monosA, monosB, Ex, Ey, Ez, tuv_ab, D_pair):
+  K = M_pair.shape[0]
+  nA = monosA.shape[0]
+  nB = monosB.shape[0]
+  nt = tuv_ab.shape[0]
+  for ma in range(nA):
+    ax = monosA[ma, 0]
+    ay = monosA[ma, 1]
+    az = monosA[ma, 2]
+    for mb in range(nB):
+      any_nz = False
+      for k in range(K):
+        if (abs(M_pair[k, ma, mb]) > 1e-16):
+          any_nz = True
+          break
+      if (not any_nz):
+        continue
+      bx = monosB[mb, 0]
+      by = monosB[mb, 1]
+      bz = monosB[mb, 2]
+      sx = ax + bx
+      sy = ay + by
+      sz = az + bz
+      for tidx in range(nt):
+        t = tuv_ab[tidx, 0]
+        u = tuv_ab[tidx, 1]
+        v = tuv_ab[tidx, 2]
+        if ((t <= sx) and (u <= sy) and (v <= sz)):
+          for k in range(K):
+            D_pair[k, tidx] += M_pair[k, ma, mb] * Ex[k, ax, bx, t] * Ey[k, ay, by, u] * Ez[k, az, bz, v]
+
+
+def _esp_nb_poly_dot_point(L, Rx, Ry, Rz, C_mat, k, F_loc, n_starts, p_mono, mono_lxyz, rxp, ryp, rzp):
+  Ck = C_mat[k]
+  for a in range(1, L + 1):
+    rxp[a] = rxp[a - 1] * Rx
+    ryp[a] = ryp[a - 1] * Ry
+    rzp[a] = rzp[a - 1] * Rz
+  acc = 0.0
+  for n in range(L + 1):
+    s_n = 0.0
+    for pi in range(n_starts[n], n_starts[n + 1]):
+      mi = p_mono[pi]
+      s_n += Ck[pi] * (rxp[mono_lxyz[mi, 0]] * ryp[mono_lxyz[mi, 1]] * rzp[mono_lxyz[mi, 2]])
+    acc += s_n * F_loc[n]
+  return acc
+
+
+def _esp_nb_eval_far_center_brick(
+  xs, ys, zs, b0, blen, L, Px, Py, Pz, A_far, k, max_pow,
+  n_starts, p_mono, p_kpow, mono_lxyz, rxp, ryp, rzp, inv_r_odd, acc_b
+):
+  Ak = A_far[k]
+  if (max_pow == 0) or (L == 0):
+    a0 = Ak[0]
+    if (a0 != 0.0):
+      for i in range(blen):
+        rx = Px - xs[b0 + i]
+        ry = Py - ys[b0 + i]
+        rz = Pz - zs[b0 + i]
+        acc_b[i] += a0 / math.sqrt(rx * rx + ry * ry + rz * rz)
+    return
+  if (max_pow == 1) or (L == 1):
+    a0 = Ak[0]
+    if (L == 1):
+      ax, ay, az = Ak[1], Ak[2], Ak[3]
+    else:
+      ax, ay, az = Ak[2], Ak[3], Ak[4]
+    for i in range(blen):
+      rx = Px - xs[b0 + i]
+      ry = Py - ys[b0 + i]
+      rz = Pz - zs[b0 + i]
+      inv_r = 1.0 / math.sqrt(rx * rx + ry * ry + rz * rz)
+      acc_b[i] += a0 * inv_r + (ax * rx + ay * ry + az * rz) * (inv_r * inv_r * inv_r)
+    return
+  if (L == 2) or ((L >= 3) and (max_pow == 2)):
+    if (L == 2):
+      qoff = 5
+    elif (L == 3):
+      qoff = 8
+    else:
+      qoff = 9
+    for i in range(blen):
+      rx = Px - xs[b0 + i]
+      ry = Py - ys[b0 + i]
+      rz = Pz - zs[b0 + i]
+      f0 = 1.0 / math.sqrt(rx * rx + ry * ry + rz * rz)
+      inv_r2 = f0 * f0
+      f1 = f0 * inv_r2
+      f2 = f1 * inv_r2
+      acc_b[i] += (
+        Ak[0] * f0
+        + (Ak[1] + Ak[2] * rx + Ak[3] * ry + Ak[4] * rz) * f1
+        + (Ak[qoff] * rx * rx + Ak[qoff + 1] * rx * ry + Ak[qoff + 2] * rx * rz
+           + Ak[qoff + 3] * ry * ry + Ak[qoff + 4] * ry * rz + Ak[qoff + 5] * rz * rz) * f2
+      )
+    return
+  if (L == 3):
+    for i in range(blen):
+      rx = Px - xs[b0 + i]
+      ry = Py - ys[b0 + i]
+      rz = Pz - zs[b0 + i]
+      f0 = 1.0 / math.sqrt(rx * rx + ry * ry + rz * rz)
+      inv_r2 = f0 * f0
+      f1 = f0 * inv_r2
+      f2 = f1 * inv_r2
+      f3 = f2 * inv_r2
+      m4 = rx * rx; m5 = rx * ry; m6 = rx * rz
+      m7 = ry * ry; m8 = ry * rz; m9 = rz * rz
+      acc_b[i] += (
+        Ak[0] * f0
+        + (Ak[1] + Ak[2] * rx + Ak[3] * ry + Ak[4] * rz) * f1
+        + (Ak[5] * rx + Ak[6] * ry + Ak[7] * rz
+           + Ak[8] * m4 + Ak[9] * m5 + Ak[10] * m6 + Ak[11] * m7 + Ak[12] * m8 + Ak[13] * m9) * f2
+        + (Ak[14] * m4 * rx + Ak[15] * m4 * ry + Ak[16] * m4 * rz + Ak[17] * rx * m7 + Ak[18] * m5 * rz
+           + Ak[19] * rx * m9 + Ak[20] * m7 * ry + Ak[21] * m7 * rz + Ak[22] * ry * m9 + Ak[23] * m9 * rz) * f3
+      )
+    return
+  if (L == 4) and (max_pow == 3):
+    for i in range(blen):
+      rx = Px - xs[b0 + i]
+      ry = Py - ys[b0 + i]
+      rz = Pz - zs[b0 + i]
+      f0 = 1.0 / math.sqrt(rx * rx + ry * ry + rz * rz)
+      inv_r2 = f0 * f0
+      f1 = f0 * inv_r2
+      f2 = f1 * inv_r2
+      f3 = f2 * inv_r2
+      m4 = rx * rx; m5 = rx * ry; m6 = rx * rz
+      m7 = ry * ry; m8 = ry * rz; m9 = rz * rz
+      acc_b[i] += (
+        Ak[0] * f0
+        + (Ak[1] + Ak[2] * rx + Ak[3] * ry + Ak[4] * rz) * f1
+        + (Ak[6] * rx + Ak[7] * ry + Ak[8] * rz
+           + Ak[9] * m4 + Ak[10] * m5 + Ak[11] * m6 + Ak[12] * m7 + Ak[13] * m8 + Ak[14] * m9) * f2
+        + (Ak[21] * m4 * rx + Ak[22] * m4 * ry + Ak[23] * m4 * rz + Ak[24] * rx * m7 + Ak[25] * m5 * rz
+           + Ak[26] * rx * m9 + Ak[27] * m7 * ry + Ak[28] * m7 * rz + Ak[29] * ry * m9 + Ak[30] * m9 * rz) * f3
+      )
+    return
+  if (L == 4):
+    for i in range(blen):
+      rx = Px - xs[b0 + i]
+      ry = Py - ys[b0 + i]
+      rz = Pz - zs[b0 + i]
+      f0 = 1.0 / math.sqrt(rx * rx + ry * ry + rz * rz)
+      inv_r2 = f0 * f0
+      f1 = f0 * inv_r2
+      f2 = f1 * inv_r2
+      f3 = f2 * inv_r2
+      f4 = f3 * inv_r2
+      m4 = rx * rx; m5 = rx * ry; m6 = rx * rz
+      m7 = ry * ry; m8 = ry * rz; m9 = rz * rz
+      m10 = m4 * rx; m11 = m4 * ry; m12 = m4 * rz
+      m16 = m7 * ry; m17 = m7 * rz; m18 = ry * m9; m19 = m9 * rz
+      acc_b[i] += (
+        Ak[0] * f0
+        + (Ak[1] + Ak[2] * rx + Ak[3] * ry + Ak[4] * rz) * f1
+        + (Ak[5] + Ak[6] * rx + Ak[7] * ry + Ak[8] * rz
+           + Ak[9] * m4 + Ak[10] * m5 + Ak[11] * m6 + Ak[12] * m7 + Ak[13] * m8 + Ak[14] * m9) * f2
+        + (Ak[15] * m4 + Ak[16] * m5 + Ak[17] * m6 + Ak[18] * m7 + Ak[19] * m8 + Ak[20] * m9
+           + Ak[21] * m10 + Ak[22] * m11 + Ak[23] * m12 + Ak[24] * rx * m7 + Ak[25] * m5 * rz
+           + Ak[26] * rx * m9 + Ak[27] * m16 + Ak[28] * m17 + Ak[29] * m18 + Ak[30] * m19) * f3
+        + (Ak[31] * m10 * rx + Ak[32] * m10 * ry + Ak[33] * m10 * rz + Ak[34] * m4 * m7 + Ak[35] * m4 * m8
+           + Ak[36] * m4 * m9 + Ak[37] * rx * m16 + Ak[38] * rx * m17 + Ak[39] * rx * m18 + Ak[40] * rx * m19
+           + Ak[41] * m7 * m7 + Ak[42] * m16 * rz + Ak[43] * m7 * m9 + Ak[44] * ry * m19 + Ak[45] * m9 * m9) * f4
+      )
+    return
+  n_max = L if (L < max_pow) else max_pow
+  for i in range(blen):
+    rx = Px - xs[b0 + i]
+    ry = Py - ys[b0 + i]
+    rz = Pz - zs[b0 + i]
+    inv_r = 1.0 / math.sqrt(rx * rx + ry * ry + rz * rz)
+    inv_r2 = inv_r * inv_r
+    inv_r_odd[0] = inv_r
+    for n in range(1, n_max + 1):
+      inv_r_odd[n] = inv_r_odd[n - 1] * inv_r2
+    for a in range(1, n_max + 1):
+      rxp[a] = rxp[a - 1] * rx
+      ryp[a] = ryp[a - 1] * ry
+      rzp[a] = rzp[a - 1] * rz
+    val = 0.0
+    for n in range(n_max + 1):
+      s_n = 0.0
+      for pi in range(n_starts[n], n_starts[n + 1]):
+        if (p_kpow[pi] <= max_pow):
+          mi = p_mono[pi]
+          s_n += Ak[pi] * (rxp[mono_lxyz[mi, 0]] * ryp[mono_lxyz[mi, 1]] * rzp[mono_lxyz[mi, 2]])
+      val += s_n * inv_r_odd[n]
+    acc_b[i] += val
+
+
+def _esp_nb_eval_range_on_brick(
+  xs, ys, zs, b0, blen, xc, yc, zc, r_blk,
+  L, P_xyz, zeta_arr, k0, k1, C_poly, A_far, bound_by_pow,
+  n_starts, p_mono, p_kpow, mono_lxyz, tab,
+  F_loc, rxp, ryp, rzp, inv_r_odd, acc_b
+):
+  sqrt_pi_half = 0.5 * math.sqrt(math.pi)
+  for k in range(k0, k1):
+    Px = P_xyz[k, 0]
+    Py = P_xyz[k, 1]
+    Pz = P_xyz[k, 2]
+    zt = zeta_arr[k]
+    dcx = Px - xc
+    dcy = Py - yc
+    dcz = Pz - zc
+    d_min = math.sqrt(dcx * dcx + dcy * dcy + dcz * dcz) - r_blk
+    if (d_min > 0.0) and (zt * d_min * d_min >= 40.0):
+      inv_d = 1.0 / d_min
+      inv_dp = inv_d
+      tot_b = 0.0
+      max_pow = -1
+      for kp in range(L + 1):
+        tb = bound_by_pow[k, kp] * inv_dp
+        tot_b += tb
+        if (tb > 1e-13):
+          max_pow = kp
+        inv_dp *= inv_d
+      if (tot_b <= 1e-13) or (max_pow < 0):
+        continue
+      _esp_nb_eval_far_center_brick(
+        xs, ys, zs, b0, blen, L, Px, Py, Pz, A_far, k, max_pow,
+        n_starts, p_mono, p_kpow, mono_lxyz, rxp, ryp, rzp, inv_r_odd, acc_b
+      )
+    else:
+      Ck = C_poly[k]
+      if (L == 0):
+        c0 = Ck[0]
+        for i in range(blen):
+          rx = Px - xs[b0 + i]
+          ry = Py - ys[b0 + i]
+          rz = Pz - zs[b0 + i]
+          T = zt * (rx * rx + ry * ry + rz * rz)
+          if (T >= 40.0):
+            f0 = sqrt_pi_half / math.sqrt(T)
+          else:
+            idx = int(T * 20.0 + 0.5)
+            if (idx > 800):
+              idx = 800
+            md = -(T - float(idx) * 0.05)
+            c = tab[idx, 6] * (1.0 / 720.0)
+            c = tab[idx, 5] * (1.0 / 120.0) + md * c
+            c = tab[idx, 4] * (1.0 / 24.0) + md * c
+            c = tab[idx, 3] * (1.0 / 6.0) + md * c
+            c = tab[idx, 2] * 0.5 + md * c
+            c = tab[idx, 1] + md * c
+            f0 = tab[idx, 0] + md * c
+          acc_b[i] += c0 * f0
+      elif (L == 1):
+        c0, c1, c2, c3 = Ck[0], Ck[1], Ck[2], Ck[3]
+        for i in range(blen):
+          rx = Px - xs[b0 + i]
+          ry = Py - ys[b0 + i]
+          rz = Pz - zs[b0 + i]
+          T = zt * (rx * rx + ry * ry + rz * rz)
+          if (T >= 40.0):
+            f0 = sqrt_pi_half / math.sqrt(T)
+            f1 = (0.5 / T) * f0
+          else:
+            idx = int(T * 20.0 + 0.5)
+            if (idx > 800):
+              idx = 800
+            md = -(T - float(idx) * 0.05)
+            c = tab[idx, 7] * (1.0 / 720.0)
+            c = tab[idx, 6] * (1.0 / 120.0) + md * c
+            c = tab[idx, 5] * (1.0 / 24.0) + md * c
+            c = tab[idx, 4] * (1.0 / 6.0) + md * c
+            c = tab[idx, 3] * 0.5 + md * c
+            c = tab[idx, 2] + md * c
+            f1 = tab[idx, 1] + md * c
+            f0 = 2.0 * T * f1 + math.exp(-T)
+          acc_b[i] += c0 * f0 + (c1 * rx + c2 * ry + c3 * rz) * f1
+      elif (L == 2):
+        for i in range(blen):
+          rx = Px - xs[b0 + i]
+          ry = Py - ys[b0 + i]
+          rz = Pz - zs[b0 + i]
+          T = zt * (rx * rx + ry * ry + rz * rz)
+          if (T >= 40.0):
+            f0 = sqrt_pi_half / math.sqrt(T)
+            inv_2t = 0.5 / T
+            f1 = inv_2t * f0
+            f2 = 3.0 * inv_2t * f1
+          else:
+            idx = int(T * 20.0 + 0.5)
+            if (idx > 800):
+              idx = 800
+            md = -(T - float(idx) * 0.05)
+            c = tab[idx, 8] * (1.0 / 720.0)
+            c = tab[idx, 7] * (1.0 / 120.0) + md * c
+            c = tab[idx, 6] * (1.0 / 24.0) + md * c
+            c = tab[idx, 5] * (1.0 / 6.0) + md * c
+            c = tab[idx, 4] * 0.5 + md * c
+            c = tab[idx, 3] + md * c
+            f2 = tab[idx, 2] + md * c
+            e_neg = math.exp(-T)
+            two_t = 2.0 * T
+            f1 = (two_t * f2 + e_neg) * (1.0 / 3.0)
+            f0 = two_t * f1 + e_neg
+          acc_b[i] += (
+            Ck[0] * f0
+            + (Ck[1] + Ck[2] * rx + Ck[3] * ry + Ck[4] * rz) * f1
+            + (Ck[5] * rx * rx + Ck[6] * rx * ry + Ck[7] * rx * rz + Ck[8] * ry * ry + Ck[9] * ry * rz + Ck[10] * rz * rz) * f2
+          )
+      elif (L == 3):
+        for i in range(blen):
+          rx = Px - xs[b0 + i]
+          ry = Py - ys[b0 + i]
+          rz = Pz - zs[b0 + i]
+          m4 = rx * rx; m5 = rx * ry; m6 = rx * rz
+          m7 = ry * ry; m8 = ry * rz; m9 = rz * rz
+          T = zt * (m4 + m7 + m9)
+          if (T >= 40.0):
+            f0 = sqrt_pi_half / math.sqrt(T)
+            inv_2t = 0.5 / T
+            f1 = inv_2t * f0
+            f2 = 3.0 * inv_2t * f1
+            f3 = 5.0 * inv_2t * f2
+          else:
+            idx = int(T * 20.0 + 0.5)
+            if (idx > 800):
+              idx = 800
+            md = -(T - float(idx) * 0.05)
+            c = tab[idx, 9] * (1.0 / 720.0)
+            c = tab[idx, 8] * (1.0 / 120.0) + md * c
+            c = tab[idx, 7] * (1.0 / 24.0) + md * c
+            c = tab[idx, 6] * (1.0 / 6.0) + md * c
+            c = tab[idx, 5] * 0.5 + md * c
+            c = tab[idx, 4] + md * c
+            f3 = tab[idx, 3] + md * c
+            e_neg = math.exp(-T)
+            two_t = 2.0 * T
+            f2 = (two_t * f3 + e_neg) * 0.2
+            f1 = (two_t * f2 + e_neg) * (1.0 / 3.0)
+            f0 = two_t * f1 + e_neg
+          acc_b[i] += (
+            Ck[0] * f0
+            + (Ck[1] + Ck[2] * rx + Ck[3] * ry + Ck[4] * rz) * f1
+            + (Ck[5] * rx + Ck[6] * ry + Ck[7] * rz + Ck[8] * m4 + Ck[9] * m5 + Ck[10] * m6 + Ck[11] * m7 + Ck[12] * m8 + Ck[13] * m9) * f2
+            + (Ck[14] * m4 * rx + Ck[15] * m4 * ry + Ck[16] * m4 * rz + Ck[17] * rx * m7 + Ck[18] * m5 * rz
+               + Ck[19] * rx * m9 + Ck[20] * m7 * ry + Ck[21] * m7 * rz + Ck[22] * ry * m9 + Ck[23] * m9 * rz) * f3
+          )
+      elif (L == 4):
+        for i in range(blen):
+          rx = Px - xs[b0 + i]
+          ry = Py - ys[b0 + i]
+          rz = Pz - zs[b0 + i]
+          m4 = rx * rx; m5 = rx * ry; m6 = rx * rz
+          m7 = ry * ry; m8 = ry * rz; m9 = rz * rz
+          T = zt * (m4 + m7 + m9)
+          if (T >= 40.0):
+            f0 = sqrt_pi_half / math.sqrt(T)
+            inv_2t = 0.5 / T
+            f1 = inv_2t * f0
+            f2 = 3.0 * inv_2t * f1
+            f3 = 5.0 * inv_2t * f2
+            f4 = 7.0 * inv_2t * f3
+          else:
+            idx = int(T * 20.0 + 0.5)
+            if (idx > 800):
+              idx = 800
+            md = -(T - float(idx) * 0.05)
+            c = tab[idx, 10] * (1.0 / 720.0)
+            c = tab[idx, 9] * (1.0 / 120.0) + md * c
+            c = tab[idx, 8] * (1.0 / 24.0) + md * c
+            c = tab[idx, 7] * (1.0 / 6.0) + md * c
+            c = tab[idx, 6] * 0.5 + md * c
+            c = tab[idx, 5] + md * c
+            f4 = tab[idx, 4] + md * c
+            e_neg = math.exp(-T)
+            two_t = 2.0 * T
+            f3 = (two_t * f4 + e_neg) * (1.0 / 7.0)
+            f2 = (two_t * f3 + e_neg) * 0.2
+            f1 = (two_t * f2 + e_neg) * (1.0 / 3.0)
+            f0 = two_t * f1 + e_neg
+          m10 = m4 * rx; m11 = m4 * ry; m12 = m4 * rz
+          m16 = m7 * ry; m17 = m7 * rz; m18 = ry * m9; m19 = m9 * rz
+          acc_b[i] += (
+            Ck[0] * f0
+            + (Ck[1] + Ck[2] * rx + Ck[3] * ry + Ck[4] * rz) * f1
+            + (Ck[5] + Ck[6] * rx + Ck[7] * ry + Ck[8] * rz + Ck[9] * m4 + Ck[10] * m5 + Ck[11] * m6 + Ck[12] * m7 + Ck[13] * m8 + Ck[14] * m9) * f2
+            + (Ck[15] * m4 + Ck[16] * m5 + Ck[17] * m6 + Ck[18] * m7 + Ck[19] * m8 + Ck[20] * m9
+               + Ck[21] * m10 + Ck[22] * m11 + Ck[23] * m12 + Ck[24] * rx * m7 + Ck[25] * m5 * rz
+               + Ck[26] * rx * m9 + Ck[27] * m16 + Ck[28] * m17 + Ck[29] * m18 + Ck[30] * m19) * f3
+            + (Ck[31] * m10 * rx + Ck[32] * m10 * ry + Ck[33] * m10 * rz + Ck[34] * m4 * m7 + Ck[35] * m4 * m8
+               + Ck[36] * m4 * m9 + Ck[37] * rx * m16 + Ck[38] * rx * m17 + Ck[39] * rx * m18 + Ck[40] * rx * m19
+               + Ck[41] * m7 * m7 + Ck[42] * m16 * rz + Ck[43] * m7 * m9 + Ck[44] * ry * m19 + Ck[45] * m9 * m9) * f4
+          )
+      else:
+        for i in range(blen):
+          rx = Px - xs[b0 + i]
+          ry = Py - ys[b0 + i]
+          rz = Pz - zs[b0 + i]
+          T = zt * (rx * rx + ry * ry + rz * rz)
+          if (T >= 40.0):
+            f0 = sqrt_pi_half / math.sqrt(T)
+            F_loc[0] = f0
+            inv_2t = 0.5 / T
+            fc = f0
+            for n in range(L):
+              fc = float(2 * n + 1) * inv_2t * fc
+              F_loc[n + 1] = fc
+          else:
+            idx = int(T * 20.0 + 0.5)
+            if (idx > 800):
+              idx = 800
+            md = -(T - float(idx) * 0.05)
+            c = tab[idx, L + 6] * (1.0 / 720.0)
+            c = tab[idx, L + 5] * (1.0 / 120.0) + md * c
+            c = tab[idx, L + 4] * (1.0 / 24.0) + md * c
+            c = tab[idx, L + 3] * (1.0 / 6.0) + md * c
+            c = tab[idx, L + 2] * 0.5 + md * c
+            c = tab[idx, L + 1] + md * c
+            fc = tab[idx, L] + md * c
+            F_loc[L] = fc
+            e_neg = math.exp(-T)
+            two_t = 2.0 * T
+            for n in range(L, 0, -1):
+              fc = (two_t * fc + e_neg) / float(2 * n - 1)
+              F_loc[n - 1] = fc
+          acc_b[i] += _esp_nb_poly_dot_point(L, rx, ry, rz, C_poly, k, F_loc, n_starts, p_mono, mono_lxyz, rxp, ryp, rzp)
+
+
+def _esp_nb_eval_poly_bucket_bricks(
+  xs, ys, zs, b_starts, b_ends, br0, br1, L, P_xyz, zeta_arr,
+  C_poly, A_far, bound_by_pow, n_starts, p_mono, p_kpow, mono_lxyz, tab, out_velec
+):
+  nc = zeta_arr.shape[0]
+  acc_b = np.empty(64, dtype=np.float64)
+  F_loc = np.empty(L + 1, dtype=np.float64)
+  rxp = np.empty(L + 1, dtype=np.float64)
+  ryp = np.empty(L + 1, dtype=np.float64)
+  rzp = np.empty(L + 1, dtype=np.float64)
+  rxp[0] = 1.0
+  ryp[0] = 1.0
+  rzp[0] = 1.0
+  inv_r_odd = np.empty(L + 1, dtype=np.float64)
+
+  for br in range(br0, br1):
+    b0 = b_starts[br]
+    b1 = b_ends[br]
+    blen = b1 - b0
+    if (blen <= 0):
+      continue
+    xc = 0.0
+    yc = 0.0
+    zc = 0.0
+    for i in range(blen):
+      xc += xs[b0 + i]
+      yc += ys[b0 + i]
+      zc += zs[b0 + i]
+    inv_bl = 1.0 / float(blen)
+    xc *= inv_bl
+    yc *= inv_bl
+    zc *= inv_bl
+    rmax2 = 0.0
+    for i in range(blen):
+      dx = xs[b0 + i] - xc
+      dy = ys[b0 + i] - yc
+      dz = zs[b0 + i] - zc
+      d2 = dx * dx + dy * dy + dz * dz
+      if (d2 > rmax2):
+        rmax2 = d2
+    r_blk = math.sqrt(rmax2)
+    for i in range(blen):
+      acc_b[i] = 0.0
+    _esp_nb_eval_range_on_brick(
+      xs, ys, zs, b0, blen, xc, yc, zc, r_blk,
+      L, P_xyz, zeta_arr, 0, nc, C_poly, A_far, bound_by_pow,
+      n_starts, p_mono, p_kpow, mono_lxyz, tab,
+      F_loc, rxp, ryp, rzp, inv_r_odd, acc_b
+    )
+    for i in range(blen):
+      out_velec[b0 + i] -= acc_b[i]
+
+
+def _esp_nb_eval_clusters_far_pass(
+  xs, ys, zs, b_starts, b_ends, br0, br1,
+  P_mult, cl_P, cl_rcut, cl_Afar, cl_Afar4, cl_bound,
+  cl_n_starts, cl_p_mono, cl_p_kpow, cl_mono_lxyz,
+  xc_arr, yc_arr, zc_arr, rblk_arr,
+  near_flat, near_offsets, out_velec
+):
+  n_cl = cl_rcut.shape[0]
+  acc_b = np.empty(64, dtype=np.float64)
+  rxp = np.empty(P_mult + 1, dtype=np.float64)
+  ryp = np.empty(P_mult + 1, dtype=np.float64)
+  rzp = np.empty(P_mult + 1, dtype=np.float64)
+  rxp[0] = 1.0
+  ryp[0] = 1.0
+  rzp[0] = 1.0
+  inv_r_odd = np.empty(P_mult + 1, dtype=np.float64)
+
+  n_near_tot = 0
+  near_offsets[0] = 0
+  for idx_loc in range(br1 - br0):
+    br = br0 + idx_loc
+    b0 = b_starts[br]
+    b1 = b_ends[br]
+    blen = b1 - b0
+    if (blen <= 0):
+      xc_arr[idx_loc] = 0.0
+      yc_arr[idx_loc] = 0.0
+      zc_arr[idx_loc] = 0.0
+      rblk_arr[idx_loc] = 0.0
+      near_offsets[idx_loc + 1] = n_near_tot
+      continue
+    xc = 0.0
+    yc = 0.0
+    zc = 0.0
+    for i in range(blen):
+      xc += xs[b0 + i]
+      yc += ys[b0 + i]
+      zc += zs[b0 + i]
+    inv_bl = 1.0 / float(blen)
+    xc *= inv_bl
+    yc *= inv_bl
+    zc *= inv_bl
+    rmax2 = 0.0
+    for i in range(blen):
+      dx = xs[b0 + i] - xc
+      dy = ys[b0 + i] - yc
+      dz = zs[b0 + i] - zc
+      d2 = dx * dx + dy * dy + dz * dz
+      if (d2 > rmax2):
+        rmax2 = d2
+    r_blk = math.sqrt(rmax2)
+    xc_arr[idx_loc] = xc
+    yc_arr[idx_loc] = yc
+    zc_arr[idx_loc] = zc
+    rblk_arr[idx_loc] = r_blk
+
+    for i in range(blen):
+      acc_b[i] = 0.0
+
+    for c in range(n_cl):
+      Px = cl_P[c, 0]
+      Py = cl_P[c, 1]
+      Pz = cl_P[c, 2]
+      dcx = Px - xc
+      dcy = Py - yc
+      dcz = Pz - zc
+      d_min = math.sqrt(dcx * dcx + dcy * dcy + dcz * dcz) - r_blk
+      if (d_min >= cl_rcut[c]):
+        inv_d = 1.0 / d_min
+        inv_dp = inv_d
+        tot_b = 0.0
+        max_pow = -1
+        for kp in range(P_mult + 1):
+          tb = cl_bound[c, kp] * inv_dp
+          tot_b += tb
+          if (tb > 1e-13):
+            max_pow = kp
+          inv_dp *= inv_d
+        if (tot_b <= 1e-13) or (max_pow < 0):
+          continue
+        eff_L = 4 if (max_pow <= 4) else P_mult
+        eff_A = cl_Afar4 if (max_pow <= 4) else cl_Afar
+        _esp_nb_eval_far_center_brick(
+          xs, ys, zs, b0, blen, eff_L, Px, Py, Pz, eff_A, c, max_pow,
+          cl_n_starts, cl_p_mono, cl_p_kpow, cl_mono_lxyz, rxp, ryp, rzp, inv_r_odd, acc_b
+        )
+      else:
+        near_flat[n_near_tot] = c
+        n_near_tot += 1
+
+    for i in range(blen):
+      out_velec[b0 + i] -= acc_b[i]
+    near_offsets[idx_loc + 1] = n_near_tot
+  return n_near_tot
+
+
+def _esp_nb_eval_near_bucket_pass(
+  xs, ys, zs, b_starts, b_ends, br0, br1,
+  xc_arr, yc_arr, zc_arr, rblk_arr,
+  near_flat, near_offsets, L_int, cl_mem_ranges,
+  P_m, z_m, C_m, A_m, bnd_m, n_starts, p_mono, p_kpow, mono_lxyz, tab, out_velec
+):
+  acc_b = np.empty(64, dtype=np.float64)
+  F_loc = np.empty(L_int + 1, dtype=np.float64)
+  rxp = np.empty(L_int + 1, dtype=np.float64)
+  ryp = np.empty(L_int + 1, dtype=np.float64)
+  rzp = np.empty(L_int + 1, dtype=np.float64)
+  rxp[0] = 1.0
+  ryp[0] = 1.0
+  rzp[0] = 1.0
+  inv_r_odd = np.empty(L_int + 1, dtype=np.float64)
+
+  for idx_loc in range(br1 - br0):
+    ns0 = near_offsets[idx_loc]
+    ns1 = near_offsets[idx_loc + 1]
+    if (ns1 <= ns0):
+      continue
+    br = br0 + idx_loc
+    b0 = b_starts[br]
+    b1 = b_ends[br]
+    blen = b1 - b0
+    if (blen <= 0):
+      continue
+    xc = xc_arr[idx_loc]
+    yc = yc_arr[idx_loc]
+    zc = zc_arr[idx_loc]
+    r_blk = rblk_arr[idx_loc]
+    any_eval = False
+    for ii in range(ns0, ns1):
+      c = near_flat[ii]
+      ms = cl_mem_ranges[c, L_int, 0]
+      me = cl_mem_ranges[c, L_int, 1]
+      if (me > ms):
+        if (not any_eval):
+          for i in range(blen):
+            acc_b[i] = 0.0
+          any_eval = True
+        _esp_nb_eval_range_on_brick(
+          xs, ys, zs, b0, blen, xc, yc, zc, r_blk,
+          L_int, P_m, z_m, ms, me, C_m, A_m, bnd_m,
+          n_starts, p_mono, p_kpow, mono_lxyz, tab,
+          F_loc, rxp, ryp, rzp, inv_r_odd, acc_b
+        )
+    if any_eval:
+      for i in range(blen):
+        out_velec[b0 + i] -= acc_b[i]
+
+
+def _get_esp_numba_kernels():
+  global _esp_numba_kernels
+  global _esp_nb_contract_hermite_pairs, _esp_nb_poly_dot_point, _esp_nb_eval_far_center_brick
+  global _esp_nb_eval_range_on_brick, _esp_nb_eval_poly_bucket_bricks
+  global _esp_nb_eval_clusters_far_pass, _esp_nb_eval_near_bucket_pass
+  if (_esp_numba_kernels is not None):
+    return _esp_numba_kernels
+  info = _probe_numba()
+  if (not info['available']):
+    return None
+  numba = info['module']
+
+  def _jit_fn(fn, inline_mode=None):
+    kw = {'nogil': True, 'fastmath': False}
+    if (inline_mode is not None):
+      kw['inline'] = inline_mode
+    try:
+      return numba.njit(cache=True, **kw)(fn)
+    except Exception:
+      return numba.njit(cache=False, **kw)(fn)
+
+  _esp_nb_contract_hermite_pairs = _jit_fn(_esp_nb_contract_hermite_pairs)
+  _esp_nb_poly_dot_point = _jit_fn(_esp_nb_poly_dot_point)
+  _esp_nb_eval_far_center_brick = _jit_fn(_esp_nb_eval_far_center_brick, inline_mode='never')
+  _esp_nb_eval_range_on_brick = _jit_fn(_esp_nb_eval_range_on_brick, inline_mode='never')
+  _esp_nb_eval_poly_bucket_bricks = _jit_fn(_esp_nb_eval_poly_bucket_bricks)
+  _esp_nb_eval_clusters_far_pass = _jit_fn(_esp_nb_eval_clusters_far_pass)
+  _esp_nb_eval_near_bucket_pass = _jit_fn(_esp_nb_eval_near_bucket_pass)
+
+  _esp_numba_kernels = {
+    'contract_hermite_pairs': _esp_nb_contract_hermite_pairs,
+    'eval_poly_bucket_bricks': _esp_nb_eval_poly_bucket_bricks,
+    'eval_clusters_far_pass': _esp_nb_eval_clusters_far_pass,
+    'eval_near_bucket_pass': _esp_nb_eval_near_bucket_pass,
+  }
+  return _esp_numba_kernels
+
+
+def _eval_esp_clusters_numba_bricks(xs, ys, zs, b_starts, b_ends, br0, br1, cl, tab, nk, out_velec):
+  nbr_loc = int(br1 - br0)
+  if (nbr_loc <= 0):
+    return
+  P_mult = int(cl['P_mult'])
+  n_cl = int(cl['n_clusters'])
+  cl_sp = cl['cl_spec']
+  xc_arr = np.empty(nbr_loc, dtype=np.float64)
+  yc_arr = np.empty(nbr_loc, dtype=np.float64)
+  zc_arr = np.empty(nbr_loc, dtype=np.float64)
+  rblk_arr = np.empty(nbr_loc, dtype=np.float64)
+  near_flat = np.empty(nbr_loc * n_cl, dtype=np.int32)
+  near_offsets = np.empty(nbr_loc + 1, dtype=np.int32)
+
+  n_near_tot = int(nk['eval_clusters_far_pass'](
+    xs, ys, zs, b_starts, b_ends, br0, br1,
+    P_mult, cl['cl_P'], cl['cl_rcut'], cl['cl_Afar'], cl['cl_Afar4'], cl['cl_bound'],
+    cl_sp['n_starts'], cl_sp['p_mono'], cl_sp['p_kpow'], cl_sp['mono_lxyz'],
+    xc_arr, yc_arr, zc_arr, rblk_arr,
+    near_flat, near_offsets, out_velec
+  ))
+  if (n_near_tot > 0):
+    fn_near = nk['eval_near_bucket_pass']
+    cl_mem_ranges = cl['cl_mem_ranges']
+    for Lm, mb in sorted(cl['mem_buckets'].items()):
+      msp = mb['spec']
+      fn_near(
+        xs, ys, zs, b_starts, b_ends, br0, br1,
+        xc_arr, yc_arr, zc_arr, rblk_arr,
+        near_flat, near_offsets, int(Lm), cl_mem_ranges,
+        mb['P'], mb['zeta'], mb['C_poly'], mb['A_far'], mb['bound'],
+        msp['n_starts'], msp['p_mono'], msp['p_kpow'], msp['mono_lxyz'],
+        tab, out_velec
+      )
+
+
+def _eval_poly_boys_np_batch(xs, ys, zs, L, P_sub, z_sub, C_sub, A_sub, spec, tab, out_slice, all_far=False):
+  M = xs.size
+  nc = P_sub.shape[0]
+  if (M == 0) or (nc == 0):
+    return
+  kb = min(nc, 256 if (L <= 2) else (128 if (L <= 4) else 64))
+  mono_lxyz = spec['mono_lxyz']
+  p_n = spec['p_n']
+  p_mono = spec['p_mono']
+  npairs = spec['npairs']
+  B_buf = np.empty((npairs, kb, M), dtype=np.float64) if (L >= 1) else None
+  mono_buf = np.empty((mono_lxyz.shape[0], kb, M), dtype=np.float64) if (L >= 3) else None
+
+  for k0 in range(0, nc, kb):
+    k1 = min(nc, k0 + kb)
+    klen = k1 - k0
+    Pk = P_sub[k0:k1]
+    Rx = Pk[:, 0:1] - xs[np.newaxis, :]
+    Ry = Pk[:, 1:2] - ys[np.newaxis, :]
+    Rz = Pk[:, 2:3] - zs[np.newaxis, :]
+    r2 = Rx * Rx + Ry * Ry + Rz * Rz
+
+    if all_far:
+      Ck = A_sub[k0:k1]
+      inv_r = 1.0 / np.sqrt(r2)
+      if (L == 0):
+        out_slice -= np.dot(Ck[:, 0], inv_r)
+        continue
+      inv_r2 = inv_r * inv_r
+      F = [inv_r]
+      for _ in range(1, L + 1):
+        F.append(F[-1] * inv_r2)
+    else:
+      Ck = C_sub[k0:k1]
+      zk = z_sub[k0:k1, np.newaxis]
+      F = _eval_boys_batch_np(zk * r2, L, tab)
+      if (L == 0):
+        out_slice -= np.dot(Ck[:, 0], F[0])
+        continue
+
+    Bv = B_buf[:, :klen, :]
+    if (L == 1):
+      Bv[0] = F[0]
+      np.multiply(Rx, F[1], out=Bv[1])
+      np.multiply(Ry, F[1], out=Bv[2])
+      np.multiply(Rz, F[1], out=Bv[3])
+    elif (L == 2):
+      Bv[0] = F[0]
+      Bv[1] = F[1]
+      np.multiply(Rx, F[1], out=Bv[2])
+      np.multiply(Ry, F[1], out=Bv[3])
+      np.multiply(Rz, F[1], out=Bv[4])
+      np.multiply(Rx, Rx, out=Bv[5]); Bv[5] *= F[2]
+      np.multiply(Rx, Ry, out=Bv[6]); Bv[6] *= F[2]
+      np.multiply(Rx, Rz, out=Bv[7]); Bv[7] *= F[2]
+      np.multiply(Ry, Ry, out=Bv[8]); Bv[8] *= F[2]
+      np.multiply(Ry, Rz, out=Bv[9]); Bv[9] *= F[2]
+      np.multiply(Rz, Rz, out=Bv[10]); Bv[10] *= F[2]
+    else:
+      Mv = mono_buf[:, :klen, :]
+      Mv[1] = Rx
+      Mv[2] = Ry
+      Mv[3] = Rz
+      np.multiply(Rx, Rx, out=Mv[4])
+      np.multiply(Rx, Ry, out=Mv[5])
+      np.multiply(Rx, Rz, out=Mv[6])
+      np.multiply(Ry, Ry, out=Mv[7])
+      np.multiply(Ry, Rz, out=Mv[8])
+      np.multiply(Rz, Rz, out=Mv[9])
+      if (L >= 3):
+        np.multiply(Mv[4], Rx, out=Mv[10])
+        np.multiply(Mv[4], Ry, out=Mv[11])
+        np.multiply(Mv[4], Rz, out=Mv[12])
+        np.multiply(Rx, Mv[7], out=Mv[13])
+        np.multiply(Mv[5], Rz, out=Mv[14])
+        np.multiply(Rx, Mv[9], out=Mv[15])
+        np.multiply(Mv[7], Ry, out=Mv[16])
+        np.multiply(Mv[7], Rz, out=Mv[17])
+        np.multiply(Ry, Mv[9], out=Mv[18])
+        np.multiply(Mv[9], Rz, out=Mv[19])
+      if (L >= 4):
+        np.multiply(Mv[10], Rx, out=Mv[20])
+        np.multiply(Mv[10], Ry, out=Mv[21])
+        np.multiply(Mv[10], Rz, out=Mv[22])
+        np.multiply(Mv[4], Mv[7], out=Mv[23])
+        np.multiply(Mv[4], Mv[8], out=Mv[24])
+        np.multiply(Mv[4], Mv[9], out=Mv[25])
+        np.multiply(Rx, Mv[16], out=Mv[26])
+        np.multiply(Rx, Mv[17], out=Mv[27])
+        np.multiply(Rx, Mv[18], out=Mv[28])
+        np.multiply(Rx, Mv[19], out=Mv[29])
+        np.multiply(Mv[7], Mv[7], out=Mv[30])
+        np.multiply(Mv[16], Rz, out=Mv[31])
+        np.multiply(Mv[7], Mv[9], out=Mv[32])
+        np.multiply(Ry, Mv[19], out=Mv[33])
+        np.multiply(Mv[9], Mv[9], out=Mv[34])
+      if (L >= 5):
+        xp = [None, Rx]
+        yp = [None, Ry]
+        zp = [None, Rz]
+        for _ in range(2, L + 1):
+          xp.append(xp[-1] * Rx)
+          yp.append(yp[-1] * Ry)
+          zp.append(zp[-1] * Rz)
+        for mi in range(35, mono_lxyz.shape[0]):
+          lx, ly, lz = int(mono_lxyz[mi, 0]), int(mono_lxyz[mi, 1]), int(mono_lxyz[mi, 2])
+          if (ly == 0) and (lz == 0):
+            Mv[mi] = xp[lx]
+          elif (lx == 0) and (lz == 0):
+            Mv[mi] = yp[ly]
+          elif (lx == 0) and (ly == 0):
+            Mv[mi] = zp[lz]
+          elif (lz == 0):
+            np.multiply(xp[lx], yp[ly], out=Mv[mi])
+          elif (ly == 0):
+            np.multiply(xp[lx], zp[lz], out=Mv[mi])
+          elif (lx == 0):
+            np.multiply(yp[ly], zp[lz], out=Mv[mi])
+          else:
+            np.multiply(xp[lx], yp[ly], out=Mv[mi])
+            Mv[mi] *= zp[lz]
+      for pi in range(npairs):
+        fn_arr = F[int(p_n[pi])]
+        mi = int(p_mono[pi])
+        if (mi == 0):
+          Bv[pi] = fn_arr
+        else:
+          np.multiply(Mv[mi], fn_arr, out=Bv[pi])
+
+    B_2d = Bv.reshape(npairs * klen, M) if (klen == kb) else np.ascontiguousarray(Bv).reshape(npairs * klen, M)
+    Ck_flat = np.ascontiguousarray(Ck.T).ravel()
+    out_slice -= np.dot(Ck_flat, B_2d)
+
+
+def _eval_esp_plan_np_bricks(xs, ys, zs, b_starts, b_ends, br0, br1, plan, tab, out_velec):
+  direct = plan['direct']
+  cl = plan['clusters']
+
+  for br in range(br0, br1):
+    b0 = int(b_starts[br])
+    b1 = int(b_ends[br])
+    if (b1 <= b0):
+      continue
+    xb = xs[b0:b1]
+    yb = ys[b0:b1]
+    zb = zs[b0:b1]
+    ob = out_velec[b0:b1]
+    xc = float(np.mean(xb))
+    yc = float(np.mean(yb))
+    zc = float(np.mean(zb))
+    r_blk = math.sqrt(float(np.max((xb - xc) ** 2 + (yb - yc) ** 2 + (zb - zc) ** 2)))
+    c_blk = np.array([xc, yc, zc], dtype=np.float64)
+
+    for L, db in direct.items():
+      d_min = np.sqrt(np.sum((db['P'] - c_blk[np.newaxis, :]) ** 2, axis=1)) - r_blk
+      far_m = (d_min > 0.0) & ((db['zeta'] * d_min * d_min) >= 40.0)
+      if np.all(far_m):
+        _eval_poly_boys_np_batch(xb, yb, zb, L, db['P'], None, None, db['A_far'], db['spec'], tab, ob, all_far=True)
+      elif (not np.any(far_m)):
+        _eval_poly_boys_np_batch(xb, yb, zb, L, db['P'], db['zeta'], db['C_poly'], None, db['spec'], tab, ob, all_far=False)
+      else:
+        near_m = ~far_m
+        _eval_poly_boys_np_batch(xb, yb, zb, L, db['P'][far_m], None, None, db['A_far'][far_m], db['spec'], tab, ob, all_far=True)
+        _eval_poly_boys_np_batch(xb, yb, zb, L, db['P'][near_m], db['zeta'][near_m], db['C_poly'][near_m], None, db['spec'], tab, ob, all_far=False)
+
+    if (cl is not None) and (cl['n_clusters'] > 0):
+      dc_cl = np.sqrt(np.sum((cl['cl_P'] - c_blk[np.newaxis, :]) ** 2, axis=1)) - r_blk
+      far_cl = (dc_cl >= cl['cl_rcut'])
+      if np.any(far_cl):
+        far_idx = np.flatnonzero(far_cl)
+        inv_d = 1.0 / dc_cl[far_idx]
+        bnd_f = cl['cl_bound'][far_idx]
+        P_m = int(cl['P_mult'])
+        pows = np.arange(1, P_m + 2, dtype=np.float64)[np.newaxis, :]
+        terms = bnd_f * (inv_d[:, np.newaxis] ** pows)
+        keep_f = (np.sum(terms, axis=1) > 1e-13)
+        if np.any(keep_f):
+          far_act = far_idx[keep_f]
+          terms_act = terms[keep_f]
+          hi_ord = np.any(terms_act[:, 5:] > 1e-13, axis=1) if (P_m > 4) else np.zeros(far_act.size, dtype=bool)
+          lo_idx = far_act[~hi_ord]
+          hi_idx = far_act[hi_ord]
+          if (lo_idx.size > 0):
+            _eval_poly_boys_np_batch(
+              xb, yb, zb, 4, cl['cl_P'][lo_idx], None, None,
+              cl['cl_Afar4'][lo_idx], cl['cl_spec4'], tab, ob, all_far=True
+            )
+          if (hi_idx.size > 0):
+            _eval_poly_boys_np_batch(
+              xb, yb, zb, P_m, cl['cl_P'][hi_idx], None, None,
+              cl['cl_Afar'][hi_idx], cl['cl_spec'], tab, ob, all_far=True
+            )
+      near_idx = np.flatnonzero(~far_cl)
+      if (near_idx.size > 0):
+        ranges = cl['cl_mem_ranges'][near_idx]
+        for Lm, mb in cl['mem_buckets'].items():
+          r_L = ranges[:, Lm, :]
+          non_empty = r_L[r_L[:, 1] > r_L[:, 0]]
+          if (non_empty.shape[0] == 0):
+            continue
+          sel = np.concatenate([np.arange(s, e, dtype=np.intp) for s, e in non_empty])
+          Pm_s = mb['P'][sel]
+          zm_s = mb['zeta'][sel]
+          d_min = np.sqrt(np.sum((Pm_s - c_blk[np.newaxis, :]) ** 2, axis=1)) - r_blk
+          far_m = (d_min > 0.0) & ((zm_s * d_min * d_min) >= 40.0)
+          if np.all(far_m):
+            _eval_poly_boys_np_batch(xb, yb, zb, Lm, Pm_s, None, None, mb['A_far'][sel], mb['spec'], tab, ob, all_far=True)
+          elif (not np.any(far_m)):
+            _eval_poly_boys_np_batch(xb, yb, zb, Lm, Pm_s, zm_s, mb['C_poly'][sel], None, mb['spec'], tab, ob, all_far=False)
+          else:
+            near_m = ~far_m
+            f_sel = sel[far_m]
+            n_sel = sel[near_m]
+            _eval_poly_boys_np_batch(xb, yb, zb, Lm, mb['P'][f_sel], None, None, mb['A_far'][f_sel], mb['spec'], tab, ob, all_far=True)
+            _eval_poly_boys_np_batch(xb, yb, zb, Lm, mb['P'][n_sel], mb['zeta'][n_sel], mb['C_poly'][n_sel], None, mb['spec'], tab, ob, all_far=False)
+
+
+def _eval_esp_bucket_np_slice(xs, ys, zs, L, P_xyz, zeta_arr, D_mat, triples, tab, out_slice):
+  C_poly, A_far, _, spec = _pretransform_poly_boys(int(L), zeta_arr, D_mat)
+  _eval_poly_boys_np_batch(xs, ys, zs, int(L), P_xyz, zeta_arr, C_poly, A_far, spec, tab, out_slice, all_far=False)
+
+
+def _eval_esp_bucket_gpu_chunk(gpu, xs_g, ys_g, zs_g, L, P_g, z_g, C_poly_g, spec, tab_g, out_g):
+  M = int(xs_g.shape[0])
+  if (M == 0):
+    return
+  nc = int(z_g.shape[0])
+  target_elems = 4194304 if (L <= 2) else (2097152 if (L <= 4) else 1048576)
+  kb = max(128, min(nc, target_elems // M))
+  mono_lxyz = spec['mono_lxyz']
+  p_n = spec['p_n']
+  p_mono = spec['p_mono']
+  npairs = spec['npairs']
+
+  for k0 in range(0, nc, kb):
+    k1 = min(nc, k0 + kb)
+    klen = k1 - k0
+    Pk = P_g[k0:k1]
+    zk = z_g[k0:k1, None]
+    Ck = C_poly_g[k0:k1]
+    Rx = Pk[:, 0:1] - xs_g[None, :]
+    Ry = Pk[:, 1:2] - ys_g[None, :]
+    Rz = Pk[:, 2:3] - zs_g[None, :]
+    T_g = zk * (Rx * Rx + Ry * Ry + Rz * Rz)
+    F = _eval_boys_batch_gpu(gpu, T_g, L, tab_g)
+
+    if (L == 0):
+      out_g -= gpu.matmul(Ck[:, 0:1].T, F[0])[0]
+      continue
+    if (L == 1):
+      B_cat = gpu.cat((F[0], Rx * F[1], Ry * F[1], Rz * F[1]), axis=0)
+    elif (L == 2):
+      B_cat = gpu.cat((
+        F[0],
+        F[1], Rx * F[1], Ry * F[1], Rz * F[1],
+        (Rx * Rx) * F[2], (Rx * Ry) * F[2], (Rx * Rz) * F[2],
+        (Ry * Ry) * F[2], (Ry * Rz) * F[2], (Rz * Rz) * F[2],
+      ), axis=0)
+    else:
+      ones_g = gpu.ones((klen, M), dtype='float64')
+      xp = [ones_g, Rx]
+      yp = [ones_g, Ry]
+      zp = [ones_g, Rz]
+      for _ in range(2, L + 1):
+        xp.append(xp[-1] * Rx)
+        yp.append(yp[-1] * Ry)
+        zp.append(zp[-1] * Rz)
+      blocks = []
+      for pi in range(npairs):
+        mi = int(p_mono[pi])
+        lx, ly, lz = int(mono_lxyz[mi, 0]), int(mono_lxyz[mi, 1]), int(mono_lxyz[mi, 2])
+        fn_g = F[int(p_n[pi])]
+        if (lx == 0) and (ly == 0) and (lz == 0):
+          blocks.append(fn_g)
+        else:
+          blocks.append((xp[lx] * yp[ly] * zp[lz]) * fn_g)
+      B_cat = gpu.cat(blocks, axis=0)
+    Ck_row = gpu.contiguous(Ck.T).reshape((1, npairs * klen))
+    out_g -= gpu.matmul(Ck_row, B_cat)[0]
+
+
+def _eval_esp_nuclear(centers, x_flat, y_flat, z_flat):
+  out = np.zeros(x_flat.size, dtype=np.float64)
+  if (centers is None) or (x_flat.size == 0):
+    return out
+  q_list = []
+  xyz_list = []
+  for c in centers:
+    q = float(c.get('charge', c.get('Z', 0.0)))
+    if (abs(q) > 1e-12):
+      q_list.append(q)
+      xyz_list.append(c['xyz'])
+  if (not q_list):
+    return out
+  q_arr = np.array(q_list, dtype=np.float64)
+  c_xyz = np.array(xyz_list, dtype=np.float64)
+  chunk = 32768
+  for p0 in range(0, x_flat.size, chunk):
+    p1 = min(x_flat.size, p0 + chunk)
+    dx = x_flat[np.newaxis, p0:p1] - c_xyz[:, 0:1]
+    dy = y_flat[np.newaxis, p0:p1] - c_xyz[:, 1:2]
+    dz = z_flat[np.newaxis, p0:p1] - c_xyz[:, 2:3]
+    r = np.sqrt(np.maximum(dx * dx + dy * dy + dz * dz, 1e-4))
+    out[p0:p1] = np.dot(q_arr, 1.0 / r)
+  return out
+
+
+def eval_esp_nuclear(centers, x, y, z):
+  out_shape = np.asarray(x).shape
+  xf = np.ascontiguousarray(np.asarray(x, dtype=np.float64).ravel())
+  yf = np.ascontiguousarray(np.asarray(y, dtype=np.float64).ravel())
+  zf = np.ascontiguousarray(np.asarray(z, dtype=np.float64).ravel())
+  return _eval_esp_nuclear(centers, xf, yf, zf).reshape(out_shape)
+
+
+def eval_esp(orb, x, y, z, mask=None, include_nuc=True, precomp=None, callback=None, interrupt=False):
+  from itertools import zip_longest
+  out_shape = x.shape
+  x_flat = np.ascontiguousarray(np.asarray(x, dtype=np.float64).ravel())
+  y_flat = np.ascontiguousarray(np.asarray(y, dtype=np.float64).ravel())
+  z_flat = np.ascontiguousarray(np.asarray(z, dtype=np.float64).ravel())
+  npts = x_flat.size
+  if (npts == 0):
+    return np.zeros(out_shape, dtype=np.float64)
+
+  if orb.MO_b:
+    MO_list = [j for i in zip_longest(orb.MO_a, orb.MO_b) for j in i]
+  else:
+    MO_list = orb.MO
+
+  denshash = None
+  if (precomp is not None):
+    denscache = precomp[1]
+    if (denscache is not None) and (denscache.shape[1] == npts + 1):
+      denshash = _compute_dens_hash(
+        MO_list, mask, False, False, False,
+        esp=True, include_nuc=bool(include_nuc), centers=orb.centers
+      )
+      denslist = precomp[0]
+      try:
+        idx = [i[0] for i in denslist].index(denshash)
+      except ValueError:
+        pass
+      else:
+        pos = denslist.pop(idx)
+        orb.total_occup = float(denscache[pos[1], 0])
+        cached_esp = np.array(denscache[pos[1], 1:], dtype=np.float64, copy=True)
+        denslist.append(pos)
+        return cached_esp.reshape(out_shape)
+
+  occups, coeffs_sorted = orb.extract_density_mos(mask=mask)
+  orb.total_occup = float(np.sum(occups)) if (occups.size > 0) else 0.0
+
+  _notify_status(callback, 'Preparing ESP integrals...')
+  hdata = build_esp_hermite_data(orb, occups, coeffs_sorted)
+  if bool(interrupt):
+    return np.zeros(out_shape, dtype=np.float64)
+
+  out = _eval_esp_nuclear(orb.centers, x_flat, y_flat, z_flat) if include_nuc else np.zeros(npts, dtype=np.float64)
+  buckets = hdata['buckets']
+  if (not buckets):
+    return out.reshape(out_shape)
+
+  plan = _build_esp_eval_plan(hdata)
+  tab = _get_boys_table(max(int(hdata['max_L']), _ESP_P_MULT))
+  backend = resolve_backend()
+  threads = _config['threads']
+
+  if (backend == 'cupy') and (npts >= 64):
+    cp = _probe_cupy()['module']
+    k_poly, k_clus = _get_esp_cuda_kernels(cp)
+    tab_g, dir_gpu, cl_gpu = _get_cupy_esp_plan(hdata, cp, tab)
+    tab_cols = np.int32(tab_g.shape[1])
+    chunk = 131072
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    blk = 128
+    for ci, p0 in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        return np.zeros(out_shape, dtype=np.float64)
+      _notify_status(callback, 'Computing ESP (GPU): {0}/{1} ...'.format(ci, nchunks))
+      p1 = min(npts, p0 + chunk)
+      clen = p1 - p0
+      perm_c, b_st_c, b_en_c = _build_3d_voxel_bricks(x_flat[p0:p1], y_flat[p0:p1], z_flat[p0:p1], target_pts=96, max_pts=128)
+      if (perm_c is not None):
+        xs_c = np.ascontiguousarray(x_flat[p0:p1][perm_c], dtype=np.float64)
+        ys_c = np.ascontiguousarray(y_flat[p0:p1][perm_c], dtype=np.float64)
+        zs_c = np.ascontiguousarray(z_flat[p0:p1][perm_c], dtype=np.float64)
+      else:
+        xs_c = x_flat[p0:p1]
+        ys_c = y_flat[p0:p1]
+        zs_c = z_flat[p0:p1]
+      grd_poly = (clen + blk - 1) // blk
+      xs_g = cp.asarray(xs_c, dtype=cp.float64)
+      ys_g = cp.asarray(ys_c, dtype=cp.float64)
+      zs_g = cp.asarray(zs_c, dtype=cp.float64)
+      ve_g = cp.zeros(clen, dtype=cp.float64)
+      for L_i, nc_i, npairs_i, nmono_i, Pg, zg, Cg, nsg, pmg, mlg in dir_gpu:
+        k_poly(
+          (grd_poly,), (blk,),
+          (
+            xs_g, ys_g, zs_g, np.int32(clen), np.int32(L_i), np.int32(nc_i),
+            np.int32(npairs_i), np.int32(nmono_i), Pg, zg, Cg, nsg, pmg, mlg,
+            tab_g, tab_cols, ve_g
+          )
+        )
+      if (cl_gpu is not None) and (b_st_c.size > 0):
+        bst_g = cp.asarray(b_st_c, dtype=cp.int32)
+        ben_g = cp.asarray(b_en_c, dtype=cp.int32)
+        k_clus(
+          (int(b_st_c.size),), (blk,),
+          (
+            xs_g, ys_g, zs_g, bst_g, ben_g,
+            np.int32(cl_gpu['P_mult']), np.int32(cl_gpu['n_clusters']),
+            np.int32(cl_gpu['cl_npairs']), np.int32(cl_gpu['cl_nmono']),
+            cl_gpu['cl_P'], cl_gpu['cl_rcut'], cl_gpu['cl_Afar'],
+            cl_gpu['cl_Afar4'], cl_gpu['cl_bound'],
+            cl_gpu['cl_n_starts'], cl_gpu['cl_p_mono'], cl_gpu['cl_mono_lxyz'],
+            np.int32(cl_gpu['max_mem_L']), cl_gpu['cl_mem_ranges'],
+            cl_gpu['mem_P_ptrs'], cl_gpu['mem_z_ptrs'], cl_gpu['mem_C_ptrs'],
+            cl_gpu['mem_npairs_arr'], cl_gpu['mem_nstarts_ptrs'],
+            cl_gpu['mem_pmono_ptrs'], cl_gpu['mem_lxyz_ptrs'],
+            tab_g, tab_cols, ve_g
+          )
+        )
+      ve_h = ve_g.get()
+      if (perm_c is not None):
+        out[p0:p1][perm_c] += ve_h
+      else:
+        out[p0:p1] += ve_h
+  elif (backend == 'torch') and (npts >= 64):
+    gpu = _GPUAdapter('torch')
+    g_cache = hdata.setdefault('_gpu_cache', {})
+    cached_g = g_cache.get('torch_poly')
+    if (cached_g is None):
+      tab_g = gpu.asarray(tab, 'float64')
+      gpu_buckets = []
+      for L, b in sorted(buckets.items()):
+        C_p, _, _, sp = _pretransform_poly_boys(int(L), b['zeta'], b['D'])
+        gpu_buckets.append((int(L), gpu.asarray(b['P'], 'float64'), gpu.asarray(b['zeta'], 'float64'), gpu.asarray(C_p, 'float64'), sp))
+      g_cache['torch_poly'] = (tab_g, gpu_buckets)
+    else:
+      tab_g, gpu_buckets = cached_g
+    chunk = 16384
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    for ci, p0 in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        return np.zeros(out_shape, dtype=np.float64)
+      _notify_status(callback, 'Computing ESP: {0}/{1} ...'.format(ci, nchunks))
+      p1 = min(npts, p0 + chunk)
+      xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
+      ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
+      zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
+      ve_g = gpu.zeros((p1 - p0,), 'float64')
+      for L, P_g, z_g, C_g, sp in gpu_buckets:
+        _eval_esp_bucket_gpu_chunk(gpu, xs_g, ys_g, zs_g, L, P_g, z_g, C_g, sp, tab_g, ve_g)
+      out[p0:p1] += gpu.to_numpy(ve_g)
+  elif (backend == 'numba'):
+    nk = _get_esp_numba_kernels()
+    fn_poly = nk['eval_poly_bucket_bricks']
+    nb_direct = [
+      (int(L), db['P'], db['zeta'], db['C_poly'], db['A_far'], db['bound'],
+       db['spec']['n_starts'], db['spec']['p_mono'], db['spec']['p_kpow'], db['spec']['mono_lxyz'])
+      for L, db in sorted(plan['direct'].items())
+    ]
+    cl_data = plan['clusters']
+    chunk = 65536
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    for ci, start in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        return np.zeros(out_shape, dtype=np.float64)
+      _notify_status(callback, 'Computing ESP: {0}/{1} ...'.format(ci, nchunks))
+      end = min(npts, start + chunk)
+      slen = end - start
+      perm_c, b_st_c, b_en_c = _build_3d_voxel_bricks(x_flat[start:end], y_flat[start:end], z_flat[start:end], target_pts=48, max_pts=64)
+      if (perm_c is not None):
+        xs_c = np.ascontiguousarray(x_flat[start:end][perm_c], dtype=np.float64)
+        ys_c = np.ascontiguousarray(y_flat[start:end][perm_c], dtype=np.float64)
+        zs_c = np.ascontiguousarray(z_flat[start:end][perm_c], dtype=np.float64)
+      else:
+        xs_c = x_flat[start:end]
+        ys_c = y_flat[start:end]
+        zs_c = z_flat[start:end]
+      ve_c = np.zeros(slen, dtype=np.float64)
+      nbricks = int(b_st_c.size)
+      if (threads <= 1) or (nbricks <= 4):
+        for L_i, Pb, zb, Cb, Ab, bnd_b, nsb, pmb, pkb, mlb in nb_direct:
+          fn_poly(xs_c, ys_c, zs_c, b_st_c, b_en_c, 0, nbricks, L_i, Pb, zb, Cb, Ab, bnd_b, nsb, pmb, pkb, mlb, tab, ve_c)
+        if (cl_data is not None) and (cl_data['n_clusters'] > 0):
+          _eval_esp_clusters_numba_bricks(xs_c, ys_c, zs_c, b_st_c, b_en_c, 0, nbricks, cl_data, tab, nk, ve_c)
+      else:
+        br_blk = max(4, (nbricks + 2 * threads - 1) // (2 * threads))
+        def _nb_br_slice(br0, br1, _xs=xs_c, _ys=ys_c, _zs=zs_c, _bst=b_st_c, _ben=b_en_c, _ve=ve_c):
+          for L_i, Pb, zb, Cb, Ab, bnd_b, nsb, pmb, pkb, mlb in nb_direct:
+            fn_poly(_xs, _ys, _zs, _bst, _ben, br0, br1, L_i, Pb, zb, Cb, Ab, bnd_b, nsb, pmb, pkb, mlb, tab, _ve)
+          if (cl_data is not None) and (cl_data['n_clusters'] > 0):
+            _eval_esp_clusters_numba_bricks(_xs, _ys, _zs, _bst, _ben, br0, br1, cl_data, tab, nk, _ve)
+        ok = _run_numpy_slices(nbricks, threads, _nb_br_slice, interrupt=interrupt, blk=br_blk, use_blas=False)
+        if (not ok):
+          return np.zeros(out_shape, dtype=np.float64)
+      if (perm_c is not None):
+        out[start:end][perm_c] += ve_c
+      else:
+        out[start:end] += ve_c
+  else:
+    chunk = 65536
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    for ci, start in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        return np.zeros(out_shape, dtype=np.float64)
+      _notify_status(callback, 'Computing ESP: {0}/{1} ...'.format(ci, nchunks))
+      end = min(npts, start + chunk)
+      slen = end - start
+      perm_c, b_st_c, b_en_c = _build_3d_voxel_bricks(x_flat[start:end], y_flat[start:end], z_flat[start:end], target_pts=125, max_pts=216)
+      if (perm_c is not None):
+        xs_c = np.ascontiguousarray(x_flat[start:end][perm_c], dtype=np.float64)
+        ys_c = np.ascontiguousarray(y_flat[start:end][perm_c], dtype=np.float64)
+        zs_c = np.ascontiguousarray(z_flat[start:end][perm_c], dtype=np.float64)
+      else:
+        xs_c = x_flat[start:end]
+        ys_c = y_flat[start:end]
+        zs_c = z_flat[start:end]
+      ve_c = np.zeros(slen, dtype=np.float64)
+      nbricks = int(b_st_c.size)
+      if (threads <= 1) or (nbricks <= 2):
+        with _limit_blas_threads(1):
+          _eval_esp_plan_np_bricks(xs_c, ys_c, zs_c, b_st_c, b_en_c, 0, nbricks, plan, tab, ve_c)
+      else:
+        br_blk = max(2, (nbricks + 2 * threads - 1) // (2 * threads))
+        def _np_br_slice(br0, br1, _xs=xs_c, _ys=ys_c, _zs=zs_c, _bst=b_st_c, _ben=b_en_c, _ve=ve_c):
+          _eval_esp_plan_np_bricks(_xs, _ys, _zs, _bst, _ben, br0, br1, plan, tab, _ve)
+        ok = _run_numpy_slices(nbricks, threads, _np_br_slice, interrupt=interrupt, blk=br_blk, use_blas=True)
+        if (not ok):
+          return np.zeros(out_shape, dtype=np.float64)
+      if (perm_c is not None):
+        out[start:end][perm_c] += ve_c
+      else:
+        out[start:end] += ve_c
+
+  if (denshash is not None) and (not bool(interrupt)):
+    denslist = precomp[0]
+    denscache = precomp[1]
+    pos = denslist.pop(0)[1]
+    denscache[pos, 0] = orb.total_occup
+    denscache[pos, 1:] = out
+    denslist.append([denshash, pos])
+
+  return out.reshape(out_shape)
+
+
+def eval_grid_esp_fft(rho_3d, r0, step_matrix, centers=None, include_nuc=True):
+  rho = np.asarray(rho_3d, dtype=np.float64)
+  nx, ny, nz = rho.shape
+  A = np.asarray(step_matrix, dtype=np.float64)
+  r0_v = np.asarray(r0, dtype=np.float64)
+  dv = abs(float(np.linalg.det(A)))
+  if (dv <= 0.0) or (rho.size == 0):
+    return np.zeros_like(rho)
+
+  mx, my, mz = 2 * nx, 2 * ny, 2 * nz
+  ix = np.fft.fftfreq(mx, d=1.0 / float(mx))
+  iy = np.fft.fftfreq(my, d=1.0 / float(my))
+  iz = np.arange(mz // 2 + 1, dtype=np.float64)
+
+  # Build physical displacement vectors dr = A @ [di, dj, dk] on half-z grid (since |A @ [-n]| == |A @ [n]|, wait:
+  # for non-orthogonal A, |-di*a1 + dj*a2 + dk*a3| != |di*a1 + dj*a2 + dk*a3| when dk > 0 and di != 0!
+  # So build full (mx, my, mz) kernel for exactness on arbitrary skewed/sheared grids!)
+  iz_full = np.fft.fftfreq(mz, d=1.0 / float(mz))
+  dx = (
+    A[0, 0] * ix[:, np.newaxis, np.newaxis]
+    + A[0, 1] * iy[np.newaxis, :, np.newaxis]
+    + A[0, 2] * iz_full[np.newaxis, np.newaxis, :]
+  )
+  dy = (
+    A[1, 0] * ix[:, np.newaxis, np.newaxis]
+    + A[1, 1] * iy[np.newaxis, :, np.newaxis]
+    + A[1, 2] * iz_full[np.newaxis, np.newaxis, :]
+  )
+  dz = (
+    A[2, 0] * ix[:, np.newaxis, np.newaxis]
+    + A[2, 1] * iy[np.newaxis, :, np.newaxis]
+    + A[2, 2] * iz_full[np.newaxis, np.newaxis, :]
+  )
+  dist = np.sqrt(dx * dx + dy * dy + dz * dz)
+  dist[0, 0, 0] = 1.0
+  K = dv / dist
+  # Self-voxel potential: exact average of 1/r over equal-volume sphere (9*pi/2)^(1/3) * dv^(2/3)
+  K[0, 0, 0] = ((4.5 * math.pi) ** (1.0 / 3.0)) * (dv ** (2.0 / 3.0))
+
+  rho_pad = np.zeros((mx, my, mz), dtype=np.float64)
+  rho_pad[:nx, :ny, :nz] = rho
+  v_elec = -np.fft.irfftn(np.fft.rfftn(rho_pad) * np.fft.rfftn(K), s=(mx, my, mz))[:nx, :ny, :nz]
+
+  if (not include_nuc) or (centers is None):
+    return v_elec
+
+  gx = np.arange(nx, dtype=np.float64)[:, np.newaxis, np.newaxis]
+  gy = np.arange(ny, dtype=np.float64)[np.newaxis, :, np.newaxis]
+  gz = np.arange(nz, dtype=np.float64)[np.newaxis, np.newaxis, :]
+  wx = r0_v[0] + A[0, 0] * gx + A[0, 1] * gy + A[0, 2] * gz
+  wy = r0_v[1] + A[1, 0] * gx + A[1, 1] * gy + A[1, 2] * gz
+  wz = r0_v[2] + A[2, 0] * gx + A[2, 1] * gy + A[2, 2] * gz
+  v_nuc = _eval_esp_nuclear(centers, wx.ravel(), wy.ravel(), wz.ravel()).reshape((nx, ny, nz))
+  return v_elec + v_nuc

@@ -532,32 +532,50 @@
        </property>
        <layout class="QVBoxLayout">
         <item>
-         <layout class="QHBoxLayout" stretch="0,0,0,0,0,1,0,0">
+         <layout class="QHBoxLayout" stretch="0,0,1,0,0">
           <item>
-           <widget class="QLabel" name="typeLabel">
-            <property name="text">
-             <string>Type:</string>
-            </property>
-           </widget>
-          </item>
-          <item>
-           <spacer>
-            <property name="orientation">
-             <enum>Qt::Horizontal</enum>
-            </property>
-            <property name="sizeType">
-             <enum>QSizePolicy::Fixed</enum>
-            </property>
-            <property name="sizeHint" stdset="0">
-             <size>
-              <width>10</width>
-              <height>0</height>
-             </size>
-            </property>
-           </spacer>
-          </item>
-          <item>
-           <widget class="QFrame" name="typeGroup">
+           <widget class="QFrame" name="typeContainer">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="typeLabel">
+               <property name="text">
+                <string>Type:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <spacer>
+               <property name="orientation">
+                <enum>Qt::Horizontal</enum>
+               </property>
+               <property name="sizeType">
+                <enum>QSizePolicy::Fixed</enum>
+               </property>
+               <property name="sizeHint" stdset="0">
+                <size>
+                 <width>10</width>
+                 <height>0</height>
+                </size>
+               </property>
+              </spacer>
+             </item>
+             <item>
+              <widget class="QFrame" name="typeGroup">
             <layout class="QHBoxLayout">
              <property name="spacing">
               <number>6</number>
@@ -781,6 +799,238 @@
             </property>
            </widget>
           </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QFrame" name="espMapGroup">
+         <layout class="QHBoxLayout">
+          <property name="spacing">
+           <number>8</number>
+          </property>
+          <property name="leftMargin">
+           <number>0</number>
+          </property>
+          <property name="topMargin">
+           <number>0</number>
+          </property>
+          <property name="rightMargin">
+           <number>0</number>
+          </property>
+          <property name="bottomMargin">
+           <number>0</number>
+          </property>
+          <item>
+           <widget class="QFrame" name="espSourceGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>4</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="espSourceLabel">
+               <property name="text">
+                <string>Color by:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="espSourceButton">
+               <property name="maximumSize">
+                <size>
+                 <width>175</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Color the density isosurface by electrostatic potential or an external grid file</string>
+               </property>
+               <property name="whatsThis">
+                <string>Select whether to color the electron density isosurface uniformly (None), by its electrostatic potential (ESP), or by volumetric values interpolated from an external cube, grid, or luscus file.</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QComboBox" name="espPaletteButton">
+            <property name="toolTip">
+             <string>Color palette for surface color mapping</string>
+            </property>
+            <property name="whatsThis">
+             <string>Select the color palette used to map values onto the density isosurface (Red–White–Blue uses the chemistry convention with red for negative/electron-rich and blue for positive/electron-poor regions; Texture interpolates the three colors configured in the Texture window).</string>
+            </property>
+            <item>
+             <property name="text">
+              <string>Red–White–Blue</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>Rainbow</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>Texture</string>
+             </property>
+            </item>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="espInvertBox">
+            <property name="toolTip">
+             <string>Invert the color palette</string>
+            </property>
+            <property name="whatsThis">
+             <string>Reverse the order of colors in the selected palette (for example, switching Red–White–Blue to Blue–White–Red).</string>
+            </property>
+            <property name="layoutDirection">
+             <enum>Qt::RightToLeft</enum>
+            </property>
+            <property name="text">
+             <string>Invert:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QFrame" name="espRangeGroup">
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>4</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="espRangeLabel">
+               <property name="text">
+                <string>Range:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLineEdit" name="espMinBox">
+               <property name="enabled">
+                <bool>false</bool>
+               </property>
+               <property name="minimumSize">
+                <size>
+                 <width>68</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>68</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Minimum value for color scale</string>
+               </property>
+               <property name="whatsThis">
+                <string>Lower bound of the surface color scale (in atomic units). Uncheck Auto to edit manually.</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLabel" name="espDashLabel">
+               <property name="text">
+                <string>–</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLineEdit" name="espMaxBox">
+               <property name="enabled">
+                <bool>false</bool>
+               </property>
+               <property name="minimumSize">
+                <size>
+                 <width>68</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>68</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Maximum value for color scale</string>
+               </property>
+               <property name="whatsThis">
+                <string>Upper bound of the surface color scale (in atomic units). Uncheck Auto to edit manually.</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QCheckBox" name="espAutoBox">
+               <property name="toolTip">
+                <string>Automatically set symmetric color scale range</string>
+               </property>
+               <property name="whatsThis">
+                <string>If checked, the color scale range is set automatically (symmetric around 0.0) from the values on the current density surface, and the manual range boxes are disabled.</string>
+               </property>
+               <property name="layoutDirection">
+                <enum>Qt::RightToLeft</enum>
+               </property>
+               <property name="text">
+                <string>Auto:</string>
+               </property>
+               <property name="checked">
+                <bool>true</bool>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="espBarBox">
+            <property name="toolTip">
+             <string>Show/hide the color scale legend</string>
+            </property>
+            <property name="whatsThis">
+             <string>If checked, a color bar legend for the mapped surface values is displayed in the 3D view.</string>
+            </property>
+            <property name="layoutDirection">
+             <enum>Qt::RightToLeft</enum>
+            </property>
+            <property name="text">
+             <string>Bar:</string>
+            </property>
+            <property name="checked">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
           <item>
            <spacer>
             <property name="orientation">

@@ -879,6 +879,8 @@ class TextureDock(QDockWidget):
       except AttributeError:
         pass
     self._notify_qtaim_texture()
+    if hasattr(self.parent(), 'sync_esp_texture_colors'):
+      self.parent().sync_esp_texture_colors()
     self.parent().vtk_update()
 
   def show_transparency_warning(self):

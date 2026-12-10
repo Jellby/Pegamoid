@@ -229,6 +229,9 @@ class TakeScreenshot(QDialog):
     orig_lapl_ps = None
     orig_grad_lw = None
     orig_box_lw = None
+    orig_bar_tfs = None
+    orig_bar_lfs = None
+    orig_bar_mw = None
 
     w = vtk.vtkPNGWriter()
     w.SetFileName(filename)
@@ -272,6 +275,17 @@ class TakeScreenshot(QDialog):
         if (main.box is not None):
           orig_box_lw = main.box.GetProperty().GetLineWidth()
           main.box.GetProperty().SetLineWidth(max(1.0, orig_box_lw * scale))
+        esp_bar = getattr(main, 'esp_bar', None)
+        if (esp_bar is not None) and esp_bar.GetVisibility():
+          orig_bar_tfs = esp_bar.GetTitleTextProperty().GetFontSize()
+          orig_bar_lfs = esp_bar.GetLabelTextProperty().GetFontSize()
+          esp_bar.GetTitleTextProperty().SetFontSize(max(6, int(round(orig_bar_tfs * scale))))
+          esp_bar.GetLabelTextProperty().SetFontSize(max(6, int(round(orig_bar_lfs * scale))))
+          try:
+            orig_bar_mw = esp_bar.GetMaximumWidthInPixels()
+            esp_bar.SetMaximumWidthInPixels(max(30, int(round(orig_bar_mw * scale))))
+          except AttributeError:
+            orig_bar_mw = None
 
       if (use_offscreen):
         renwin.SetUseOffScreenBuffers(True)
@@ -331,6 +345,16 @@ class TakeScreenshot(QDialog):
           grad_act.GetProperty().SetLineWidth(orig_grad_lw)
       if (orig_box_lw is not None):
         main.box.GetProperty().SetLineWidth(orig_box_lw)
+      if (orig_bar_tfs is not None):
+        esp_bar = getattr(main, 'esp_bar', None)
+        if (esp_bar is not None):
+          esp_bar.GetTitleTextProperty().SetFontSize(orig_bar_tfs)
+          esp_bar.GetLabelTextProperty().SetFontSize(orig_bar_lfs)
+          if (orig_bar_mw is not None):
+            try:
+              esp_bar.SetMaximumWidthInPixels(orig_bar_mw)
+            except AttributeError:
+              pass
       if (panel_changed):
         main.panel.VisibilityOn()
       if (axes_changed):
@@ -345,6 +369,8 @@ class TakeScreenshot(QDialog):
         renwin.SetUseOffScreenBuffers(orig_offscreen)
       elif (custom_size):
         renwin.SetSize(orig_w, orig_h)
+      if hasattr(main, '_sync_esp_bar_position'):
+        main._sync_esp_bar_position()
       main._syncing = prev_syncing
       if ((not use_offscreen) or custom_size or panel_changed or axes_changed):
         main.vtk_update()

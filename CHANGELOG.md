@@ -5,6 +5,7 @@
 
 New features:
 * Electron density analysis window (Shift+D) with QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, and LOL
+* Electrostatic potential and difference ESP (as 3D isosurfaces), and continuous surface coloring of electron density isosurfaces by ESP or external grid files (`.cube`, `.grid`, `.lus`)
 * View basis functions (`AO`) and Löwdin-orthonormalized basis functions (`Löwdin AO`), both symmetry-adapted and atom-centered
 * Orbital mosaic window for quick overview
 * Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation

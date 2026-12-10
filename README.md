@@ -65,13 +65,16 @@ are supported:
 
 * Difference, attachment and detachment density.
 
+* Electrostatic potential (and difference electrostatic potential).
+
 * Natural transition orbitals.
 
 * Transition, hole, particle and unrelaxed difference density.
 
-Densities can be computed for reduced subsets of orbitals (for instance, only
-for the active orbitals), and the user can write arbitrary notes for each
-orbital.
+Densities (and the electronic contribution to the electrostatic potential,
+omitting nuclear charges) can be computed for reduced subsets of orbitals (for
+instance, only for the active orbitals), and the user can write arbitrary notes
+for each orbital.
 
 An orbital mosaic window (Shift+L) provides a side-by-side overview of multiple
 orbitals, precomputed grids, or hole/particle natural transition orbital pairs,
@@ -204,9 +207,10 @@ for a Qt binding if none is installed):
 Computation backend and multithreading
 --------------------------------------
 
-Orbital, density, Laplacian, and QTAIM evaluations use multiple CPU threads by
-default (up to 4 threads, or `OMP_NUM_THREADS` if set) and automatically take
-advantage of `numba` (CPU JIT) or `cupy` / `torch` (GPU) when installed. Both
+Orbital, density, electrostatic potential, Laplacian, and QTAIM evaluations use
+multiple CPU threads by default (up to 4 threads, or `OMP_NUM_THREADS` if set)
+and automatically take advantage of `numba` (CPU JIT) or `cupy` / `torch` (GPU)
+when installed. Both
 the backend and the number of CPU threads can be configured in "File > Set
 compute" (saved in the user settings) or overridden via environment variables,
 e.g.:

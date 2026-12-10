@@ -23,7 +23,7 @@ from pegamoid import __appname__, __author__, __copyright__, __version__
 from pegamoid.importqt import (
   Qt, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap,
   QApplication, QMainWindow, QDialog, QDockWidget, QAction, QShortcut, QWhatsThis,
-  QLabel, QPushButton, QComboBox, QVBoxLayout, QFileDialog, QMessageBox, QStyle,
+  QLabel, QPushButton, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QStyle,
   QtVersion, uic, exec_qt, qt_to_qsize,
 )
 from pegamoid.functions import (
@@ -307,6 +307,26 @@ class MainWindow(QMainWindow):
     self._saved_mo_notes = None
     self._ao_notes_cache = {}
     self._saved_sorted_checked = None
+    self._grid_esp_sources = {}
+    self._grid_dens_map = {}
+    self._grid_esp_vtk_cache = {}
+    self._surface_geom_port = None
+    self._esp_to_grid_filter = None
+    self._esp_probe_filter = None
+    self._esp_surface_filter = None
+    self._bound_vtk_color_source = None
+    self._esp_last_probed_mtime = None
+    self._esp_3d_grid_cache = OrderedDict()
+    self._esp_3d_grid_mtime = None
+    self._ext_color_data = None
+    self._prev_color_source = 'none'
+    self._esp_auto_range = (-0.05, 0.05)
+    self._esp_active_range = (-0.05, 0.05)
+    self._esp_actual_sign = 0
+    self._esp_custom_range = False
+    self.esp_lut = None
+    self.esp_bar_lut = None
+    self.esp_bar = None
 
   def init_properties(self):
     self.otherfile = None
@@ -330,6 +350,9 @@ class MainWindow(QMainWindow):
     self.gridPoints = 30
 
     self.type_setEnabled(False)
+    self.espMapGroup.setEnabled(False)
+    self._refresh_color_source_combo(select_mode='none')
+    self._set_active_esp_range(-0.05, 0.05, update_boxes=True, rebuild_lut=False)
     self.surfaceBox.setChecked(True)
     self.surfaceBox.setEnabled(False)
     self.nodesBox.setChecked(False)
@@ -373,6 +396,16 @@ class MainWindow(QMainWindow):
     self.boxSizeBox.setButton('⇔')
     self.boxSizeBox.button.setToolTip('Fit the box size to the molecule')
     self.boxSizeBox.button.setWhatsThis('Set an automatic box size to fit the molecule, considering the current transformation and some extra spacing.')
+
+    try:
+      self.espSourceButton.view().setTextElideMode(Qt.ElideRight)
+    except Exception:
+      pass
+    self._refresh_color_source_combo(select_mode='none')
+    row_h = max(self.typeContainer.sizeHint().height(), self.espMapGroup.sizeHint().height())
+    self.typeContainer.setMinimumHeight(row_h)
+    self.espMapGroup.setMinimumHeight(row_h)
+    self.espMapGroup.hide()
 
     if os.environ.get('PEGAMOID_DISABLE_OPACITY', None):
       self.opacitySlider.setToolTip('Set opacity of the isosurfaces (disabled)')
@@ -516,6 +549,13 @@ class MainWindow(QMainWindow):
     self.qtaimButton.clicked.connect(self.show_qtaim)
     self.typeButtonGroup.buttonClicked.connect(self.typeButtonGroup_changed)
     self.resetButton.clicked.connect(self.reset_type)
+    self.espSourceButton.currentIndexChanged.connect(self.on_esp_source_changed)
+    self.espPaletteButton.currentIndexChanged.connect(self.on_esp_palette_changed)
+    self.espInvertBox.toggled.connect(self.on_esp_palette_changed)
+    self.espMinBox.editingFinished.connect(self.on_esp_range_edited)
+    self.espMaxBox.editingFinished.connect(self.on_esp_range_edited)
+    self.espAutoBox.toggled.connect(self.on_esp_auto_toggled)
+    self.espBarBox.toggled.connect(self.on_esp_bar_toggled)
     self.isovalueSlider.valueChanged.connect(self.isovalueSlider_changed)
     self.isovalueBox.textChanged.connect(partial(self.isovalueBox_changed, False))
     self.isovalueBox.editingFinished.connect(partial(self.isovalueBox_changed, True))
@@ -561,6 +601,7 @@ class MainWindow(QMainWindow):
     style.AddObserver(vtk.vtkCommand.LeftButtonReleaseEvent, self.left_button_release)
     self.iren.SetInteractorStyle(style)
     self.vtkWidget.Initialize()
+    rw.AddObserver(vtk.vtkCommand.StartEvent, self._sync_esp_bar_position)
     rw.AddObserver(vtk.vtkCommand.EndEvent, self.sync_mosaic_camera)
 
     try:
@@ -612,6 +653,43 @@ class MainWindow(QMainWindow):
 
     # fonts
     self.sansFont, self.sansBoldFont, self.monoFont = _resolve_droid_fonts()
+
+    # continuous lookup table & legend for ESP / external grid surface mapping
+    self.esp_lut = vtk.vtkLookupTable()
+    self.esp_lut.SetNumberOfTableValues(256)
+    self.esp_lut.SetNanColor(0.5, 0.5, 0.5, 1.0)
+    self.esp_bar_lut = vtk.vtkLookupTable()
+    self.esp_bar_lut.SetNumberOfTableValues(256)
+    self.esp_bar_lut.SetNanColor(0.5, 0.5, 0.5, 1.0)
+    self._rebuild_esp_lut()
+
+    self.esp_bar = vtk.vtkScalarBarActor()
+    self.esp_bar.SetLookupTable(self.esp_bar_lut)
+    self.esp_bar.SetTitle('ESP (a.u.)')
+    self.esp_bar.SetNumberOfLabels(5)
+    self.esp_bar.SetLabelFormat('%+.3g')
+    self.esp_bar.SetPosition(0.898, 0.022)
+    self.esp_bar.SetWidth(0.095)
+    self.esp_bar.SetHeight(0.30)
+    try:
+      self.esp_bar.UnconstrainedFontSizeOn()
+      self.esp_bar.SetMaximumWidthInPixels(88)
+      self.esp_bar.SetVerticalTitleSeparation(8)
+      self.esp_bar.SetBarRatio(0.22)
+    except AttributeError:
+      pass
+    for tprop, fsz in ((self.esp_bar.GetTitleTextProperty(), 16), (self.esp_bar.GetLabelTextProperty(), 15)):
+      if (self.sansBoldFont is not None):
+        tprop.SetFontFamily(vtk.VTK_FONT_FILE)
+        tprop.SetFontFile(self.sansBoldFont)
+      tprop.SetFontSize(fsz)
+      tprop.SetColor(1.0, 1.0, 1.0)
+      tprop.ItalicOff()
+      tprop.BoldOn()
+      tprop.ShadowOn()
+    self._sync_esp_bar_position()
+    self.esp_bar.VisibilityOff()
+    self.ren.AddViewProp(self.esp_bar)
 
   def deltmp(self):
     try:
@@ -682,6 +760,676 @@ class MainWindow(QMainWindow):
   def is_ao_view(self):
     return (self.dens in ('AO', 'Löwdin AO'))
 
+  def is_difference_density_mode(self):
+    if self.isGrid:
+      if (self.orbital is not None) and (self.orbital <= -7):
+        info = self._grid_esp_sources.get(self.orbital)
+        return bool(info[2]) if (info is not None) else False
+      if (self.orbital is not None) and (self.orbital >= 1):
+        info = self._grid_dens_map.get(self.orbital - 1)
+        return bool(info[2]) if (info is not None) else False
+      return False
+    return (self.dens == 'Difference') or ((self.dens == 'WFA') and ('_NDO' in self.rootButton.currentText()))
+
+  def _combo_data_str(self, combo, index):
+    if (index < 0) or (index >= combo.count()):
+      return ''
+    d = combo.itemData(index)
+    try:
+      d = d.toPyObject()
+    except AttributeError:
+      pass
+    return '' if (d is None) else str(d)
+
+  def _color_source_mode(self):
+    return self._combo_data_str(self.espSourceButton, self.espSourceButton.currentIndex()) or 'none'
+
+  def _update_color_source_tooltip(self):
+    mode = self._color_source_mode()
+    if (mode == 'ext') and (self._ext_color_data is not None):
+      p = self._ext_color_data['path']
+      vl = self._ext_color_data['vol_label']
+      tip = '{0}\nVolume: {1}'.format(p, vl) if vl else p
+      self.espSourceButton.setToolTip('Colored by external grid:\n{0}'.format(tip))
+    elif (mode == 'esp'):
+      self.espSourceButton.setToolTip('Colored by gridded molecular electrostatic potential (a.u.)')
+    else:
+      self.espSourceButton.setToolTip('Select quantity used to color the electron density isosurface (None, ESP, or external cube/grid file)')
+
+  def _refresh_color_source_combo(self, select_mode=None):
+    target = select_mode if (select_mode is not None) else self._color_source_mode()
+    self.espSourceButton.blockSignals(True)
+    try:
+      self.espSourceButton.clear()
+      self.espSourceButton.addItem('None', 'none')
+      self.espSourceButton.addItem('ESP', 'esp')
+      if (self._ext_color_data is not None):
+        self.espSourceButton.addItem(self._ext_color_data['short_label'], 'ext')
+      self.espSourceButton.addItem('Load file...', 'load')
+      sel_idx = 0
+      for idx in range(self.espSourceButton.count()):
+        if (self._combo_data_str(self.espSourceButton, idx) == target):
+          sel_idx = idx
+          break
+      self.espSourceButton.setCurrentIndex(sel_idx)
+    finally:
+      self.espSourceButton.blockSignals(False)
+    self._update_color_source_tooltip()
+
+  def _select_color_source_silent(self, mode):
+    self.espSourceButton.blockSignals(True)
+    try:
+      sel_idx = 0
+      for idx in range(self.espSourceButton.count()):
+        if (self._combo_data_str(self.espSourceButton, idx) == mode):
+          sel_idx = idx
+          break
+      self.espSourceButton.setCurrentIndex(sel_idx)
+    finally:
+      self.espSourceButton.blockSignals(False)
+    self._update_color_source_tooltip()
+
+  def is_esp_colorable_density(self):
+    if (self.orbitals is None) or (self.orbital is None):
+      return False
+    if self.isGrid:
+      if (self.orbital >= 1):
+        info = self._grid_dens_map.get(self.orbital - 1)
+        return (info is not None) and (not bool(info[2]))
+      return False
+    return (self.orbital == 0)
+
+  def is_esp_colors_active(self):
+    return self.is_esp_colorable_density() and (self._color_source_mode() in ('esp', 'ext'))
+
+  def _current_esp_include_nuc(self, mask=None):
+    if (self.orbitals is None):
+      return True
+    if self.isGrid:
+      if (self.orbital is not None) and (self.orbital <= -7):
+        info = self._grid_esp_sources.get(self.orbital)
+        return bool(info[3]) if (info is not None) else True
+      if (self.orbital is not None) and (self.orbital >= 1):
+        info = self._grid_dens_map.get(self.orbital - 1)
+        return bool(info[3]) if (info is not None) else True
+      return True
+    if self.is_difference_density_mode():
+      return False
+    if (mask is None) and (self.notes is not None):
+      mask = [o['density'] for o in self.notes]
+    return not self.orbitals.has_masked_occupied_mos(mask)
+
+  def _update_esp_bar_title(self):
+    if (self.esp_bar is None):
+      return
+    mode = self._color_source_mode()
+    if (mode == 'ext') and (self._ext_color_data is not None):
+      self.esp_bar.SetTitle(self._ext_color_data['bar_title'])
+    else:
+      self.esp_bar.SetTitle('ESP (a.u.)')
+
+  def _sync_esp_bar_position(self, obj=None, event=None):
+    if (self.esp_bar is None):
+      return
+    try:
+      if (obj is not None) and hasattr(obj, 'GetSize'):
+        rw = obj
+      elif (getattr(self, 'vtkWidget', None) is not None):
+        rw = self.vtkWidget.GetRenderWindow()
+      else:
+        return
+      rw_w, rw_h = rw.GetSize()
+    except Exception:
+      return
+    if (rw_w <= 64) or (rw_h <= 64):
+      return
+    try:
+      max_w_px = float(self.esp_bar.GetMaximumWidthInPixels())
+    except AttributeError:
+      max_w_px = 88.0
+    scale = max(0.5, max_w_px / 88.0)
+    eff_w = min(float(self.esp_bar.GetWidth()), max_w_px / float(rw_w))
+    # Match the ~14 px visual right and top corner spacing of the axes widget
+    pos_x = max(0.50, 1.0 - eff_w - (7.0 * scale) / float(rw_w))
+    pos_y = max(0.005, min(0.15, (14.0 * scale) / float(rw_h)))
+    cur_x, cur_y = self.esp_bar.GetPosition()
+    if (abs(cur_x - pos_x) > 1e-4) or (abs(cur_y - pos_y) > 1e-4):
+      self.esp_bar.SetPosition(pos_x, pos_y)
+
+  def _set_esp_auto_checked(self, checked):
+    checked = bool(checked)
+    self._esp_custom_range = (not checked)
+    if (getattr(self, 'espAutoBox', None) is not None) and (self.espAutoBox.isChecked() != checked):
+      self.espAutoBox.blockSignals(True)
+      self.espAutoBox.setChecked(checked)
+      self.espAutoBox.blockSignals(False)
+
+  def _update_esp_ui_visibility(self):
+    can_esp = self.is_esp_colorable_density()
+    if can_esp:
+      self.typeContainer.hide()
+      self.espMapGroup.show()
+      en_sub = (self._color_source_mode() in ('esp', 'ext'))
+      self.espPaletteButton.setEnabled(en_sub)
+      self.espInvertBox.setEnabled(en_sub)
+      self.espRangeGroup.setEnabled(en_sub)
+      auto_on = self.espAutoBox.isChecked()
+      self.espMinBox.setEnabled(en_sub and (not auto_on))
+      self.espMaxBox.setEnabled(en_sub and (not auto_on))
+      self.espAutoBox.setEnabled(en_sub)
+      self.espBarBox.setEnabled(en_sub)
+    else:
+      self.espMapGroup.hide()
+      self.typeContainer.show()
+
+  def _update_esp_bar_visibility(self):
+    if (self.esp_bar is None):
+      return
+    self._update_esp_bar_title()
+    show_bar = (
+      (self.surface is not None)
+      and self.surfaceBox.isChecked()
+      and self.is_esp_colors_active()
+      and self.espBarBox.isChecked()
+      and (not bool(self.interrupt))
+    )
+    self.esp_bar.SetVisibility(bool(show_bar))
+
+  def _rebuild_esp_lut(self):
+    if (self.esp_lut is None):
+      return
+    pal = self.espPaletteButton.currentText()
+    if (pal == 'Rainbow'):
+      stops = np.array([0.0, 0.25, 0.50, 0.75, 1.0], dtype=np.float64)
+      cols = np.array([
+        [0.88, 0.08, 0.08],
+        [0.95, 0.85, 0.10],
+        [0.15, 0.80, 0.20],
+        [0.10, 0.82, 0.90],
+        [0.10, 0.20, 0.88],
+      ], dtype=np.float64)
+    elif (pal == 'Texture'):
+      stops = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+      cols = np.array([
+        list(self.textureDock.negcolor),
+        list(self.textureDock.zerocolor),
+        list(self.textureDock.poscolor),
+      ], dtype=np.float64)
+    else:
+      stops = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+      cols = np.array([
+        [0.80, 0.08, 0.10],
+        [1.00, 1.00, 1.00],
+        [0.08, 0.20, 0.82],
+      ], dtype=np.float64)
+    if self.espInvertBox.isChecked():
+      stops = (1.0 - stops)[::-1]
+      cols = cols[::-1]
+    ts = np.linspace(0.0, 1.0, 256)
+    r_ch = np.interp(ts, stops, cols[:, 0])
+    g_ch = np.interp(ts, stops, cols[:, 1])
+    b_ch = np.interp(ts, stops, cols[:, 2])
+    set_tv = self.esp_lut.SetTableValue
+    for idx in range(256):
+      set_tv(idx, float(r_ch[idx]), float(g_ch[idx]), float(b_ch[idx]), 1.0)
+    vmin, vmax = self._esp_active_range
+    if (not np.isfinite(vmin)) or (not np.isfinite(vmax)) or (vmax <= vmin):
+      vmin, vmax = (-0.05, 0.05)
+    self.esp_lut.SetTableRange(float(vmin), float(vmax))
+    self.esp_lut.Modified()
+
+    if (self.esp_bar_lut is not None):
+      if (not self._esp_custom_range) and (self._esp_actual_sign > 0) and (vmax > 0.0):
+        bar_ts = np.linspace(0.5, 1.0, 256)
+        bar_vmin, bar_vmax = (0.0, float(vmax))
+      elif (not self._esp_custom_range) and (self._esp_actual_sign < 0) and (vmin < 0.0):
+        bar_ts = np.linspace(0.0, 0.5, 256)
+        bar_vmin, bar_vmax = (float(vmin), 0.0)
+      else:
+        bar_ts = ts
+        bar_vmin, bar_vmax = (float(vmin), float(vmax))
+      br_ch = np.interp(bar_ts, stops, cols[:, 0])
+      bg_ch = np.interp(bar_ts, stops, cols[:, 1])
+      bb_ch = np.interp(bar_ts, stops, cols[:, 2])
+      set_btv = self.esp_bar_lut.SetTableValue
+      for idx in range(256):
+        set_btv(idx, float(br_ch[idx]), float(bg_ch[idx]), float(bb_ch[idx]), 1.0)
+      self.esp_bar_lut.SetTableRange(bar_vmin, bar_vmax)
+      self.esp_bar_lut.Modified()
+
+  def sync_esp_texture_colors(self):
+    if (self.esp_lut is not None) and (self.espPaletteButton.currentText() == 'Texture'):
+      self._rebuild_esp_lut()
+
+  def _compute_auto_esp_range(self, esp_vals):
+    finite = esp_vals[np.isfinite(esp_vals)]
+    if (finite.size == 0):
+      self._esp_actual_sign = 0
+      return (-0.05, 0.05)
+    vmin = float(np.min(finite))
+    vmax = float(np.max(finite))
+    if (vmin >= 0.0) and (vmax > 0.0):
+      self._esp_actual_sign = 1
+    elif (vmax <= 0.0) and (vmin < 0.0):
+      self._esp_actual_sign = -1
+    else:
+      self._esp_actual_sign = 0
+    vlim = max(abs(vmin), abs(vmax))
+    if (vlim < 1e-12):
+      vlim = 1e-6
+    return (-vlim, vlim)
+
+  def _set_active_esp_range(self, vmin, vmax, update_boxes=True, rebuild_lut=True):
+    self._esp_active_range = (float(vmin), float(vmax))
+    if update_boxes:
+      self.espMinBox.blockSignals(True)
+      self.espMaxBox.blockSignals(True)
+      self.espMinBox.setText('{0:.4g}'.format(vmin))
+      self.espMaxBox.setText('{0:.4g}'.format(vmax))
+      self.espMinBox.blockSignals(False)
+      self.espMaxBox.blockSignals(False)
+    if rebuild_lut and (self.esp_lut is not None):
+      self._rebuild_esp_lut()
+
+  def _extract_xyz_grid_geometry(self):
+    if (self.xyz is None) or (self.xyz.GetOutput() is None):
+      return None
+    grid_out = self.xyz.GetOutput()
+    ngrid = [0, 0, 0]
+    grid_out.GetDimensions(ngrid)
+    if any((n < 2) for n in ngrid):
+      return None
+    o = np.zeros(3, dtype=np.float64)
+    ox = np.zeros(3, dtype=np.float64)
+    oy = np.zeros(3, dtype=np.float64)
+    oz = np.zeros(3, dtype=np.float64)
+    grid_out.GetPoint(0, 0, 0, o)
+    grid_out.GetPoint(ngrid[0] - 1, 0, 0, ox)
+    grid_out.GetPoint(0, ngrid[1] - 1, 0, oy)
+    grid_out.GetPoint(0, 0, ngrid[2] - 1, oz)
+    step_matrix = np.column_stack([
+      (ox - o) / float(ngrid[0] - 1),
+      (oy - o) / float(ngrid[1] - 1),
+      (oz - o) / float(ngrid[2] - 1),
+    ])
+    return (tuple(int(n) for n in ngrid), o, step_matrix, grid_out.GetMTime())
+
+  @staticmethod
+  def _make_vtk_color_probe_source(vol_3d, r0, step_matrix):
+    vol = np.asarray(vol_3d, dtype=np.float64)
+    if (vol.ndim != 3) or any((n < 2) for n in vol.shape):
+      return None
+    A = np.asarray(step_matrix, dtype=np.float64)
+    if (A.shape != (3, 3)) or (abs(float(np.linalg.det(A))) < 1e-18):
+      return None
+    nx, ny, nz = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
+    img = vtk.vtkImageData()
+    img.SetDimensions(nx, ny, nz)
+    img.SetOrigin(0.0, 0.0, 0.0)
+    img.SetSpacing(1.0, 1.0, 1.0)
+    vtk_arr = numpy_support.numpy_to_vtk(
+      np.ascontiguousarray(vol.ravel(order='F'), dtype=np.float64),
+      deep=1, array_type=vtk.VTK_DOUBLE,
+    )
+    vtk_arr.SetName('ESP')
+    img.GetPointData().SetScalars(vtk_arr)
+
+    M = np.eye(4, dtype=np.float64)
+    M[0:3, 0:3] = A
+    M[0:3, 3] = np.asarray(r0, dtype=np.float64)
+    tr_to_world = vtk.vtkTransform()
+    tr_to_world.SetMatrix(M.flatten().tolist())
+    tr_to_grid = tr_to_world.GetLinearInverse()
+    return {
+      'shape': (nx, ny, nz),
+      'nbytes': int(vol.nbytes),
+      'img': img,
+      'tr_to_grid': tr_to_grid,
+      'tr_to_world': tr_to_world,
+    }
+
+  def _has_cached_esp_3d_grid(self, mask=None):
+    geom = self._extract_xyz_grid_geometry()
+    if (geom is None) or (self.orbitals is None) or self.isGrid:
+      return False
+    ngrid, _, _, xyz_mtime = geom
+    if (self._esp_3d_grid_mtime != xyz_mtime):
+      return False
+    if (mask is None) and (self.notes is not None):
+      mask = [o['density'] for o in self.notes]
+    inc_nuc = self._current_esp_include_nuc(mask=mask)
+    key = (self.orbitals.esp_density_digest(mask=mask), bool(inc_nuc))
+    entry = self._esp_3d_grid_cache.get(key)
+    return (entry is not None) and (entry['shape'] == ngrid)
+
+  def _store_esp_3d_grid(self, esp_data, mask=None, include_nuc=None):
+    geom = self._extract_xyz_grid_geometry()
+    if (geom is None) or (self.orbitals is None) or self.isGrid or (esp_data is None):
+      return None
+    ngrid, r0, step_matrix, xyz_mtime = geom
+    arr = np.asarray(esp_data, dtype=np.float64)
+    if (arr.size != int(np.prod(ngrid))):
+      return None
+    if (self._esp_3d_grid_mtime != xyz_mtime):
+      self._esp_3d_grid_cache.clear()
+      self._esp_3d_grid_mtime = xyz_mtime
+    if (mask is None) and (self.notes is not None):
+      mask = [o['density'] for o in self.notes]
+    if (include_nuc is None):
+      include_nuc = self._current_esp_include_nuc(mask=mask)
+    key = (self.orbitals.esp_density_digest(mask=mask), bool(include_nuc))
+    vol_3d = np.reshape(arr, ngrid, order='F')
+    vtk_src = self._make_vtk_color_probe_source(vol_3d, r0, step_matrix)
+    if (vtk_src is None):
+      return None
+    self._esp_3d_grid_cache.pop(key, None)
+    self._esp_3d_grid_cache[key] = vtk_src
+    max_bytes = 32 * (2 ** 20)
+    while (len(self._esp_3d_grid_cache) > 1) and (
+      (len(self._esp_3d_grid_cache) > 8)
+      or (sum(v['nbytes'] for v in self._esp_3d_grid_cache.values()) > max_bytes)
+    ):
+      self._esp_3d_grid_cache.popitem(last=False)
+    return vtk_src
+
+  def _ensure_esp_3d_grid(self, mask=None, precomputed_1d=None):
+    geom = self._extract_xyz_grid_geometry()
+    if (geom is None) or (self.orbitals is None) or self.isGrid:
+      return None
+    ngrid, _, _, xyz_mtime = geom
+    if (mask is None) and (self.notes is not None):
+      mask = [o['density'] for o in self.notes]
+    inc_nuc = self._current_esp_include_nuc(mask=mask)
+    if (precomputed_1d is not None):
+      stored = self._store_esp_3d_grid(precomputed_1d, mask=mask, include_nuc=inc_nuc)
+      if (stored is not None):
+        return stored
+    if (self._esp_3d_grid_mtime == xyz_mtime):
+      key = (self.orbitals.esp_density_digest(mask=mask), bool(inc_nuc))
+      entry = self._esp_3d_grid_cache.get(key)
+      if (entry is not None) and (entry['shape'] == ngrid):
+        self._esp_3d_grid_cache.move_to_end(key)
+        return entry
+    pts_1d = numpy_support.vtk_to_numpy(self.xyz.GetOutput().GetPoints().GetData())
+    precomp = None if (self._dens_cache is None) else [self._dens_list, self._dens_cache]
+    esp_1d = self.orbitals.esp(
+      pts_1d[:, 0], pts_1d[:, 1], pts_1d[:, 2],
+      mask=mask, include_nuc=inc_nuc, precomp=precomp
+    )
+    return self._store_esp_3d_grid(esp_1d, mask=mask, include_nuc=inc_nuc)
+
+  def _resolve_active_vtk_color_source(self):
+    if (self.orbitals is None) or (not self.is_esp_colors_active()):
+      return None
+    mode = self._color_source_mode()
+    if (mode == 'ext'):
+      if (self._ext_color_data is None):
+        return None
+      return self._ext_color_data.get('vtk_source')
+    if self.isGrid:
+      info = self._grid_dens_map.get(self.orbital - 1)
+      if (info is None):
+        return None
+      g_key = (id(self.orbitals), int(info[0]), bool(info[3]))
+      vtk_src = self._grid_esp_vtk_cache.get(g_key)
+      if (vtk_src is None):
+        vol_3d = self.orbitals.esp(info[0], include_nuc=info[3])
+        r0, step_matrix = self.orbitals.get_grid_geometry()
+        vtk_src = self._make_vtk_color_probe_source(vol_3d, r0, step_matrix)
+        if (vtk_src is not None):
+          self._grid_esp_vtk_cache[g_key] = vtk_src
+      return vtk_src
+    mask = [o['density'] for o in self.notes] if (self.notes is not None) else None
+    return self._ensure_esp_3d_grid(mask=mask)
+
+  def _sync_vtk_probed_surface(self):
+    if (
+      (self._esp_surface_filter is None)
+      or (self._esp_probe_filter is None)
+      or (self._esp_to_grid_filter is None)
+      or (not self.is_esp_colors_active())
+    ):
+      return
+    vtk_src = self._resolve_active_vtk_color_source()
+    if (vtk_src is None):
+      return
+    if (self._bound_vtk_color_source is not vtk_src):
+      self._esp_to_grid_filter.SetTransform(vtk_src['tr_to_grid'])
+      try:
+        self._esp_probe_filter.SetSourceData(vtk_src['img'])
+      except AttributeError:
+        self._esp_probe_filter.SetSource(vtk_src['img'])
+      self._esp_surface_filter.SetTransform(vtk_src['tr_to_world'])
+      self._bound_vtk_color_source = vtk_src
+      self._esp_last_probed_mtime = None
+    self._esp_surface_filter.Update()
+    out = self._esp_surface_filter.GetOutput()
+    if (out is None):
+      return
+    out_mtime = out.GetMTime()
+    if (out_mtime == self._esp_last_probed_mtime):
+      return
+    esp_arr = out.GetPointData().GetArray('ESP')
+    mask_arr = out.GetPointData().GetArray('vtkValidPointMask')
+    if (esp_arr is not None) and (esp_arr.GetNumberOfTuples() > 0):
+      esp_np = numpy_support.vtk_to_numpy(esp_arr)
+      if (mask_arr is not None) and (mask_arr.GetNumberOfTuples() == esp_arr.GetNumberOfTuples()):
+        valid = (numpy_support.vtk_to_numpy(mask_arr) != 0)
+        if (not np.all(valid)):
+          esp_np[~valid] = np.nan
+          esp_arr.Modified()
+          out_mtime = out.GetMTime()
+      self._esp_auto_range = self._compute_auto_esp_range(esp_np)
+      if (not self._esp_custom_range):
+        self._set_active_esp_range(*self._esp_auto_range, update_boxes=True, rebuild_lut=True)
+    self._esp_last_probed_mtime = out_mtime
+
+  def _apply_surface_color_mode(self):
+    self._update_esp_ui_visibility()
+    if (self.surface is not None) and (not bool(self.interrupt)):
+      m = self.surface.GetMapper()
+      if self.is_esp_colors_active():
+        if (self._esp_surface_filter is not None):
+          m.SetInputConnection(self._esp_surface_filter.GetOutputPort())
+          self._sync_vtk_probed_surface()
+        m.SetLookupTable(self.esp_lut)
+        m.UseLookupTableScalarRangeOn()
+        m.SetScalarModeToUsePointFieldData()
+        m.SelectColorArray('ESP')
+        m.InterpolateScalarsBeforeMappingOn()
+        m.SetScalarVisibility(True)
+      else:
+        if (self._surface_geom_port is not None):
+          m.SetInputConnection(self._surface_geom_port)
+        m.SetLookupTable(self.lut)
+        m.UseLookupTableScalarRangeOn()
+        m.SetScalarModeToDefault()
+        m.InterpolateScalarsBeforeMappingOff()
+        m.SetScalarVisibility(self.orbital != 0)
+      self.surface.GetProperty().SetColor(self.textureDock.zerocolor)
+      self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
+    self._update_esp_bar_visibility()
+
+  @staticmethod
+  def _infer_ext_bar_title(vol_lbl):
+    low = str(vol_lbl or '').strip().lower()
+    if ('esp' in low) or ('potential' in low):
+      return 'Diff. ESP' if ('diff' in low) else 'ESP (a.u.)'
+    if ('elf' in low):
+      return '1-RDM ELF' if ('1-rdm' in low) else 'ELF'
+    if ('lol' in low):
+      return 'LOL'
+    if ('lapl' in low):
+      return 'Laplacian'
+    return ''
+
+  def load_external_color_grid(self, filepath=None, vol_idx=None):
+    if (not isinstance(filepath, str)) or (not filepath):
+      result = QFileDialog.getOpenFileName(
+        self, 'Load grid file for surface coloring', '',
+        'Grid files (*.cube *.cub *.grid *.lus);;All files (*)'
+      )
+      try:
+        filepath, _ = result
+      except ValueError:
+        filepath = result
+    if (not filepath):
+      return False
+    filepath = str(filepath)
+    ftype = self.detect_format(filepath)
+    if (ftype is None):
+      self.show_error('File {0} not found'.format(filepath))
+      return False
+    if (ftype not in ('cube', 'grid', 'luscus')):
+      self.show_error('Only volumetric grid files (cube, grid, luscus) can be used for surface coloring.')
+      return False
+    self.setStatus('Reading external grid...', force=True)
+    try:
+      ext_grid = Grid(filepath, ftype)
+      nmo = int(getattr(ext_grid, 'nMO', len(ext_grid.MO)))
+      if (nmo <= 0):
+        self.show_error('No volumetric data found in {0}'.format(filepath))
+        self.setStatus('Ready.', force=True)
+        return False
+      def _ext_mo_desc(i, m):
+        lbl = str(m.get('label') or '').strip()
+        if lbl:
+          return lbl
+        if ('ene' in m) and ('occup' in m):
+          sym_s = ' [{0}]'.format(m['sym']) if m.get('sym') else ''
+          return 'Orbital {0}{1}: {2:.4f} ({3:.4f})'.format(i + 1, sym_s, float(m['ene']), float(m['occup']))
+        return 'Volume {0}'.format(i + 1)
+
+      if (vol_idx is None):
+        if (nmo == 1):
+          vol_idx = 0
+        else:
+          choices = ['{0}: {1}'.format(i + 1, _ext_mo_desc(i, m)) for i, m in enumerate(ext_grid.MO)]
+          chosen, ok = QInputDialog.getItem(
+            self, 'Select grid volume', 'Volume for surface coloring:', choices, 0, False
+          )
+          if (not ok) or (chosen not in choices):
+            self.setStatus('Ready.', force=True)
+            return False
+          vol_idx = choices.index(chosen)
+      vol_idx = int(vol_idx)
+      if (vol_idx < 0) or (vol_idx >= nmo):
+        self.show_error('Invalid volume index {0} in {1}'.format(vol_idx, filepath))
+        self.setStatus('Ready.', force=True)
+        return False
+      vol_3d = np.ascontiguousarray(ext_grid.mo(vol_idx, None, None, None), dtype=np.float64)
+      r0, step_matrix = ext_grid.get_grid_geometry()
+      vtk_src = self._make_vtk_color_probe_source(vol_3d, r0, step_matrix)
+      if (vtk_src is None):
+        self.show_error('External color file {0} must define a non-degenerate 3D volumetric grid.'.format(filepath))
+        self.setStatus('Ready.', force=True)
+        return False
+    except Exception as e:
+      traceback.print_exc()
+      self.show_error('Error reading {0} file {1}:\n{2}'.format(ftype, filepath, e))
+      self.setStatus('Ready.', force=True)
+      return False
+
+    base = os.path.basename(filepath)
+    vol_lbl = _ext_mo_desc(vol_idx, ext_grid.MO[vol_idx]) if (nmo > 1) else str(ext_grid.MO[vol_idx].get('label') or '').strip()
+    short_lbl = (base[:21] + u'…') if (len(base) > 22) else base
+    if vol_lbl and (vol_lbl.lower() not in base.lower()) and (not vol_lbl.lower().startswith('file generated by')):
+      panel_lbl = '{0} ({1})'.format(base, vol_lbl)
+    else:
+      panel_lbl = base
+    centers_xyz = (
+      np.array([c['xyz'] for c in ext_grid.centers], dtype=np.float64)
+      if getattr(ext_grid, 'centers', None) else None
+    )
+    self._ext_color_data = {
+      'path': filepath,
+      'vol_idx': vol_idx,
+      'vol_label': vol_lbl,
+      'short_label': short_lbl,
+      'panel_label': panel_lbl,
+      'bar_title': self._infer_ext_bar_title(vol_lbl),
+      'vtk_source': vtk_src,
+      'centers_xyz': centers_xyz,
+    }
+    self._set_esp_auto_checked(True)
+    self._refresh_color_source_combo(select_mode='ext')
+    self._prev_color_source = 'ext'
+    self._apply_surface_color_mode()
+    if (self.orbitals is not None) and (self.MO is not None):
+      self.set_panel()
+    if self.ready:
+      self.setStatus('Ready.', force=True)
+      self.vtk_update()
+    return True
+
+  def on_esp_source_changed(self, index):
+    if (index < 0):
+      return
+    mode = self._color_source_mode()
+    if (mode == 'load'):
+      if (not self.load_external_color_grid()):
+        self._select_color_source_silent(self._prev_color_source)
+      return
+    self._update_color_source_tooltip()
+    if (mode != self._prev_color_source):
+      self._set_esp_auto_checked(True)
+    if (
+      (mode == 'esp')
+      and self.is_esp_colorable_density()
+      and (self.surface is not None)
+      and (not self.isGrid)
+      and (not self._has_cached_esp_3d_grid())
+    ):
+      self.build_surface(esp_only=True)
+      return
+    if (mode == 'esp') and self.is_esp_colorable_density() and (self.surface is not None) and self.isGrid:
+      self.setStatus('Computing ESP (FFT)...', force=True)
+    self._prev_color_source = mode
+    self._apply_surface_color_mode()
+    if (self.orbitals is not None) and (self.MO is not None):
+      self.set_panel()
+    if self.ready:
+      self.setStatus('Ready.', force=True)
+      self.vtk_update()
+
+  def on_esp_palette_changed(self, *args):
+    self._rebuild_esp_lut()
+    self.vtk_update()
+
+  def on_esp_range_edited(self):
+    if self.espAutoBox.isChecked():
+      return
+    try:
+      lo = fortran_float(self.espMinBox.text())
+      hi = fortran_float(self.espMaxBox.text())
+      assert np.isfinite(lo) and np.isfinite(hi) and (lo < hi)
+    except Exception:
+      self._set_active_esp_range(*self._esp_active_range, update_boxes=True, rebuild_lut=False)
+      return
+    self._esp_custom_range = True
+    self._set_active_esp_range(lo, hi, update_boxes=True, rebuild_lut=True)
+    self.vtk_update()
+
+  def on_esp_auto_toggled(self, checked):
+    self._esp_custom_range = (not bool(checked))
+    self._update_esp_ui_visibility()
+    if checked:
+      self._set_active_esp_range(*self._esp_auto_range, update_boxes=True, rebuild_lut=True)
+    else:
+      self.on_esp_range_edited()
+      return
+    self.vtk_update()
+
+  def reset_esp_range(self):
+    self._set_esp_auto_checked(True)
+    self._update_esp_ui_visibility()
+    self._set_active_esp_range(*self._esp_auto_range, update_boxes=True, rebuild_lut=True)
+    self.vtk_update()
+
+  def on_esp_bar_toggled(self, checked):
+    self._update_esp_bar_visibility()
+    self.vtk_update()
+
   def _update_ao_ui_state(self):
     has_orb = (self.orbitals is not None)
     in_ao = has_orb and self.is_ao_view()
@@ -749,6 +1497,20 @@ class MainWindow(QMainWindow):
       self.qtaimWindow.clear_state_cache()
     self._saved_mo_notes = None
     self._ao_notes_cache = {}
+    self._bound_vtk_color_source = None
+    self._esp_last_probed_mtime = None
+    self._grid_esp_vtk_cache.clear()
+    self._esp_3d_grid_cache.clear()
+    self._esp_3d_grid_mtime = None
+    self._esp_actual_sign = 0
+    self._set_esp_auto_checked(True)
+    if (new is not None) and (self._color_source_mode() == 'ext') and (self._ext_color_data is not None):
+      ext_xyz = self._ext_color_data.get('centers_xyz')
+      new_xyz = np.array([c['xyz'] for c in new.centers], dtype=np.float64) if getattr(new, 'centers', None) else None
+      if (ext_xyz is not None) and (new_xyz is not None):
+        if (ext_xyz.shape != new_xyz.shape) or (not np.allclose(ext_xyz, new_xyz, atol=1e-2)):
+          self._select_color_source_silent('none')
+          self._prev_color_source = 'none'
     enabled = new is not None
     self.orbitalGroup.setEnabled(enabled)
     self.saveHDF5Action.setEnabled(enabled and (new.type == 'hdf5'))
@@ -814,6 +1576,8 @@ class MainWindow(QMainWindow):
       self.irreplist = []
       self.spinlist = ['']
       self.type_setEnabled(False)
+      self._update_esp_ui_visibility()
+      self._update_esp_bar_visibility()
       self.set_typeButtonGroup()
       self.update_mosaic_button()
       self.update_qtaim_button()
@@ -881,6 +1645,7 @@ class MainWindow(QMainWindow):
     self._orbital_changed(value, old)
 
   def _orbital_changed(self, new, old):
+    self._update_esp_ui_visibility()
     if (new == old):
       if ((new is not None) and (not self._tainted)):
         return
@@ -951,7 +1716,10 @@ class MainWindow(QMainWindow):
     else:
       self.opacityGroup.setEnabled(enabled)
     self.surfaceBox.setEnabled(enabled)
-    self.signButton.setEnabled(enabled)
+    self.signButton.setEnabled(enabled and (self.orbital != 0))
+    self.espMapGroup.setEnabled(enabled)
+    if (not enabled):
+      self._update_esp_bar_visibility()
     self.saveCubeAction.setEnabled(enabled)
     self.screenshotAction.setEnabled(enabled)
 
@@ -1346,6 +2114,8 @@ class MainWindow(QMainWindow):
         i += 1
       if (val[1]):
         contour.SetValue(i, -new)
+      if self.is_esp_colors_active():
+        self._sync_vtk_probed_surface()
       self.vtk_update()
 
   @property
@@ -1658,6 +2428,20 @@ class MainWindow(QMainWindow):
     self.box = None
     self.axes = None
     self.panel = None
+    self._surface_geom_port = None
+    self._esp_to_grid_filter = None
+    self._esp_probe_filter = None
+    self._esp_surface_filter = None
+    self._bound_vtk_color_source = None
+    self._esp_last_probed_mtime = None
+    self._grid_esp_vtk_cache.clear()
+    self._esp_3d_grid_cache.clear()
+    self._esp_3d_grid_mtime = None
+    self._ext_color_data = None
+    self._prev_color_source = 'none'
+    self._refresh_color_source_combo(select_mode='none')
+    self._update_esp_ui_visibility()
+    self._update_esp_bar_visibility()
     self.ren.SetBackground(*background_color['?'])
     self.vtk_update()
 
@@ -1775,6 +2559,8 @@ class MainWindow(QMainWindow):
       self.orbitalButton.setUpdatesEnabled(False)
     try:
       self.orbitalButton.clear()
+      self._grid_esp_sources = {}
+      self._grid_dens_map = {}
       if (self.MO is None):
         return
       if (not self.nosym):
@@ -1805,12 +2591,25 @@ class MainWindow(QMainWindow):
             orbidx[k] = (-snap(occ), ene_k, sgn_k)
           else:
             orbidx[k] = (-snap(occ), ene_k, sgn_k, o['sym'])
+      if self.isGrid and (self.orbitals is not None):
+        srcs = self.orbitals.list_esp_density_sources()
+        self._grid_dens_map = {s[0]: s for s in srcs}
+        if all_irrep:
+          for idx_s, s_info in enumerate(srcs):
+            key_esp = -7 - (len(srcs) - 1 - idx_s)
+            self._grid_esp_sources[key_esp] = s_info
+            if s_info[2]:
+              esp_lbl = 'Difference ESP' if (len(srcs) == 1) else 'Difference ESP ({0})'.format(s_info[1])
+            else:
+              esp_lbl = 'Electrostatic potential' if (len(srcs) == 1) else 'Electrostatic potential ({0})'.format(s_info[1])
+            orblist[key_esp] = esp_lbl
       if all_irrep:
         if ((not self.isGrid) and any((o['occup'] != 0.0) for o in self.MO)):
           is_it_spin = (self.dens == 'State') and any((o['occup'] < -1e-4) for o in self.MO)
           if (self.dens == 'State'):
             if (not is_it_spin):
               orblist[0] = 'Density'
+              orblist[-7] = 'Electrostatic potential'
             if (is_it_spin or ('beta' in self.spinlist)):
               orblist[-1] = 'Spin density'
           elif (self.dens == 'Spin'):
@@ -1819,6 +2618,7 @@ class MainWindow(QMainWindow):
             orblist[-3] = 'Difference density'
             orblist[-4] = 'Attachment density'
             orblist[-5] = 'Detachment density'
+            orblist[-7] = 'Difference ESP'
           elif ('hole' in self.spinlist):
             orblist[-3] = 'Unrelaxed diff. density'
             if (self.spin == 'hole'):
@@ -1828,27 +2628,47 @@ class MainWindow(QMainWindow):
             orblist[-6] = 'Transition density'
           elif ((self.dens == 'WFA') and ('_NO' in self.rootButton.currentText())):
             orblist[0] = 'Density'
+            orblist[-7] = 'Electrostatic potential'
       if is_sorted:
         for k in orblist.keys():
           if (k not in orbidx):
-            orbidx[k] = (-np.inf, k)
+            orbidx[k] = (-np.inf, float(k), 0.0)
         orbsort = sorted(orbidx.keys(), key=orbidx.__getitem__)
       else:
         orbsort = sorted(orblist.keys())
       add_item = self.orbitalButton.addItem
       for k in orbsort:
         add_item(orblist[k], k)
+      was_orb = (prev is None) or (prev > 0)
       if (prev is None):
         prev = 1
       new = self.orbitalButton.findData(prev)
       if ((new < 0) and (prev in [-4, -5])):
         prev = -5 if (prev == -4) else -4
         new = self.orbitalButton.findData(prev)
+      if (new < 0) and (prev <= -7):
+        for cand in (-1, -3, 0, 1):
+          new = self.orbitalButton.findData(cand)
+          if (new >= 0):
+            break
       if (new < 0):
-        prev = 1 if (prev > 0) else 0
-        new = self.orbitalButton.findData(prev)
-      if (new < 0):
-        new = self.orbitalButton.findData(-3)
+        if was_orb:
+          new = self.orbitalButton.findData(1)
+          if (new < 0):
+            for idx_cb in range(self.orbitalButton.count()):
+              d_cb = self.orbitalButton.itemData(idx_cb)
+              try:
+                d_cb = int(d_cb.toPyObject() if hasattr(d_cb, 'toPyObject') else d_cb)
+              except Exception:
+                d_cb = None
+              if (d_cb is not None) and (d_cb > 0):
+                new = idx_cb
+                break
+        else:
+          for cand in (0, -3, -1):
+            new = self.orbitalButton.findData(cand)
+            if (new >= 0):
+              break
       if (new < 0):
         new = 0
       self.orbitalButton.setCurrentIndex(new)
@@ -2399,7 +3219,7 @@ class MainWindow(QMainWindow):
     dialog.accept()
     self.vtk_update()
 
-  def build_surface(self):
+  def build_surface(self, esp_only=False):
     if (self.xyz is None):
       return
     if (self.otherfile):
@@ -2407,14 +3227,16 @@ class MainWindow(QMainWindow):
     if (self.isGrid):
       self.setStatus('Reading...')
     else:
-      self.setStatus('Computing...')
+      self.setStatus('Computing ESP...' if esp_only else 'Computing...')
     self.cancelButton.setEnabled(True)
     self.cancelButton.show()
     if (self._computeVolumeThread is not None):
       self._computeVolumeThread.wait()
     dens_type = ''
     dt = self.orbitalButton.currentText()
-    if (dt == 'Transition density'):
+    if (self.orbital is not None) and (self.orbital <= -7):
+      dens_type = 'esp_diff' if self.is_difference_density_mode() else 'esp'
+    elif (dt == 'Transition density'):
       dens_type = 'transition'
     elif (dt == 'Unrelaxed diff. density'):
       dens_type = 'unrelaxed'
@@ -2426,8 +3248,31 @@ class MainWindow(QMainWindow):
       dens_type = 'attachment'
     elif (dt == 'Detachment density'):
       dens_type = 'detachment'
-    self._computeVolumeThread = ComputeVolume(self, cache=self._cache_file, dens_type=dens_type)
-    self._computeVolumeThread.disable_list = [self.setScratchAction, self.setComputeAction, self.densityTypeGroup, self.rootGroup, self.irrepGroup, self.orbitalGroup, self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.fitBoxAction, self.transformDock]
+    want_surf_esp = (
+      self.is_esp_colorable_density()
+      and (self._color_source_mode() == 'esp')
+      and (self.isGrid or (not self._has_cached_esp_3d_grid()))
+    )
+    grid_esp_info = None
+    if self.isGrid and (self.orbital is not None):
+      if (self.orbital <= -7):
+        s_info = self._grid_esp_sources.get(self.orbital)
+        if (s_info is not None):
+          grid_esp_info = (s_info[0], s_info[3])
+      elif want_surf_esp and (self.orbital >= 1):
+        s_info = self._grid_dens_map.get(self.orbital - 1)
+        if (s_info is not None):
+          grid_esp_info = (s_info[0], s_info[3])
+    self._computeVolumeThread = ComputeVolume(
+      self, cache=self._cache_file, dens_type=dens_type,
+      want_surface_esp=want_surf_esp, grid_esp_info=grid_esp_info, esp_only=esp_only
+    )
+    self._computeVolumeThread.disable_list = [
+      self.setScratchAction, self.setComputeAction, self.densityTypeGroup,
+      self.rootGroup, self.irrepGroup, self.orbitalGroup, self.espMapGroup,
+      self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup,
+      self.fitBoxAction, self.transformDock
+    ]
     self._computeVolumeThread.status_msg.connect(self.setStatus)
     self._computeVolumeThread.finished.connect(self.volume_computed)
     self._computeVolumeThread.start()
@@ -2435,6 +3280,30 @@ class MainWindow(QMainWindow):
   def volume_computed(self):
     self.cancelButton.setEnabled(False)
     self.cancelButton.hide()
+    if bool(getattr(self._computeVolumeThread, 'esp_only', False)):
+      esp_1d = getattr(self._computeVolumeThread, 'esp_grid_data', None)
+      self._computeVolumeThread.quit()
+      self._computeVolumeThread.wait()
+      if bool(self.interrupt):
+        self.interrupt.put(False)
+        fallback_src = self._prev_color_source if (self._prev_color_source != 'esp') else 'none'
+        self._select_color_source_silent(fallback_src)
+        self._prev_color_source = fallback_src
+        self._apply_surface_color_mode()
+        if (self.orbitals is not None) and (self.MO is not None):
+          self.set_panel()
+        self.setStatus('Interrupted.', force=True)
+        self.vtk_update()
+        return
+      if (not self.isGrid) and (esp_1d is not None):
+        self._store_esp_3d_grid(esp_1d)
+      self._prev_color_source = self._color_source_mode()
+      self._apply_surface_color_mode()
+      if (self.orbitals is not None) and (self.MO is not None):
+        self.set_panel()
+      self.setStatus('Ready.', force=True)
+      self.vtk_update()
+      return
     points = self.xyz.GetInput()
     try:
       vtkmo = numpy_support.numpy_to_vtk(self._computeVolumeThread.data.flatten('F'), 1, vtk.VTK_DOUBLE)
@@ -2479,6 +3348,32 @@ class MainWindow(QMainWindow):
       rv = vtk.vtkReverseSense()
       rv.SetInputConnection(tot.GetOutputPort())
       rv.SetReverseCells(transform.GetMatrix().Determinant() < 0)
+      self._surface_geom_port = rv.GetOutputPort()
+      t_to_grid = vtk.vtkTransformPolyDataFilter()
+      t_to_grid.SetInputConnection(self._surface_geom_port)
+      try:
+        t_to_grid.SetOutputPointsPrecision(vtk.vtkAlgorithm.DOUBLE_PRECISION)
+      except AttributeError:
+        pass
+      probe = vtk.vtkProbeFilter()
+      probe.PassPointArraysOn()
+      try:
+        probe.ComputeToleranceOff()
+        probe.SetTolerance(1e-6)
+      except AttributeError:
+        pass
+      probe.SetInputConnection(t_to_grid.GetOutputPort())
+      t_to_world = vtk.vtkTransformPolyDataFilter()
+      t_to_world.SetInputConnection(probe.GetOutputPort())
+      try:
+        t_to_world.SetOutputPointsPrecision(vtk.vtkAlgorithm.DOUBLE_PRECISION)
+      except AttributeError:
+        pass
+      self._esp_to_grid_filter = t_to_grid
+      self._esp_probe_filter = probe
+      self._esp_surface_filter = t_to_world
+      self._bound_vtk_color_source = None
+      self._esp_last_probed_mtime = None
       self.surface = vtk.vtkActor()
       sh = AOIShader(texture=self.textureDock)
       if (isinstance(sh, vtk.vtkOpenGLPolyDataMapper)):
@@ -2487,7 +3382,7 @@ class MainWindow(QMainWindow):
         m = vtk.vtkOpenGLPolyDataMapper()
         self.surface.SetShaderProperty(sh)
       m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
-      m.SetInputConnection(rv.GetOutputPort())
+      m.SetInputConnection(self._surface_geom_port)
       m.UseLookupTableScalarRangeOn()
       m.SetLookupTable(self.lut)
       self.surface.SetMapper(m)
@@ -2528,11 +3423,23 @@ class MainWindow(QMainWindow):
       self.surface.GetMapper().SetScalarVisibility(False)
       self.surface.GetProperty().SetColor(1.0, 0.8, 1.0)
       self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
+      self._update_esp_ui_visibility()
+      self._update_esp_bar_visibility()
     else:
-      self.surface.GetMapper().SetScalarVisibility(self.orbital != 0)
-      self.surface.GetProperty().SetColor(self.textureDock.zerocolor)
-      self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
-    self.update_range()
+      if (not self.isGrid):
+        if (getattr(self._computeVolumeThread, 'esp_grid_data', None) is not None):
+          self._store_esp_3d_grid(self._computeVolumeThread.esp_grid_data)
+        elif (
+          (self.orbital is not None)
+          and (self.orbital <= -7)
+          and (not self.is_difference_density_mode())
+          and isinstance(self._computeVolumeThread.data, np.ndarray)
+        ):
+          self._store_esp_3d_grid(self._computeVolumeThread.data)
+      self.update_range()
+      self._apply_surface_color_mode()
+    if (self.interrupt):
+      self.update_range()
     self.toggle_surface()
     self.toggle_nodes()
     self.ready = True
@@ -2572,7 +3479,8 @@ class MainWindow(QMainWindow):
           min_pos = v
           if (min_pos <= 1e-6 * maxval):
             break
-      minval = max(min_pos if np.isfinite(min_pos) else 0.0, 1e-6*maxval)
+      floor_frac = 1e-7 if ((self.orbital is not None) and (self.orbital <= -7)) else 1e-6
+      minval = max(min_pos if np.isfinite(min_pos) else 0.0, floor_frac * maxval)
     self._minval, self._maxval = (minval, maxval)
     self.isovalue = self.isovalue
 
@@ -2728,6 +3636,7 @@ class MainWindow(QMainWindow):
       self.surface.VisibilityOn()
     else:
       self.surface.VisibilityOff()
+    self._update_esp_bar_visibility()
     self.vtk_update()
 
   def sign_changed(self):
@@ -3311,6 +4220,16 @@ class MainWindow(QMainWindow):
     if (self.typeButtonGroup.checkedId() != init):
       self.typeButtonGroup_changed()
 
+  def _panel_color_by_suffix(self):
+    if (not self.is_esp_colors_active()):
+      return ''
+    mode = self._color_source_mode()
+    if (mode == 'ext') and (self._ext_color_data is not None):
+      return ', colored by {0}'.format(self._ext_color_data['panel_label'])
+    if self._current_esp_include_nuc():
+      return ', colored by ESP'
+    return ', colored by electronic ESP'
+
   def set_panel(self):
     # Update the description text
     if (self.orbital is None):
@@ -3374,13 +4293,16 @@ class MainWindow(QMainWindow):
     if (self.orbital is None):
       pass
     elif ((self.orbital <= 0) and (len(self.MO) > 0)):
-      text += '{0} ({1:.4f} electrons)'.format(self.orbitalButton.currentText(), self.orbitals.total_occup)
+      lbl_cur = self.orbitalButton.currentText()
+      if (self.orbital <= -7) and (not self.is_difference_density_mode()) and (not self._current_esp_include_nuc()):
+        lbl_cur = '{0}, electronic only'.format(lbl_cur)
+      text += '{0} ({1:.4f} electrons){2}'.format(lbl_cur, self.orbitals.total_occup, self._panel_color_by_suffix())
     else:
       if (self.orbital is not None):
         orb = self.MO[self.orbital-1]
         tp = orb.get('newtype', orb['type'])
         if ('label' in orb):
-          text += orb['label']
+          text += '{0}{1}'.format(orb['label'], self._panel_color_by_suffix())
         else:
           if (self.nosym):
             sym = ''
@@ -3510,14 +4432,15 @@ class MainWindow(QMainWindow):
       traceback.print_exc()
       self.show_error(error)
 
-  def write_cube(self, *args):
+  def write_cube(self, filename=None):
     if (self.surface is None):
       return
-    result = QFileDialog.getSaveFileName(self, 'Save cube')
-    try:
-      filename, _ = result
-    except ValueError:
-      filename = result
+    if (not isinstance(filename, str)) or (not filename):
+      result = QFileDialog.getSaveFileName(self, 'Save cube')
+      try:
+        filename, _ = result
+      except ValueError:
+        filename = result
     if (not filename):
       return
     try:
@@ -3527,9 +4450,12 @@ class MainWindow(QMainWindow):
       grid = data.GetSpacing()
       orig = list(data.GetOrigin())
       transform = self.xyz.GetTransform().GetMatrix()
-      try:
-        note = ' {0}'.format(self.notes[self.orbital-1]['note'])
-      except:
+      if (self.orbital is not None) and (self.orbital > 0):
+        try:
+          note = ' {0}'.format(self.notes[self.orbital-1]['note'])
+        except Exception:
+          note = ''
+      else:
         note = ''
       with open(filename, 'w') as f:
         f.write('File generated by {0} from {1}\n'.format(__appname__, self.filename))
@@ -3543,7 +4469,7 @@ class MainWindow(QMainWindow):
           axis = transform.MultiplyPoint(axis)
           f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(ngrid[i], *axis))
         for c in self.orbitals.centers:
-          f.write('{0:5d} {0:11.6f} {1:11.6f} {2:11.6f} {3:11.6f}\n'.format(c['Z'], *c['xyz']))
+          f.write('{0:5d} {1:11.6f} {2:11.6f} {3:11.6f} {4:11.6f}\n'.format(c['Z'], float(c.get('charge', c['Z'])), *c['xyz']))
         vol = numpy_support.vtk_to_numpy(data.GetPointData().GetScalars()).reshape(ngrid[::-1]).T
         nz = vol.shape[2]
         full_end = (nz // 6) * 6

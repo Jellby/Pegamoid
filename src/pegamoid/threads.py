@@ -78,8 +78,12 @@ class ComputeVolume(Worker):
   def __init__(self, *args, **kwargs):
     self.cache = kwargs.pop('cache', None)
     self.dens_type = kwargs.pop('dens_type', '')
+    self.want_surface_esp = bool(kwargs.pop('want_surface_esp', False))
+    self.grid_esp_info = kwargs.pop('grid_esp_info', None)
+    self.esp_only = bool(kwargs.pop('esp_only', False))
     super().__init__(*args, **kwargs)
     self.data = None
+    self.esp_grid_data = None
     self._last_status_t = 0.0
 
   def _emit_status(self, text, force=False):
@@ -126,6 +130,20 @@ class ComputeVolume(Worker):
         l += 1
     if (orb is None):
       pass
+    elif (orb <= -7):
+      if parent.isGrid:
+        if (self.grid_esp_info is not None):
+          src_idx, inc_nuc = self.grid_esp_info
+          print_func('Computing ESP (FFT)...', True)
+          self.data = parent.orbitals.esp(src_idx, include_nuc=inc_nuc, interrupt=parent.interrupt)
+      else:
+        n_mask = (len(parent.orbitals.MO_a) + len(parent.orbitals.MO_b)) if parent.orbitals.MO_b else len(parent.orbitals.MO)
+        list_pad(mask, n_mask, True)
+        inc_nuc = (self.dens_type != 'esp_diff') and (not parent.orbitals.has_masked_occupied_mos(mask))
+        self.data = parent.orbitals.esp(
+          x, y, z, mask=mask, include_nuc=inc_nuc, precomp=precomp,
+          callback=print_func, interrupt=parent.interrupt
+        )
     elif ((orb in [0, -1]) or (orb <= -3)):
       a_and_b = False
       trans = False
@@ -143,8 +161,22 @@ class ComputeVolume(Worker):
       elif (self.dens_type == 'particle'):
         mask = [i for j in [[k, False] for k in mask] for i in j]
         a_and_b = True
-      self.data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
-                                              mask=mask, spin=a_and_b, trans=trans, callback=print_func, interrupt=self.parent().interrupt)
+      if (not self.esp_only):
+        self.data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
+                                                mask=mask, spin=a_and_b, trans=trans, callback=print_func, interrupt=self.parent().interrupt)
+      if self.want_surface_esp and (not parent.isGrid) and (not bool(parent.interrupt)):
+        n_mask = (len(parent.orbitals.MO_a) + len(parent.orbitals.MO_b)) if parent.orbitals.MO_b else len(parent.orbitals.MO)
+        list_pad(mask, n_mask, True)
+        inc_nuc = not parent.orbitals.has_masked_occupied_mos(mask)
+        self.esp_grid_data = parent.orbitals.esp(
+          x, y, z, mask=mask, include_nuc=inc_nuc, precomp=precomp,
+          callback=print_func, interrupt=parent.interrupt
+        )
     else:
-      mo_precomp = self.parent().get_mo_precomp()
-      self.data = self.parent().orbitals.mo(orb-1, x, y, z, spin, self.cache, precomp=mo_precomp, callback=print_func, interrupt=self.parent().interrupt)
+      if (not self.esp_only):
+        mo_precomp = self.parent().get_mo_precomp()
+        self.data = self.parent().orbitals.mo(orb-1, x, y, z, spin, self.cache, precomp=mo_precomp, callback=print_func, interrupt=self.parent().interrupt)
+      if self.want_surface_esp and parent.isGrid and (self.grid_esp_info is not None) and (not bool(parent.interrupt)):
+        src_idx, inc_nuc = self.grid_esp_info
+        print_func('Computing ESP (FFT)...', True)
+        parent.orbitals.esp(src_idx, include_nuc=inc_nuc, interrupt=parent.interrupt)

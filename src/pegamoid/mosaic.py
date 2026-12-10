@@ -1704,7 +1704,10 @@ class MosaicWindow(QDialog):
         self._warmup_backend_ui()
 
         if is_gpu_backend():
-          batch_size = 4 if paired else 8
+          ram_cap = max(512 * (2 ** 20), min(2048 * (2 ** 20), main.scratchsize.get('max', 0) or 0))
+          per_tile = max(1, npoints * 8 * (2 if paired else 1))
+          max_gpu_batch = 128 if paired else 256
+          batch_size = max(4 if paired else 8, min(total, max_gpu_batch, int(ram_cap // per_tile)))
           for b_start in range(0, total, batch_size):
             if (main.interrupt):
               break
