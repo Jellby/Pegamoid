@@ -26,6 +26,9 @@ dependencies = [
   'qtpy',
 ]
 
+[project.optional-dependencies]
+trexio = ['trexio']
+
 [project.urls]
 Homepage = 'https://gitlab.com/Jellby/Pegamoid'
 

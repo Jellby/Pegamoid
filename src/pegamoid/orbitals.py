@@ -865,11 +865,19 @@ class Orbitals(object):
       if (sdm is not False):
         sdm = full_sD
       s, V = np.linalg.eigh(full_S)
-      sqrtS = np.dot(V * np.sqrt(s), V.T)
+      max_s = float(np.max(s)) if (s.size > 0) else 0.0
+      if (max_s > 0.0):
+        thr = 1e-10 * max_s
+        sqrt_s = np.where(s > thr, np.sqrt(np.maximum(s, 0.0)), 0.0)
+        inv_sqrt_s = np.where(s > thr, 1.0 / np.sqrt(np.maximum(s, thr)), 0.0)
+      else:
+        sqrt_s = np.zeros_like(s)
+        inv_sqrt_s = np.zeros_like(s)
+      sqrtS = np.dot(V * sqrt_s, V.T)
       dm = np.dot(sqrtS, np.dot(dm, sqrtS))
       if (sdm is not False):
         sdm = np.dot(sqrtS, np.dot(sdm, sqrtS))
-      X = np.dot(V / np.sqrt(s), V.T)
+      X = np.dot(V * inv_sqrt_s, V.T)
 
     # Obtain MOs from the density matrix
     mix_threshold = 1.0 - 1e-4
@@ -949,6 +957,8 @@ class Orbitals(object):
           if AO:
             if (len(self.N_bas) > 1):
               new_coeff = np.dot(new_coeff, self.mat.T)
+            elif (self.fact is not None) and (not np.all(self.fact == 1.0)):
+              new_coeff = new_coeff * self.fact[np.newaxis, :]
             occ[np.abs(occ) < 10 * self.eps] = 0.0
           for o, n, c, t in zip(symact, occ, new_coeff, mix):
             o['hide'] = False
@@ -1024,6 +1034,9 @@ class Orbitals(object):
           if (len(self.N_bas) > 1):
             new_coeff_l = np.dot(new_coeff_l, self.mat.T)
             new_coeff_r = np.dot(new_coeff_r, self.mat.T)
+          elif (self.fact is not None) and (not np.all(self.fact == 1.0)):
+            new_coeff_l = new_coeff_l * self.fact[np.newaxis, :]
+            new_coeff_r = new_coeff_r * self.fact[np.newaxis, :]
           occ[np.abs(occ) < 10 * self.eps] = 0.0
         for o_l, o_r, n, cl, cr, tl, tr in zip(symact_l, symact_r, occ, new_coeff_l, new_coeff_r, mix_l, mix_r):
           o_l['hide'] = False

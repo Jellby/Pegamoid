@@ -4,8 +4,9 @@
 * Improved compatibility with PyQt6, PySide6, PySide2, and NumPy 2
 
 New features:
+* Input parsers for Gaussian `.fchk`/`.fch`, TREXIO (`.trexio`/`.h5`), AIMPAC `.wfn` and AIMAll `.wfx`, ORCA `orca_2json` `.json` (plus broader Molden dialect and `h`-shell support), binary OpenMolcas `.grid`, unformatted Gaussian `.cube`, XCrySDen `.xsf`, and VASP (`CHGCAR`, `ELFCAR`, `LOCPOT`) files
 * Electron density analysis window (Shift+D) with QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, and LOL
-* Electrostatic potential and difference ESP (as 3D isosurfaces), and continuous surface coloring of electron density isosurfaces by ESP or external grid files (`.cube`, `.grid`, `.lus`)
+* Electrostatic potential and difference ESP (as 3D isosurfaces), and continuous surface coloring of electron density isosurfaces by ESP or external grid files (`.cube`, `.grid`, `.lus`, `.xsf`, VASP)
 * View basis functions (`AO`) and Löwdin-orthonormalized basis functions (`Löwdin AO`), both symmetry-adapted and atom-centered
 * Orbital mosaic window for quick overview
 * Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation

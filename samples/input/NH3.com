@@ -1,3 +1,4 @@
+%chk=NH3.chk
 #P HF/6-31G Cube=(Cards,Orbitals)
 
 Gaussian input for ammonia with nonorthogonal grid
@@ -9,9 +10,22 @@ Gaussian input for ammonia with nonorthogonal grid
 1 -0.813831 -0.469865 -0.271808
 
 NH3.cube
+all
+
   -20    0.0000000   0.0000000   2.5000000
    40    0.0000000   0.1000000  -0.0500000
    40    0.0866025  -0.0500000  -0.0500000
    40   -0.0866025  -0.0500000  -0.0500000
+
+--Link1--
+%chk=NH3.chk
+#P HF/6-31G Geom=AllCheck Guess=(Read,Only) Cube=(Cards,Orbitals)
+
+NH3.bin.cube
 all
+
+   20    0.0000000   0.0000000   2.5000000
+   40    0.0000000   0.1000000  -0.0500000
+   40    0.0866025  -0.0500000  -0.0500000
+   40   -0.0866025  -0.0500000  -0.0500000
 

@@ -9,6 +9,18 @@ the features of Pegamoid, and not as a scientifically sound reference.
 
 Some of the features to pay attention to:
 
+* ``4-cyano-tempo.fchk``:
+  Gaussian formatted checkpoint file with open-shell canonical orbitals, SCF
+  and post-SCF CI densities, spin densities, and natural difference orbitals.
+
+* ``4-cyano-tempo.wfn``:
+  AIMPAC `.wfn` wavefunction file with fractional-occupation correlated natural
+  orbitals.
+
+* ``4-cyano-tempo.wfx``:
+  AIMAll `.wfx` wavefunction file with open-shell alpha and beta correlated
+  spin natural orbitals.
+
 * ``acrolein.guessorb.h5``:
   Large basis set (828 functions, 1284 primitives), including h functions.
 
@@ -18,20 +30,49 @@ Some of the features to pay attention to:
 * ``azulene.lus``:
   Luscus file with a subset of all orbitals.
 
+* ``biphenyl.scf.trexio``:
+  TREXIO HDF5 wavefunction file (VeloxChem SCF, spherical basis functions).
+
+* ``CF3I.fchk``:
+  Effective core potential (ECP) on iodine ($Z = 53$, $Z_{\text{eff}} = 25$)
+  with reduced nuclear charge in the electrostatic potential ($\sigma$-hole).
+
+* ``CHGCAR.oxygen``:
+  Spin-polarized (`ISPIN = 2`) VASP charge and magnetization grid file for
+  antiferromagnetic monoclinic $\alpha$-$\text{O}_2$ (total, spin, alpha, and
+  beta densities).
+
+* ``CHGCAR.urea``:
+  VASP charge-density grid file for the urea crystal.
+
 * ``cyclopentadienyl.scf.molden``:
   Alpha and beta orbitals.
 
-* ``formaldehyde.rassi.h5``:
-  WFA orbitals.
+* ``ELFCAR.graphite``:
+  VASP spin-polarized ELF grid file with a non-orthogonal hexagonal unit cell.
 
 * ``ferrocene.caspt2.h5``:
   Symmetry-related atoms, CASPT2 orbitals.
 
+* ``formaldehyde.rassi.h5``:
+  WFA orbitals.
+
+* ``Li2.scf.h5``:
+  Non-nuclear attractor (`NNA` electron density maximum at the bond midpoint)
+  in QTAIM analysis.
+
+* ``LOCPOT.urea``:
+  VASP local electrostatic potential grid file for the urea crystal (can also
+  be loaded as an external coloring grid on ``CHGCAR.urea`` or ``urea.xsf``).
+
 * ``naphthalene.rassi.h5``:
   RASSI example with different spatial and spin symmetries.
 
+* ``NH3.bin.cube``:
+  Unformatted cube file with a non-orthogonal grid.
+
 * ``NH3.cube``:
-  Cube file with a non-orthogonal grid.
+  Formatted cube file with a non-orthogonal grid.
 
 * ``NiCO4.scf.h5``:
   Symmetry, ghost atoms, mixed Cartesian, spherical harmonics and contaminant functions.
@@ -42,8 +83,16 @@ Some of the features to pay attention to:
 * ``O2.scf.h5``:
   Natural UHF orbitals.
 
-* ``QMMM.scf.h5``
+* ``QMMM.scf.h5``:
   MM atoms (without basis functions), box fitted to atoms with basis functions.
+
+* ``tetraamminediaquacopper.json``:
+  ORCA (`orca_2json`) JSON wavefunction file with open-shell orbitals, AO
+  overlap matrix.
+
+* ``tetraamminediaquacopper.molden``:
+  ORCA (`orca_2mkl`) Molden file with open-shell orbitals and spherical basis
+  functions up to h shells.
 
 * ``uracil.LocOrb``:
   Localized orbitals, easy to choose an active space, old InpOrb version.
@@ -51,5 +100,12 @@ Some of the features to pay attention to:
 * ``uracil.rasscf.h5``:
   RAS1 and RAS3 orbitals, natural transition orbitals.
 
+* ``urea.xsf``:
+  XCrySDen file with multiple 3D datagrids (electron density and ELF) for the
+  urea crystal.
+
+* ``water.bin.grid``:
+  Binary OpenMolcas `GRID_IT` file with all orbitals (minimal basis).
+
 * ``water.grid``:
-  Grid file with all orbitals (minimal basis).
+  ASCII OpenMolcas `GRID_IT` file with all orbitals (minimal basis).

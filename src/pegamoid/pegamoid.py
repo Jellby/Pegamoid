@@ -4676,9 +4676,10 @@ class MainWindow(QMainWindow):
                       u'''<h2>{0} v{1}</h2>
                       <p>An orbital viewer ideal for OpenMolcas.<br>
                       {2}, {3}</p>
-                      <p>{0} can open files in <i>HDF5</i>, <i>Molden</i>, <i>Luscus</i>, <i>grid</i> (ascii) and <i>cube</i> (formatted) formats;
+                      <p>{0} can open wavefunction files in <i>HDF5</i>, <i>TREXIO</i>, <i>FCHK</i>, <i>Molden</i>, <i>ORCA JSON</i>, <i>WFX</i> and <i>WFN</i> formats,
+                      and volumetric files in <i>Luscus</i>, <i>grid</i>, <i>cube</i>, <i>XSF</i> and <i>VASP</i> (<i>CHGCAR</i>, <i>ELFCAR</i>, <i>LOCPOT</i>) formats;
                       after loading an HDF5 file, it can also read files in <i>InpOrb</i> format.<br>
-                      It can modify orbital types and save the result in <i>HDF5</i> and <i>InpOrb</i> formats, or save the volume data in <i>cube</i> format.</p>
+                      It can modify orbital types and save the result in <i>HDF5</i> and <i>InpOrb</i> formats, or save the volume data in formatted <i>cube</i> format.</p>
                       <p>Use and redistribute under the terms of the GNU General Public License.</p>
                       <p><b>Python</b>: {4}<br>
                       <b>Qt API</b>: {5}<br>

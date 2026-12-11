@@ -17,4 +17,11 @@
   All
   Total
   NoLuscus
+  Binary
+  Name = bin
+
+&GRID_IT
+  All
+  Total
+  NoLuscus
   ASCII

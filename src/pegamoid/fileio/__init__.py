@@ -12,10 +12,16 @@ from pegamoid.fileio.base import (
   FormatError, ReaderSpec, WriterSpec, WriterContext, VolumePayload,
   BaseStateProvider, BaseVolumeProvider,
 )
+from pegamoid.fileio.trexio import TREXIO_READER
 from pegamoid.fileio.hdf5 import HDF5_READER, HDF5_WRITER
+from pegamoid.fileio.fchk import FCHK_READER
 from pegamoid.fileio.molden import MOLDEN_READER
+from pegamoid.fileio.orca_json import ORCA_JSON_READER
+from pegamoid.fileio.wfn import WFX_READER, WFN_READER
 from pegamoid.fileio.inporb import INPORB_READER, INPORB_WRITER, create_index
 from pegamoid.fileio.molcas_grid import LUSCUS_READER, MOLCAS_GRID_READER
+from pegamoid.fileio.xsf import XSF_READER
+from pegamoid.fileio.vasp import VASP_READER
 from pegamoid.fileio.cube import CUBE_READER, CUBE_WRITER, write_cube_file
 
 _READERS = OrderedDict()
@@ -67,15 +73,20 @@ def get_writers(target_kind=None):
   return writers
 
 
-# Detect the format of an input file:
+# Detect the format of an input file (or directory dataset such as TREXIO text):
 # returns None if missing/unreadable, registered format_id on match, or 'unknown'
 def detect_format(filepath):
-  if (not filepath) or (not os.path.isfile(filepath)):
+  if (not filepath) or (not os.path.exists(filepath)):
     return None
-  try:
-    with open(filepath, 'rb') as f:
-      head_bytes = f.read(8192)
-  except OSError:
+  if os.path.isdir(filepath):
+    head_bytes = b''
+  elif os.path.isfile(filepath):
+    try:
+      with open(filepath, 'rb') as f:
+        head_bytes = f.read(8192)
+    except OSError:
+      return None
+  else:
     return None
   for reader in get_readers():
     try:
@@ -188,7 +199,11 @@ def get_save_dialog_filter(format_id, all_files_first=True):
   return '{0};;All files (*)'.format(fmt_entry)
 
 
-for _r in (HDF5_READER, MOLDEN_READER, INPORB_READER, LUSCUS_READER, MOLCAS_GRID_READER, CUBE_READER):
+for _r in (
+  TREXIO_READER, HDF5_READER, FCHK_READER, MOLDEN_READER,
+  ORCA_JSON_READER, WFX_READER, WFN_READER, INPORB_READER,
+  LUSCUS_READER, MOLCAS_GRID_READER, XSF_READER, VASP_READER, CUBE_READER,
+):
   register_reader(_r)
 
 for _w in (HDF5_WRITER, INPORB_WRITER, CUBE_WRITER):

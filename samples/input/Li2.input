@@ -1,0 +1,14 @@
+* OpenMolcas input for lithium dimer (non-nuclear attractor)
+
+&GATEWAY
+  Coord = 2
+
+    Li -1.3365  0.0000  0.0000
+    Li  1.3365  0.0000  0.0000
+  Basis = ANO-RCC-VTZP
+  Group = NoSym
+  RICD
+
+&SEWARD
+
+&SCF
