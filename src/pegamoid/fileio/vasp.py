@@ -390,6 +390,9 @@ def read_vasp(filepath, target=None):
     title=title,
     irrep=['z'],
     source=src,
+    pbc=(True, True, True),
+    lattice=A_bohr,
+    periodic_endpoints=(False, False, False),
   )
 
 

@@ -95,6 +95,9 @@ def read_xsf(filepath, target=None):
   prim_centers = []
   conv_centers = []
   mol_centers = []
+  prim_vec_bohr = None
+  conv_vec_bohr = None
+  dim_keyword = None
   title = ''
   grid_blocks = []
 
@@ -117,7 +120,25 @@ def read_xsf(filepath, target=None):
       toks = line.split()
       kw = toks[0].upper()
 
-      if (kw in ('PRIMCOORD', 'CONVCOORD')):
+      if (kw in ('CRYSTAL', 'SLAB', 'POLYMER', 'MOLECULE')):
+        dim_keyword = kw
+
+      elif (kw in ('PRIMVEC', 'CONVVEC')):
+        vecs = np.zeros((3, 3), dtype=np.float64)
+        ok_vec = True
+        for ax in range(3):
+          v_ln, _ = _next_noncomment()
+          if (v_ln is None) or (len(v_ln.split()) < 3):
+            ok_vec = False
+            break
+          vecs[:, ax] = np.array([fortran_float(x) for x in v_ln.split()[0:3]], dtype=np.float64) * angstrom
+        if ok_vec:
+          if (kw == 'PRIMVEC'):
+            prim_vec_bohr = vecs
+          elif (conv_vec_bohr is None):
+            conv_vec_bohr = vecs
+
+      elif (kw in ('PRIMCOORD', 'CONVCOORD')):
         cnt_line, _ = _next_noncomment()
         if (cnt_line is None):
           break
@@ -224,6 +245,40 @@ def read_xsf(filepath, target=None):
 
   provider = XsfVolumeProvider(filepath, ref_ngrid, spans)
   src = SourceInfo(filepath=filepath, format_id='xsf')
+
+  if (dim_keyword == 'CRYSTAL'):
+    struct_pbc = (True, True, True)
+  elif (dim_keyword == 'SLAB'):
+    struct_pbc = (True, True, False)
+  elif (dim_keyword == 'POLYMER'):
+    struct_pbc = (True, False, False)
+  elif (dim_keyword == 'MOLECULE'):
+    struct_pbc = (False, False, False)
+  elif (prim_vec_bohr is not None) or (conv_vec_bohr is not None):
+    struct_pbc = (True, True, True)
+  else:
+    struct_pbc = (False, False, False)
+
+  grid_spans_bohr = np.column_stack([
+    ref_step[:, ax] * float(max(1, ref_ngrid[ax] - 1))
+    for ax in range(3)
+  ])
+  cell_ref = prim_vec_bohr if (prim_vec_bohr is not None) else conv_vec_bohr
+  pbc = [False, False, False]
+  lattice = grid_spans_bohr.copy()
+  for ax in range(3):
+    if (not struct_pbc[ax]) or (ref_ngrid[ax] <= 2):
+      continue
+    if (cell_ref is not None):
+      if np.allclose(grid_spans_bohr[:, ax], cell_ref[:, ax], rtol=1.0e-3, atol=1.0e-2):
+        pbc[ax] = True
+        lattice[:, ax] = cell_ref[:, ax]
+    else:
+      pbc[ax] = True
+  pbc = tuple(pbc)
+  # XCrySDen periodic 3D datagrids are "general grids" that include the upper periodic face
+  periodic_endpoints = tuple(bool(b) for b in pbc)
+
   return Grid(
     centers=centers,
     ngrid=ref_ngrid,
@@ -234,6 +289,9 @@ def read_xsf(filepath, target=None):
     title=title,
     irrep=['z'],
     source=src,
+    pbc=pbc,
+    lattice=(lattice if any(pbc) else None),
+    periodic_endpoints=periodic_endpoints,
   )
 
 

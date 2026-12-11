@@ -32,6 +32,10 @@ from pegamoid.functions import (
 from pegamoid.vtk_tools import (
   vtk, numpy_support, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
   AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, get_input_type,
+  clone_translated_actors, set_actor_group_visibility,
+  build_periodic_intercell_bond_mappers, clone_intercell_bond_actors,
+  vtkPeriodicGradientNormalsFilter, vtkPeriodicProbeCoordsFilter,
+  vtkRestoreProbedGeometryFilter,
 )
 from pegamoid.orbitals import angstrom, Orbitals, Grid
 from pegamoid.fileio import (
@@ -258,22 +262,37 @@ class MainWindow(QMainWindow):
     self._notes = None
     self._xyz = None
     self._surface_actor = None
+    self._surface_clones = []
+    self._surface_noncomm_pipes = []
+    self._surface_clones_noncomm = False
     self._nodes_actor = None
+    self._nodes_clones = []
     self._mol_actor = None
+    self._mol_clones = []
+    self._mol_interbond_mappers = []
+    self._mol_interbond_actors = []
     self._mol_nb_actor = None
+    self._mol_nb_clones = []
     self._last_std_molecule_rep = 0
     self._qtaim_mol_data = None
     self._qtaim_mol_actors = []
+    self._qtaim_mol_clones = []
     self._qtaimMolWorker = None
     self._qtaim_disabled_widgets = None
     self._names_actor = None
     self._show_names = []
+    self._cell_atom_names = {}
+    self._cell_nna_names = {}
+    self._cell_counts = (1, 1, 1)
+    self._periodic_norm_filter = None
+    self._periodic_nodes_norm_filter = None
     self._atom_xyz = None
     self._atom_r_vdw = None
     self._atom_r_nuc = None
     self._atom_has_basis = None
     self._click_pos = None
     self._box_actor = None
+    self._box_clones = []
     self._axes_actor = None
     self._panel_actor = None
     self._dens = None
@@ -318,6 +337,12 @@ class MainWindow(QMainWindow):
     self._grid_dens_map = {}
     self._grid_esp_vtk_cache = {}
     self._surface_geom_port = None
+    self._periodic_norm_filter = None
+    self._periodic_nodes_norm_filter = None
+    self._cell_counts = (1, 1, 1)
+    self._cell_atom_names = {}
+    self._cell_nna_names = {}
+    self._update_periodic_ui_state()
     self._esp_to_grid_filter = None
     self._esp_probe_filter = None
     self._esp_surface_filter = None
@@ -413,6 +438,7 @@ class MainWindow(QMainWindow):
     self.typeContainer.setMinimumHeight(row_h)
     self.espMapGroup.setMinimumHeight(row_h)
     self.espMapGroup.hide()
+    self.cellsGroup.hide()
 
     if os.environ.get('PEGAMOID_DISABLE_OPACITY', None):
       self.opacitySlider.setToolTip('Set opacity of the isosurfaces (disabled)')
@@ -578,6 +604,10 @@ class MainWindow(QMainWindow):
     self.boxSizeBox.button.clicked.connect(self.reset_box)
     self.transformButton.clicked.connect(self.edit_transform)
     self.gridPointsBox.editingFinished.connect(self.gridPointsBox_changed)
+    self.cellsABox.valueChanged.connect(self._on_cells_spin_changed)
+    self.cellsBBox.valueChanged.connect(self._on_cells_spin_changed)
+    self.cellsCBox.valueChanged.connect(self._on_cells_spin_changed)
+    self.cellsResetButton.clicked.connect(self.reset_cells)
     self.cancelButton.clicked.connect(self.cancel)
 
     self.fitBoxAction.triggered.connect(partial(self.new_box, True))
@@ -760,6 +790,272 @@ class MainWindow(QMainWindow):
   @property
   def isGrid(self):
     return isinstance(self.orbitals, Grid)
+
+  @property
+  def isPeriodicGrid(self):
+    return bool(self.isGrid and getattr(self.orbitals, 'is_periodic', False))
+
+  @property
+  def cell_counts(self):
+    return self._cell_counts if self.isPeriodicGrid else (1, 1, 1)
+
+  def _remove_actor_list(self, attr_name):
+    lst = getattr(self, attr_name, None)
+    if lst:
+      ren = getattr(self, 'ren', None)
+      if (ren is not None):
+        for act in lst:
+          ren.RemoveActor(act)
+    setattr(self, attr_name, [])
+
+  def _update_periodic_ui_state(self):
+    if (not hasattr(self, 'cellsGroup')):
+      return
+    if self.isPeriodicGrid:
+      pbc = self.orbitals.pbc
+      self.boxSizeGroup.hide()
+      self.transformButton.hide()
+      self.gridPointsGroup.hide()
+      if hasattr(self, 'transformDock') and self.transformDock.isVisible():
+        self.transformDock.hide()
+      self.cellsABox.blockSignals(True)
+      self.cellsBBox.blockSignals(True)
+      self.cellsCBox.blockSignals(True)
+      self.cellsABox.setValue(int(self._cell_counts[0]))
+      self.cellsBBox.setValue(int(self._cell_counts[1]))
+      self.cellsCBox.setValue(int(self._cell_counts[2]))
+      self.cellsABox.setEnabled(bool(pbc[0]))
+      self.cellsBBox.setEnabled(bool(pbc[1]))
+      self.cellsCBox.setEnabled(bool(pbc[2]))
+      self.cellsABox.blockSignals(False)
+      self.cellsBBox.blockSignals(False)
+      self.cellsCBox.blockSignals(False)
+      self.cellsResetButton.setEnabled(self._cell_counts != (1, 1, 1))
+      self.cellsGroup.setEnabled(True)
+      self.cellsGroup.show()
+    else:
+      self.cellsGroup.hide()
+      self.boxSizeGroup.show()
+      self.transformButton.show()
+      self.gridPointsGroup.show()
+
+  def _on_cells_spin_changed(self, _val=None):
+    if (not self.isPeriodicGrid):
+      return
+    self.set_cell_counts((
+      int(self.cellsABox.value()),
+      int(self.cellsBBox.value()),
+      int(self.cellsCBox.value()),
+    ))
+
+  def reset_cells(self):
+    self.set_cell_counts((1, 1, 1))
+
+  def set_cell_counts(self, counts, fit_view=True, sync_qtaim=True):
+    if (not self.isPeriodicGrid):
+      self._cell_counts = (1, 1, 1)
+      self._update_periodic_ui_state()
+      return
+    pbc = self.orbitals.pbc
+    norm_counts = (
+      max(1, min(9, int(counts[0]))) if pbc[0] else 1,
+      max(1, min(9, int(counts[1]))) if pbc[1] else 1,
+      max(1, min(9, int(counts[2]))) if pbc[2] else 1,
+    )
+    changed = (norm_counts != self._cell_counts)
+    self._cell_counts = norm_counts
+    self._update_periodic_ui_state()
+    if (not changed):
+      return
+    default_lbl = (self.namesBox.checkState() == Qt.Checked)
+    n_at = len(self.orbitals.centers)
+    cells, _ = self.orbitals.cell_translations(self._cell_counts)
+    for c_key in cells:
+      if (c_key not in self._cell_atom_names) or (len(self._cell_atom_names[c_key]) != n_at):
+        if (c_key == (0, 0, 0)) and (len(self._show_names) == n_at):
+          self._cell_atom_names[c_key] = list(self._show_names)
+        else:
+          self._cell_atom_names[c_key] = [default_lbl] * n_at
+    if (self._qtaim_mol_data is not None):
+      nna_base = self._qtaim_mol_data.get('nna_show') or {}
+      for attr in (self._qtaim_mol_data.get('attractors') or []):
+        if (attr['type'] == 'NNA'):
+          cid = int(attr['cp_idx'])
+          for c_key in cells:
+            if ((c_key, cid) not in self._cell_nna_names):
+              if (c_key == (0, 0, 0)) and (cid in nna_base):
+                self._cell_nna_names[(c_key, cid)] = bool(nna_base[cid])
+              else:
+                self._cell_nna_names[(c_key, cid)] = default_lbl
+    self._rebuild_periodic_clones()
+    if self.is_esp_colors_active() and (not self._is_color_source_cell_periodic()):
+      self._esp_last_probed_mtime = None
+      self._sync_vtk_probed_surface()
+    self.update_names()
+    if (self.orbitals is not None) and (self.MO is not None):
+      self.set_panel()
+    if fit_view and self.ready:
+      if (self.box is not None):
+        v = self.box.GetVisibility()
+        set_actor_group_visibility(self.box, self._box_clones, True)
+        self.reset_camera(False)
+        set_actor_group_visibility(self.box, self._box_clones, v)
+      else:
+        self.reset_camera(False)
+    else:
+      self.vtk_update()
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.clear_cache()
+      if self.mosaicWindow.isVisible():
+        self.mosaicWindow.sync()
+    if sync_qtaim and (self.qtaimWindow is not None) and hasattr(self.qtaimWindow, 'set_cell_counts'):
+      self.qtaimWindow.set_cell_counts(self._cell_counts, fit_view=True, sync_main=False)
+
+  def _is_color_source_cell_periodic(self):
+    if (not self.isPeriodicGrid) or (self._cell_counts == (1, 1, 1)):
+      return True
+    mode = self._color_source_mode()
+    if (mode == 'esp'):
+      return True
+    if (mode == 'ext') and (self._ext_color_data is not None):
+      vtk_src = self._ext_color_data.get('vtk_source')
+      if (vtk_src is None):
+        return True
+      pbc_ext = vtk_src.get('pbc') or (False, False, False)
+      u_shape = vtk_src.get('unique_shape')
+      tr = vtk_src.get('tr_to_grid')
+      L_surf = self.orbitals.lattice
+      if (not any(pbc_ext)) or (u_shape is None) or (tr is None) or (L_surf is None):
+        return False
+      mat = tr.GetMatrix()
+      M = np.array([[mat.GetElement(r, c) for c in range(3)] for r in range(3)], dtype=np.float64)
+      for d in range(3):
+        if self.orbitals.pbc[d] and (self._cell_counts[d] > 1):
+          du = np.dot(M, L_surf[:, d])
+          for k in range(3):
+            if pbc_ext[k]:
+              ratio = du[k] / float(max(1, u_shape[k]))
+              if (abs(ratio - round(ratio)) > 1.0e-3):
+                return False
+            elif (abs(du[k]) > 1.0e-3):
+              return False
+      return True
+    return True
+
+  def _rebuild_surface_clones(self):
+    self._remove_actor_list('_surface_clones')
+    self._surface_noncomm_pipes = []
+    self._surface_clones_noncomm = False
+    if (self.ren is None) or (self.surface is None) or (not self.isPeriodicGrid) or (self._cell_counts == (1, 1, 1)):
+      return
+    _, t_vecs = self.orbitals.cell_translations(self._cell_counts)
+    if (not self.is_esp_colors_active()) or self._is_color_source_cell_periodic():
+      self._surface_clones = clone_translated_actors(self.surface, t_vecs)
+      for act in self._surface_clones:
+        self.ren.AddActor(act)
+      return
+    vtk_src = self._resolve_active_vtk_color_source()
+    if (vtk_src is None) or (self._surface_geom_port is None):
+      self._surface_clones = clone_translated_actors(self.surface, t_vecs)
+      for act in self._surface_clones:
+        self.ren.AddActor(act)
+      return
+    self._surface_clones_noncomm = True
+    base_prop = self.surface.GetProperty()
+    sh_prop = self.surface.GetShaderProperty() if hasattr(self.surface, 'GetShaderProperty') else None
+    vis = bool(self.surface.GetVisibility())
+    for t_vec in t_vecs[1:]:
+      cf = vtkPeriodicProbeCoordsFilter()
+      cf.SetInputConnection(self._surface_geom_port)
+      cf.configure(
+        vtk_src['tr_to_grid'],
+        pbc=vtk_src.get('pbc', (False, False, False)),
+        unique_shape=vtk_src.get('unique_shape'),
+        world_shift=t_vec,
+      )
+      pr = vtk.vtkProbeFilter()
+      pr.PassPointArraysOn()
+      try:
+        pr.ComputeToleranceOff()
+        pr.SetTolerance(1e-6)
+      except AttributeError:
+        pass
+      pr.SetInputConnection(cf.GetOutputPort())
+      try:
+        pr.SetSourceData(vtk_src['img'])
+      except AttributeError:
+        pr.SetSource(vtk_src['img'])
+      rf = vtkRestoreProbedGeometryFilter()
+      rf.SetInputConnection(pr.GetOutputPort())
+      sh = AOIShader(texture=self.textureDock)
+      if isinstance(sh, vtk.vtkOpenGLPolyDataMapper):
+        cm = sh
+      else:
+        cm = vtk.vtkOpenGLPolyDataMapper()
+      cm.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
+      cm.SetInputConnection(rf.GetOutputPort())
+      cm.SetLookupTable(self.esp_lut)
+      cm.UseLookupTableScalarRangeOn()
+      cm.SetScalarModeToUsePointFieldData()
+      cm.SelectColorArray('ESP')
+      cm.InterpolateScalarsBeforeMappingOn()
+      cm.SetScalarVisibility(True)
+      act = vtk.vtkActor()
+      act.SetMapper(cm)
+      act.SetProperty(base_prop)
+      if (not isinstance(sh, vtk.vtkOpenGLPolyDataMapper)):
+        act.SetShaderProperty(sh_prop if (sh_prop is not None) else sh)
+      act.SetPosition(float(t_vec[0]), float(t_vec[1]), float(t_vec[2]))
+      act.SetVisibility(vis)
+      self.ren.AddActor(act)
+      self._surface_clones.append(act)
+      self._surface_noncomm_pipes.append((cf, pr, rf))
+
+  def _rebuild_periodic_clones(self):
+    self._rebuild_surface_clones()
+    self._remove_actor_list('_nodes_clones')
+    self._remove_actor_list('_mol_clones')
+    self._remove_actor_list('_mol_interbond_actors')
+    self._remove_actor_list('_mol_nb_clones')
+    self._remove_actor_list('_box_clones')
+    self._remove_actor_list('_qtaim_mol_clones')
+    if (self.ren is None) or (not self.isPeriodicGrid) or (self._cell_counts == (1, 1, 1)):
+      return
+    _, t_vecs = self.orbitals.cell_translations(self._cell_counts)
+    if (self.nodes is not None):
+      self._nodes_clones = clone_translated_actors(self.nodes, t_vecs)
+      for act in self._nodes_clones:
+        self.ren.AddActor(act)
+    if (self.mol is not None):
+      self._mol_clones = clone_translated_actors(self.mol, t_vecs)
+      for act in self._mol_clones:
+        self.ren.AddActor(act)
+      rep = self.moleculeButton.currentIndex()
+      bonds_vis = (rep in (0, 1)) and bool(self.mol.GetVisibility())
+      self._mol_interbond_actors = clone_intercell_bond_actors(
+        self._mol_interbond_mappers,
+        self._cell_counts,
+        self.orbitals.pbc,
+        self.orbitals.lattice,
+        base_property=self.mol.GetProperty(),
+        visible=bonds_vis,
+      )
+      for act in self._mol_interbond_actors:
+        self.ren.AddActor(act)
+    if (self.mol_nb is not None):
+      self._mol_nb_clones = clone_translated_actors(self.mol_nb, t_vecs)
+      for act in self._mol_nb_clones:
+        self.ren.AddActor(act)
+    if (self.box is not None):
+      self._box_clones = clone_translated_actors(self.box, t_vecs)
+      for act in self._box_clones:
+        self.ren.AddActor(act)
+    if self._qtaim_mol_actors:
+      for q_act in self._qtaim_mol_actors:
+        q_clones = clone_translated_actors(q_act, t_vecs)
+        for act in q_clones:
+          self.ren.AddActor(act)
+        self._qtaim_mol_clones.extend(q_clones)
 
   def is_ao_view(self):
     return (self.dens in ('AO', 'Löwdin AO'))
@@ -1059,7 +1355,7 @@ class MainWindow(QMainWindow):
     return (tuple(int(n) for n in ngrid), o, step_matrix, grid_out.GetMTime())
 
   @staticmethod
-  def _make_vtk_color_probe_source(vol_3d, r0, step_matrix):
+  def _make_vtk_color_probe_source(vol_3d, r0, step_matrix, pbc=(False, False, False), unique_shape=None, lattice=None):
     vol = np.asarray(vol_3d, dtype=np.float64)
     if (vol.ndim != 3) or any((n < 2) for n in vol.shape):
       return None
@@ -1084,12 +1380,17 @@ class MainWindow(QMainWindow):
     tr_to_world = vtk.vtkTransform()
     tr_to_world.SetMatrix(M.flatten().tolist())
     tr_to_grid = tr_to_world.GetLinearInverse()
+    pbc_t = tuple(bool(b) for b in (pbc or (False, False, False)))
+    u_shape = tuple(int(n) for n in unique_shape) if (unique_shape is not None) else (nx, ny, nz)
     return {
       'shape': (nx, ny, nz),
       'nbytes': int(vol.nbytes),
       'img': img,
       'tr_to_grid': tr_to_grid,
       'tr_to_world': tr_to_world,
+      'pbc': pbc_t,
+      'unique_shape': u_shape,
+      'lattice': (np.asarray(lattice, dtype=np.float64).copy() if (lattice is not None) else None),
     }
 
   def _has_cached_esp_3d_grid(self, mask=None):
@@ -1179,7 +1480,12 @@ class MainWindow(QMainWindow):
       if (vtk_src is None):
         vol_3d = self.orbitals.esp(info[0], include_nuc=info[3])
         r0, step_matrix = self.orbitals.get_grid_geometry()
-        vtk_src = self._make_vtk_color_probe_source(vol_3d, r0, step_matrix)
+        vtk_src = self._make_vtk_color_probe_source(
+          vol_3d, r0, step_matrix,
+          pbc=self.orbitals.pbc,
+          unique_shape=self.orbitals.unique_shape,
+          lattice=self.orbitals.lattice,
+        )
         if (vtk_src is not None):
           self._grid_esp_vtk_cache[g_key] = vtk_src
       return vtk_src
@@ -1198,41 +1504,66 @@ class MainWindow(QMainWindow):
     if (vtk_src is None):
       return
     if (self._bound_vtk_color_source is not vtk_src):
-      self._esp_to_grid_filter.SetTransform(vtk_src['tr_to_grid'])
+      self._esp_to_grid_filter.configure(
+        vtk_src['tr_to_grid'],
+        pbc=vtk_src.get('pbc', (False, False, False)),
+        unique_shape=vtk_src.get('unique_shape'),
+      )
       try:
         self._esp_probe_filter.SetSourceData(vtk_src['img'])
       except AttributeError:
         self._esp_probe_filter.SetSource(vtk_src['img'])
-      self._esp_surface_filter.SetTransform(vtk_src['tr_to_world'])
       self._bound_vtk_color_source = vtk_src
       self._esp_last_probed_mtime = None
+      if self.isPeriodicGrid and (self._cell_counts != (1, 1, 1)):
+        self._rebuild_surface_clones()
     self._esp_surface_filter.Update()
     out = self._esp_surface_filter.GetOutput()
     if (out is None):
       return
-    out_mtime = out.GetMTime()
+    out_mtime = (out.GetMTime(), self._cell_counts if (not self._is_color_source_cell_periodic()) else None)
     if (out_mtime == self._esp_last_probed_mtime):
       return
-    esp_arr = out.GetPointData().GetArray('ESP')
-    mask_arr = out.GetPointData().GetArray('vtkValidPointMask')
-    if (esp_arr is not None) and (esp_arr.GetNumberOfTuples() > 0):
-      esp_np = numpy_support.vtk_to_numpy(esp_arr)
-      if (mask_arr is not None) and (mask_arr.GetNumberOfTuples() == esp_arr.GetNumberOfTuples()):
-        valid = (numpy_support.vtk_to_numpy(mask_arr) != 0)
+
+    def _extract_valid_esp(poly_out):
+      e_arr = poly_out.GetPointData().GetArray('ESP')
+      m_arr = poly_out.GetPointData().GetArray('vtkValidPointMask')
+      if (e_arr is None) or (e_arr.GetNumberOfTuples() <= 0):
+        return None
+      e_np = numpy_support.vtk_to_numpy(e_arr)
+      if (m_arr is not None) and (m_arr.GetNumberOfTuples() == e_arr.GetNumberOfTuples()):
+        valid = (numpy_support.vtk_to_numpy(m_arr) != 0)
         if (not np.all(valid)):
-          esp_np[~valid] = np.nan
-          esp_arr.Modified()
-          out_mtime = out.GetMTime()
-      self._esp_auto_range = self._compute_auto_esp_range(esp_np)
+          e_np[~valid] = np.nan
+          e_arr.Modified()
+      return e_np
+
+    esp_batches = []
+    e0 = _extract_valid_esp(out)
+    if (e0 is not None):
+      esp_batches.append(e0)
+    if self._surface_noncomm_pipes:
+      for _, _, rf in self._surface_noncomm_pipes:
+        rf.Update()
+        ec = _extract_valid_esp(rf.GetOutput())
+        if (ec is not None):
+          esp_batches.append(ec)
+    if esp_batches:
+      esp_all = esp_batches[0] if (len(esp_batches) == 1) else np.concatenate(esp_batches)
+      self._esp_auto_range = self._compute_auto_esp_range(esp_all)
       if (not self._esp_custom_range):
         self._set_active_esp_range(*self._esp_auto_range, update_boxes=True, rebuild_lut=True)
-    self._esp_last_probed_mtime = out_mtime
+    self._esp_last_probed_mtime = (out.GetMTime(), out_mtime[1])
 
   def _apply_surface_color_mode(self):
     self._update_esp_ui_visibility()
     if (self.surface is not None) and (not bool(self.interrupt)):
       m = self.surface.GetMapper()
+      want_noncomm = False
       if self.is_esp_colors_active():
+        want_noncomm = self.isPeriodicGrid and (self._cell_counts != (1, 1, 1)) and (not self._is_color_source_cell_periodic())
+        if (want_noncomm != self._surface_clones_noncomm):
+          self._rebuild_surface_clones()
         if (self._esp_surface_filter is not None):
           m.SetInputConnection(self._esp_surface_filter.GetOutputPort())
           self._sync_vtk_probed_surface()
@@ -1243,6 +1574,8 @@ class MainWindow(QMainWindow):
         m.InterpolateScalarsBeforeMappingOn()
         m.SetScalarVisibility(True)
       else:
+        if self._surface_clones_noncomm:
+          self._rebuild_surface_clones()
         if (self._surface_geom_port is not None):
           m.SetInputConnection(self._surface_geom_port)
         m.SetLookupTable(self.lut)
@@ -1325,7 +1658,12 @@ class MainWindow(QMainWindow):
         return False
       vol_3d = np.ascontiguousarray(ext_grid.mo(vol_idx, None, None, None), dtype=np.float64)
       r0, step_matrix = ext_grid.get_grid_geometry()
-      vtk_src = self._make_vtk_color_probe_source(vol_3d, r0, step_matrix)
+      vtk_src = self._make_vtk_color_probe_source(
+        vol_3d, r0, step_matrix,
+        pbc=ext_grid.pbc,
+        unique_shape=ext_grid.unique_shape,
+        lattice=ext_grid.lattice,
+      )
       if (vtk_src is None):
         self.show_error('External color file {0} must define a non-degenerate 3D volumetric grid.'.format(filepath))
         self.setStatus('Ready.', force=True)
@@ -1498,6 +1836,10 @@ class MainWindow(QMainWindow):
     self._clear_qtaim_mol(revert_combo=True)
     if (self.qtaimWindow is not None):
       self.qtaimWindow.clear_state_cache()
+    if (new is None) or (not bool(getattr(getattr(new, 'source', None), 'is_overlay', False))):
+      self._cell_counts = (1, 1, 1)
+      self._cell_atom_names = {}
+      self._cell_nna_names = {}
     self._saved_mo_notes = None
     self._ao_notes_cache = {}
     self._bound_vtk_color_source = None
@@ -1572,6 +1914,7 @@ class MainWindow(QMainWindow):
       self.densityTypeGroup.hide()
     if (not enabled):
       self._update_ao_ui_state()
+      self._update_periodic_ui_state()
       self.orbital = None
       self.haveBasis = False
       self.haveInpOrb = False
@@ -1591,6 +1934,7 @@ class MainWindow(QMainWindow):
         self.qtaimWindow.clear_results()
       return
     self.haveBasis = isinstance(new, Orbitals)
+    self._update_periodic_ui_state()
     inporb_w = get_writer('inporb')
     self.haveInpOrb = (inporb_w is not None) and inporb_w.can_write(new, WriterContext(in_ao_view=False))
     self._update_ao_ui_state()
@@ -1629,9 +1973,9 @@ class MainWindow(QMainWindow):
     not_reset = bool(new.source.is_overlay)
     if (self.box is not None):
       v = self.box.GetVisibility()
-      self.box.VisibilityOn()
+      set_actor_group_visibility(self.box, self._box_clones, True)
       self.reset_camera(not not_reset)
-      self.box.SetVisibility(v)
+      set_actor_group_visibility(self.box, self._box_clones, v)
     else:
       self.reset_camera(not not_reset)
     self.ready = True
@@ -1704,6 +2048,9 @@ class MainWindow(QMainWindow):
 
   @surface.setter
   def surface(self, value):
+    self._remove_actor_list('_surface_clones')
+    self._surface_noncomm_pipes = []
+    self._surface_clones_noncomm = False
     if (self._surface_actor is not None):
       self.ren.RemoveActor(self._surface_actor)
     self._surface_actor = value
@@ -1732,6 +2079,7 @@ class MainWindow(QMainWindow):
 
   @nodes.setter
   def nodes(self, value):
+    self._remove_actor_list('_nodes_clones')
     if (self._nodes_actor is not None):
       self.ren.RemoveActor(self._nodes_actor)
     self._nodes_actor = value
@@ -1749,6 +2097,10 @@ class MainWindow(QMainWindow):
 
   @mol.setter
   def mol(self, value):
+    self._remove_actor_list('_mol_clones')
+    self._remove_actor_list('_mol_interbond_actors')
+    if (value is None):
+      self._mol_interbond_mappers = []
     if (self._mol_actor is not None):
       self.ren.RemoveActor(self._mol_actor)
     self._mol_actor = value
@@ -1766,6 +2118,7 @@ class MainWindow(QMainWindow):
 
   @mol_nb.setter
   def mol_nb(self, value):
+    self._remove_actor_list('_mol_nb_clones')
     if (self._mol_nb_actor is not None):
       self.ren.RemoveActor(self._mol_nb_actor)
     self._mol_nb_actor = value
@@ -1795,6 +2148,7 @@ class MainWindow(QMainWindow):
 
   @box.setter
   def box(self, value):
+    self._remove_actor_list('_box_clones')
     if (self._box_actor is not None):
       self.ren.RemoveActor(self._box_actor)
     self._box_actor = value
@@ -2432,6 +2786,12 @@ class MainWindow(QMainWindow):
     self.axes = None
     self.panel = None
     self._surface_geom_port = None
+    self._periodic_norm_filter = None
+    self._periodic_nodes_norm_filter = None
+    self._cell_counts = (1, 1, 1)
+    self._cell_atom_names = {}
+    self._cell_nna_names = {}
+    self._update_periodic_ui_state()
     self._esp_to_grid_filter = None
     self._esp_probe_filter = None
     self._esp_surface_filter = None
@@ -2788,6 +3148,18 @@ class MainWindow(QMainWindow):
     self.mol_nb = vtk.vtkActor()
     self.mol_nb.SetMapper(mm_nb)
     set_opacity_wrapper(self.mol_nb, 0.3)
+    if self.isPeriodicGrid:
+      self._mol_interbond_mappers = build_periodic_intercell_bond_mappers(
+        self.orbitals.centers,
+        has_basis_list,
+        self.orbitals.pbc,
+        self.orbitals.lattice,
+        angstrom,
+        bond_radius=0.075,
+      )
+    else:
+      self._mol_interbond_mappers = []
+    self._cell_atom_names = {(0, 0, 0): list(self._show_names)}
     self.set_representation(self.moleculeButton.currentIndex())
     # Add actor for names
     l = vtk.vtkLabeledDataMapper()
@@ -3274,6 +3646,7 @@ class MainWindow(QMainWindow):
     self._computeVolumeThread.quit()
     self._computeVolumeThread.wait()
     points.GetPointData().SetScalars(vtkmo)
+    was_newgrid = bool(self._newgrid)
     if (self._newgrid):
       self.ready = False
       self._newgrid = False
@@ -3284,9 +3657,11 @@ class MainWindow(QMainWindow):
         c.SetInputData(points)
       except AttributeError:
         c.SetInput(points)
+      self._periodic_norm_filter = vtkPeriodicGradientNormalsFilter()
+      self._periodic_norm_filter.SetInputConnection(c.GetOutputPort())
       t = vtk.vtkTransformPolyDataFilter()
       t.SetTransform(transform)
-      t.SetInputConnection(c.GetOutputPort())
+      t.SetInputConnection(self._periodic_norm_filter.GetOutputPort())
       # split positive and negative parts to get good normals
       pos = vtk.vtkClipPolyData()
       pos.SetInputConnection(t.GetOutputPort())
@@ -3308,12 +3683,8 @@ class MainWindow(QMainWindow):
       rv.SetInputConnection(tot.GetOutputPort())
       rv.SetReverseCells(transform.GetMatrix().Determinant() < 0)
       self._surface_geom_port = rv.GetOutputPort()
-      t_to_grid = vtk.vtkTransformPolyDataFilter()
-      t_to_grid.SetInputConnection(self._surface_geom_port)
-      try:
-        t_to_grid.SetOutputPointsPrecision(vtk.vtkAlgorithm.DOUBLE_PRECISION)
-      except AttributeError:
-        pass
+      cf = vtkPeriodicProbeCoordsFilter()
+      cf.SetInputConnection(self._surface_geom_port)
       probe = vtk.vtkProbeFilter()
       probe.PassPointArraysOn()
       try:
@@ -3321,16 +3692,12 @@ class MainWindow(QMainWindow):
         probe.SetTolerance(1e-6)
       except AttributeError:
         pass
-      probe.SetInputConnection(t_to_grid.GetOutputPort())
-      t_to_world = vtk.vtkTransformPolyDataFilter()
-      t_to_world.SetInputConnection(probe.GetOutputPort())
-      try:
-        t_to_world.SetOutputPointsPrecision(vtk.vtkAlgorithm.DOUBLE_PRECISION)
-      except AttributeError:
-        pass
-      self._esp_to_grid_filter = t_to_grid
+      probe.SetInputConnection(cf.GetOutputPort())
+      rf = vtkRestoreProbedGeometryFilter()
+      rf.SetInputConnection(probe.GetOutputPort())
+      self._esp_to_grid_filter = cf
       self._esp_probe_filter = probe
-      self._esp_surface_filter = t_to_world
+      self._esp_surface_filter = rf
       self._bound_vtk_color_source = None
       self._esp_last_probed_mtime = None
       self.surface = vtk.vtkActor()
@@ -3364,9 +3731,11 @@ class MainWindow(QMainWindow):
         cn.SetInput(points)
       cn.SetNumberOfContours(1)
       cn.SetValue(0, 0.0)
+      self._periodic_nodes_norm_filter = vtkPeriodicGradientNormalsFilter()
+      self._periodic_nodes_norm_filter.SetInputConnection(cn.GetOutputPort())
       tn = vtk.vtkTransformPolyDataFilter()
       tn.SetTransform(transform)
-      tn.SetInputConnection(cn.GetOutputPort())
+      tn.SetInputConnection(self._periodic_nodes_norm_filter.GetOutputPort())
       rvn = vtk.vtkReverseSense()
       rvn.SetInputConnection(tn.GetOutputPort())
       rvn.SetReverseCells(transform.GetMatrix().Determinant() < 0)
@@ -3377,6 +3746,14 @@ class MainWindow(QMainWindow):
       self.nodes.SetMapper(mn)
       self.nodes.GetProperty().SetColor(1, 1, 1)
       set_opacity_wrapper(self.nodes, 0.5)
+    pbc_cfg = self.orbitals.pbc if self.isPeriodicGrid else (False, False, False)
+    ushape_cfg = self.orbitals.unique_shape if self.isPeriodicGrid else None
+    if (self._periodic_norm_filter is not None):
+      self._periodic_norm_filter.configure(points, pbc_cfg, ushape_cfg)
+    if (self._periodic_nodes_norm_filter is not None):
+      self._periodic_nodes_norm_filter.configure(points, pbc_cfg, ushape_cfg)
+    if was_newgrid and self.isPeriodicGrid and (self._cell_counts != (1, 1, 1)):
+      self._rebuild_periodic_clones()
     # If interrupted the surface is probably incomplete
     if (self.interrupt):
       self.surface.GetMapper().SetScalarVisibility(False)
@@ -3591,10 +3968,7 @@ class MainWindow(QMainWindow):
   def toggle_surface(self):
     if (self.surface is None):
       return
-    if (self.surfaceBox.isChecked()):
-      self.surface.VisibilityOn()
-    else:
-      self.surface.VisibilityOff()
+    set_actor_group_visibility(self.surface, self._surface_clones, self.surfaceBox.isChecked())
     self._update_esp_bar_visibility()
     self.vtk_update()
 
@@ -3604,10 +3978,7 @@ class MainWindow(QMainWindow):
   def toggle_nodes(self):
     if (self.nodes is None):
       return
-    if (self.nodesBox.isChecked()):
-      self.nodes.VisibilityOn()
-    else:
-      self.nodes.VisibilityOff()
+    set_actor_group_visibility(self.nodes, self._nodes_clones, self.nodesBox.isChecked())
     self.vtk_update()
 
   def _restore_qtaim_disabled_widgets(self):
@@ -3639,12 +4010,14 @@ class MainWindow(QMainWindow):
 
   def _clear_qtaim_mol(self, revert_combo=False):
     self._cancel_qtaim_mol_worker()
+    self._remove_actor_list('_qtaim_mol_clones')
     ren = getattr(self, 'ren', None)
     if (ren is not None):
       for act in self._qtaim_mol_actors:
         ren.RemoveActor(act)
     self._qtaim_mol_actors = []
     self._qtaim_mol_data = None
+    self._cell_nna_names = {}
     if revert_combo and (getattr(self, 'moleculeButton', None) is not None) and (self.moleculeButton.currentIndex() == 2):
       self.moleculeButton.blockSignals(True)
       self.moleculeButton.setCurrentIndex(self._last_std_molecule_rep)
@@ -3697,26 +4070,43 @@ class MainWindow(QMainWindow):
 
     # Preserve existing NNA label visibility at matching positions, else initialize from namesBox
     prev_nna = []
+    prev_cell_nna = dict(self._cell_nna_names)
     if (self._qtaim_mol_data is not None):
       old_show = self._qtaim_mol_data.get('nna_show') or {}
       for attr in (self._qtaim_mol_data.get('attractors') or []):
         if (attr['type'] == 'NNA'):
-          prev_nna.append((attr['xyz'], bool(old_show.get(attr['cp_idx'], False))))
+          prev_nna.append((int(attr['cp_idx']), attr['xyz'], bool(old_show.get(attr['cp_idx'], False))))
     all_checked = (self.namesBox.checkState() == Qt.Checked)
     nna_show = mol_data.get('nna_show')
     if (nna_show is None):
       nna_show = {}
       mol_data['nna_show'] = nna_show
+    new_cell_nna = {}
+    cells_cur, t_vecs_cur = (
+      self.orbitals.cell_translations(self._cell_counts)
+      if self.isPeriodicGrid else ([(0, 0, 0)], [np.zeros(3, dtype=np.float64)])
+    )
     for attr in (mol_data.get('attractors') or []):
       if (attr['type'] == 'NNA'):
         cid = int(attr['cp_idx'])
         matched_val = None
-        for p_xyz, p_vis in prev_nna:
+        matched_old_cid = None
+        for old_cid, p_xyz, p_vis in prev_nna:
           if (float(np.linalg.norm(attr['xyz'] - p_xyz)) < 0.05):
             matched_val = p_vis
+            matched_old_cid = old_cid
             break
         nna_show[cid] = matched_val if (matched_val is not None) else all_checked
+        for c_key in cells_cur:
+          if (c_key == (0, 0, 0)):
+            new_cell_nna[(c_key, cid)] = bool(nna_show[cid])
+          elif (matched_old_cid is not None) and ((c_key, matched_old_cid) in prev_cell_nna):
+            new_cell_nna[(c_key, cid)] = bool(prev_cell_nna[(c_key, matched_old_cid)])
+          else:
+            new_cell_nna[(c_key, cid)] = all_checked
+    self._cell_nna_names = new_cell_nna
 
+    self._remove_actor_list('_qtaim_mol_clones')
     if (self.ren is not None):
       for act in self._qtaim_mol_actors:
         self.ren.RemoveActor(act)
@@ -3725,6 +4115,12 @@ class MainWindow(QMainWindow):
     if (self.ren is not None):
       for act in self._qtaim_mol_actors:
         self.ren.AddActor(act)
+      if self.isPeriodicGrid and (self._cell_counts != (1, 1, 1)):
+        for q_act in self._qtaim_mol_actors:
+          q_clones = clone_translated_actors(q_act, t_vecs_cur)
+          for act in q_clones:
+            self.ren.AddActor(act)
+          self._qtaim_mol_clones.extend(q_clones)
 
     cur_idx = self.moleculeButton.currentIndex()
     if (cur_idx in (0, 1, 3, 4)):
@@ -3861,19 +4257,22 @@ class MainWindow(QMainWindow):
 
   def set_representation(self, rep):
     if (rep == 2):
-      self.mol.VisibilityOff()
-      self.mol_nb.VisibilityOff()
-      for act in self._qtaim_mol_actors:
-        act.VisibilityOn()
+      set_actor_group_visibility(self.mol, self._mol_clones, False)
+      set_actor_group_visibility(None, self._mol_interbond_actors, False)
+      set_actor_group_visibility(self.mol_nb, self._mol_nb_clones, False)
+      set_actor_group_visibility(None, self._qtaim_mol_actors, True)
+      set_actor_group_visibility(None, self._qtaim_mol_clones, True)
       return
 
-    for act in self._qtaim_mol_actors:
-      act.VisibilityOff()
+    set_actor_group_visibility(None, self._qtaim_mol_actors, False)
+    set_actor_group_visibility(None, self._qtaim_mol_clones, False)
     if (rep == 4):
-      self.mol.VisibilityOff()
-      self.mol_nb.VisibilityOff()
+      set_actor_group_visibility(self.mol, self._mol_clones, False)
+      set_actor_group_visibility(None, self._mol_interbond_actors, False)
+      set_actor_group_visibility(self.mol_nb, self._mol_nb_clones, False)
     else:
-      self.mol.VisibilityOn()
+      set_actor_group_visibility(self.mol, self._mol_clones, True)
+      set_actor_group_visibility(None, self._mol_interbond_actors, rep in (0, 1))
       self.toggleMM(self.hideMMAction.isChecked())
       mm = self.mol.GetMapper()
       mm_nb = self.mol_nb.GetMapper()
@@ -3900,20 +4299,32 @@ class MainWindow(QMainWindow):
     vtkl = vtk.vtkStringArray()
     vtkl.SetName('labels')
     shown_active = []
-    for c, show, has_b in zip(self.orbitals.centers, self._show_names, self._atom_has_basis):
-      if (has_b or (not hide_mm)):
-        shown_active.append(show)
-        if (show):
-          pts.InsertNextPoint(*c['xyz'])
-          vtkl.InsertNextValue(c['name'])
-    if (self.moleculeButton.currentIndex() == 2) and (self._qtaim_mol_data is not None):
-      nna_show = self._qtaim_mol_data.get('nna_show') or {}
-      for attr in (self._qtaim_mol_data.get('attractors') or []):
-        if (attr['type'] == 'NNA'):
-          s_nna = bool(nna_show.get(attr['cp_idx'], False))
+    if self.isPeriodicGrid:
+      cells, t_vecs = self.orbitals.cell_translations(self._cell_counts)
+    else:
+      cells, t_vecs = ([(0, 0, 0)], [np.zeros(3, dtype=np.float64)])
+    self._cell_atom_names[(0, 0, 0)] = list(self._show_names)
+    in_qtaim = (self.moleculeButton.currentIndex() == 2) and (self._qtaim_mol_data is not None)
+    nna_show = (self._qtaim_mol_data.get('nna_show') or {}) if in_qtaim else {}
+    nna_attrs = [a for a in (self._qtaim_mol_data.get('attractors') or []) if (a['type'] == 'NNA')] if in_qtaim else []
+    for c_key, t_vec in zip(cells, t_vecs):
+      cell_shows = self._show_names if (c_key == (0, 0, 0)) else self._cell_atom_names.get(c_key, self._show_names)
+      for c, show, has_b in zip(self.orbitals.centers, cell_shows, self._atom_has_basis):
+        if (has_b or (not hide_mm)):
+          shown_active.append(bool(show))
+          if show:
+            pts.InsertNextPoint(*(c['xyz'] + t_vec))
+            vtkl.InsertNextValue(c['name'])
+      if in_qtaim:
+        for attr in nna_attrs:
+          cid = int(attr['cp_idx'])
+          if (c_key == (0, 0, 0)):
+            s_nna = bool(nna_show.get(cid, False))
+          else:
+            s_nna = bool(self._cell_nna_names.get((c_key, cid), nna_show.get(cid, False)))
           shown_active.append(s_nna)
           if s_nna:
-            pts.InsertNextPoint(*attr['xyz'])
+            pts.InsertNextPoint(*(attr['xyz'] + t_vec))
             vtkl.InsertNextValue(attr['label'])
     pd = vtk.vtkPolyData()
     pd.SetPoints(pts)
@@ -3956,7 +4367,13 @@ class MainWindow(QMainWindow):
       apply_all = True
     if apply_all:
       checked = (self.namesBox.checkState() == Qt.Checked)
-      self._show_names = [checked] * len(self.orbitals.centers)
+      n_at = len(self.orbitals.centers)
+      self._show_names = [checked] * n_at
+      for c_key in list(self._cell_atom_names.keys()):
+        self._cell_atom_names[c_key] = [checked] * n_at
+      self._cell_atom_names[(0, 0, 0)] = list(self._show_names)
+      for k in list(self._cell_nna_names.keys()):
+        self._cell_nna_names[k] = checked
       if (self._qtaim_mol_data is not None):
         nna_show = self._qtaim_mol_data.get('nna_show')
         if (nna_show is not None):
@@ -3986,6 +4403,10 @@ class MainWindow(QMainWindow):
       return
     if (ren is None):
       ren = self.ren
+    if self.isPeriodicGrid:
+      cells, t_vecs = self.orbitals.cell_translations(self._cell_counts)
+    else:
+      cells, t_vecs = ([(0, 0, 0)], [np.zeros(3, dtype=np.float64)])
     rep = self.moleculeButton.currentIndex()
     if (rep == 2):
       if (self._qtaim_mol_data is None):
@@ -4017,97 +4438,130 @@ class MainWindow(QMainWindow):
         self._qtaim_mol_data['nna_show'] = nna_show
 
       best_t = np.inf
+      best_cell = None
       best_attr = None
-      for attr in attrs:
-        a_idx = attr.get('atom_idx')
-        if (attr['type'] == 'NCP') and (a_idx is not None) and (0 <= int(a_idx) < len(self._show_names)):
-          lbl_shown = bool(self._show_names[int(a_idx)])
-        else:
-          lbl_shown = bool(nna_show.get(attr['cp_idx'], False))
+      for c_key, t_vec in zip(cells, t_vecs):
+        cell_shows = self._show_names if (c_key == (0, 0, 0)) else self._cell_atom_names.get(c_key, self._show_names)
+        for attr in attrs:
+          a_idx = attr.get('atom_idx')
+          if (attr['type'] == 'NCP') and (a_idx is not None) and (0 <= int(a_idx) < len(cell_shows)):
+            lbl_shown = bool(cell_shows[int(a_idx)])
+          else:
+            cid = int(attr['cp_idx'])
+            lbl_shown = bool(nna_show.get(cid, False)) if (c_key == (0, 0, 0)) else bool(self._cell_nna_names.get((c_key, cid), nna_show.get(cid, False)))
 
-        if attr.get('visible', True):
-          semi = np.maximum(attr['semi_axes'] * 1.25, 1e-6)
-        elif lbl_shown:
-          semi = np.array([0.12, 0.12, 0.12], dtype=np.float64)
-        else:
-          continue
+          if attr.get('visible', True):
+            semi = np.maximum(attr['semi_axes'] * 1.25, 1e-6)
+          elif lbl_shown:
+            semi = np.array([0.12, 0.12, 0.12], dtype=np.float64)
+          else:
+            continue
 
-        vec = attr['evecs']
-        o_loc = np.dot(vec.T, p0 - attr['xyz']) / semi
-        d_loc = np.dot(vec.T, d) / semi
-        qa = float(np.dot(d_loc, d_loc))
-        qb = float(np.dot(o_loc, d_loc))
-        qc = float(np.dot(o_loc, o_loc)) - 1.0
-        disc = qb * qb - qa * qc
-        if (qa > 0.0) and (disc >= 0.0):
-          t_hit = (-qb - np.sqrt(disc)) / qa
-          if (t_hit < 0.0):
-            t_hit = (-qb + np.sqrt(disc)) / qa
-          if (0.0 <= t_hit < best_t):
-            best_t = t_hit
-            best_attr = attr
+          vec = attr['evecs']
+          o_loc = np.dot(vec.T, p0 - (attr['xyz'] + t_vec)) / semi
+          d_loc = np.dot(vec.T, d) / semi
+          qa = float(np.dot(d_loc, d_loc))
+          qb = float(np.dot(o_loc, d_loc))
+          qc = float(np.dot(o_loc, o_loc)) - 1.0
+          disc = qb * qb - qa * qc
+          if (qa > 0.0) and (disc >= 0.0):
+            t_hit = (-qb - np.sqrt(disc)) / qa
+            if (t_hit < 0.0):
+              t_hit = (-qb + np.sqrt(disc)) / qa
+            if (0.0 <= t_hit < best_t):
+              best_t = t_hit
+              best_cell = c_key
+              best_attr = attr
 
-      if (best_attr is not None):
+      if (best_attr is not None) and (best_cell is not None):
         a_idx = best_attr.get('atom_idx')
         if (best_attr['type'] == 'NCP') and (a_idx is not None) and (0 <= int(a_idx) < len(self._show_names)):
-          self._show_names[int(a_idx)] = not self._show_names[int(a_idx)]
+          ai = int(a_idx)
+          if (best_cell == (0, 0, 0)):
+            self._show_names[ai] = not self._show_names[ai]
+            self._cell_atom_names[(0, 0, 0)] = list(self._show_names)
+          else:
+            cur_list = list(self._cell_atom_names.get(best_cell, self._show_names))
+            cur_list[ai] = not cur_list[ai]
+            self._cell_atom_names[best_cell] = cur_list
           self.update_names()
         elif (best_attr['type'] == 'NNA'):
           cid = int(best_attr['cp_idx'])
-          nna_show[cid] = not bool(nna_show.get(cid, False))
+          if (best_cell == (0, 0, 0)):
+            nna_show[cid] = not bool(nna_show.get(cid, False))
+            self._cell_nna_names[((0, 0, 0), cid)] = bool(nna_show[cid])
+          else:
+            cur_v = bool(self._cell_nna_names.get((best_cell, cid), nna_show.get(cid, False)))
+            self._cell_nna_names[(best_cell, cid)] = not cur_v
           self.update_names()
       return
 
-    hide_mm = self.hideMMAction.isChecked()
-    shown = np.array(self._show_names, dtype=bool)
-    if (rep == 0):
-      radii = np.where(shown & (self._atom_r_vdw == 0.0), self._atom_r_nuc, self._atom_r_vdw)
-    elif (rep == 1):
-      radii = np.where(self._atom_has_basis, 0.075, self._atom_r_nuc)
-    elif (rep == 3):
-      radii = self._atom_r_nuc.copy()
-    else:
-      radii = np.where(shown, self._atom_r_nuc, 0.0)
-    if (hide_mm):
-      radii = np.where(self._atom_has_basis, radii, 0.0)
-    if (not np.any(radii > 0.0)):
-      return
     ren.SetDisplayPoint(x, y, 0.0)
     ren.DisplayToWorld()
     p0 = np.array(ren.GetWorldPoint())
+    if (p0[3] == 0.0):
+      return
     p0 = p0[:3] / p0[3]
     ren.SetDisplayPoint(x, y, 1.0)
     ren.DisplayToWorld()
     p1 = np.array(ren.GetWorldPoint())
+    if (p1[3] == 0.0):
+      return
     p1 = p1[:3] / p1[3]
     d = p1 - p0
     norm = np.linalg.norm(d)
     if (norm == 0.0):
       return
     d /= norm
-    v = self._atom_xyz - p0
-    t_proj = np.dot(v, d)
-    b2 = np.einsum('ij,ij->i', v, v) - t_proj**2
-    r2 = radii**2
-    hit = (radii > 0.0) & (b2 <= r2) & (t_proj >= 0.0)
-    if (not np.any(hit)):
-      return
-    t_hit = np.where(hit, t_proj - np.sqrt(np.maximum(0.0, r2 - b2)), np.inf)
-    idx = int(np.argmin(t_hit))
-    self._show_names[idx] = not self._show_names[idx]
-    self.update_names()
+    hide_mm = self.hideMMAction.isChecked()
+    best_t = np.inf
+    best_cell = None
+    best_idx = None
+    for c_key, t_vec in zip(cells, t_vecs):
+      cell_shows = self._show_names if (c_key == (0, 0, 0)) else self._cell_atom_names.get(c_key, self._show_names)
+      shown = np.array(cell_shows, dtype=bool)
+      if (rep == 0):
+        radii = np.where(shown & (self._atom_r_vdw == 0.0), self._atom_r_nuc, self._atom_r_vdw)
+      elif (rep == 1):
+        radii = np.where(self._atom_has_basis, 0.075, self._atom_r_nuc)
+      elif (rep == 3):
+        radii = self._atom_r_nuc.copy()
+      else:
+        radii = np.where(shown, self._atom_r_nuc, 0.0)
+      if hide_mm:
+        radii = np.where(self._atom_has_basis, radii, 0.0)
+      if (not np.any(radii > 0.0)):
+        continue
+      v = (self._atom_xyz + t_vec[None, :]) - p0
+      t_proj = np.dot(v, d)
+      b2 = np.einsum('ij,ij->i', v, v) - t_proj**2
+      r2 = radii**2
+      hit = (radii > 0.0) & (b2 <= r2) & (t_proj >= 0.0)
+      if (not np.any(hit)):
+        continue
+      t_hit = np.where(hit, t_proj - np.sqrt(np.maximum(0.0, r2 - b2)), np.inf)
+      idx = int(np.argmin(t_hit))
+      if (t_hit[idx] < best_t):
+        best_t = float(t_hit[idx])
+        best_cell = c_key
+        best_idx = idx
+    if (best_cell is not None) and (best_idx is not None):
+      if (best_cell == (0, 0, 0)):
+        self._show_names[best_idx] = not self._show_names[best_idx]
+        self._cell_atom_names[(0, 0, 0)] = list(self._show_names)
+      else:
+        cur_list = list(self._cell_atom_names.get(best_cell, self._show_names))
+        cur_list[best_idx] = not cur_list[best_idx]
+        self._cell_atom_names[best_cell] = cur_list
+      self.update_names()
 
   def toggle_box(self):
     if (self.box is None):
       return
-    if (self.boxBox.isChecked()):
-      self.box.VisibilityOn()
-      if (self.axes is not None):
-        self.axes.VisibilityOn()
-    else:
-      self.box.VisibilityOff()
-      if (self.axes is not None):
-        self.axes.VisibilityOff()
+    vis = self.boxBox.isChecked()
+    set_actor_group_visibility(self.box, self._box_clones, vis)
+    if (self.axes is not None):
+      self.axes.SetVisibility(bool(vis))
     self.vtk_update()
 
   def reset_type(self):
@@ -4249,19 +4703,20 @@ class MainWindow(QMainWindow):
         if (self.spin):
           text += ' ({0})'.format(self.spin)
         text += '\n'
+    cells_sfx = u' [{0}×{1}×{2} cells]'.format(*self._cell_counts) if (self.isPeriodicGrid and (self._cell_counts != (1, 1, 1))) else ''
     if (self.orbital is None):
       pass
     elif ((self.orbital <= 0) and (len(self.MO) > 0)):
       lbl_cur = self.orbitalButton.currentText()
       if (self.orbital <= -7) and (not self.is_difference_density_mode()) and (not self._current_esp_include_nuc()):
         lbl_cur = '{0}, electronic only'.format(lbl_cur)
-      text += '{0} ({1:.4f} electrons){2}'.format(lbl_cur, self.orbitals.total_occup, self._panel_color_by_suffix())
+      text += '{0} ({1:.4f} electrons){2}{3}'.format(lbl_cur, self.orbitals.total_occup, self._panel_color_by_suffix(), cells_sfx)
     else:
       if (self.orbital is not None):
         orb = self.MO[self.orbital-1]
         tp = orb.get('newtype', orb['type'])
         if ('label' in orb):
-          text += '{0}{1}'.format(orb['label'], self._panel_color_by_suffix())
+          text += '{0}{1}{2}'.format(orb['label'], self._panel_color_by_suffix(), cells_sfx)
         else:
           if (self.nosym):
             sym = ''
@@ -4270,7 +4725,7 @@ class MainWindow(QMainWindow):
             if (m is None):
               m = sum(1 for o in self.MO[:self.orbital] if (o['sym'] == orb['sym']))
             sym = ' [{0}, {1}]'.format(orb['sym'], m)
-          text += '#{0}{1}   E: {2:.6f}   occ: {3:.4f}   {4}'.format(self.orbital, sym, orb['ene'], orb['occup'], tp)
+          text += '#{0}{1}   E: {2:.6f}   occ: {3:.4f}   {4}{5}'.format(self.orbital, sym, orb['ene'], orb['occup'], tp, cells_sfx)
     # Update the counts
     irrep = [i for i in self.orbitals.irrep if (i != 'z')]
     nsym = len(irrep)
@@ -4410,6 +4865,8 @@ class MainWindow(QMainWindow):
     else:
       note = ''
     vol = numpy_support.vtk_to_numpy(data.GetPointData().GetScalars()).reshape(ngrid[::-1]).T
+    if self.isPeriodicGrid:
+      vol = self.orbitals.native_volume(vol)
     return VolumePayload(
       centers=self.orbitals.centers,
       origin=origin,
@@ -4751,10 +5208,8 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def toggleMM(self, value):
-    if (value or (self.moleculeButton.currentIndex() in (2, 4))):
-      self.mol_nb.VisibilityOff()
-    else:
-      self.mol_nb.VisibilityOn()
+    show_nb = not (value or (self.moleculeButton.currentIndex() in (2, 4)))
+    set_actor_group_visibility(self.mol_nb, self._mol_nb_clones, show_nb)
     self.update_names()
     self.vtk_update()
 

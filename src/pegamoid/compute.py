@@ -7019,3 +7019,285 @@ def eval_grid_esp_fft(rho_3d, r0, step_matrix, centers=None, include_nuc=True):
   wz = r0_v[2] + A[2, 0] * gx + A[2, 1] * gy + A[2, 2] * gz
   v_nuc = _eval_esp_nuclear(centers, wx.ravel(), wy.ravel(), wz.ravel()).reshape((nx, ny, nz))
   return v_elec + v_nuc
+
+
+_ERFC_TAB_MAX = 7.5
+_ERFC_TAB_N = 8192
+_ERFC_TAB_H = _ERFC_TAB_MAX / float(_ERFC_TAB_N)
+_ERFC_TAB_INV_H = float(_ERFC_TAB_N) / _ERFC_TAB_MAX
+_erfc_hermite_tables = None
+_ewald_sr_numba_fn = None
+
+
+def _get_erfc_hermite_tables():
+  global _erfc_hermite_tables
+  if (_erfc_hermite_tables is None):
+    u = np.linspace(0.0, _ERFC_TAB_MAX, _ERFC_TAB_N + 1, dtype=np.float64)
+    f = np.array([math.erfc(float(x)) for x in u], dtype=np.float64)
+    df = (-2.0 / math.sqrt(math.pi)) * np.exp(-u * u) * _ERFC_TAB_H
+    _erfc_hermite_tables = (f, df)
+  return _erfc_hermite_tables
+
+
+def _erfc_np(x):
+  x_arr = np.asarray(x, dtype=np.float64)
+  out = np.zeros_like(x_arr, dtype=np.float64)
+  mask = (x_arr < _ERFC_TAB_MAX)
+  if (not np.any(mask)):
+    return out
+  xm = np.maximum(x_arr[mask], 0.0)
+  f_tab, df_tab = _get_erfc_hermite_tables()
+  s = xm * _ERFC_TAB_INV_H
+  idx = np.minimum(np.floor(s).astype(np.int32), _ERFC_TAB_N - 1)
+  t = s - idx
+  t2 = t * t
+  t3 = t2 * t
+  h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+  h10 = t3 - 2.0 * t2 + t
+  h01 = -2.0 * t3 + 3.0 * t2
+  h11 = t3 - t2
+  out[mask] = h00 * f_tab[idx] + h10 * df_tab[idx] + h01 * f_tab[idx + 1] + h11 * df_tab[idx + 1]
+  return out
+
+
+def _get_ewald_sr_numba_fn():
+  global _ewald_sr_numba_fn
+  if (_ewald_sr_numba_fn is not None):
+    return _ewald_sr_numba_fn
+  info = _probe_numba()
+  if (not info['available']):
+    return None
+  numba = info['module']
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_ewald_sr_xslice(v_out, x0, x1, r0, A, img_xyz, img_q, img_bounds, sqrt_eta, rcut2):
+    n_img = img_xyz.shape[0]
+    a00, a10, a20 = A[0, 0], A[1, 0], A[2, 0]
+    a01, a11, a21 = A[0, 1], A[1, 1], A[2, 1]
+    a02, a12, a22 = A[0, 2], A[1, 2], A[2, 2]
+    r0x, r0y, r0z = r0[0], r0[1], r0[2]
+    for a in range(n_img):
+      ix_lo = img_bounds[a, 0]
+      ix_hi = img_bounds[a, 1]
+      if (ix_hi <= x0) or (ix_lo >= x1):
+        continue
+      if (ix_lo < x0):
+        ix_lo = x0
+      if (ix_hi > x1):
+        ix_hi = x1
+      iy_lo = img_bounds[a, 2]
+      iy_hi = img_bounds[a, 3]
+      iz_lo = img_bounds[a, 4]
+      iz_hi = img_bounds[a, 5]
+      ax, ay, az = img_xyz[a, 0], img_xyz[a, 1], img_xyz[a, 2]
+      qa = img_q[a]
+      for i in range(ix_lo, ix_hi):
+        fi = float(i)
+        bx = (r0x - ax) + fi * a00
+        by = (r0y - ay) + fi * a10
+        bz = (r0z - az) + fi * a20
+        for j in range(iy_lo, iy_hi):
+          fj = float(j)
+          cx = bx + fj * a01 + float(iz_lo) * a02
+          cy = by + fj * a11 + float(iz_lo) * a12
+          cz = bz + fj * a21 + float(iz_lo) * a22
+          for k in range(iz_lo, iz_hi):
+            r2 = cx * cx + cy * cy + cz * cz
+            if (r2 <= rcut2):
+              r = math.sqrt(r2) if (r2 > 1.0e-16) else 1.0e-8
+              v_out[i, j, k] += qa * math.erfc(sqrt_eta * r) / r
+            cx += a02
+            cy += a12
+            cz += a22
+
+  _ewald_sr_numba_fn = nb_ewald_sr_xslice
+  return _ewald_sr_numba_fn
+
+
+def eval_grid_esp_periodic(rho_3d, r0, step_matrix, pbc=(True, True, True), centers=None, include_nuc=True):
+  """Compute electrostatic potential V(r) in Hartree/e on a unique periodic
+  or partially periodic (3D crystal, 2D slab, or 1D polymer) grid via Ewald
+  Gaussian screening + real-FFT Poisson summation.
+  """
+  pbc_flags = tuple(bool(b) for b in pbc)
+  if (not any(pbc_flags)):
+    return eval_grid_esp_fft(rho_3d, r0, step_matrix, centers=centers, include_nuc=include_nuc)
+
+  rho = np.asarray(rho_3d, dtype=np.float64)
+  nx, ny, nz = rho.shape
+  A = np.asarray(step_matrix, dtype=np.float64).reshape(3, 3)
+  r0_v = np.asarray(r0, dtype=np.float64).reshape(3)
+  dv = abs(float(np.linalg.det(A)))
+  if (dv <= 0.0) or (rho.size == 0):
+    return np.zeros_like(rho)
+
+  # Pad non-periodic axes with 3x box height (2x vacuum buffer) while keeping periodic axes cyclic
+  pad_mult = [1 if pbc_flags[d] else 3 for d in range(3)]
+  mx, my, mz = nx * pad_mult[0], ny * pad_mult[1], nz * pad_mult[2]
+  if (mx == nx) and (my == ny) and (mz == nz):
+    rho_box = rho
+  else:
+    rho_box = np.zeros((mx, my, mz), dtype=np.float64)
+    rho_box[:nx, :ny, :nz] = rho
+
+  L_box = A * np.array([float(mx), float(my), float(mz)], dtype=np.float64)[np.newaxis, :]
+  vol_box = abs(float(np.linalg.det(L_box)))
+  inv_L_box = np.linalg.inv(L_box)
+  B = 2.0 * math.pi * inv_L_box.T
+
+  # Adaptive Ewald screening parameter eta based on Nyquist wavevector
+  b_norms = np.linalg.norm(B, axis=0) * np.array([float(mx), float(my), float(mz)], dtype=np.float64) * 0.5
+  g_nyquist = float(np.min(b_norms)) if (b_norms.size > 0) else 6.0
+  sqrt_eta = float(np.clip(g_nyquist / 5.5, 0.18, 1.20))
+  eta = sqrt_eta * sqrt_eta
+
+  # Half-complex frequency grid for rfftn/irfftn: G = m1*B[:,0] + m2*B[:,1] + m3*B[:,2]
+  m1 = np.fft.fftfreq(mx, d=1.0 / float(mx))
+  m2 = np.fft.fftfreq(my, d=1.0 / float(my))
+  m3_r = np.fft.rfftfreq(mz, d=1.0 / float(mz))
+  mz_r = m3_r.size
+
+  b1 = m1[:, np.newaxis] * B[:, 0][np.newaxis, :]
+  b2 = m2[:, np.newaxis] * B[:, 1][np.newaxis, :]
+  b3 = m3_r[:, np.newaxis] * B[:, 2][np.newaxis, :]
+  b12 = (b1[:, np.newaxis, :] + b2[np.newaxis, :, :]).reshape(mx * my, 3)
+  b12_n2 = np.einsum('ij,ij->i', b12, b12)[:, np.newaxis]
+  b3_n2 = np.einsum('ij,ij->i', b3, b3)[np.newaxis, :]
+  G2 = np.maximum(0.0, b12_n2 + b3_n2 + 2.0 * np.dot(b12, b3.T)).reshape((mx, my, mz_r))
+
+  # Relative to origin r0_v, exp(-i G.r0) and exp(+i G.r0) cancel identically
+  rhoG_el = dv * np.fft.rfftn(rho_box)
+
+  active_q = []
+  active_r = []
+  if include_nuc and (centers is not None):
+    for c in centers:
+      q = float(c.get('charge', c.get('Z', 0)))
+      if (abs(q) > 1.0e-14):
+        active_q.append(q)
+        active_r.append(np.asarray(c['xyz'], dtype=np.float64).reshape(3))
+
+  if active_q:
+    q_arr = np.array(active_q, dtype=np.float64)
+    r_arr = np.array(active_r, dtype=np.float64)
+    # Separable 1D structure-factor phases: G.(r_a - r0) = 2*pi*(m1*f1 + m2*f2 + m3*f3)
+    f_box = np.dot(r_arr - r0_v[np.newaxis, :], inv_L_box.T)
+    twopi_i = -2j * math.pi
+    E1 = q_arr[:, np.newaxis] * np.exp((twopi_i * f_box[:, 0:1]) * m1[np.newaxis, :])
+    E2 = np.exp((twopi_i * f_box[:, 1:2]) * m2[np.newaxis, :])
+    E3 = np.exp((twopi_i * f_box[:, 2:3]) * m3_r[np.newaxis, :])
+    rhoG_nuc = np.einsum('ai,aj,ak->ijk', E1, E2, E3, optimize=True)
+    rhoG_nuc *= np.exp(-G2 / (4.0 * eta))
+  else:
+    rhoG_nuc = 0.0
+
+  coulG = np.where(G2 > 1.0e-12, 4.0 * math.pi / np.maximum(G2, 1.0e-30), 0.0)
+  vG = (rhoG_nuc - rhoG_el) * (coulG / vol_box)
+  v_full = np.fft.irfftn(vG, s=(mx, my, mz)) * float(mx * my * mz)
+  v_out = np.ascontiguousarray(v_full[:nx, :ny, :nz], dtype=np.float64)
+
+  if active_q:
+    rcut = 6.0 / sqrt_eta
+    rcut2 = rcut * rcut
+    col_heights = np.array([
+      vol_box / max(1.0e-12, float(np.linalg.norm(np.cross(L_box[:, (d + 1) % 3], L_box[:, (d + 2) % 3]))))
+      for d in range(3)
+    ], dtype=np.float64)
+    nmax = [
+      (int(math.ceil(rcut / col_heights[d])) + 1) if pbc_flags[d] else 0
+      for d in range(3)
+    ]
+    L_prim = A * np.array([float(nx), float(ny), float(nz)], dtype=np.float64)[np.newaxis, :]
+    inv_L_prim = np.linalg.inv(L_prim)
+    inv_A = np.linalg.inv(A)
+    hw = np.ceil(np.linalg.norm(inv_A, axis=1) * rcut).astype(np.int32) + 1
+    n_grid_arr = np.array([nx, ny, nz], dtype=np.int32)
+
+    # Generate lattice shifts once and keep only atom images whose rcut box intersects [0..nx, 0..ny, 0..nz)
+    sh_i0, sh_i1, sh_i2 = np.meshgrid(
+      np.arange(-nmax[0], nmax[0] + 1, dtype=np.float64),
+      np.arange(-nmax[1], nmax[1] + 1, dtype=np.float64),
+      np.arange(-nmax[2], nmax[2] + 1, dtype=np.float64),
+      indexing='ij',
+    )
+    lv_all = np.dot(np.column_stack([sh_i0.ravel(), sh_i1.ravel(), sh_i2.ravel()]), L_prim.T)
+
+    frac_prim = np.dot(r_arr - r0_v[np.newaxis, :], inv_L_prim.T)
+    for d in range(3):
+      if pbc_flags[d]:
+        frac_prim[:, d] -= np.floor(frac_prim[:, d])
+    r_bases = r0_v[np.newaxis, :] + np.dot(frac_prim, L_prim.T)
+
+    all_imgs = (r_bases[:, np.newaxis, :] + lv_all[np.newaxis, :, :]).reshape(-1, 3)
+    all_qs = np.repeat(q_arr, lv_all.shape[0])
+    uc_all = np.dot(all_imgs - r0_v[np.newaxis, :], inv_A.T)
+    lo_all = np.maximum(0, np.floor(uc_all).astype(np.int32) - hw[np.newaxis, :])
+    hi_all = np.minimum(n_grid_arr[np.newaxis, :], np.ceil(uc_all).astype(np.int32) + (hw[np.newaxis, :] + 1))
+    valid_img = np.all(lo_all < hi_all, axis=1)
+
+    v_out -= (math.pi * float(np.sum(q_arr))) / (eta * vol_box)
+
+    if np.any(valid_img):
+      img_xyz = np.ascontiguousarray(all_imgs[valid_img], dtype=np.float64)
+      img_q = np.ascontiguousarray(all_qs[valid_img], dtype=np.float64)
+      lo_v = lo_all[valid_img]
+      hi_v = hi_all[valid_img]
+      img_bounds = np.ascontiguousarray(
+        np.column_stack([lo_v[:, 0], hi_v[:, 0], lo_v[:, 1], hi_v[:, 1], lo_v[:, 2], hi_v[:, 2]]),
+        dtype=np.int32,
+      )
+      r0_c = np.ascontiguousarray(r0_v, dtype=np.float64)
+      A_c = np.ascontiguousarray(A, dtype=np.float64)
+
+      nb_sr = _get_ewald_sr_numba_fn()
+      threads = _config['threads']
+      if (nb_sr is not None):
+        if (nx <= 4) or (nx * ny * nz <= 4096) or (threads <= 1):
+          nb_sr(v_out, 0, nx, r0_c, A_c, img_xyz, img_q, img_bounds, sqrt_eta, rcut2)
+        else:
+          eff_t = min(threads, nx)
+          blk_x = max(1, (nx + eff_t - 1) // eff_t)
+          _run_numpy_slices(
+            nx, eff_t,
+            lambda s0, s1: nb_sr(v_out, s0, s1, r0_c, A_c, img_xyz, img_q, img_bounds, sqrt_eta, rcut2),
+            blk=blk_x, use_blas=False,
+          )
+      else:
+        for idx_a in range(img_xyz.shape[0]):
+          x0, x1, y0, y1, z0, z1 = img_bounds[idx_a]
+          sx = np.arange(x0, x1, dtype=np.float64)
+          sy = np.arange(y0, y1, dtype=np.float64)
+          sz = np.arange(z0, z1, dtype=np.float64)
+          dx_i = (r0_v[0] - img_xyz[idx_a, 0]) + sx[:, None, None] * A[0, 0] + sy[None, :, None] * A[0, 1] + sz[None, None, :] * A[0, 2]
+          dy_i = (r0_v[1] - img_xyz[idx_a, 1]) + sx[:, None, None] * A[1, 0] + sy[None, :, None] * A[1, 1] + sz[None, None, :] * A[1, 2]
+          dz_i = (r0_v[2] - img_xyz[idx_a, 2]) + sx[:, None, None] * A[2, 0] + sy[None, :, None] * A[2, 1] + sz[None, None, :] * A[2, 2]
+          r2 = dx_i * dx_i + dy_i * dy_i + dz_i * dz_i
+          hit = (r2 <= rcut2)
+          if np.any(hit):
+            r_hit = np.sqrt(np.maximum(r2[hit], 1.0e-16))
+            sub_v = v_out[x0:x1, y0:y1, z0:z1]
+            sub_v[hit] += img_q[idx_a] * _erfc_np(sqrt_eta * r_hit) / r_hit
+
+  # Yeh-Berkowitz planar dipole correction for 2D slabs (single non-periodic axis, separable O(N) projection)
+  if (sum(1 for b in pbc_flags if b) == 2):
+    p1, p2 = [d for d in range(3) if pbc_flags[d]]
+    n_perp = np.cross(A[:, p1], A[:, p2])
+    n_norm = float(np.linalg.norm(n_perp))
+    if (n_norm > 1.0e-12):
+      n_perp = n_perp / n_norm
+      n_slab = (nx, ny, nz)
+      r_mid = r0_v + 0.5 * sum((float(max(0, n_slab[d] - 1)) * A[:, d]) for d in range(3))
+      z0 = float(np.dot(r0_v - r_mid, n_perp)) + np.arange(nx, dtype=np.float64) * float(np.dot(A[:, 0], n_perp))
+      z1 = np.arange(ny, dtype=np.float64) * float(np.dot(A[:, 1], n_perp))
+      z2 = np.arange(nz, dtype=np.float64) * float(np.dot(A[:, 2], n_perp))
+      m_perp = -dv * (
+        float(np.dot(np.sum(rho, axis=(1, 2)), z0))
+        + float(np.dot(np.sum(rho, axis=(0, 2)), z1))
+        + float(np.dot(np.sum(rho, axis=(0, 1)), z2))
+      )
+      if active_q:
+        m_perp += float(np.dot(q_arr, np.dot(r_arr - r_mid[np.newaxis, :], n_perp)))
+      coeff = (4.0 * math.pi * m_perp) / vol_box
+      v_out += coeff * (z0[:, np.newaxis, np.newaxis] + z1[np.newaxis, :, np.newaxis] + z2[np.newaxis, np.newaxis, :])
+
+  return v_out

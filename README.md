@@ -63,7 +63,10 @@ For HDF5, InpOrb, TREXIO, FCHK, Molden, ORCA JSON, WFN and WFX files, orbitals
 are computed on the fly from the basis set, and it is possible to change the
 sampling resolution and shape and size of the sampled volume. Luscus, grid,
 cube, XSF and VASP files contain precomputed volumetric data and only the
-existing data can be displayed.
+existing data can be displayed; for periodic XSF (`CRYSTAL`, `SLAB`, `POLYMER`)
+and VASP grids, the unit cell can be replicated across `Na × Nb × Nc` cells
+using referenced VTK clones across the main viewer, mosaic window, and density
+analysis window.
 
 Depending on availability in the input file, the following features and objects
 are supported:
@@ -88,7 +91,9 @@ are supported:
 
 * Difference, attachment and detachment density.
 
-* Electrostatic potential (and difference electrostatic potential).
+* Electrostatic potential (and difference electrostatic potential), obeying
+  periodic boundary conditions (Ewald + FFT) for periodic grids, as well as
+  continuous surface coloring by ESP or external grid files.
 
 * Natural transition orbitals.
 
@@ -133,9 +138,11 @@ enabled, with an accuracy/speed control:
 
 Topological elements are evaluated analytically from the basis set (seeded using
 geometry and the discretized density grid), or via cubic B-spline interpolation
-for precomputed grid files, and the currently displayed QTAIM graph (critical
-points, paths, and basin boundaries) can be transferred to the main window as
-its `QTAIM` molecule representation.
+for precomputed grid files (using an exact $C^2$-periodic B-spline, folded
+critical paths and zero-flux basin sheets, and the periodic Morse invariant
+`Morse = 0` for periodic grids), and the currently displayed QTAIM graph
+(critical points, paths, and basin boundaries) can be transferred to the main
+window as its `QTAIM` molecule representation.
 
 The value, opacity, colors and texture properties used to display isosurfaces,
 as well as scene lights and background colors, can be adjusted and the display

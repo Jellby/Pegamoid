@@ -28,7 +28,7 @@ def _get_spline_numba_fn():
   numba = info['module']
 
   @numba.njit(nogil=True, fastmath=False)
-  def nb_eval_spline_slice(pts_2d, p0, p1, C, r0, J, nx, ny, nz, need_hess, use_log, eps0, rho_out, grad_out, hess_out):
+  def nb_eval_spline_slice(pts_2d, p0, p1, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, need_hess, use_log, eps0, rho_out, grad_out, hess_out):
     wx = np.empty(4, dtype=np.float64)
     wy = np.empty(4, dtype=np.float64)
     wz = np.empty(4, dtype=np.float64)
@@ -50,40 +50,64 @@ def _get_spline_numba_fn():
       uz = J[2, 0] * dx + J[2, 1] * dy + J[2, 2] * dz
 
       if (nx > 1):
-        if (ux < 0.0):
-          ux = 0.0
-        elif (ux > float(nx - 1)):
-          ux = float(nx - 1)
-        ix0 = int(math.floor(ux))
-        if (ix0 > nx - 2):
-          ix0 = nx - 2
-        tx = ux - float(ix0)
+        if pbc_x:
+          fnx = float(nx)
+          ux = ux - math.floor(ux / fnx) * fnx
+          if (ux >= fnx) or (ux < 0.0):
+            ux = 0.0
+          ix0 = int(math.floor(ux))
+          tx = ux - float(ix0)
+        else:
+          if (ux < 0.0):
+            ux = 0.0
+          elif (ux > float(nx - 1)):
+            ux = float(nx - 1)
+          ix0 = int(math.floor(ux))
+          if (ix0 > nx - 2):
+            ix0 = nx - 2
+          tx = ux - float(ix0)
       else:
         ix0 = 0
         tx = 0.0
 
       if (ny > 1):
-        if (uy < 0.0):
-          uy = 0.0
-        elif (uy > float(ny - 1)):
-          uy = float(ny - 1)
-        iy0 = int(math.floor(uy))
-        if (iy0 > ny - 2):
-          iy0 = ny - 2
-        ty = uy - float(iy0)
+        if pbc_y:
+          fny = float(ny)
+          uy = uy - math.floor(uy / fny) * fny
+          if (uy >= fny) or (uy < 0.0):
+            uy = 0.0
+          iy0 = int(math.floor(uy))
+          ty = uy - float(iy0)
+        else:
+          if (uy < 0.0):
+            uy = 0.0
+          elif (uy > float(ny - 1)):
+            uy = float(ny - 1)
+          iy0 = int(math.floor(uy))
+          if (iy0 > ny - 2):
+            iy0 = ny - 2
+          ty = uy - float(iy0)
       else:
         iy0 = 0
         ty = 0.0
 
       if (nz > 1):
-        if (uz < 0.0):
-          uz = 0.0
-        elif (uz > float(nz - 1)):
-          uz = float(nz - 1)
-        iz0 = int(math.floor(uz))
-        if (iz0 > nz - 2):
-          iz0 = nz - 2
-        tz = uz - float(iz0)
+        if pbc_z:
+          fnz = float(nz)
+          uz = uz - math.floor(uz / fnz) * fnz
+          if (uz >= fnz) or (uz < 0.0):
+            uz = 0.0
+          iz0 = int(math.floor(uz))
+          tz = uz - float(iz0)
+        else:
+          if (uz < 0.0):
+            uz = 0.0
+          elif (uz > float(nz - 1)):
+            uz = float(nz - 1)
+          iz0 = int(math.floor(uz))
+          if (iz0 > nz - 2):
+            iz0 = nz - 2
+          tz = uz - float(iz0)
       else:
         iz0 = 0
         tz = 0.0
@@ -537,13 +561,16 @@ def _get_ias_merge_numba_fns():
     return (reach_p, reach_m, has_del, sid_mask)
 
   @numba.njit(nogil=True, fastmath=False)
-  def nb_climb_grad3d_rk2(pts_in, grad_flat, r0, J, nx, ny, nz, att_xyz, att_ids, r_trap2, max_steps):
+  def nb_climb_grad3d_rk2(pts_in, grad_flat, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, att_xyz, att_ids, r_trap2, max_steps):
     nq = pts_in.shape[0]
     n_att = att_ids.shape[0]
     out_att = np.full(nq, -1, dtype=np.int32)
     s_x = ny * nz
     s_y = nz
     s_xy = s_x + s_y
+    per_x = float(max(1, nx - 1))
+    per_y = float(max(1, ny - 1))
+    per_z = float(max(1, nz - 1))
 
     for pi in range(nq):
       x, y, z = pts_in[pi, 0], pts_in[pi, 1], pts_in[pi, 2]
@@ -562,9 +589,18 @@ def _get_ias_merge_numba_fns():
           break
 
         rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
-        u = min(max(J[0, 0] * rx + J[0, 1] * ry + J[0, 2] * rz, 0.0), nx - 1.000001)
-        v = min(max(J[1, 0] * rx + J[1, 1] * ry + J[1, 2] * rz, 0.0), ny - 1.000001)
-        w = min(max(J[2, 0] * rx + J[2, 1] * ry + J[2, 2] * rz, 0.0), nz - 1.000001)
+        u = J[0, 0] * rx + J[0, 1] * ry + J[0, 2] * rz
+        v = J[1, 0] * rx + J[1, 1] * ry + J[1, 2] * rz
+        w = J[2, 0] * rx + J[2, 1] * ry + J[2, 2] * rz
+        u = (u - math.floor(u / per_x) * per_x) if pbc_x else min(max(u, 0.0), nx - 1.000001)
+        v = (v - math.floor(v / per_y) * per_y) if pbc_y else min(max(v, 0.0), ny - 1.000001)
+        w = (w - math.floor(w / per_z) * per_z) if pbc_z else min(max(w, 0.0), nz - 1.000001)
+        if pbc_x and ((u >= per_x) or (u < 0.0)):
+          u = 0.0
+        if pbc_y and ((v >= per_y) or (v < 0.0)):
+          v = 0.0
+        if pbc_z and ((w >= per_z) or (w < 0.0)):
+          w = 0.0
         i0 = min(max(int(math.floor(u)), 0), nx - 2)
         j0 = min(max(int(math.floor(v)), 0), ny - 2)
         k0 = min(max(int(math.floor(w)), 0), nz - 2)
@@ -587,9 +623,18 @@ def _get_ias_merge_numba_fns():
         xm, ym, zm = x + gx1 * hinv, y + gy1 * hinv, z + gz1 * hinv
 
         rx, ry, rz = xm - r0[0], ym - r0[1], zm - r0[2]
-        u = min(max(J[0, 0] * rx + J[0, 1] * ry + J[0, 2] * rz, 0.0), nx - 1.000001)
-        v = min(max(J[1, 0] * rx + J[1, 1] * ry + J[1, 2] * rz, 0.0), ny - 1.000001)
-        w = min(max(J[2, 0] * rx + J[2, 1] * ry + J[2, 2] * rz, 0.0), nz - 1.000001)
+        u = J[0, 0] * rx + J[0, 1] * ry + J[0, 2] * rz
+        v = J[1, 0] * rx + J[1, 1] * ry + J[1, 2] * rz
+        w = J[2, 0] * rx + J[2, 1] * ry + J[2, 2] * rz
+        u = (u - math.floor(u / per_x) * per_x) if pbc_x else min(max(u, 0.0), nx - 1.000001)
+        v = (v - math.floor(v / per_y) * per_y) if pbc_y else min(max(v, 0.0), ny - 1.000001)
+        w = (w - math.floor(w / per_z) * per_z) if pbc_z else min(max(w, 0.0), nz - 1.000001)
+        if pbc_x and ((u >= per_x) or (u < 0.0)):
+          u = 0.0
+        if pbc_y and ((v >= per_y) or (v < 0.0)):
+          v = 0.0
+        if pbc_z and ((w >= per_z) or (w < 0.0)):
+          w = 0.0
         i0 = min(max(int(math.floor(u)), 0), nx - 2)
         j0 = min(max(int(math.floor(v)), 0), ny - 2)
         k0 = min(max(int(math.floor(w)), 0), nz - 2)
@@ -627,6 +672,1151 @@ def _get_ias_merge_numba_fns():
 
   _ias_merge_numba_fns = (nb_build_tri_grid, nb_closest_on_tris, nb_deleted_stack_reach, nb_climb_grad3d_rk2)
   return _ias_merge_numba_fns
+
+
+_qtaim_hot_numba_fns = None
+
+
+def _get_qtaim_hot_numba_fns():
+  global _qtaim_hot_numba_fns
+  if (_qtaim_hot_numba_fns is not None):
+    return _qtaim_hot_numba_fns
+  info = _probe_numba()
+  if (not info['available']):
+    return None
+  numba = info['module']
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_spline_rho_grad_pt(px, py, pz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0):
+    dx = px - r0[0]
+    dy = py - r0[1]
+    dz = pz - r0[2]
+    ux = J[0, 0] * dx + J[0, 1] * dy + J[0, 2] * dz
+    uy = J[1, 0] * dx + J[1, 1] * dy + J[1, 2] * dz
+    uz = J[2, 0] * dx + J[2, 1] * dy + J[2, 2] * dz
+
+    if (nx > 1):
+      if pbc_x:
+        fnx = float(nx)
+        ux = ux - math.floor(ux / fnx) * fnx
+        if (ux >= fnx) or (ux < 0.0):
+          ux = 0.0
+        ix0 = int(math.floor(ux))
+        tx = ux - float(ix0)
+      else:
+        if (ux < 0.0):
+          ux = 0.0
+        elif (ux > float(nx - 1)):
+          ux = float(nx - 1)
+        ix0 = int(math.floor(ux))
+        if (ix0 > nx - 2):
+          ix0 = nx - 2
+        tx = ux - float(ix0)
+    else:
+      ix0 = 0
+      tx = 0.0
+
+    if (ny > 1):
+      if pbc_y:
+        fny = float(ny)
+        uy = uy - math.floor(uy / fny) * fny
+        if (uy >= fny) or (uy < 0.0):
+          uy = 0.0
+        iy0 = int(math.floor(uy))
+        ty = uy - float(iy0)
+      else:
+        if (uy < 0.0):
+          uy = 0.0
+        elif (uy > float(ny - 1)):
+          uy = float(ny - 1)
+        iy0 = int(math.floor(uy))
+        if (iy0 > ny - 2):
+          iy0 = ny - 2
+        ty = uy - float(iy0)
+    else:
+      iy0 = 0
+      ty = 0.0
+
+    if (nz > 1):
+      if pbc_z:
+        fnz = float(nz)
+        uz = uz - math.floor(uz / fnz) * fnz
+        if (uz >= fnz) or (uz < 0.0):
+          uz = 0.0
+        iz0 = int(math.floor(uz))
+        tz = uz - float(iz0)
+      else:
+        if (uz < 0.0):
+          uz = 0.0
+        elif (uz > float(nz - 1)):
+          uz = float(nz - 1)
+        iz0 = int(math.floor(uz))
+        if (iz0 > nz - 2):
+          iz0 = nz - 2
+        tz = uz - float(iz0)
+    else:
+      iz0 = 0
+      tz = 0.0
+
+    om = 1.0 - tx
+    t2 = tx * tx
+    t3 = t2 * tx
+    wx = (
+      (om * om * om) / 6.0,
+      (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+      (-3.0 * t3 + 3.0 * t2 + 3.0 * tx + 1.0) / 6.0,
+      t3 / 6.0,
+    )
+    dwx = (
+      -0.5 * om * om,
+      0.5 * (3.0 * t2 - 4.0 * tx),
+      0.5 * (-3.0 * t2 + 2.0 * tx + 1.0),
+      0.5 * t2,
+    )
+
+    om = 1.0 - ty
+    t2 = ty * ty
+    t3 = t2 * ty
+    wy = (
+      (om * om * om) / 6.0,
+      (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+      (-3.0 * t3 + 3.0 * t2 + 3.0 * ty + 1.0) / 6.0,
+      t3 / 6.0,
+    )
+    dwy = (
+      -0.5 * om * om,
+      0.5 * (3.0 * t2 - 4.0 * ty),
+      0.5 * (-3.0 * t2 + 2.0 * ty + 1.0),
+      0.5 * t2,
+    )
+
+    om = 1.0 - tz
+    t2 = tz * tz
+    t3 = t2 * tz
+    wz0 = (om * om * om) / 6.0
+    wz1 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    wz2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * tz + 1.0) / 6.0
+    wz3 = t3 / 6.0
+    dwz0 = -0.5 * om * om
+    dwz1 = 0.5 * (3.0 * t2 - 4.0 * tz)
+    dwz2 = 0.5 * (-3.0 * t2 + 2.0 * tz + 1.0)
+    dwz3 = 0.5 * t2
+
+    r_val = 0.0
+    gu0 = 0.0
+    gu1 = 0.0
+    gu2 = 0.0
+    for a in range(4):
+      ia = ix0 + a
+      pzy = 0.0
+      pzdy = 0.0
+      pdzy = 0.0
+      for b in range(4):
+        ib = iy0 + b
+        c0 = C[ia, ib, iz0]
+        c1 = C[ia, ib, iz0 + 1]
+        c2 = C[ia, ib, iz0 + 2]
+        c3 = C[ia, ib, iz0 + 3]
+        pz = c0 * wz0 + c1 * wz1 + c2 * wz2 + c3 * wz3
+        pdz = c0 * dwz0 + c1 * dwz1 + c2 * dwz2 + c3 * dwz3
+        wyb = wy[b]
+        pzy += pz * wyb
+        pzdy += pz * dwy[b]
+        pdzy += pdz * wyb
+      wxa = wx[a]
+      r_val += pzy * wxa
+      gu0 += pzy * dwx[a]
+      gu1 += pzdy * wxa
+      gu2 += pdzy * wxa
+
+    gx = gu0 * J[0, 0] + gu1 * J[1, 0] + gu2 * J[2, 0]
+    gy = gu0 * J[0, 1] + gu1 * J[1, 1] + gu2 * J[2, 1]
+    gz = gu0 * J[0, 2] + gu1 * J[1, 2] + gu2 * J[2, 2]
+
+    if use_log:
+      rt = math.exp(r_val)
+      r_out = (rt - eps0) if (rt > eps0) else 0.0
+      return (r_out, rt * gx, rt * gy, rt * gz)
+    return (r_val, gx, gy, gz)
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_clip_seg_box_pt(p0x, p0y, p0z, p1x, p1y, p1z, box_r0, box_J, bnx, bny, bnz, pbc_x, pbc_y, pbc_z):
+    d0x, d0y, d0z = p0x - box_r0[0], p0y - box_r0[1], p0z - box_r0[2]
+    d1x, d1y, d1z = p1x - box_r0[0], p1y - box_r0[1], p1z - box_r0[2]
+    u0x = box_J[0, 0] * d0x + box_J[0, 1] * d0y + box_J[0, 2] * d0z
+    u0y = box_J[1, 0] * d0x + box_J[1, 1] * d0y + box_J[1, 2] * d0z
+    u0z = box_J[2, 0] * d0x + box_J[2, 1] * d0y + box_J[2, 2] * d0z
+    u1x = box_J[0, 0] * d1x + box_J[0, 1] * d1y + box_J[0, 2] * d1z
+    u1y = box_J[1, 0] * d1x + box_J[1, 1] * d1y + box_J[1, 2] * d1z
+    u1z = box_J[2, 0] * d1x + box_J[2, 1] * d1y + box_J[2, 2] * d1z
+    t_hit = 1.0
+    if (not pbc_x):
+      du = u1x - u0x
+      hi = float(bnx - 1)
+      if (u1x < 0.0) and (abs(du) > 1e-15):
+        t_d = -u0x / du
+        if (0.0 <= t_d < t_hit):
+          t_hit = t_d
+      elif (u1x > hi) and (abs(du) > 1e-15):
+        t_d = (hi - u0x) / du
+        if (0.0 <= t_d < t_hit):
+          t_hit = t_d
+    if (not pbc_y):
+      du = u1y - u0y
+      hi = float(bny - 1)
+      if (u1y < 0.0) and (abs(du) > 1e-15):
+        t_d = -u0y / du
+        if (0.0 <= t_d < t_hit):
+          t_hit = t_d
+      elif (u1y > hi) and (abs(du) > 1e-15):
+        t_d = (hi - u0y) / du
+        if (0.0 <= t_d < t_hit):
+          t_hit = t_d
+    if (not pbc_z):
+      du = u1z - u0z
+      hi = float(bnz - 1)
+      if (u1z < 0.0) and (abs(du) > 1e-15):
+        t_d = -u0z / du
+        if (0.0 <= t_d < t_hit):
+          t_hit = t_d
+      elif (u1z > hi) and (abs(du) > 1e-15):
+        t_d = (hi - u0z) / du
+        if (0.0 <= t_d < t_hit):
+          t_hit = t_d
+    return (
+      p0x + t_hit * (p1x - p0x),
+      p0y + t_hit * (p1y - p0y),
+      p0z + t_hit * (p1z - p0z),
+    )
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_trace_spline_downhill_slice(starts, dirs_init, s0, s1,
+                                     C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0,
+                                     check_box, box_r0, box_J, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z,
+                                     check_iso, rho_bound, has_targets, stop_targets,
+                                     max_steps, ds_base, has_max_d2, max_d2_arr,
+                                     pts_buf, lens_out, hit_out):
+    n_tgt = stop_targets.shape[0]
+    ds_thr = max(0.065, ds_base / 0.30) + 1.0e-6
+    hi_bx = float(bnx - 1)
+    hi_by = float(bny - 1)
+    hi_bz = float(bnz - 1)
+    close_d2 = 0.018 * 0.018
+    turn_d2 = 0.065 * 0.065
+
+    for idx in range(s0, s1):
+      loc = idx - s0
+      sx, sy, sz = starts[idx, 0], starts[idx, 1], starts[idx, 2]
+      cx, cy, cz = sx, sy, sz
+      pdx, pdy, pdz = dirs_init[idx, 0], dirs_init[idx, 1], dirs_init[idx, 2]
+      pts_buf[loc, 0, 0] = sx
+      pts_buf[loc, 0, 1] = sy
+      pts_buf[loc, 0, 2] = sz
+      plen = 1
+      hit_out[loc] = -1
+
+      rho_cur, gx_cur, gy_cur, gz_cur = nb_spline_rho_grad_pt(
+        cx, cy, cz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+      )
+
+      if check_iso and (not (rho_cur > rho_bound)):
+        lens_out[loc] = plen
+        continue
+      if check_box:
+        dbx, dby, dbz = cx - box_r0[0], cy - box_r0[1], cz - box_r0[2]
+        u0x = box_J[0, 0] * dbx + box_J[0, 1] * dby + box_J[0, 2] * dbz
+        u0y = box_J[1, 0] * dbx + box_J[1, 1] * dby + box_J[1, 2] * dbz
+        u0z = box_J[2, 0] * dbx + box_J[2, 1] * dby + box_J[2, 2] * dbz
+        if ((not bpbc_x) and ((u0x < 0.0) or (u0x > hi_bx))) or \
+           ((not bpbc_y) and ((u0y < 0.0) or (u0y > hi_by))) or \
+           ((not bpbc_z) and ((u0z < 0.0) or (u0z > hi_bz))):
+          lens_out[loc] = plen
+          continue
+
+      min_dst = 1.0e30
+      lb_dst = 1.0e30
+      if has_targets:
+        min_d2 = 1.0e30
+        for t in range(n_tgt):
+          tdx = cx - stop_targets[t, 0]
+          tdy = cy - stop_targets[t, 1]
+          tdz = cz - stop_targets[t, 2]
+          d2 = tdx * tdx + tdy * tdy + tdz * tdz
+          if (d2 < min_d2):
+            min_d2 = d2
+        min_dst = math.sqrt(min_d2)
+        lb_dst = min_dst
+
+      max_d2_i = max_d2_arr[idx] if has_max_d2 else 0.0
+
+      for _ in range(max_steps):
+        if has_targets and (lb_dst <= ds_thr):
+          ds = min(ds_base, max(0.005, 0.30 * min_dst))
+        else:
+          ds = ds_base
+
+        n1 = max(math.sqrt(gx_cur * gx_cur + gy_cur * gy_cur + gz_cur * gz_cur), 1.0e-30)
+        k1x, k1y, k1z = -gx_cur / n1, -gy_cur / n1, -gz_cur / n1
+
+        hds = 0.5 * ds
+        _, g2x, g2y, g2z = nb_spline_rho_grad_pt(
+          cx + hds * k1x, cy + hds * k1y, cz + hds * k1z,
+          C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+        )
+        n2 = max(math.sqrt(g2x * g2x + g2y * g2y + g2z * g2z), 1.0e-30)
+        k2x, k2y, k2z = -g2x / n2, -g2y / n2, -g2z / n2
+
+        _, g3x, g3y, g3z = nb_spline_rho_grad_pt(
+          cx + hds * k2x, cy + hds * k2y, cz + hds * k2z,
+          C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+        )
+        n3 = max(math.sqrt(g3x * g3x + g3y * g3y + g3z * g3z), 1.0e-30)
+        k3x, k3y, k3z = -g3x / n3, -g3y / n3, -g3z / n3
+
+        _, g4x, g4y, g4z = nb_spline_rho_grad_pt(
+          cx + ds * k3x, cy + ds * k3y, cz + ds * k3z,
+          C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+        )
+        n4 = max(math.sqrt(g4x * g4x + g4y * g4y + g4z * g4z), 1.0e-30)
+        k4x, k4y, k4z = -g4x / n4, -g4y / n4, -g4z / n4
+
+        ds6 = ds / 6.0
+        nx_p = cx + ds6 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+        ny_p = cy + ds6 * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)
+        nz_p = cz + ds6 * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
+
+        rho_nxt, gx_nxt, gy_nxt, gz_nxt = nb_spline_rho_grad_pt(
+          nx_p, ny_p, nz_p, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+        )
+        gn_nxt = math.sqrt(gx_nxt * gx_nxt + gy_nxt * gy_nxt + gz_nxt * gz_nxt)
+        dn_nxt = max(gn_nxt, 1.0e-30)
+        ndx, ndy, ndz = -gx_nxt / dn_nxt, -gy_nxt / dn_nxt, -gz_nxt / dn_nxt
+
+        if check_box:
+          dbx, dby, dbz = nx_p - box_r0[0], ny_p - box_r0[1], nz_p - box_r0[2]
+          u1x = box_J[0, 0] * dbx + box_J[0, 1] * dby + box_J[0, 2] * dbz
+          u1y = box_J[1, 0] * dbx + box_J[1, 1] * dby + box_J[1, 2] * dbz
+          u1z = box_J[2, 0] * dbx + box_J[2, 1] * dby + box_J[2, 2] * dbz
+          if ((not bpbc_x) and ((u1x < 0.0) or (u1x > hi_bx))) or \
+             ((not bpbc_y) and ((u1y < 0.0) or (u1y > hi_by))) or \
+             ((not bpbc_z) and ((u1z < 0.0) or (u1z > hi_bz))):
+            pcx, pcy, pcz = nb_clip_seg_box_pt(
+              cx, cy, cz, nx_p, ny_p, nz_p, box_r0, box_J, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z
+            )
+            if check_iso:
+              r_clip, _, _, _ = nb_spline_rho_grad_pt(
+                pcx, pcy, pcz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+              )
+              if (r_clip <= rho_bound) and (rho_cur > r_clip):
+                t_iso = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - r_clip)))
+                pcx = cx + t_iso * (pcx - cx)
+                pcy = cy + t_iso * (pcy - cy)
+                pcz = cz + t_iso * (pcz - cz)
+            pts_buf[loc, plen, 0] = pcx
+            pts_buf[loc, plen, 1] = pcy
+            pts_buf[loc, plen, 2] = pcz
+            plen += 1
+            break
+
+        if check_iso and (rho_nxt <= rho_bound):
+          t_iso = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - rho_nxt)))
+          pmx = cx + t_iso * (nx_p - cx)
+          pmy = cy + t_iso * (ny_p - cy)
+          pmz = cz + t_iso * (nz_p - cz)
+          r_mid, _, _, _ = nb_spline_rho_grad_pt(
+            pmx, pmy, pmz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+          )
+          if (r_mid > rho_bound) and (r_mid > rho_nxt):
+            t2 = min(1.0, max(0.0, (r_mid - rho_bound) / max(1.0e-30, r_mid - rho_nxt)))
+            pex = pmx + t2 * (nx_p - pmx)
+            pey = pmy + t2 * (ny_p - pmy)
+            pez = pmz + t2 * (nz_p - pmz)
+          elif (r_mid < rho_bound) and (rho_cur > r_mid):
+            t2 = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - r_mid)))
+            pex = cx + t2 * (pmx - cx)
+            pey = cy + t2 * (pmy - cy)
+            pez = cz + t2 * (pmz - cz)
+          else:
+            pex, pey, pez = pmx, pmy, pmz
+          pts_buf[loc, plen, 0] = pex
+          pts_buf[loc, plen, 1] = pey
+          pts_buf[loc, plen, 2] = pez
+          plen += 1
+          break
+
+        if has_targets:
+          step_dx, step_dy, step_dz = nx_p - cx, ny_p - cy, nz_p - cz
+          lb_nxt = lb_dst - math.sqrt(step_dx * step_dx + step_dy * step_dy + step_dz * step_dz)
+          if (lb_nxt > ds_thr):
+            lb_dst = lb_nxt
+          else:
+            best_t = 0
+            best_d2 = 1.0e30
+            for t in range(n_tgt):
+              tdx = nx_p - stop_targets[t, 0]
+              tdy = ny_p - stop_targets[t, 1]
+              tdz = nz_p - stop_targets[t, 2]
+              d2 = tdx * tdx + tdy * tdy + tdz * tdz
+              if (d2 < best_d2):
+                best_d2 = d2
+                best_t = t
+            if (best_d2 < close_d2):
+              if (best_d2 > 1.0e-8):
+                pts_buf[loc, plen, 0] = nx_p
+                pts_buf[loc, plen, 1] = ny_p
+                pts_buf[loc, plen, 2] = nz_p
+                plen += 1
+              pts_buf[loc, plen, 0] = stop_targets[best_t, 0]
+              pts_buf[loc, plen, 1] = stop_targets[best_t, 1]
+              pts_buf[loc, plen, 2] = stop_targets[best_t, 2]
+              plen += 1
+              hit_out[loc] = best_t
+              break
+            if (best_d2 < turn_d2):
+              if ((pdx * ndx + pdy * ndy + pdz * ndz) < 0.0):
+                pts_buf[loc, plen, 0] = stop_targets[best_t, 0]
+                pts_buf[loc, plen, 1] = stop_targets[best_t, 1]
+                pts_buf[loc, plen, 2] = stop_targets[best_t, 2]
+                plen += 1
+                hit_out[loc] = best_t
+                break
+            min_dst = math.sqrt(best_d2)
+            lb_dst = min_dst
+
+        pts_buf[loc, plen, 0] = nx_p
+        pts_buf[loc, plen, 1] = ny_p
+        pts_buf[loc, plen, 2] = nz_p
+        plen += 1
+
+        stag = (gn_nxt < 1.0e-11) or (rho_nxt < 1.0e-9)
+        if (not stag) and has_max_d2:
+          ddx, ddy, ddz = nx_p - sx, ny_p - sy, nz_p - sz
+          if ((ddx * ddx + ddy * ddy + ddz * ddz) >= max_d2_i):
+            stag = True
+        if stag:
+          break
+
+        cx, cy, cz = nx_p, ny_p, nz_p
+        pdx, pdy, pdz = ndx, ndy, ndz
+        rho_cur = rho_nxt
+        gx_cur, gy_cur, gz_cur = gx_nxt, gy_nxt, gz_nxt
+
+      lens_out[loc] = plen
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_triangulate_ias_sheet(verts, vids, slit_after_arr, max_cross_chord):
+    nr = vids.shape[0]
+    n_ring_pts = vids.shape[1]
+    max_tris = nr * (1 + 2 * max(0, n_ring_pts - 1))
+    out_tris = np.empty((max_tris, 3), dtype=np.int32)
+    cnt = 0
+    v0x, v0y, v0z = verts[0, 0], verts[0, 1], verts[0, 2]
+
+    for r_i in range(nr):
+      if slit_after_arr[r_i]:
+        continue
+      r_j = (r_i + 1) % nr
+      v0_i = vids[r_i, 0]
+      v0_j = vids[r_j, 0]
+      if (v0_i >= 0) and (v0_j >= 0) and (v0_i != v0_j):
+        dx = verts[v0_j, 0] - verts[v0_i, 0]
+        dy = verts[v0_j, 1] - verts[v0_i, 1]
+        dz = verts[v0_j, 2] - verts[v0_i, 2]
+        if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
+          ux, uy, uz = verts[v0_i, 0] - v0x, verts[v0_i, 1] - v0y, verts[v0_i, 2] - v0z
+          vx, vy, vz = verts[v0_j, 0] - v0x, verts[v0_j, 1] - v0y, verts[v0_j, 2] - v0z
+          cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+          if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
+            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = 0, v0_i, v0_j
+            cnt += 1
+
+      for s in range(n_ring_pts - 1):
+        a0 = vids[r_i, s]
+        a1 = vids[r_i, s + 1]
+        b0 = vids[r_j, s]
+        b1 = vids[r_j, s + 1]
+        if (a0 < 0) or (a1 < 0) or (b0 < 0) or (b1 < 0):
+          continue
+        if (a0 == b0) and (a1 == b1):
+          continue
+        a0x, a0y, a0z = verts[a0, 0], verts[a0, 1], verts[a0, 2]
+        a1x, a1y, a1z = verts[a1, 0], verts[a1, 1], verts[a1, 2]
+        b0x, b0y, b0z = verts[b0, 0], verts[b0, 1], verts[b0, 2]
+        b1x, b1y, b1z = verts[b1, 0], verts[b1, 1], verts[b1, 2]
+
+        if (a1 == b1):
+          if (a0 != b0) and (a0 != a1) and (b0 != a1):
+            dx, dy, dz = b0x - a0x, b0y - a0y, b0z - a0z
+            if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
+              ux, uy, uz = a1x - a0x, a1y - a0y, a1z - a0z
+              cx, cy, cz = uy * dz - uz * dy, uz * dx - ux * dz, ux * dy - uy * dx
+              if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
+                out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b0
+                cnt += 1
+          continue
+
+        if (a0 == b0):
+          if (a1 != b1) and (a0 != a1) and (a0 != b1):
+            dx, dy, dz = b1x - a1x, b1y - a1y, b1z - a1z
+            if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
+              ux, uy, uz = a1x - a0x, a1y - a0y, a1z - a0z
+              vx, vy, vz = b1x - a0x, b1y - a0y, b1z - a0z
+              cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+              if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
+                out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b1
+                cnt += 1
+          continue
+
+        dx0, dy0, dz0 = b0x - a0x, b0y - a0y, b0z - a0z
+        dx1, dy1, dz1 = b1x - a1x, b1y - a1y, b1z - a1z
+        w0 = math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0)
+        w1 = math.sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
+        if (max(w0, w1) > max_cross_chord):
+          continue
+
+        # Diagonal 1: (a0, a1, b0) & (b0, a1, b1)
+        ea_x, ea_y, ea_z = a1x - a0x, a1y - a0y, a1z - a0z
+        n1ax = ea_y * dz0 - ea_z * dy0
+        n1ay = ea_z * dx0 - ea_x * dz0
+        n1az = ea_x * dy0 - ea_y * dx0
+        l1_a = math.sqrt(n1ax * n1ax + n1ay * n1ay + n1az * n1az)
+
+        eb_x, eb_y, eb_z = a1x - b0x, a1y - b0y, a1z - b0z
+        ec_x, ec_y, ec_z = b1x - b0x, b1y - b0y, b1z - b0z
+        n1bx = eb_y * ec_z - eb_z * ec_y
+        n1by = eb_z * ec_x - eb_x * ec_z
+        n1bz = eb_x * ec_y - eb_y * ec_x
+        l1_b = math.sqrt(n1bx * n1bx + n1by * n1by + n1bz * n1bz)
+        if (l1_a > 1.0e-12) and (l1_b > 1.0e-12):
+          d1 = (n1ax * n1bx + n1ay * n1by + n1az * n1bz) / max(l1_a * l1_b, 1.0e-30)
+        else:
+          d1 = -2.0
+
+        # Diagonal 2: (a0, a1, b1) & (a0, b1, b0)
+        ed_x, ed_y, ed_z = b1x - a0x, b1y - a0y, b1z - a0z
+        n2ax = ea_y * ed_z - ea_z * ed_y
+        n2ay = ea_z * ed_x - ea_x * ed_z
+        n2az = ea_x * ed_y - ea_y * ed_x
+        l2_a = math.sqrt(n2ax * n2ax + n2ay * n2ay + n2az * n2az)
+
+        n2bx = ed_y * dz0 - ed_z * dy0
+        n2by = ed_z * dx0 - ed_x * dz0
+        n2bz = ed_x * dy0 - ed_y * dx0
+        l2_b = math.sqrt(n2bx * n2bx + n2by * n2by + n2bz * n2bz)
+        if (l2_a > 1.0e-12) and (l2_b > 1.0e-12):
+          d2 = (n2ax * n2bx + n2ay * n2by + n2az * n2bz) / max(l2_a * l2_b, 1.0e-30)
+        else:
+          d2 = -2.0
+
+        ok1 = (d1 > 0.35)
+        ok2 = (d2 > 0.35)
+        if ok1 and (not ok2):
+          use_d1 = True
+        elif ok2 and (not ok1):
+          use_d1 = False
+        elif (not ok1) and (not ok2) and (max(d1, d2) > -1.5):
+          use_d1 = (d1 >= d2)
+        else:
+          len_d1 = math.sqrt(eb_x * eb_x + eb_y * eb_y + eb_z * eb_z)
+          len_d2 = math.sqrt(ed_x * ed_x + ed_y * ed_y + ed_z * ed_z)
+          use_d1 = (len_d1 <= len_d2)
+
+        if use_d1:
+          if (a0 != a1) and (a1 != b0) and (a0 != b0) and (l1_a > 1.0e-12):
+            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b0
+            cnt += 1
+          if (b0 != a1) and (a1 != b1) and (b0 != b1) and (l1_b > 1.0e-12):
+            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = b0, a1, b1
+            cnt += 1
+        else:
+          if (a0 != a1) and (a1 != b1) and (a0 != b1) and (l2_a > 1.0e-12):
+            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b1
+            cnt += 1
+          if (a0 != b1) and (b1 != b0) and (a0 != b0) and (l2_b > 1.0e-12):
+            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, b1, b0
+            cnt += 1
+
+    return out_tris[:cnt].copy()
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_closest_away_range(pts, p_start, p_end, bx, by, bz, tx, ty, tz, min_leave, max_reach):
+    n_p = p_end - p_start
+    i_s = p_start
+    i_e = p_end
+    if (n_p > 3):
+      ml2 = min_leave * min_leave
+      mr2 = max_reach * max_reach
+      first_m = -1
+      last_m = -1
+      cnt_m = 0
+      for p in range(p_start, p_end):
+        dx = pts[p, 0] - bx
+        dy = pts[p, 1] - by
+        dz = pts[p, 2] - bz
+        d2_b = dx * dx + dy * dy + dz * dz
+        if (d2_b >= ml2) and (d2_b <= mr2):
+          if (first_m < 0):
+            first_m = p
+          last_m = p
+          cnt_m += 1
+      if (cnt_m >= 2):
+        i_s = first_m
+        i_e = last_m + 1
+
+    if ((i_e - i_s) <= 1):
+      qx, qy, qz = pts[i_s, 0], pts[i_s, 1], pts[i_s, 2]
+      dx, dy, dz = qx - tx, qy - ty, qz - tz
+      return (math.sqrt(dx * dx + dy * dy + dz * dz), qx, qy, qz, i_s - p_start)
+
+    best_d2 = 1.0e30
+    best_qx, best_qy, best_qz = pts[i_s, 0], pts[i_s, 1], pts[i_s, 2]
+    best_ci = (i_s - p_start) + 1
+    for s in range(i_s, i_e - 1):
+      p0x, p0y, p0z = pts[s, 0], pts[s, 1], pts[s, 2]
+      sx, sy, sz = pts[s + 1, 0] - p0x, pts[s + 1, 1] - p0y, pts[s + 1, 2] - p0z
+      slen2 = sx * sx + sy * sy + sz * sz
+      if (slen2 > 1.0e-24):
+        t = ((tx - p0x) * sx + (ty - p0y) * sy + (tz - p0z) * sz) / slen2
+        if (t < 0.0):
+          t = 0.0
+        elif (t > 1.0):
+          t = 1.0
+      else:
+        t = 0.0
+      qx = p0x + t * sx
+      qy = p0y + t * sy
+      qz = p0z + t * sz
+      dx, dy, dz = qx - tx, qy - ty, qz - tz
+      d2 = dx * dx + dy * dy + dz * dz
+      if (d2 < best_d2):
+        best_d2 = d2
+        best_qx, best_qy, best_qz = qx, qy, qz
+        best_ci = (s - p_start) + 1
+    return (math.sqrt(best_d2), best_qx, best_qy, best_qz, best_ci)
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_scan_ring_brackets(flat_pts, poly_offsets, bcp_xyz, rcp_targets, rcp_nvecs, min_leaves, max_reaches):
+    n_th = poly_offsets.shape[0] - 1
+    n_rcp = rcp_targets.shape[0]
+    dists_all = np.empty((n_rcp, n_th), dtype=np.float64)
+    sigs_all = np.empty((n_rcp, n_th), dtype=np.float64)
+    bx, by, bz = bcp_xyz[0], bcp_xyz[1], bcp_xyz[2]
+    for r in range(n_rcp):
+      tx, ty, tz = rcp_targets[r, 0], rcp_targets[r, 1], rcp_targets[r, 2]
+      nx_v, ny_v, nz_v = rcp_nvecs[r, 0], rcp_nvecs[r, 1], rcp_nvecs[r, 2]
+      ml = min_leaves[r]
+      mr = max_reaches[r]
+      for k in range(n_th):
+        dk, qx, qy, qz, _ = nb_closest_away_range(
+          flat_pts, poly_offsets[k], poly_offsets[k + 1], bx, by, bz, tx, ty, tz, ml, mr
+        )
+        dists_all[r, k] = dk
+        sigs_all[r, k] = (qx - tx) * nx_v + (qy - ty) * ny_v + (qz - tz) * nz_v
+    return (dists_all, sigs_all)
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_bisect_closest_away(flat_pts, poly_offsets, bcp_xyz_arr, target_arr, nvec_arr, min_leaves, max_reaches):
+    m = poly_offsets.shape[0] - 1
+    dks = np.empty(m, dtype=np.float64)
+    sigs = np.empty(m, dtype=np.float64)
+    cis = np.empty(m, dtype=np.int32)
+    for k in range(m):
+      tx, ty, tz = target_arr[k, 0], target_arr[k, 1], target_arr[k, 2]
+      dk, qx, qy, qz, ci = nb_closest_away_range(
+        flat_pts, poly_offsets[k], poly_offsets[k + 1],
+        bcp_xyz_arr[k, 0], bcp_xyz_arr[k, 1], bcp_xyz_arr[k, 2],
+        tx, ty, tz, min_leaves[k], max_reaches[k]
+      )
+      dks[k] = dk
+      sigs[k] = (qx - tx) * nvec_arr[k, 0] + (qy - ty) * nvec_arr[k, 1] + (qz - tz) * nvec_arr[k, 2]
+      cis[k] = ci
+    return (dks, sigs, cis)
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_trace_on_g3d_slice(pts_w0, s0, s1, grad_flat, r0, J_grid,
+                            nx, ny, nz, gnx_c, gny_c, gnz_c, pbc_x, pbc_y, pbc_z,
+                            att_xyz, att_ids_exp, r_trap_trace2,
+                            has_safe, safe_mask, ga_lookup, safe_disp2, max_steps, out_ass):
+    n_att = att_ids_exp.shape[0]
+    s_x = gny_c * gnz_c
+    s_y = gnz_c
+    s_xy = s_x + s_y
+    fnx = float(nx)
+    fny = float(ny)
+    fnz = float(nz)
+    hi_x = max(0.0, float(gnx_c) - 1.000001)
+    hi_y = max(0.0, float(gny_c) - 1.000001)
+    hi_z = max(0.0, float(gnz_c) - 1.000001)
+    max_ix = max(0, gnx_c - 2)
+    max_iy = max(0, gny_c - 2)
+    max_iz = max(0, gnz_c - 2)
+
+    for pi in range(s0, s1):
+      x0, y0, z0 = pts_w0[pi, 0], pts_w0[pi, 1], pts_w0[pi, 2]
+      x, y, z = x0, y0, z0
+      assigned = -1
+      for st_i in range(max_steps):
+        best_a = 0
+        min_d2 = 1.0e30
+        for a in range(n_att):
+          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+          d2 = dx * dx + dy * dy + dz * dz
+          if (d2 < min_d2):
+            min_d2 = d2
+            best_a = a
+        if (min_d2 <= r_trap_trace2[best_a]):
+          assigned = att_ids_exp[best_a]
+          break
+
+        if has_safe and (st_i >= 4):
+          ddx, ddy, ddz = x - x0, y - y0, z - z0
+          if ((ddx * ddx + ddy * ddy + ddz * ddz) >= safe_disp2):
+            rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
+            scx = J_grid[0, 0] * rx + J_grid[0, 1] * ry + J_grid[0, 2] * rz
+            scy = J_grid[1, 0] * rx + J_grid[1, 1] * ry + J_grid[1, 2] * rz
+            scz = J_grid[2, 0] * rx + J_grid[2, 1] * ry + J_grid[2, 2] * rz
+            ir = (int(round(scx)) % nx) if pbc_x else min(max(int(round(scx)), 0), nx - 1)
+            jr = (int(round(scy)) % ny) if pbc_y else min(max(int(round(scy)), 0), ny - 1)
+            kr = (int(round(scz)) % nz) if pbc_z else min(max(int(round(scz)), 0), nz - 1)
+            if safe_mask[ir, jr, kr]:
+              assigned = ga_lookup[ir, jr, kr]
+              break
+
+        ds_cap = 0.08 if (st_i < 6) else (0.20 if (st_i < 18) else 0.30)
+        ds = min(ds_cap, max(0.03, 0.38 * math.sqrt(min_d2)))
+
+        rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
+        u = J_grid[0, 0] * rx + J_grid[0, 1] * ry + J_grid[0, 2] * rz
+        v = J_grid[1, 0] * rx + J_grid[1, 1] * ry + J_grid[1, 2] * rz
+        w = J_grid[2, 0] * rx + J_grid[2, 1] * ry + J_grid[2, 2] * rz
+        if pbc_x:
+          u = u - math.floor(u / fnx) * fnx
+          if (u >= fnx) or (u < 0.0):
+            u = 0.0
+        else:
+          u = min(max(u, 0.0), hi_x)
+        if pbc_y:
+          v = v - math.floor(v / fny) * fny
+          if (v >= fny) or (v < 0.0):
+            v = 0.0
+        else:
+          v = min(max(v, 0.0), hi_y)
+        if pbc_z:
+          w = w - math.floor(w / fnz) * fnz
+          if (w >= fnz) or (w < 0.0):
+            w = 0.0
+        else:
+          w = min(max(w, 0.0), hi_z)
+        i0 = min(max(int(math.floor(u)), 0), max_ix)
+        j0 = min(max(int(math.floor(v)), 0), max_iy)
+        k0 = min(max(int(math.floor(w)), 0), max_iz)
+        tx, ty, tz = u - float(i0), v - float(j0), w - float(k0)
+        omx, omy, omz = 1.0 - tx, 1.0 - ty, 1.0 - tz
+        base = (i0 * gny_c + j0) * gnz_c + k0
+        w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
+        w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
+        gx1 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
+               + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
+        gy1 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
+               + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
+        gz1 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
+               + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
+        gn1 = max(math.sqrt(gx1 * gx1 + gy1 * gy1 + gz1 * gz1), 1.0e-30)
+        u1x, u1y, u1z = gx1 / gn1, gy1 / gn1, gz1 / gn1
+
+        if (st_i < 10):
+          xm, ym, zm = x + 0.5 * ds * u1x, y + 0.5 * ds * u1y, z + 0.5 * ds * u1z
+          rx, ry, rz = xm - r0[0], ym - r0[1], zm - r0[2]
+          u = J_grid[0, 0] * rx + J_grid[0, 1] * ry + J_grid[0, 2] * rz
+          v = J_grid[1, 0] * rx + J_grid[1, 1] * ry + J_grid[1, 2] * rz
+          w = J_grid[2, 0] * rx + J_grid[2, 1] * ry + J_grid[2, 2] * rz
+          if pbc_x:
+            u = u - math.floor(u / fnx) * fnx
+            if (u >= fnx) or (u < 0.0):
+              u = 0.0
+          else:
+            u = min(max(u, 0.0), hi_x)
+          if pbc_y:
+            v = v - math.floor(v / fny) * fny
+            if (v >= fny) or (v < 0.0):
+              v = 0.0
+          else:
+            v = min(max(v, 0.0), hi_y)
+          if pbc_z:
+            w = w - math.floor(w / fnz) * fnz
+            if (w >= fnz) or (w < 0.0):
+              w = 0.0
+          else:
+            w = min(max(w, 0.0), hi_z)
+          i0 = min(max(int(math.floor(u)), 0), max_ix)
+          j0 = min(max(int(math.floor(v)), 0), max_iy)
+          k0 = min(max(int(math.floor(w)), 0), max_iz)
+          tx, ty, tz = u - float(i0), v - float(j0), w - float(k0)
+          omx, omy, omz = 1.0 - tx, 1.0 - ty, 1.0 - tz
+          base = (i0 * gny_c + j0) * gnz_c + k0
+          w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
+          w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
+          gx2 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
+                 + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
+          gy2 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
+                 + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
+          gz2 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
+                 + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
+          gn2 = max(math.sqrt(gx2 * gx2 + gy2 * gy2 + gz2 * gz2), 1.0e-30)
+          x += ds * (gx2 / gn2)
+          y += ds * (gy2 / gn2)
+          z += ds * (gz2 / gn2)
+        else:
+          x += ds * u1x
+          y += ds * u1y
+          z += ds * u1z
+
+      if (assigned < 0):
+        best_a = 0
+        min_d2 = 1.0e30
+        for a in range(n_att):
+          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+          d2 = dx * dx + dy * dy + dz * dz
+          if (d2 < min_d2):
+            min_d2 = d2
+            best_a = a
+        assigned = att_ids_exp[best_a]
+      out_ass[pi] = assigned
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_trace_spline_attractors_slice(pts_in, s0, s1,
+                                       C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0,
+                                       att_xyz, att_global_ids, r_trap2, r_core, max_steps, out_res):
+    n_att = att_global_ids.shape[0]
+    for pi in range(s0, s1):
+      x, y, z = pts_in[pi, 0], pts_in[pi, 1], pts_in[pi, 2]
+      assigned = -1
+      for step_i in range(max_steps):
+        bl = 0
+        md2 = 1.0e30
+        for a in range(n_att):
+          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+          d2 = dx * dx + dy * dy + dz * dz
+          if (d2 < md2):
+            md2 = d2
+            bl = a
+        if (md2 <= r_trap2[bl]):
+          assigned = att_global_ids[bl]
+          break
+
+        md = math.sqrt(md2)
+        if (step_i < 10):
+          ds_cap = 0.036
+        elif (step_i < 22):
+          ds_cap = 0.080
+        elif (step_i < 44):
+          ds_cap = 0.145
+        else:
+          ds_cap = 0.200
+        ds = min(ds_cap, max(0.018, 0.32 * md))
+
+        _, g1x, g1y, g1z = nb_spline_rho_grad_pt(
+          x, y, z, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+        )
+        gn1 = math.sqrt(g1x * g1x + g1y * g1y + g1z * g1z)
+        if (gn1 < 1.0e-8):
+          assigned = att_global_ids[bl]
+          break
+        u1x, u1y, u1z = g1x / gn1, g1y / gn1, g1z / gn1
+
+        if (step_i >= 6) and (md <= r_core[bl]):
+          tnx, tny, tnz = att_xyz[bl, 0] - x, att_xyz[bl, 1] - y, att_xyz[bl, 2] - z
+          rcos = (u1x * tnx + u1y * tny + u1z * tnz) / max(md, 1.0e-30)
+          if (rcos >= 0.92):
+            assigned = att_global_ids[bl]
+            break
+
+        hds = 0.5 * ds
+        _, g2x, g2y, g2z = nb_spline_rho_grad_pt(
+          x + hds * u1x, y + hds * u1y, z + hds * u1z,
+          C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+        )
+        gn2 = max(math.sqrt(g2x * g2x + g2y * g2y + g2z * g2z), 1.0e-30)
+        x += ds * (g2x / gn2)
+        y += ds * (g2y / gn2)
+        z += ds * (g2z / gn2)
+
+      if (assigned < 0):
+        bl = 0
+        md2 = 1.0e30
+        for a in range(n_att):
+          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+          d2 = dx * dx + dy * dy + dz * dz
+          if (d2 < md2):
+            md2 = d2
+            bl = a
+        assigned = att_global_ids[bl]
+      out_res[pi] = assigned
+
+  @numba.njit(nogil=True, fastmath=False)
+  def nb_regularize_cross_ring(pts_ring, sm_l, has_sm_l, sm_r, has_sm_r, blend_w, seam_scale, curv_3d, is_ccp):
+    m_tot = pts_ring.shape[0]
+    if (m_tot < 4) or (blend_w <= 1.0e-6):
+      return
+    segs_raw = np.empty(m_tot - 1, dtype=np.float64)
+    for i in range(m_tot - 1):
+      dx = pts_ring[i + 1, 0] - pts_ring[i, 0]
+      dy = pts_ring[i + 1, 1] - pts_ring[i, 1]
+      dz = pts_ring[i + 1, 2] - pts_ring[i, 2]
+      segs_raw[i] = math.sqrt(dx * dx + dy * dy + dz * dz)
+    med_seg = max(float(np.median(segs_raw)), 1.0e-4)
+
+    cuts = np.empty(m_tot + 1, dtype=np.int32)
+    cuts[0] = 0
+    n_cuts = 1
+    if (not is_ccp):
+      jump_thr = max(0.85, 3.2 * med_seg)
+      for k in range(m_tot - 1):
+        if (segs_raw[k] > jump_thr):
+          cuts[n_cuts] = k + 1
+          n_cuts += 1
+    cuts[n_cuts] = m_tot
+
+    max_disp = max(0.08, min(0.24, 0.55 * med_seg))
+    for ci in range(n_cuts):
+      s0 = cuts[ci]
+      s1 = cuts[ci + 1]
+      m_r = s1 - s0
+      if (m_r < 4):
+        continue
+      sub = pts_ring[s0:s1]
+      orig_in = sub[1:m_r - 1].copy()
+      psx, psy, psz = sub[0, 0], sub[0, 1], sub[0, 2]
+      pex, pey, pez = sub[m_r - 1, 0], sub[m_r - 1, 1], sub[m_r - 1, 2]
+      span_r2 = 0.0
+      for i in range(1, m_r):
+        dx, dy, dz = sub[i, 0] - psx, sub[i, 1] - psy, sub[i, 2] - psz
+        d2 = dx * dx + dy * dy + dz * dz
+        if (d2 > span_r2):
+          span_r2 = d2
+      span_r = max(math.sqrt(span_r2), 1.0e-9)
+      if (span_r <= 1.0e-6):
+        continue
+
+      edx, edy, edz = pex - psx, pey - psy, pez - psz
+      open_ends = (math.sqrt(edx * edx + edy * edy + edz * edz) > 0.15 * span_r)
+      ref_rad = min(0.15, 0.35 * span_r)
+      ref_rad2 = ref_rad * ref_rad
+      turn_rad = min(0.10, 0.30 * span_r)
+      seam_clear = (seam_scale * min(0.06, 0.05 * span_r)) if ((span_r > 0.35) and (seam_scale > 0.0)) else 0.0
+      sc2 = seam_clear * seam_clear
+      use_sm_l = has_sm_l and (s0 == 0) and (seam_clear > 0.0)
+      use_sm_r = has_sm_r and (s1 == m_tot) and (seam_clear > 0.0)
+      s_cap_lim = m_r if open_ends else max(2, m_r // 3)
+      e_cap_lim = 0 if open_ends else min(m_r - 3, m_r - 1 - m_r // 3)
+
+      j_ref_s = min(m_r - 1, max(1, m_r // 4))
+      for j_c in range(1, m_r - 1):
+        dx, dy, dz = sub[j_c, 0] - psx, sub[j_c, 1] - psy, sub[j_c, 2] - psz
+        if ((dx * dx + dy * dy + dz * dz) >= ref_rad2):
+          j_ref_s = j_c
+          break
+      dsx, dsy, dsz = sub[j_ref_s, 0] - psx, sub[j_ref_s, 1] - psy, sub[j_ref_s, 2] - psz
+
+      j_ref_e = max(0, m_r - 1 - max(1, m_r // 4))
+      for j_c in range(m_r - 2, 0, -1):
+        dx, dy, dz = pex - sub[j_c, 0], pey - sub[j_c, 1], pez - sub[j_c, 2]
+        if ((dx * dx + dy * dy + dz * dz) >= ref_rad2):
+          j_ref_e = j_c
+          break
+      dex, dey, dez = pex - sub[j_ref_e, 0], pey - sub[j_ref_e, 1], pez - sub[j_ref_e, 2]
+
+      q_buf = np.empty((m_r, 3), dtype=np.float64)
+      q_idx = np.empty(m_r, dtype=np.float64)
+      q_buf[0, 0], q_buf[0, 1], q_buf[0, 2] = psx, psy, psz
+      q_idx[0] = 0.0
+      nq = 1
+
+      for j_p in range(1, m_r - 1):
+        px, py, pz = sub[j_p, 0], sub[j_p, 1], sub[j_p, 2]
+        if use_sm_l:
+          skip_l = False
+          for sl_i in range(sm_l.shape[0]):
+            dx, dy, dz = sm_l[sl_i, 0] - px, sm_l[sl_i, 1] - py, sm_l[sl_i, 2] - pz
+            if ((dx * dx + dy * dy + dz * dz) < sc2):
+              skip_l = True
+              break
+          if skip_l:
+            continue
+        if use_sm_r:
+          skip_r = False
+          for sr_i in range(sm_r.shape[0]):
+            dx, dy, dz = sm_r[sr_i, 0] - px, sm_r[sr_i, 1] - py, sm_r[sr_i, 2] - pz
+            if ((dx * dx + dy * dy + dz * dz) < sc2):
+              skip_r = True
+              break
+          if skip_r:
+            continue
+        if (j_p <= s_cap_lim):
+          dx, dy, dz = px - psx, py - psy, pz - psz
+          if ((dx * dx + dy * dy + dz * dz) < ref_rad2) and ((dx * dsx + dy * dsy + dz * dsz) <= 0.0):
+            continue
+        if (j_p >= e_cap_lim):
+          dx, dy, dz = pex - px, pey - py, pez - pz
+          if ((dx * dx + dy * dy + dz * dz) < ref_rad2) and ((dx * dex + dy * dey + dz * dez) <= 0.0):
+            continue
+        vpx, vpy, vpz = px - q_buf[nq - 1, 0], py - q_buf[nq - 1, 1], pz - q_buf[nq - 1, 2]
+        d_prev = math.sqrt(vpx * vpx + vpy * vpy + vpz * vpz)
+        if (d_prev <= 3.0e-4):
+          continue
+        if (nq >= 2):
+          vbx = q_buf[nq - 1, 0] - q_buf[nq - 2, 0]
+          vby = q_buf[nq - 1, 1] - q_buf[nq - 2, 1]
+          vbz = q_buf[nq - 1, 2] - q_buf[nq - 2, 2]
+          d_back = math.sqrt(vbx * vbx + vby * vby + vbz * vbz)
+          dot_vb = vpx * vbx + vpy * vby + vpz * vbz
+          if (dot_vb < -0.57 * d_prev * d_back) or ((min(d_prev, d_back) < turn_rad) and (dot_vb < -0.15 * d_prev * d_back)):
+            continue
+        q_buf[nq, 0], q_buf[nq, 1], q_buf[nq, 2] = px, py, pz
+        q_idx[nq] = float(j_p)
+        nq += 1
+
+      while (nq >= 2):
+        vlx, vly, vlz = pex - q_buf[nq - 1, 0], pey - q_buf[nq - 1, 1], pez - q_buf[nq - 1, 2]
+        d_last = math.sqrt(vlx * vlx + vly * vly + vlz * vlz)
+        if (d_last <= 3.0e-4):
+          nq -= 1
+          continue
+        if open_ends:
+          vbx = q_buf[nq - 1, 0] - q_buf[nq - 2, 0]
+          vby = q_buf[nq - 1, 1] - q_buf[nq - 2, 1]
+          vbz = q_buf[nq - 1, 2] - q_buf[nq - 2, 2]
+          d_prev_q = math.sqrt(vbx * vbx + vby * vby + vbz * vbz)
+          dot_vq = vlx * vbx + vly * vby + vlz * vbz
+          if (dot_vq < -0.57 * d_last * d_prev_q) or ((min(d_last, d_prev_q) < turn_rad) and (dot_vq < -0.15 * d_last * d_prev_q)):
+            nq -= 1
+            continue
+        break
+
+      q_buf[nq, 0], q_buf[nq, 1], q_buf[nq, 2] = pex, pey, pez
+      q_idx[nq] = float(m_r - 1)
+      nq += 1
+
+      seg_q = np.empty(nq - 1, dtype=np.float64)
+      cum_q = np.empty(nq, dtype=np.float64)
+      cum_q[0] = 0.0
+      for i in range(nq - 1):
+        dx = q_buf[i + 1, 0] - q_buf[i, 0]
+        dy = q_buf[i + 1, 1] - q_buf[i, 1]
+        dz = q_buf[i + 1, 2] - q_buf[i, 2]
+        sl = math.sqrt(dx * dx + dy * dy + dz * dz)
+        seg_q[i] = sl
+        cum_q[i + 1] = cum_q[i] + sl
+      len_q = cum_q[nq - 1]
+      if (len_q <= 1.0e-9):
+        continue
+
+      n_in = m_r - 2
+      tgt_q = np.empty(n_in, dtype=np.float64)
+      if is_ccp:
+        step_l = len_q / float(m_r - 1)
+        for i in range(n_in):
+          tgt_q[i] = float(i + 1) * step_l
+      else:
+        t_all = np.interp(np.arange(m_r, dtype=np.float64), q_idx[:nq], cum_q)
+        t_tmp = np.empty(m_r, dtype=np.float64)
+        for _ in range(2):
+          t_tmp[0] = t_all[0]
+          t_tmp[m_r - 1] = t_all[m_r - 1]
+          for i in range(1, m_r - 1):
+            t_tmp[i] = 0.25 * t_all[i - 1] + 0.50 * t_all[i] + 0.25 * t_all[i + 1]
+          for i in range(1, m_r - 1):
+            t_all[i] = t_tmp[i]
+        for i in range(n_in):
+          tgt_q[i] = t_all[i + 1]
+
+      reg_lin = np.empty((n_in, 3), dtype=np.float64)
+      for d in range(3):
+        reg_lin[:, d] = np.interp(tgt_q, cum_q, q_buf[:nq, d])
+
+      if (nq <= 2) or (curv_3d <= 1.0e-4):
+        reg_in = reg_lin
+      else:
+        h_q = np.empty(nq - 1, dtype=np.float64)
+        sec_q = np.empty((nq - 1, 3), dtype=np.float64)
+        for i in range(nq - 1):
+          hq = max(seg_q[i], 1.0e-12)
+          h_q[i] = hq
+          sec_q[i, 0] = (q_buf[i + 1, 0] - q_buf[i, 0]) / hq
+          sec_q[i, 1] = (q_buf[i + 1, 1] - q_buf[i, 1]) / hq
+          sec_q[i, 2] = (q_buf[i + 1, 2] - q_buf[i, 2]) / hq
+        tan_q = np.empty((nq, 3), dtype=np.float64)
+        for i in range(1, nq - 1):
+          w0 = h_q[i] / (h_q[i - 1] + h_q[i])
+          w1 = 1.0 - w0
+          tan_q[i, 0] = w0 * sec_q[i - 1, 0] + w1 * sec_q[i, 0]
+          tan_q[i, 1] = w0 * sec_q[i - 1, 1] + w1 * sec_q[i, 1]
+          tan_q[i, 2] = w0 * sec_q[i - 1, 2] + w1 * sec_q[i, 2]
+        for d in range(3):
+          tan_q[0, d] = 1.5 * sec_q[0, d] - 0.5 * tan_q[1, d]
+          tan_q[nq - 1, d] = 1.5 * sec_q[nq - 2, d] - 0.5 * tan_q[nq - 2, d]
+        for i in range(nq):
+          tn = math.sqrt(tan_q[i, 0] * tan_q[i, 0] + tan_q[i, 1] * tan_q[i, 1] + tan_q[i, 2] * tan_q[i, 2])
+          sc_t = min(1.0, 1.25 / max(tn, 1.0e-12))
+          tan_q[i, 0] *= sc_t
+          tan_q[i, 1] *= sc_t
+          tan_q[i, 2] *= sc_t
+
+        reg_in = np.empty((n_in, 3), dtype=np.float64)
+        k_cur = 0
+        for i in range(n_in):
+          tv = tgt_q[i]
+          while (k_cur < nq - 2) and (cum_q[k_cur + 1] <= tv):
+            k_cur += 1
+          while (k_cur > 0) and (cum_q[k_cur] > tv):
+            k_cur -= 1
+          hk = h_q[k_cur]
+          uq = min(max((tv - cum_q[k_cur]) / hk, 0.0), 1.0)
+          u2 = uq * uq
+          u3 = u2 * uq
+          h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+          h10 = (u3 - 2.0 * u2 + uq) * hk
+          h01 = -2.0 * u3 + 3.0 * u2
+          h11 = (u3 - u2) * hk
+          for d in range(3):
+            rc = h00 * q_buf[k_cur, d] + h10 * tan_q[k_cur, d] + h01 * q_buf[k_cur + 1, d] + h11 * tan_q[k_cur + 1, d]
+            reg_in[i, d] = rc if (curv_3d >= 0.999) else ((1.0 - curv_3d) * reg_lin[i, d] + curv_3d * rc)
+
+      for i in range(n_in):
+        rx = reg_in[i, 0]
+        ry = reg_in[i, 1]
+        rz = reg_in[i, 2]
+        ox = orig_in[i, 0]
+        oy = orig_in[i, 1]
+        oz = orig_in[i, 2]
+        if (not is_ccp):
+          dvx, dvy, dvz = rx - ox, ry - oy, rz - oz
+          dn = math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz)
+          if (dn > max_disp):
+            sc_d = max_disp / max(dn, 1.0e-30)
+            rx = ox + dvx * sc_d
+            ry = oy + dvy * sc_d
+            rz = oz + dvz * sc_d
+        if (blend_w >= 0.999):
+          pts_ring[s0 + 1 + i, 0] = rx
+          pts_ring[s0 + 1 + i, 1] = ry
+          pts_ring[s0 + 1 + i, 2] = rz
+        else:
+          omw = 1.0 - blend_w
+          pts_ring[s0 + 1 + i, 0] = omw * ox + blend_w * rx
+          pts_ring[s0 + 1 + i, 1] = omw * oy + blend_w * ry
+          pts_ring[s0 + 1 + i, 2] = omw * oz + blend_w * rz
+
+  _qtaim_hot_numba_fns = {
+    'trace_spline_downhill': nb_trace_spline_downhill_slice,
+    'triangulate_ias': nb_triangulate_ias_sheet,
+    'scan_ring_brackets': nb_scan_ring_brackets,
+    'bisect_closest_away': nb_bisect_closest_away,
+    'trace_on_g3d': nb_trace_on_g3d_slice,
+    'trace_spline_attractors': nb_trace_spline_attractors_slice,
+    'regularize_cross_ring': nb_regularize_cross_ring,
+  }
+  return _qtaim_hot_numba_fns
 
 
 # ==============================================================================
@@ -682,11 +1872,52 @@ def _bspline_prefilter_1d(f, axis):
   return np.moveaxis(c.reshape((n + 2,) + rest_shape), 0, axis)
 
 
-def _bspline_prefilter_3d(vol):
-  c = _bspline_prefilter_1d(vol, 0)
-  c = _bspline_prefilter_1d(c, 1)
-  c = _bspline_prefilter_1d(c, 2)
+def _bspline_prefilter_1d_periodic(f, axis):
+  f_m = np.moveaxis(np.asarray(f, dtype=np.float64), axis, 0)
+  n = f_m.shape[0]
+  rest_shape = f_m.shape[1:]
+  if (n <= 1):
+    c = np.repeat(f_m[0:1], n + 3, axis=0)
+    return np.moveaxis(c, 0, axis)
+  k = np.arange(n // 2 + 1, dtype=np.float64)
+  eig = (4.0 + 2.0 * np.cos((2.0 * math.pi / float(n)) * k)) / 6.0
+  c_core = np.fft.irfft(
+    np.fft.rfft(f_m, axis=0) / eig.reshape((-1,) + (1,) * len(rest_shape)),
+    n=n, axis=0,
+  )
+  c_pad = np.empty((n + 3,) + rest_shape, dtype=np.float64)
+  c_pad[0] = c_core[-1]
+  c_pad[1:n + 1] = c_core
+  c_pad[n + 1] = c_core[0]
+  c_pad[n + 2] = c_core[1]
+  return np.moveaxis(c_pad, 0, axis)
+
+
+def _bspline_prefilter_3d(vol, pbc=(False, False, False)):
+  c = vol
+  for ax in range(3):
+    if pbc[ax]:
+      c = _bspline_prefilter_1d_periodic(c, ax)
+    else:
+      c = _bspline_prefilter_1d(c, ax)
   return np.ascontiguousarray(c, dtype=np.float64)
+
+
+def _sync_periodic_bspline_halo(C, ngrid, pbc):
+  for ax in range(3):
+    if pbc[ax]:
+      n = int(ngrid[ax])
+      s0 = [slice(None), slice(None), slice(None)]
+      s1 = [slice(None), slice(None), slice(None)]
+      s2 = [slice(None), slice(None), slice(None)]
+      sn = [slice(None), slice(None), slice(None)]
+      snp1 = [slice(None), slice(None), slice(None)]
+      snp2 = [slice(None), slice(None), slice(None)]
+      s0[ax], s1[ax], s2[ax] = 0, 1, 2
+      sn[ax], snp1[ax], snp2[ax] = n, n + 1, n + 2
+      C[tuple(s0)] = C[tuple(sn)]
+      C[tuple(snp1)] = C[tuple(s1)]
+      C[tuple(snp2)] = C[tuple(s2)]
 
 
 def _bspline_weights(t, need_d2=False):
@@ -944,6 +2175,8 @@ class AnalyticalDensityField(object):
 
   is_analytical = True
   has_kinetic_density = True
+  pbc = (False, False, False)
+  lattice = None
 
   def __init__(self, orb, occups=None, coeffs_sorted=None, mask=None, label='Electron density', spin_channels=None):
     self.orb = orb
@@ -1096,12 +2329,20 @@ class SplineGridDensityField(object):
   is_analytical = False
   has_kinetic_density = False
 
-  def __init__(self, vol, r0, step_matrix, centers=None, label='Grid density (cubic B-spline)', log_cusp_damping=False):
+  def __init__(self, vol, r0, step_matrix, centers=None, label='Grid density (cubic B-spline)',
+               log_cusp_damping=False, pbc=(False, False, False), lattice=None):
     self.vol = np.asarray(vol, dtype=np.float64)
     self.ngrid = tuple(int(n) for n in self.vol.shape)
     self.r0 = np.asarray(r0, dtype=np.float64).reshape(3)
     self.A = np.asarray(step_matrix, dtype=np.float64).reshape(3, 3)
     self.J = np.linalg.inv(self.A)
+    self.pbc = tuple(bool(pbc[d]) and (self.ngrid[d] >= 2) for d in range(3))
+    if (lattice is not None):
+      self.lattice = np.asarray(lattice, dtype=np.float64).reshape(3, 3).copy()
+    elif any(self.pbc):
+      self.lattice = self.A * np.array([float(n) for n in self.ngrid], dtype=np.float64)[None, :]
+    else:
+      self.lattice = None
     self.centers = centers if (centers is not None) else []
     self.label = label
     self._eps0 = 1e-12
@@ -1112,8 +2353,12 @@ class SplineGridDensityField(object):
       if (vmax > 20.0 * p95):
         self._use_log = True
         s_vol = np.log(np.maximum(self.vol, 0.0) + self._eps0)
-        c_interp = _bspline_prefilter_3d(s_vol)
-        s_pad = np.pad(s_vol, 1, mode='edge')
+        c_interp = _bspline_prefilter_3d(s_vol, pbc=self.pbc)
+        s_pad = s_vol
+        for ax in range(3):
+          pw = [(0, 0), (0, 0), (0, 0)]
+          pw[ax] = (1, 1)
+          s_pad = np.pad(s_pad, pw, mode=('wrap' if self.pbc[ax] else 'edge'))
         lap_s = np.maximum.reduce([
           np.abs(s_pad[2:, 1:-1, 1:-1] - 2.0 * s_pad[1:-1, 1:-1, 1:-1] + s_pad[:-2, 1:-1, 1:-1]),
           np.abs(s_pad[1:-1, 2:, 1:-1] - 2.0 * s_pad[1:-1, 1:-1, 1:-1] + s_pad[1:-1, :-2, 1:-1]),
@@ -1124,13 +2369,22 @@ class SplineGridDensityField(object):
         for ax in range(3):
           alpha_d = np.maximum(alpha_d, np.roll(alpha, 1, axis=ax))
           alpha_d = np.maximum(alpha_d, np.roll(alpha, -1, axis=ax))
-        c_interp[1:-1, 1:-1, 1:-1] = (1.0 - alpha_d) * c_interp[1:-1, 1:-1, 1:-1] + alpha_d * s_vol
+        sl_core = tuple(slice(1, 1 + self.ngrid[ax]) for ax in range(3))
+        c_interp[sl_core] = (1.0 - alpha_d) * c_interp[sl_core] + alpha_d * s_vol
+        if any(self.pbc):
+          _sync_periodic_bspline_halo(c_interp, self.ngrid, self.pbc)
         self.coeffs = np.ascontiguousarray(c_interp, dtype=np.float64)
     if (not self._use_log):
-      self.coeffs = _bspline_prefilter_3d(self.vol)
+      self.coeffs = _bspline_prefilter_3d(self.vol, pbc=self.pbc)
     dvol = abs(float(np.linalg.det(self.A)))
     self.total_electrons = float(np.sum(self.vol)) * dvol
     self._offs = np.arange(4, dtype=np.int32)[None, :]
+
+  def closed_volume(self):
+    if (not any(self.pbc)):
+      return self.vol
+    pad_w = tuple((0, 1 if self.pbc[d] else 0) for d in range(3))
+    return np.ascontiguousarray(np.pad(self.vol, pad_w, mode='wrap'), dtype=np.float64)
 
   @classmethod
   def from_grid_object(cls, grid_orb, selected_idx=None, interrupt=False):
@@ -1143,6 +2397,13 @@ class SplineGridDensityField(object):
       (end[d] - orig[d]) / max(1, ngrid[d] - 1) for d in range(3)
     ], dtype=np.float64)
     step_matrix = T[0:3, 0:3] * scales[None, :]
+    pbc_orb = tuple(bool(b) for b in getattr(grid_orb, 'pbc', (False, False, False)))
+    lat_orb = getattr(grid_orb, 'lattice', None)
+
+    def _to_unique(v_arr):
+      if any(pbc_orb) and hasattr(grid_orb, 'unique_volume'):
+        return grid_orb.unique_volume(v_arr)
+      return v_arr
 
     # 1. Prefer explicit total electron density grid if present
     dens_idx = None
@@ -1159,9 +2420,13 @@ class SplineGridDensityField(object):
           break
 
     if (dens_idx is not None):
-      vol = grid_orb.mo(dens_idx, None, None, None, interrupt=interrupt)
+      vol = _to_unique(grid_orb.mo(dens_idx, None, None, None, interrupt=interrupt))
       lbl = grid_orb.MO[dens_idx].get('label', 'Density')
-      return cls(vol, r0, step_matrix, centers=grid_orb.centers, label='Grid {0} (cubic B-spline)'.format(lbl), log_cusp_damping=True)
+      return cls(
+        vol, r0, step_matrix, centers=grid_orb.centers,
+        label='Grid {0} (cubic B-spline)'.format(lbl), log_cusp_damping=True,
+        pbc=pbc_orb, lattice=lat_orb,
+      )
 
     # 2. Otherwise reconstruct sum_i occup_i * |psi_i|^2 if occupations are present
     occ_indices = [(idx, float(m.get('occup', 0.0))) for idx, m in enumerate(grid_orb.MO) if (float(m.get('occup', 0.0)) > 1e-8)]
@@ -1181,11 +2446,15 @@ class SplineGridDensityField(object):
             break
           psi = grid_orb.mo(idx, None, None, None, interrupt=interrupt)
           vol += occ * (psi * psi)
-      return cls(vol, r0, step_matrix, centers=grid_orb.centers, label='Grid MO density (cubic B-spline)', log_cusp_damping=True)
+      return cls(
+        _to_unique(vol), r0, step_matrix, centers=grid_orb.centers,
+        label='Grid MO density (cubic B-spline)', log_cusp_damping=True,
+        pbc=pbc_orb, lattice=lat_orb,
+      )
 
     # 3. Fallback: use selected grid entry (taking |f| or f if non-negative, or f^2 if orbital-like)
     use_idx = 0 if ((selected_idx is None) or (selected_idx < 0) or (selected_idx >= len(grid_orb.MO))) else int(selected_idx)
-    raw = np.asarray(grid_orb.mo(use_idx, None, None, None, interrupt=interrupt), dtype=np.float64)
+    raw = _to_unique(np.asarray(grid_orb.mo(use_idx, None, None, None, interrupt=interrupt), dtype=np.float64))
     lbl = grid_orb.MO[use_idx].get('label', '#{0}'.format(use_idx + 1))
     if (np.nanmin(raw) < -1e-5 * max(1.0, float(np.nanmax(np.abs(raw))))):
       vol = raw * raw
@@ -1193,17 +2462,21 @@ class SplineGridDensityField(object):
     else:
       vol = np.maximum(raw, 0.0)
       desc = 'Grid {0} (cubic B-spline)'.format(lbl)
-    return cls(vol, r0, step_matrix, centers=grid_orb.centers, label=desc, log_cusp_damping=True)
+    return cls(
+      vol, r0, step_matrix, centers=grid_orb.centers, label=desc, log_cusp_damping=True,
+      pbc=pbc_orb, lattice=lat_orb,
+    )
 
   def in_bounds_mask(self, pts, tol=1e-6):
     pts_2d = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    if all(self.pbc):
+      return np.ones(pts_2d.shape[0], dtype=np.bool_)
     u = np.dot(pts_2d - self.r0[None, :], self.J.T)
-    nx, ny, nz = self.ngrid
-    return (
-      (u[:, 0] >= -tol) & (u[:, 0] <= (nx - 1) + tol) &
-      (u[:, 1] >= -tol) & (u[:, 1] <= (ny - 1) + tol) &
-      (u[:, 2] >= -tol) & (u[:, 2] <= (nz - 1) + tol)
-    )
+    mask = np.ones(pts_2d.shape[0], dtype=np.bool_)
+    for d in range(3):
+      if (not self.pbc[d]):
+        mask &= (u[:, d] >= -tol) & (u[:, d] <= (self.ngrid[d] - 1) + tol)
+    return mask
 
   def evaluate(self, pts, need_hess=False, interrupt=False):
     pts_2d = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
@@ -1217,6 +2490,7 @@ class SplineGridDensityField(object):
       return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
 
     nx, ny, nz = self.ngrid
+    px_b, py_b, pz_b = bool(self.pbc[0]), bool(self.pbc[1]), bool(self.pbc[2])
     nb_fn = _get_spline_numba_fn()
     if (nb_fn is not None):
       h_arg = hess if need_hess else np.empty((0, 3, 3), dtype=np.float64)
@@ -1226,7 +2500,8 @@ class SplineGridDensityField(object):
       if ((npts <= 2048) or (threads <= 1)):
         nb_fn(
           pts_2d, 0, npts, self.coeffs, r0_c, J_c,
-          int(nx), int(ny), int(nz), bool(need_hess), bool(self._use_log), float(self._eps0),
+          int(nx), int(ny), int(nz), px_b, py_b, pz_b,
+          bool(need_hess), bool(self._use_log), float(self._eps0),
           rho, grad, h_arg
         )
       else:
@@ -1235,7 +2510,8 @@ class SplineGridDensityField(object):
           npts, threads,
           lambda s0, s1: nb_fn(
             pts_2d, s0, s1, self.coeffs, r0_c, J_c,
-            int(nx), int(ny), int(nz), bool(need_hess), bool(self._use_log), float(self._eps0),
+            int(nx), int(ny), int(nz), px_b, py_b, pz_b,
+            bool(need_hess), bool(self._use_log), float(self._eps0),
             rho, grad, h_arg
           ),
           interrupt=interrupt, blk=blk, use_blas=False
@@ -1244,17 +2520,35 @@ class SplineGridDensityField(object):
 
     u = np.dot(pts_2d - self.r0[None, :], self.J.T)
 
-    ux = np.clip(u[:, 0], 0.0, float(max(0, nx - 1)))
-    uy = np.clip(u[:, 1], 0.0, float(max(0, ny - 1)))
-    uz = np.clip(u[:, 2], 0.0, float(max(0, nz - 1)))
+    if px_b and (nx > 1):
+      ux = np.mod(u[:, 0], float(nx))
+      ux = np.where((ux >= float(nx)) | (ux < 0.0), 0.0, ux)
+      ix0 = np.floor(ux).astype(np.int32)
+      tx = ux - ix0
+    else:
+      ux = np.clip(u[:, 0], 0.0, float(max(0, nx - 1)))
+      ix0 = np.minimum(np.floor(ux).astype(np.int32), max(0, nx - 2)) if (nx > 1) else np.zeros(npts, dtype=np.int32)
+      tx = (ux - ix0) if (nx > 1) else np.zeros(npts, dtype=np.float64)
 
-    ix0 = np.minimum(np.floor(ux).astype(np.int32), max(0, nx - 2)) if (nx > 1) else np.zeros(npts, dtype=np.int32)
-    iy0 = np.minimum(np.floor(uy).astype(np.int32), max(0, ny - 2)) if (ny > 1) else np.zeros(npts, dtype=np.int32)
-    iz0 = np.minimum(np.floor(uz).astype(np.int32), max(0, nz - 2)) if (nz > 1) else np.zeros(npts, dtype=np.int32)
+    if py_b and (ny > 1):
+      uy = np.mod(u[:, 1], float(ny))
+      uy = np.where((uy >= float(ny)) | (uy < 0.0), 0.0, uy)
+      iy0 = np.floor(uy).astype(np.int32)
+      ty = uy - iy0
+    else:
+      uy = np.clip(u[:, 1], 0.0, float(max(0, ny - 1)))
+      iy0 = np.minimum(np.floor(uy).astype(np.int32), max(0, ny - 2)) if (ny > 1) else np.zeros(npts, dtype=np.int32)
+      ty = (uy - iy0) if (ny > 1) else np.zeros(npts, dtype=np.float64)
 
-    tx = (ux - ix0) if (nx > 1) else np.zeros(npts, dtype=np.float64)
-    ty = (uy - iy0) if (ny > 1) else np.zeros(npts, dtype=np.float64)
-    tz = (uz - iz0) if (nz > 1) else np.zeros(npts, dtype=np.float64)
+    if pz_b and (nz > 1):
+      uz = np.mod(u[:, 2], float(nz))
+      uz = np.where((uz >= float(nz)) | (uz < 0.0), 0.0, uz)
+      iz0 = np.floor(uz).astype(np.int32)
+      tz = uz - iz0
+    else:
+      uz = np.clip(u[:, 2], 0.0, float(max(0, nz - 1)))
+      iz0 = np.minimum(np.floor(uz).astype(np.int32), max(0, nz - 2)) if (nz > 1) else np.zeros(npts, dtype=np.int32)
+      tz = (uz - iz0) if (nz > 1) else np.zeros(npts, dtype=np.float64)
 
     wx, dwx, d2wx = _bspline_weights(tx, need_d2=need_hess)
     wy, dwy, d2wy = _bspline_weights(ty, need_d2=need_hess)
@@ -1346,7 +2640,8 @@ class SplineGridDensityField(object):
     if (npts == 0):
       return lapl_out
     lin = self if (not self._use_log) else SplineGridDensityField(
-      self.vol, self.r0, self.A, centers=self.centers, label=self.label, log_cusp_damping=False
+      self.vol, self.r0, self.A, centers=self.centers, label=self.label, log_cusp_damping=False,
+      pbc=self.pbc, lattice=self.lattice,
     )
     chunk = 32768
     nchunks = max(1, (npts + chunk - 1) // chunk)
@@ -1360,28 +2655,60 @@ class SplineGridDensityField(object):
     return lapl_out
 
 
-def compute_numerical_laplacian_3d(rho_3d, step_matrix):
+def compute_numerical_laplacian_3d(rho_3d, step_matrix, pbc=(False, False, False), unique_shape=None):
   f = np.asarray(rho_3d, dtype=np.float64)
   nx, ny, nz = f.shape
-  out = np.full((nx, ny, nz), np.nan, dtype=np.float64)
-  if (nx < 3) or (ny < 3) or (nz < 3):
+  pbc_t = tuple(bool(pbc[d]) for d in range(3))
+  if (not any(pbc_t)):
+    out = np.full((nx, ny, nz), np.nan, dtype=np.float64)
+    if (nx < 3) or (ny < 3) or (nz < 3):
+      return out
+    A = np.asarray(step_matrix, dtype=np.float64).reshape(3, 3)
+    g = np.linalg.inv(np.dot(A.T, A))
+    c = f[1:-1, 1:-1, 1:-1]
+    lap = (
+      g[0, 0] * (f[2:, 1:-1, 1:-1] - 2.0 * c + f[:-2, 1:-1, 1:-1])
+      + g[1, 1] * (f[1:-1, 2:, 1:-1] - 2.0 * c + f[1:-1, :-2, 1:-1])
+      + g[2, 2] * (f[1:-1, 1:-1, 2:] - 2.0 * c + f[1:-1, 1:-1, :-2])
+    )
+    if (abs(g[0, 1]) > 1e-14):
+      lap += 0.5 * g[0, 1] * (f[2:, 2:, 1:-1] + f[:-2, :-2, 1:-1] - f[2:, :-2, 1:-1] - f[:-2, 2:, 1:-1])
+    if (abs(g[0, 2]) > 1e-14):
+      lap += 0.5 * g[0, 2] * (f[2:, 1:-1, 2:] + f[:-2, 1:-1, :-2] - f[2:, 1:-1, :-2] - f[:-2, 1:-1, 2:])
+    if (abs(g[1, 2]) > 1e-14):
+      lap += 0.5 * g[1, 2] * (f[1:-1, 2:, 2:] + f[1:-1, :-2, :-2] - f[1:-1, 2:, :-2] - f[1:-1, :-2, 2:])
+    out[1:-1, 1:-1, 1:-1] = lap
     return out
+
+  ux = int(unique_shape[0]) if (pbc_t[0] and (unique_shape is not None)) else ((nx - 1) if pbc_t[0] else nx)
+  uy = int(unique_shape[1]) if (pbc_t[1] and (unique_shape is not None)) else ((ny - 1) if pbc_t[1] else ny)
+  uz = int(unique_shape[2]) if (pbc_t[2] and (unique_shape is not None)) else ((nz - 1) if pbc_t[2] else nz)
+  fu = f[:ux, :uy, :uz]
+  if any((n < 3) for n in fu.shape):
+    return np.full((nx, ny, nz), np.nan, dtype=np.float64)
+  pad_in = tuple((1, 1) if pbc_t[d] else (0, 0) for d in range(3))
+  fp = np.pad(fu, pad_in, mode='wrap')
   A = np.asarray(step_matrix, dtype=np.float64).reshape(3, 3)
   g = np.linalg.inv(np.dot(A.T, A))
-  c = f[1:-1, 1:-1, 1:-1]
+  c = fp[1:-1, 1:-1, 1:-1]
   lap = (
-    g[0, 0] * (f[2:, 1:-1, 1:-1] - 2.0 * c + f[:-2, 1:-1, 1:-1])
-    + g[1, 1] * (f[1:-1, 2:, 1:-1] - 2.0 * c + f[1:-1, :-2, 1:-1])
-    + g[2, 2] * (f[1:-1, 1:-1, 2:] - 2.0 * c + f[1:-1, 1:-1, :-2])
+    g[0, 0] * (fp[2:, 1:-1, 1:-1] - 2.0 * c + fp[:-2, 1:-1, 1:-1])
+    + g[1, 1] * (fp[1:-1, 2:, 1:-1] - 2.0 * c + fp[1:-1, :-2, 1:-1])
+    + g[2, 2] * (fp[1:-1, 1:-1, 2:] - 2.0 * c + fp[1:-1, 1:-1, :-2])
   )
   if (abs(g[0, 1]) > 1e-14):
-    lap += 0.5 * g[0, 1] * (f[2:, 2:, 1:-1] + f[:-2, :-2, 1:-1] - f[2:, :-2, 1:-1] - f[:-2, 2:, 1:-1])
+    lap += 0.5 * g[0, 1] * (fp[2:, 2:, 1:-1] + fp[:-2, :-2, 1:-1] - fp[2:, :-2, 1:-1] - fp[:-2, 2:, 1:-1])
   if (abs(g[0, 2]) > 1e-14):
-    lap += 0.5 * g[0, 2] * (f[2:, 1:-1, 2:] + f[:-2, 1:-1, :-2] - f[2:, 1:-1, :-2] - f[:-2, 1:-1, 2:])
+    lap += 0.5 * g[0, 2] * (fp[2:, 1:-1, 2:] + fp[:-2, 1:-1, :-2] - fp[2:, 1:-1, :-2] - fp[:-2, 1:-1, 2:])
   if (abs(g[1, 2]) > 1e-14):
-    lap += 0.5 * g[1, 2] * (f[1:-1, 2:, 2:] + f[1:-1, :-2, :-2] - f[1:-1, 2:, :-2] - f[1:-1, :-2, 2:])
-  out[1:-1, 1:-1, 1:-1] = lap
-  return out
+    lap += 0.5 * g[1, 2] * (fp[1:-1, 2:, 2:] + fp[1:-1, :-2, :-2] - fp[1:-1, 2:, :-2] - fp[1:-1, :-2, 2:])
+  out_u = np.full(fu.shape, np.nan, dtype=np.float64)
+  sl_dst = tuple(slice(None) if pbc_t[d] else slice(1, -1) for d in range(3))
+  out_u[sl_dst] = lap
+  pad_back = tuple((0, max(0, (nx, ny, nz)[d] - out_u.shape[d])) for d in range(3))
+  if any((pb[1] > 0) for pb in pad_back):
+    return np.ascontiguousarray(np.pad(out_u, pad_back, mode='wrap'), dtype=np.float64)
+  return out_u
 
 
 def build_grid_points_from_box_spec(box_spec):
@@ -1415,6 +2742,269 @@ _COV_RAD_ANG = {
 
 def _cov_radius_bohr(Z):
   return _COV_RAD_ANG.get(int(Z), 1.45) * _ANGSTROM_TO_BOHR
+
+
+def _field_pbc_info(field, box_spec=None):
+  pbc_raw = getattr(field, 'pbc', None)
+  if (pbc_raw is None) and (box_spec is not None):
+    pbc_raw = box_spec.get('pbc')
+  pbc = tuple(bool(b) for b in (pbc_raw or (False, False, False)))
+  if (not any(pbc)):
+    return (False, (False, False, False), None, None, None, None, None)
+  if isinstance(field, SplineGridDensityField):
+    r0, A, J, ushape = (field.r0, field.A, field.J, field.ngrid)
+    L = field.lattice
+  elif (box_spec is not None):
+    r0, A, J = (box_spec['r0'], box_spec['A'], box_spec['J'])
+    ushape = box_spec.get('unique_shape', box_spec['ngrid'])
+    L = box_spec.get('lattice')
+  else:
+    return (False, (False, False, False), None, None, None, None, None)
+  if (L is None):
+    L = A * np.array([float(n) for n in ushape], dtype=np.float64)[None, :]
+  return (True, pbc, r0, A, J, tuple(int(n) for n in ushape), L)
+
+
+def _periodic_image_shifts(field, max_shell=1, box_spec=None):
+  any_pbc, pbc, _, _, _, _, L = _field_pbc_info(field, box_spec=box_spec)
+  if (not any_pbc):
+    return (np.zeros((1, 3), dtype=np.float64), [(0, 0, 0)])
+  rngs = [range(-max_shell, max_shell + 1) if pbc[d] else (0,) for d in range(3)]
+  vecs = [np.zeros(3, dtype=np.float64)]
+  tups = [(0, 0, 0)]
+  for ia in rngs[0]:
+    for ib in rngs[1]:
+      for ic in rngs[2]:
+        if (ia == 0) and (ib == 0) and (ic == 0):
+          continue
+        tups.append((ia, ib, ic))
+        vecs.append(ia * L[:, 0] + ib * L[:, 1] + ic * L[:, 2])
+  return (np.array(vecs, dtype=np.float64), tups)
+
+
+def _expand_periodic_targets(pts, ids=None, extras=None, field=None, max_shell=1, box_spec=None):
+  pts_arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+  k = pts_arr.shape[0]
+  if (ids is None):
+    ids_arr = np.arange(k, dtype=np.int32)
+  else:
+    ids_arr = np.asarray(ids, dtype=np.int32)
+  shifts_arr, _ = _periodic_image_shifts(field, max_shell=max_shell, box_spec=box_spec)
+  if (shifts_arr.shape[0] <= 1) or (k == 0):
+    if (extras is None):
+      return (pts_arr, ids_arr)
+    return (pts_arr, ids_arr, np.asarray(extras))
+  m = shifts_arr.shape[0]
+  pts_exp = (pts_arr[None, :, :] + shifts_arr[:, None, :]).reshape(m * k, 3)
+  ids_exp = np.tile(ids_arr, m)
+  if (extras is None):
+    return (pts_exp, ids_exp)
+  ex_arr = np.asarray(extras)
+  ex_exp = np.tile(ex_arr, (m,) + (1,) * (ex_arr.ndim - 1)) if (ex_arr.ndim > 1) else np.tile(ex_arr, m)
+  return (pts_exp, ids_exp, ex_exp)
+
+
+def _wrap_points_pbc(pts, field, box_spec=None):
+  pts_arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+  any_pbc, pbc, r0, A, J, ushape, _ = _field_pbc_info(field, box_spec=box_spec)
+  if (not any_pbc) or (pts_arr.shape[0] == 0):
+    return pts_arr.copy()
+  u = np.dot(pts_arr - r0[None, :], J.T)
+  for d in range(3):
+    if pbc[d]:
+      u[:, d] = np.mod(u[:, d], float(ushape[d]))
+  return r0[None, :] + np.dot(u, A.T)
+
+
+def _min_image_dist2_and_vec(ref_pts, query_pt, shifts_arr):
+  ref_arr = np.asarray(ref_pts, dtype=np.float64).reshape(-1, 3)
+  if (ref_arr.shape[0] == 0):
+    return (np.zeros(0, dtype=np.float64), np.zeros((0, 3), dtype=np.float64))
+  diff = (query_pt[None, None, :] - ref_arr[:, None, :]) - shifts_arr[None, :, :]
+  d2 = np.sum(diff * diff, axis=2)
+  best_m = np.argmin(d2, axis=1)
+  ar = np.arange(ref_arr.shape[0])
+  return (d2[ar, best_m], diff[ar, best_m])
+
+
+def _fold_polyline_pbc(poly, field, box_spec=None):
+  poly_arr = np.asarray(poly, dtype=np.float64).reshape(-1, 3)
+  any_pbc, pbc, r0, _, J, ushape, L = _field_pbc_info(field, box_spec=box_spec)
+  if (not any_pbc) or (poly_arr.shape[0] < 2):
+    return [poly_arr]
+  pieces = [poly_arr]
+  for d in range(3):
+    if (not pbc[d]):
+      continue
+    per = float(ushape[d])
+    Jd = J[d]
+    next_pieces = []
+    for seg in pieces:
+      if (seg.shape[0] < 2):
+        continue
+      sd = np.dot(seg - r0[None, :], Jd) / per
+      cur_pts = [seg[0]]
+      for m in range(seg.shape[0] - 1):
+        s0_v = float(sd[m])
+        s1_v = float(sd[m + 1])
+        ds_v = s1_v - s0_v
+        if (abs(ds_v) > 1.0e-12):
+          if (ds_v > 0.0):
+            k_min = int(math.floor(s0_v + 1.0e-10)) + 1
+            k_max = int(math.ceil(s1_v - 1.0e-10)) - 1
+            ks = range(k_min, k_max + 1)
+          else:
+            k_max = int(math.ceil(s0_v - 1.0e-10)) - 1
+            k_min = int(math.floor(s1_v + 1.0e-10)) + 1
+            ks = range(k_max, k_min - 1, -1)
+          for k_plane in ks:
+            t_c = (float(k_plane) - s0_v) / ds_v
+            if (1.0e-9 < t_c < (1.0 - 1.0e-9)):
+              p_cut = seg[m] + t_c * (seg[m + 1] - seg[m])
+              cur_pts.append(p_cut)
+              if (len(cur_pts) >= 2):
+                next_pieces.append(np.array(cur_pts, dtype=np.float64))
+              cur_pts = [p_cut]
+        cur_pts.append(seg[m + 1])
+      if (len(cur_pts) >= 2):
+        next_pieces.append(np.array(cur_pts, dtype=np.float64))
+    pieces = next_pieces
+
+  inv_u = 1.0 / np.array([float(max(1, n)) for n in ushape], dtype=np.float64)
+  folded = []
+  for sub in pieces:
+    if (sub.shape[0] < 2):
+      continue
+    diffs = np.diff(sub, axis=0)
+    if (float(np.sum(np.sqrt(np.sum(diffs * diffs, axis=1)))) <= 1.0e-7):
+      continue
+    s_mid = np.mean(np.dot(sub - r0[None, :], J.T) * inv_u[None, :], axis=0)
+    sh = np.zeros(3, dtype=np.float64)
+    for d in range(3):
+      if pbc[d]:
+        kd = int(math.floor(float(s_mid[d])))
+        if (kd != 0):
+          sh += float(kd) * L[:, d]
+    folded.append(sub - sh[None, :])
+  return folded if folded else [poly_arr]
+
+
+def _fold_ias_surface_pbc(surf, field, box_spec=None):
+  any_pbc, pbc, r0, _, J, ushape, L = _field_pbc_info(field, box_spec=box_spec)
+  if (not any_pbc) or (surf['triangles'].shape[0] == 0):
+    return [surf]
+  V = np.asarray(surf['vertices'], dtype=np.float64).copy()
+  F = np.asarray(surf['triangles'], dtype=np.int32).copy()
+  ra = (
+    np.asarray(surf['rho'], dtype=np.float64).copy()
+    if (surf.get('rho') is not None) else np.zeros(V.shape[0], dtype=np.float64)
+  )
+  eps_p = 1.0e-9
+  for d in range(3):
+    if (not pbc[d]) or (F.shape[0] == 0):
+      continue
+    per = float(ushape[d])
+    Jd = J[d]
+    sd = np.dot(V - r0[None, :], Jd) / per
+    k_lo = int(math.floor(float(np.min(sd)) + eps_p)) + 1
+    k_hi = int(math.ceil(float(np.max(sd)) - eps_p)) - 1
+    for k_plane in range(k_lo, k_hi + 1):
+      if (F.shape[0] == 0):
+        break
+      kp = float(k_plane)
+      above = (sd > kp + eps_p)
+      below = (sd < kp - eps_p)
+      has_ab = (above[F[:, 0]] | above[F[:, 1]] | above[F[:, 2]]) & (below[F[:, 0]] | below[F[:, 1]] | below[F[:, 2]])
+      if (not np.any(has_ab)):
+        continue
+      keep_F = F[~has_ab]
+      cut_idx = np.flatnonzero(has_ab)
+      edge_map = {}
+      new_V = []
+      new_ra = []
+      new_sd = []
+      extra_F = []
+      n_orig = V.shape[0]
+
+      def _edge_cut(u_i, v_i):
+        ek = (u_i, v_i) if (u_i < v_i) else (v_i, u_i)
+        vid = edge_map.get(ek)
+        if (vid is None):
+          vid = n_orig + len(new_V)
+          edge_map[ek] = vid
+          a_i, b_i = ek
+          sa, sb = float(sd[a_i]), float(sd[b_i])
+          t_ab = float(np.clip((kp - sa) / (sb - sa), 1.0e-6, 1.0 - 1.0e-6)) if (abs(sb - sa) > 1.0e-15) else 0.5
+          new_V.append((1.0 - t_ab) * V[a_i] + t_ab * V[b_i])
+          new_ra.append((1.0 - t_ab) * ra[a_i] + t_ab * ra[b_i])
+          new_sd.append(kp)
+        return vid
+
+      for ti in cut_idx:
+        i0, i1, i2 = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
+        on0 = (not above[i0]) and (not below[i0])
+        on1 = (not above[i1]) and (not below[i1])
+        on2 = (not above[i2]) and (not below[i2])
+        if (on0 or on1 or on2):
+          a_v, b_v, c_v = (i0, i1, i2) if on0 else ((i1, i2, i0) if on1 else (i2, i0, i1))
+          m_bc = _edge_cut(b_v, c_v)
+          extra_F.append((a_v, b_v, m_bc))
+          extra_F.append((a_v, m_bc, c_v))
+        else:
+          cnt_a = int(above[i0]) + int(above[i1]) + int(above[i2])
+          if (cnt_a == 1):
+            u_v, v_v, w_v = (i0, i1, i2) if above[i0] else ((i1, i2, i0) if above[i1] else (i2, i0, i1))
+          else:
+            u_v, v_v, w_v = (i0, i1, i2) if below[i0] else ((i1, i2, i0) if below[i1] else (i2, i0, i1))
+          c_uv = _edge_cut(u_v, v_v)
+          c_uw = _edge_cut(u_v, w_v)
+          extra_F.append((u_v, c_uv, c_uw))
+          extra_F.append((c_uv, v_v, w_v))
+          extra_F.append((c_uv, w_v, c_uw))
+
+      if new_V:
+        V = np.vstack([V, np.array(new_V, dtype=np.float64)])
+        ra = np.concatenate([ra, np.array(new_ra, dtype=np.float64)])
+        sd = np.concatenate([sd, np.array(new_sd, dtype=np.float64)])
+      F = np.vstack([keep_F, np.array(extra_F, dtype=np.int32)]) if extra_F else keep_F
+
+  if (F.shape[0] == 0):
+    return []
+  inv_u = 1.0 / np.array([float(max(1, n)) for n in ushape], dtype=np.float64)
+  c_pts = np.mean(V[F], axis=1)
+  s_c = np.dot(c_pts - r0[None, :], J.T) * inv_u[None, :]
+  k_cols = [
+    np.floor(s_c[:, d]).astype(np.int32) if pbc[d] else np.zeros(F.shape[0], dtype=np.int32)
+    for d in range(3)
+  ]
+  cell_map = {}
+  for ti in range(F.shape[0]):
+    ck = (int(k_cols[0][ti]), int(k_cols[1][ti]), int(k_cols[2][ti]))
+    cell_map.setdefault(ck, []).append(ti)
+
+  sorted_keys = sorted(cell_map.keys(), key=lambda k: (0 if (k == (0, 0, 0)) else 1, k[0] * k[0] + k[1] * k[1] + k[2] * k[2], k))
+  out_pieces = []
+  for ck in sorted_keys:
+    F_k = F[np.array(cell_map[ck], dtype=np.int32)]
+    fn_k = np.cross(V[F_k[:, 1]] - V[F_k[:, 0]], V[F_k[:, 2]] - V[F_k[:, 0]])
+    ok_k = (np.linalg.norm(fn_k, axis=1) > 1.0e-11)
+    F_k = F_k[ok_k]
+    if (F_k.shape[0] == 0):
+      continue
+    used_k = np.unique(F_k.ravel())
+    rm_k = np.empty(V.shape[0], dtype=np.int32)
+    rm_k[used_k] = np.arange(used_k.size, dtype=np.int32)
+    sh = ck[0] * L[:, 0] + ck[1] * L[:, 1] + ck[2] * L[:, 2]
+    V_k = V[used_k] - sh[None, :]
+    F_kc = rm_k[F_k]
+    ra_k = ra[used_k]
+    piece = dict(surf)
+    piece['vertices'] = V_k
+    piece['triangles'] = F_kc
+    piece['rho'] = ra_k
+    piece['normals'] = _compute_mesh_vertex_normals(V_k, F_kc)
+    out_pieces.append(piece)
+  return out_pieces
 
 
 def _dedup_points(pts, tol):
@@ -1479,22 +3069,31 @@ def _find_short_cycles(adj, max_len=8):
   return [list(c) for c in cycles]
 
 
-def _extract_grid_seeds(rho_3d, r0, step_matrix, rho_min=1e-5, max_seeds=600):
-  nx, ny, nz = rho_3d.shape
+def _extract_grid_seeds(rho_3d, r0, step_matrix, rho_min=1e-5, max_seeds=600, pbc=(False, False, False)):
+  pbc_t = tuple(bool(pbc[d]) for d in range(3))
+  if any(pbc_t):
+    pad_w = tuple((1, 1) if pbc_t[d] else (0, 0) for d in range(3))
+    rho_work = np.pad(rho_3d, pad_w, mode='wrap')
+    r0_work = r0 - sum((step_matrix[:, d] for d in range(3) if pbc_t[d]), np.zeros(3, dtype=np.float64))
+  else:
+    rho_work = rho_3d
+    r0_work = r0
+
+  nx, ny, nz = rho_work.shape
   if ((nx < 3) or (ny < 3) or (nz < 3)):
     return np.zeros((0, 3), dtype=np.float64)
 
   J = np.linalg.inv(step_matrix)
-  gu = np.zeros(rho_3d.shape + (3,), dtype=np.float64)
-  gu[1:-1, :, :, 0] = 0.5 * (rho_3d[2:, :, :] - rho_3d[:-2, :, :])
-  gu[:, 1:-1, :, 1] = 0.5 * (rho_3d[:, 2:, :] - rho_3d[:, :-2, :])
-  gu[:, :, 1:-1, 2] = 0.5 * (rho_3d[:, :, 2:] - rho_3d[:, :, :-2])
-  gu[0, :, :, 0] = rho_3d[1, :, :] - rho_3d[0, :, :]
-  gu[-1, :, :, 0] = rho_3d[-1, :, :] - rho_3d[-2, :, :]
-  gu[:, 0, :, 1] = rho_3d[:, 1, :] - rho_3d[:, 0, :]
-  gu[:, -1, :, 1] = rho_3d[:, -1, :] - rho_3d[:, -2, :]
-  gu[:, :, 0, 2] = rho_3d[:, :, 1] - rho_3d[:, :, 0]
-  gu[:, :, -1, 2] = rho_3d[:, :, -1] - rho_3d[:, :, -2]
+  gu = np.zeros(rho_work.shape + (3,), dtype=np.float64)
+  gu[1:-1, :, :, 0] = 0.5 * (rho_work[2:, :, :] - rho_work[:-2, :, :])
+  gu[:, 1:-1, :, 1] = 0.5 * (rho_work[:, 2:, :] - rho_work[:, :-2, :])
+  gu[:, :, 1:-1, 2] = 0.5 * (rho_work[:, :, 2:] - rho_work[:, :, :-2])
+  gu[0, :, :, 0] = rho_work[1, :, :] - rho_work[0, :, :]
+  gu[-1, :, :, 0] = rho_work[-1, :, :] - rho_work[-2, :, :]
+  gu[:, 0, :, 1] = rho_work[:, 1, :] - rho_work[:, 0, :]
+  gu[:, -1, :, 1] = rho_work[:, -1, :] - rho_work[:, -2, :]
+  gu[:, :, 0, 2] = rho_work[:, :, 1] - rho_work[:, :, 0]
+  gu[:, :, -1, 2] = rho_work[:, :, -1] - rho_work[:, :, -2]
 
   grad_r = np.dot(gu.reshape(-1, 3), J).reshape(nx, ny, nz, 3)
   g2 = np.sum(grad_r * grad_r, axis=3)
@@ -1503,7 +3102,7 @@ def _extract_grid_seeds(rho_3d, r0, step_matrix, rho_min=1e-5, max_seeds=600):
 
   # 1. Separable 26-neighbor interior local minima of |grad rho|^2
   g2_int = g2[1:-1, 1:-1, 1:-1]
-  rho_int = rho_3d[1:-1, 1:-1, 1:-1]
+  rho_int = rho_work[1:-1, 1:-1, 1:-1]
   m0 = np.minimum(np.minimum(g2[:-2, :, :], g2[1:-1, :, :]), g2[2:, :, :])
   m1 = np.minimum(np.minimum(m0[:, :-2, :], m0[:, 1:-1, :]), m0[:, 2:, :])
   m2 = np.minimum(np.minimum(m1[:, :, :-2], m1[:, :, 1:-1]), m1[:, :, 2:])
@@ -1518,7 +3117,7 @@ def _extract_grid_seeds(rho_3d, r0, step_matrix, rho_min=1e-5, max_seeds=600):
 
   # 2. Separable 2x2x2 cells where all 3 Cartesian gradient components change sign
   if ((nx >= 4) and (ny >= 4) and (nz >= 4)):
-    c_rho = rho_3d[1:-2, 1:-2, 1:-2]
+    c_rho = rho_work[1:-2, 1:-2, 1:-2]
     gr_in = grad_r[1:-1, 1:-1, 1:-1]
     p0 = np.maximum(gr_in[:-1, :, :, :], gr_in[1:, :, :, :])
     p1 = np.maximum(p0[:, :-1, :, :], p0[:, 1:, :, :])
@@ -1539,8 +3138,8 @@ def _extract_grid_seeds(rho_3d, r0, step_matrix, rho_min=1e-5, max_seeds=600):
       u_sc = np.column_stack([si[order] + 1.5, sj[order] + 1.5, sk[order] + 1.5])
       seeds_u.append(u_sc)
 
-  # 3. Separable 26-neighbor local maxima of rho_3d (attractors / NNAs)
-  x0 = np.maximum(np.maximum(rho_3d[:-2, :, :], rho_3d[1:-1, :, :]), rho_3d[2:, :, :])
+  # 3. Separable 26-neighbor local maxima of rho_work (attractors / NNAs)
+  x0 = np.maximum(np.maximum(rho_work[:-2, :, :], rho_work[1:-1, :, :]), rho_work[2:, :, :])
   x1 = np.maximum(np.maximum(x0[:, :-2, :], x0[:, 1:-1, :]), x0[:, 2:, :])
   x2 = np.maximum(np.maximum(x1[:, :, :-2], x1[:, :, 1:-1]), x1[:, :, 2:])
   is_max = (rho_int > rho_min) & (rho_int >= x2)
@@ -1552,21 +3151,43 @@ def _extract_grid_seeds(rho_3d, r0, step_matrix, rho_min=1e-5, max_seeds=600):
   if (not seeds_u):
     return np.zeros((0, 3), dtype=np.float64)
   u_all = np.vstack(seeds_u)
-  return r0[None, :] + np.dot(u_all, step_matrix.T)
+  return r0_work[None, :] + np.dot(u_all, step_matrix.T)
 
 
-def _generate_geometric_seeds(centers, include_rings_cages=True, return_split=False):
+def _generate_geometric_seeds(centers, include_rings_cages=True, return_split=False, field=None):
   empty = np.zeros((0, 3), dtype=np.float64)
   if (not centers):
     return (empty, empty) if return_split else empty
   active_centers = [c for c in centers if (c.get('Z', 0) >= 1) or bool(c.get('basis'))]
   if (not active_centers):
     active_centers = list(centers)
-  coords = np.array([c['xyz'] for c in active_centers], dtype=np.float64)
-  zs = [int(c.get('Z', 6)) for c in active_centers]
-  nat = coords.shape[0]
+  coords_canon = np.array([c['xyz'] for c in active_centers], dtype=np.float64)
+  zs_canon = [int(c.get('Z', 6)) for c in active_centers]
+  nat_canon = coords_canon.shape[0]
 
-  ess_list = [coords.copy()]
+  any_pbc, _, _, _, _, _, _ = _field_pbc_info(field)
+  if any_pbc:
+    coords_w = _wrap_points_pbc(coords_canon, field)
+    shifts_arr, _ = _periodic_image_shifts(field, max_shell=1)
+    c_min = np.min(coords_w, axis=0) - 7.6
+    c_max = np.max(coords_w, axis=0) + 7.6
+    coords_list = [coords_w]
+    zs = list(zs_canon)
+    for sh in shifts_arr[1:]:
+      c_sh = coords_w + sh[None, :]
+      near = np.all((c_sh >= c_min[None, :]) & (c_sh <= c_max[None, :]), axis=1)
+      if np.any(near):
+        near_idx = np.flatnonzero(near)
+        coords_list.append(c_sh[near_idx])
+        zs.extend(zs_canon[int(k)] for k in near_idx)
+    coords = np.vstack(coords_list)
+  else:
+    coords = coords_canon
+    zs = zs_canon
+  nat = coords.shape[0]
+  i_limit = nat_canon if any_pbc else nat
+
+  ess_list = [coords_canon.copy()]
   bulk_list = []
 
   if (nat == 1):
@@ -1587,17 +3208,18 @@ def _generate_geometric_seeds(centers, include_rings_cages=True, return_split=Fa
       if (d < 1e-4) or (d > 7.4):
         continue
       rj = _cov_radius_bohr(zs[j])
-      tcov = float(np.clip(ri / max(1e-6, ri + rj), 0.2, 0.8))
-      dv = coords[j] - coords[i]
-      if (d <= 1.65 * (ri + rj) + 1.0):
-        for t in (0.35, 0.50, 0.65):
-          pair_pts.append(coords[i] + t * dv)
-        if (min(abs(tcov - 0.35), abs(tcov - 0.50), abs(tcov - 0.65)) > 0.04):
-          pair_pts.append(coords[i] + tcov * dv)
-      else:
-        pair_pts.append(coords[i] + 0.50 * dv)
-        if (abs(tcov - 0.50) > 0.06):
-          pair_pts.append(coords[i] + tcov * dv)
+      if (i < i_limit):
+        tcov = float(np.clip(ri / max(1e-6, ri + rj), 0.2, 0.8))
+        dv = coords[j] - coords[i]
+        if (d <= 1.65 * (ri + rj) + 1.0):
+          for t in (0.35, 0.50, 0.65):
+            pair_pts.append(coords[i] + t * dv)
+          if (min(abs(tcov - 0.35), abs(tcov - 0.50), abs(tcov - 0.65)) > 0.04):
+            pair_pts.append(coords[i] + tcov * dv)
+        else:
+          pair_pts.append(coords[i] + 0.50 * dv)
+          if (abs(tcov - 0.50) > 0.06):
+            pair_pts.append(coords[i] + tcov * dv)
       if include_rings_cages:
         if (d <= 1.35 * (ri + rj) + 0.6):
           adj_cov[i].append(j)
@@ -1613,18 +3235,21 @@ def _generate_geometric_seeds(centers, include_rings_cages=True, return_split=Fa
 
   if (not include_rings_cages):
     res_ess = np.vstack(ess_list)
+    if any_pbc:
+      res_ess[nat_canon:] = _wrap_points_pbc(res_ess[nat_canon:], field)
     return (res_ess, empty) if return_split else res_ess
 
-  # Short covalent cycles (3..8-membered rings)
+  # Short covalent cycles (3..8-membered rings touching at least one canonical atom)
   ring_centroids = []
   for cyc in _find_short_cycles(adj_cov, max_len=8):
-    rc = np.mean(coords[cyc], axis=0)
-    ring_centroids.append(rc)
+    if (not any_pbc) or any((v < nat_canon) for v in cyc):
+      rc = np.mean(coords[cyc], axis=0)
+      ring_centroids.append(rc)
 
   # Nearby triples (3-rings, metallocene M-C-C faces, hydrogen-bond rings)
   tri_ess = []
   tri_bulk = []
-  for i in range(nat):
+  for i in range(i_limit):
     nbrs = [j for j in adj_med[i] if (j > i)]
     for a_i in range(len(nbrs)):
       j = nbrs[a_i]
@@ -1643,7 +3268,7 @@ def _generate_geometric_seeds(centers, include_rings_cages=True, return_split=Fa
     bulk_list.append(_dedup_points(np.array(tri_bulk, dtype=np.float64), 0.32))
 
   if ring_centroids:
-    rc_arr = np.array(ring_centroids, dtype=np.float64)
+    rc_arr = _dedup_points(np.array(ring_centroids, dtype=np.float64), 0.15)
     ess_list.append(rc_arr)
     # Seeds between ring centroids and nearby atoms / other ring centroids (metallocene / cage CPs!)
     cage_pts = []
@@ -1659,12 +3284,12 @@ def _generate_geometric_seeds(centers, include_rings_cages=True, return_split=Fa
           for t in (0.25, 0.50, 0.75):
             cage_pts.append(rc + t * (rc_arr[r_j] - rc))
     if cage_pts:
-      ess_list.append(np.array(cage_pts, dtype=np.float64))
+      ess_list.append(_dedup_points(np.array(cage_pts, dtype=np.float64), 0.20))
 
-  # Compact 4-tuples for cage structures (cubane, adamantane, tetrahedral clusters)
+  # Compact 4-tuples for cage structures (cubane, adamantane, tetrahedral clusters, crystal voids)
   tet_pts = []
-  if (nat <= 80):
-    for i in range(nat):
+  if (i_limit <= 80):
+    for i in range(i_limit):
       nbrs = [j for j in adj_med[i] if (j > i)]
       if (len(nbrs) > 12):
         nbrs = sorted(nbrs, key=lambda j: dist[i, j])[:12]
@@ -1684,6 +3309,16 @@ def _generate_geometric_seeds(centers, include_rings_cages=True, return_split=Fa
 
   res_ess = np.vstack(ess_list) if ess_list else empty
   res_bulk = np.vstack(bulk_list) if bulk_list else empty
+  if any_pbc:
+    if (res_ess.shape[0] > nat_canon):
+      res_ess = np.vstack([
+        _wrap_points_pbc(res_ess[:nat_canon], field),
+        _dedup_points(_wrap_points_pbc(res_ess[nat_canon:], field), 0.16),
+      ])
+    elif (res_ess.shape[0] > 0):
+      res_ess = _wrap_points_pbc(res_ess, field)
+    if (res_bulk.shape[0] > 0):
+      res_bulk = _dedup_points(_wrap_points_pbc(res_bulk, field), 0.28)
   if return_split:
     return (res_ess, res_bulk)
   return np.vstack([a for a in (res_ess, res_bulk) if a.shape[0] > 0])
@@ -1883,10 +3518,15 @@ def _refine_seeds_newton(field, seeds, bbox_min, bbox_max, rho_min=1e-5, max_ite
         if (still_bad.size > 0):
           trial[still_bad] = cur[still_bad] + 0.0625 * d_step[still_bad]
 
+    if any(getattr(field, 'pbc', (False, False, False))):
+      trial = _wrap_points_pbc(trial, field)
     pts[active] = trial
 
     # Prune points outside bounding box or stuck in vacuum
-    in_box = np.all((trial >= bbox_min[None, :]) & (trial <= bbox_max[None, :]), axis=1)
+    if all(getattr(field, 'pbc', (False, False, False))):
+      in_box = np.ones(trial.shape[0], dtype=np.bool_)
+    else:
+      in_box = np.all((trial >= bbox_min[None, :]) & (trial <= bbox_max[None, :]), axis=1)
     if (not is_ana):
       in_box &= field.in_bounds_mask(trial, tol=-1e-3)
     low_rho = (rho < 0.2 * rho_min)
@@ -1919,12 +3559,18 @@ def _refine_seeds_newton(field, seeds, bbox_min, bbox_max, rho_min=1e-5, max_ite
     cur = pts[active]
     rho, grad, hess, _ = field.evaluate(cur, need_hess=True)
     gnorm = np.linalg.norm(grad, axis=1)
-    evals, _ = np.linalg.eigh(hess)
+    evals, evecs = np.linalg.eigh(hess)
     hscale = np.maximum(1.0, np.max(np.abs(evals), axis=1))
+    g_proj = np.einsum('nij,ni->nj', evecs, grad)
+    reg = 1e-13 * hscale[:, None]
+    step_end = np.einsum('nij,nj->ni', evecs, -evals * g_proj / (evals * evals + reg * reg + 1e-30))
+    snorm_end = np.linalg.norm(step_end, axis=1)
+    eig_min_strag = 1e-8 if (is_ana or any(getattr(field, 'pbc', (False, False, False)))) else 1e-5
     ok = (
       (rho >= rho_min) &
-      (np.min(np.abs(evals), axis=1) > (1e-8 if is_ana else 1e-5)) &
-      (gnorm <= np.maximum(1e-7 if is_ana else 5e-5, 1e-10 * hscale))
+      (np.min(np.abs(evals), axis=1) > eig_min_strag) &
+      (gnorm <= np.maximum(1e-7 if is_ana else 5e-5, 1e-10 * hscale)) &
+      (snorm_end <= (1e-5 if is_ana else 2e-3))
     )
     if (not is_ana):
       ok &= field.in_bounds_mask(cur, tol=-1e-2)
@@ -1933,12 +3579,22 @@ def _refine_seeds_newton(field, seeds, bbox_min, bbox_max, rho_min=1e-5, max_ite
 
   if (not converged):
     return np.zeros((0, 3), dtype=np.float64)
-  return np.vstack(converged)
+  out_conv = np.vstack(converged)
+  if any(getattr(field, 'pbc', (False, False, False))):
+    out_conv = _wrap_points_pbc(out_conv, field)
+  return out_conv
 
 
 def _classify_and_dedup_cps(field, raw_pts, centers, rho_min=1e-5):
   if (raw_pts.shape[0] == 0):
     return []
+
+  any_pbc, _, _, _, _, _, _ = _field_pbc_info(field)
+  if any_pbc:
+    raw_pts = _wrap_points_pbc(raw_pts, field)
+    shifts_arr, _ = _periodic_image_shifts(field, max_shell=1)
+  else:
+    shifts_arr = None
 
   is_ana = field.is_analytical
   dup_tol = 1e-3 if is_ana else 2.5e-2
@@ -1953,7 +3609,7 @@ def _classify_and_dedup_cps(field, raw_pts, centers, rho_min=1e-5):
   kept_indices = []
   kept_pts = []
   dup_tol2 = dup_tol * dup_tol
-  eig_zero_tol = 1e-8 if is_ana else 1e-5
+  eig_zero_tol = 1e-8 if (is_ana or any_pbc) else 1e-5
 
   for idx in order:
     if (rho[idx] < rho_min):
@@ -1962,13 +3618,17 @@ def _classify_and_dedup_cps(field, raw_pts, centers, rho_min=1e-5):
       continue
     p = raw_pts[idx]
     if kept_pts:
-      d2 = np.sum((np.asarray(kept_pts) - p[None, :]) ** 2, axis=1)
+      if any_pbc:
+        d2, _ = _min_image_dist2_and_vec(kept_pts, p, shifts_arr)
+      else:
+        d2 = np.sum((np.asarray(kept_pts) - p[None, :]) ** 2, axis=1)
       if (float(np.min(d2)) <= dup_tol2):
         continue
     kept_indices.append(int(idx))
     kept_pts.append(p)
 
-  nuc_coords = np.array([c['xyz'] for c in centers], dtype=np.float64) if centers else np.zeros((0, 3))
+  nuc_coords_orig = np.array([c['xyz'] for c in centers], dtype=np.float64) if centers else np.zeros((0, 3))
+  nuc_coords = _wrap_points_pbc(nuc_coords_orig, field) if (any_pbc and (nuc_coords_orig.shape[0] > 0)) else nuc_coords_orig
   nuc_Z = [int(c.get('Z', 0)) for c in centers] if centers else []
   nuc_names = [''.join(c.get('name', 'X{0}'.format(i + 1)).split()) for i, c in enumerate(centers)] if centers else []
 
@@ -1993,10 +3653,17 @@ def _classify_and_dedup_cps(field, raw_pts, centers, rho_min=1e-5):
     if (signs == -3):
       matched_atom = None
       if (nuc_coords.shape[0] > 0):
-        dists = np.linalg.norm(nuc_coords - p[None, :], axis=1)
+        if any_pbc:
+          d2_nuc, vec_nuc = _min_image_dist2_and_vec(nuc_coords, p, shifts_arr)
+          dists = np.sqrt(d2_nuc)
+        else:
+          dists = np.linalg.norm(nuc_coords - p[None, :], axis=1)
+          vec_nuc = None
         best_a = int(np.argmin(dists))
         if ((nuc_Z[best_a] >= 1) and (dists[best_a] <= (0.35 if is_ana else 0.55))):
           matched_atom = best_a
+          if any_pbc and (vec_nuc is not None):
+            p = nuc_coords_orig[best_a] + vec_nuc[best_a]
       if (matched_atom is not None):
         cp_type = 'NCP'
         atom_idx = matched_atom
@@ -2071,7 +3738,18 @@ def find_critical_points(field, grid_info=None, rho_min=None, accuracy='Medium',
   if (rho_min is None):
     rho_min = acc['rho_min']
   centers = field.centers
-  if centers:
+  any_pbc, pbc_field, _, _, _, _, _ = _field_pbc_info(field)
+  if isinstance(field, SplineGridDensityField) and any_pbc:
+    corners = []
+    nx, ny, nz = field.ngrid
+    for iu in (0, nx):
+      for iv in (0, ny):
+        for iw in (0, nz):
+          corners.append(field.r0 + np.dot(field.A, np.array([iu, iv, iw], dtype=np.float64)))
+    c_arr = np.array(corners)
+    bbox_min = np.min(c_arr, axis=0) - 5.0
+    bbox_max = np.max(c_arr, axis=0) + 5.0
+  elif centers:
     c_xyz = np.array([c['xyz'] for c in centers], dtype=np.float64)
     bbox_min = np.min(c_xyz, axis=0) - 5.0
     bbox_max = np.max(c_xyz, axis=0) + 5.0
@@ -2092,7 +3770,7 @@ def find_critical_points(field, grid_info=None, rho_min=None, accuracy='Medium',
   _emit_progress(progress_fn, 'Seeding critical points ...', 8)
 
   ess_geom, bulk_geom = _generate_geometric_seeds(
-    centers, include_rings_cages=(not only_attractors_bcps), return_split=True
+    centers, include_rings_cages=(not only_attractors_bcps), return_split=True, field=field
   )
   bulk_batches = []
   if (bulk_geom.shape[0] > 0):
@@ -2105,8 +3783,10 @@ def find_critical_points(field, grid_info=None, rho_min=None, accuracy='Medium',
   # Discretized 3D grid initial guesses
   if isinstance(field, SplineGridDensityField):
     ref_vol, ref_r0, ref_A = (field.vol, field.r0, field.A)
-    g_seeds = _extract_grid_seeds(field.vol, field.r0, field.A, rho_min=rho_min)
+    g_seeds = _extract_grid_seeds(field.vol, field.r0, field.A, rho_min=rho_min, pbc=pbc_field)
     if (g_seeds.shape[0] > 0):
+      if any_pbc:
+        g_seeds = _wrap_points_pbc(g_seeds, field)
       bulk_batches.append(g_seeds)
   elif (grid_info is not None) and (grid_info.get('rho_3d') is not None):
     ref_vol, ref_r0, ref_A = (grid_info['rho_3d'], grid_info['r0'], grid_info['step_matrix'])
@@ -2184,16 +3864,21 @@ def find_critical_points(field, grid_info=None, rho_min=None, accuracy='Medium',
     return (cps, counts, ph)
 
   ph, counts = _poincare_hopf_sum(cps)
+  target_ph = 0 if any_pbc else 1
 
-  if field.is_analytical and (ph != 1) and (len(cps) >= 2) and (not (interrupt_fn and interrupt_fn())):
+  if (field.is_analytical or any_pbc) and (ph != target_ph) and (len(cps) >= 2) and (not (interrupt_fn and interrupt_fn())):
     extra = []
     cp_xyz = np.array([c['xyz'] for c in cps], dtype=np.float64)
     ncp = cp_xyz.shape[0]
+    shifts_ex, _ = _periodic_image_shifts(field, max_shell=1) if any_pbc else (np.zeros((1, 3), dtype=np.float64), [(0, 0, 0)])
     for i in range(ncp):
-      for j in range(i + 1, ncp):
-        d = float(np.linalg.norm(cp_xyz[i] - cp_xyz[j]))
-        if (0.2 < d < 6.0):
-          extra.append(0.5 * (cp_xyz[i] + cp_xyz[j]))
+      for sh_i, sh_v in enumerate(shifts_ex):
+        j_start = (i + 1) if (sh_i == 0) else 0
+        for j in range(j_start, ncp):
+          pj = cp_xyz[j] + sh_v
+          d = float(np.linalg.norm(cp_xyz[i] - pj))
+          if (0.2 < d < 6.0):
+            extra.append(0.5 * (cp_xyz[i] + pj))
       if cps[i]['type'] in ('BCP', 'RCP'):
         for m in range(3):
           v = cps[i]['evecs'][:, m]
@@ -2201,7 +3886,10 @@ def find_critical_points(field, grid_info=None, rho_min=None, accuracy='Medium',
             extra.append(cp_xyz[i] + dist_s * v)
             extra.append(cp_xyz[i] - dist_s * v)
     if extra:
-      extra_arr = _dedup_points(np.array(extra, dtype=np.float64), float(acc['seed_dedup']) * 0.85)
+      extra_pts = np.array(extra, dtype=np.float64)
+      if any_pbc:
+        extra_pts = _wrap_points_pbc(extra_pts, field)
+      extra_arr = _dedup_points(extra_pts, float(acc['seed_dedup']) * 0.85)
       raw_extra = _refine_seeds_newton(
         field, extra_arr, bbox_min, bbox_max, rho_min=rho_min,
         max_iter=int(acc['newton_max_iter']), g_tol_override=acc['newton_tol'],
@@ -2262,12 +3950,14 @@ def _closest_approach_to_point(poly, target):
   return (math.sqrt(float(d2[best])), proj[best], best + 1)
 
 
-def _clip_segment_to_box(p_prev, p_next, box_r0, box_J, box_ngrid):
+def _clip_segment_to_box(p_prev, p_next, box_r0, box_J, box_ngrid, pbc=(False, False, False)):
   u0 = np.dot(p_prev - box_r0, box_J.T)
   u1 = np.dot(p_next - box_r0, box_J.T)
   du = u1 - u0
   t_hit = 1.0
   for d in range(3):
+    if pbc[d]:
+      continue
     hi = float(box_ngrid[d] - 1)
     if (u1[d] < 0.0) and (abs(du[d]) > 1e-15):
       t_d = (0.0 - u0[d]) / du[d]
@@ -2295,16 +3985,104 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
   active = np.arange(n, dtype=np.int32)
   group_arr = np.asarray(group_ids, dtype=np.int32) if (group_ids is not None) else None
   max_d_arr = np.asarray(max_dist_from_start, dtype=np.float64) if (max_dist_from_start is not None) else None
+  if (max_d_arr is not None) and (max_d_arr.ndim == 0):
+    max_d_arr = np.full(n, float(max_d_arr), dtype=np.float64)
   max_d2_arr = (max_d_arr * max_d_arr) if (max_d_arr is not None) else None
 
   box_r0 = box_spec['r0'] if (box_spec is not None) else None
   box_J = box_spec['J'] if (box_spec is not None) else None
   box_ngrid = box_spec['ngrid'] if (box_spec is not None) else None
+  any_pbc, pbc_ray, _, _, _, _, L_ray = _field_pbc_info(field, box_spec=box_spec)
+  if any_pbc and (max_dist_from_start is None) and (L_ray is not None):
+    p_diag = float(np.sum([np.linalg.norm(L_ray[:, d]) for d in range(3) if pbc_ray[d]]))
+    if (p_diag > 1.0e-6):
+      max_d_arr = np.full(n, 1.75 * p_diag, dtype=np.float64)
+      max_d2_arr = max_d_arr * max_d_arr
   use_box = (bound_mode == 'box') and (box_spec is not None)
-  check_box = (box_spec is not None) and (use_box or (not field.is_analytical))
+  check_box = (box_spec is not None) and (not all(pbc_ray)) and (use_box or (not field.is_analytical))
   check_iso = (bound_mode == 'isosurface')
   has_targets = (stop_targets is not None) and (stop_targets.shape[0] > 0)
 
+  tgt_orig_idx = None
+  stop_work = stop_targets
+  if has_targets and (max_d_arr is not None) and (stop_targets.shape[0] > 16):
+    pad_t = max(0.75, float(ds_base) / 0.30 + float(ds_base) + 0.25)
+    bmin_t = np.min(starts - max_d_arr[:, None], axis=0) - pad_t
+    bmax_t = np.max(starts + max_d_arr[:, None], axis=0) + pad_t
+    in_t = np.all((stop_targets >= bmin_t[None, :]) & (stop_targets <= bmax_t[None, :]), axis=1)
+    if np.any(in_t):
+      if (not np.all(in_t)):
+        tgt_orig_idx = np.flatnonzero(in_t).astype(np.int32)
+        stop_work = np.ascontiguousarray(stop_targets[tgt_orig_idx], dtype=np.float64)
+    else:
+      has_targets = False
+
+  hot_fns = _get_qtaim_hot_numba_fns() if isinstance(field, SplineGridDensityField) else None
+  if (hot_fns is not None):
+    nb_ray_fn = hot_fns['trace_spline_downhill']
+    starts_c = np.ascontiguousarray(starts, dtype=np.float64)
+    dirs_c = np.ascontiguousarray(dirs_init, dtype=np.float64)
+    r0_c = np.ascontiguousarray(field.r0, dtype=np.float64)
+    J_c = np.ascontiguousarray(field.J, dtype=np.float64)
+    fnx, fny, fnz = int(field.ngrid[0]), int(field.ngrid[1]), int(field.ngrid[2])
+    fpx, fpy, fpz = bool(field.pbc[0]), bool(field.pbc[1]), bool(field.pbc[2])
+    box_r0_c = np.ascontiguousarray(box_r0, dtype=np.float64) if check_box else np.zeros(3, dtype=np.float64)
+    box_J_c = np.ascontiguousarray(box_J, dtype=np.float64) if check_box else np.eye(3, dtype=np.float64)
+    bnx = int(box_ngrid[0]) if check_box else 2
+    bny = int(box_ngrid[1]) if check_box else 2
+    bnz = int(box_ngrid[2]) if check_box else 2
+    bpbc_x, bpbc_y, bpbc_z = bool(pbc_ray[0]), bool(pbc_ray[1]), bool(pbc_ray[2])
+    stop_c = np.ascontiguousarray(stop_work, dtype=np.float64) if has_targets else np.empty((0, 3), dtype=np.float64)
+    has_md2 = (max_d2_arr is not None)
+    md2_c = np.ascontiguousarray(max_d2_arr, dtype=np.float64) if has_md2 else np.empty(0, dtype=np.float64)
+    msteps_i = int(max_steps)
+    ds_f = float(ds_base)
+    rb_f = float(rho_bound)
+
+    out_paths = [starts_c[i:i + 1].copy() for i in range(n)]
+    if (progress_fn is not None) and progress_label:
+      tot_p = n_groups if ((group_arr is not None) and (n_groups > 0)) else n
+      _emit_progress(progress_fn, '{0} 1/{1} ...'.format(progress_label, tot_p))
+
+    def _run_ray_slice(s0, s1):
+      if (interrupt_fn is not None) and interrupt_fn():
+        return
+      cnt_s = s1 - s0
+      pts_buf = np.empty((cnt_s, msteps_i + 2, 3), dtype=np.float64)
+      lens_loc = np.empty(cnt_s, dtype=np.int32)
+      hits_loc = np.full(cnt_s, -1, dtype=np.int32)
+      nb_ray_fn(
+        starts_c, dirs_c, int(s0), int(s1),
+        field.coeffs, r0_c, J_c, fnx, fny, fnz, fpx, fpy, fpz, bool(field._use_log), float(field._eps0),
+        bool(check_box), box_r0_c, box_J_c, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z,
+        bool(check_iso), rb_f, bool(has_targets), stop_c,
+        msteps_i, ds_f, bool(has_md2), md2_c,
+        pts_buf, lens_loc, hits_loc
+      )
+      for loc in range(cnt_s):
+        out_paths[s0 + loc] = pts_buf[loc, :int(lens_loc[loc])].copy()
+      hit_target[s0:s1] = hits_loc
+
+    threads = _config['threads']
+    if (n <= 16) or (threads <= 1):
+      _run_ray_slice(0, n)
+    else:
+      blk = max(16, min(96, (n + max(1, threads) - 1) // max(1, threads)))
+      _run_numpy_slices(
+        n, threads, _run_ray_slice,
+        interrupt=(bool(interrupt_fn()) if (interrupt_fn is not None) else False),
+        blk=blk, use_blas=False
+      )
+    if (tgt_orig_idx is not None):
+      valid_h = (hit_target >= 0)
+      if np.any(valid_h):
+        hit_target[valid_h] = tgt_orig_idx[hit_target[valid_h]]
+    if (progress_fn is not None) and progress_label and (not (interrupt_fn and interrupt_fn())):
+      tot_p = n_groups if ((group_arr is not None) and (n_groups > 0)) else n
+      _emit_progress(progress_fn, '{0} {1}/{1} ...'.format(progress_label, tot_p))
+    return (out_paths, hit_target)
+
+  tgt_norm2 = np.sum(stop_work * stop_work, axis=1)[None, :] if has_targets else None
   rho_cur, g_cur = field.evaluate(cur, need_hess=False)
 
   # Pre-check rays starting already outside boundary
@@ -2313,17 +4091,21 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
     keep0 &= (rho_cur > rho_bound)
   if check_box:
     u0 = np.dot(cur - box_r0[None, :], box_J.T)
-    in_b = (
-      (u0[:, 0] >= 0.0) & (u0[:, 0] <= box_ngrid[0] - 1) &
-      (u0[:, 1] >= 0.0) & (u0[:, 1] <= box_ngrid[1] - 1) &
-      (u0[:, 2] >= 0.0) & (u0[:, 2] <= box_ngrid[2] - 1)
-    )
+    in_b = np.ones(n, dtype=np.bool_)
+    for d_ax in range(3):
+      if (not pbc_ray[d_ax]):
+        in_b &= (u0[:, d_ax] >= 0.0) & (u0[:, d_ax] <= box_ngrid[d_ax] - 1)
     keep0 &= in_b
   active = active[keep0]
   cur = cur[keep0]
   prev_dir = prev_dir[keep0]
   rho_cur = rho_cur[keep0]
   g_cur = g_cur[keep0]
+  if has_targets and (cur.shape[0] > 0):
+    d2_init = np.maximum(0.0, np.sum(cur * cur, axis=1, keepdims=True) + tgt_norm2 - 2.0 * np.dot(cur, stop_work.T))
+    min_dst = np.sqrt(np.min(d2_init, axis=1))
+  else:
+    min_dst = None
 
   for step_i in range(max_steps):
     m_act = active.size
@@ -2337,8 +4119,6 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
         _emit_progress(progress_fn, '{0} {1}/{2} ...'.format(progress_label, min((n - m_act) + 1, n), n))
 
     if has_targets:
-      diff_st = cur[:, None, :] - stop_targets[None, :, :]
-      min_dst = np.sqrt(np.min(np.sum(diff_st * diff_st, axis=2), axis=1))
       ds = np.minimum(ds_base, np.maximum(0.005, 0.30 * min_dst))
     else:
       ds = np.full(m_act, ds_base, dtype=np.float64)
@@ -2354,19 +4134,18 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
     pending_iso_sec = []
     iso_eval_pts = []
 
-    # 1. Vectorized box clipping check
+    # 1. Vectorized box clipping check (only along non-periodic axes)
     if check_box:
       u1 = np.dot(nxt - box_r0[None, :], box_J.T)
-      out_box = (
-        (u1[:, 0] < 0.0) | (u1[:, 0] > box_ngrid[0] - 1) |
-        (u1[:, 1] < 0.0) | (u1[:, 1] > box_ngrid[1] - 1) |
-        (u1[:, 2] < 0.0) | (u1[:, 2] > box_ngrid[2] - 1)
-      )
+      out_box = np.zeros(m_act, dtype=np.bool_)
+      for d_ax in range(3):
+        if (not pbc_ray[d_ax]):
+          out_box |= (u1[:, d_ax] < 0.0) | (u1[:, d_ax] > box_ngrid[d_ax] - 1)
       if np.any(out_box):
         for loc_i in np.flatnonzero(out_box):
           gi = int(active[loc_i])
           p_prev = cur[loc_i]
-          p_clip = _clip_segment_to_box(p_prev, nxt[loc_i], box_r0, box_J, box_ngrid)
+          p_clip = _clip_segment_to_box(p_prev, nxt[loc_i], box_r0, box_J, box_ngrid, pbc=pbc_ray)
           if check_iso:
             pending_iso_box.append((gi, p_prev, p_clip, float(rho_cur[loc_i]), len(iso_eval_pts)))
             iso_eval_pts.append(p_clip)
@@ -2394,8 +4173,7 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
 
     # 3. Vectorized interior CCP stagnation check
     if has_targets:
-      diff_tn = nxt[:, None, :] - stop_targets[None, :, :]
-      d2_tn = np.sum(diff_tn * diff_tn, axis=2)
+      d2_tn = np.maximum(0.0, np.sum(nxt * nxt, axis=1, keepdims=True) + tgt_norm2 - 2.0 * np.dot(nxt, stop_work.T))
       best_t_arr = np.argmin(d2_tn, axis=1)
       best_d2_arr = d2_tn[np.arange(m_act), best_t_arr]
       hit_close = (~handled) & (best_d2_arr < (0.018 * 0.018))
@@ -2405,8 +4183,8 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
           bt = int(best_t_arr[loc_i])
           if (best_d2_arr[loc_i] > 1e-8):
             paths[gi].append(nxt[loc_i])
-          paths[gi].append(stop_targets[bt].copy())
-          hit_target[gi] = bt
+          paths[gi].append(stop_work[bt].copy())
+          hit_target[gi] = int(tgt_orig_idx[bt]) if (tgt_orig_idx is not None) else bt
         still_going[hit_close] = False
         handled |= hit_close
 
@@ -2418,8 +4196,8 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
           for loc_i in np.flatnonzero(hit_turn):
             gi = int(active[loc_i])
             bt = int(best_t_arr[loc_i])
-            paths[gi].append(stop_targets[bt].copy())
-            hit_target[gi] = bt
+            paths[gi].append(stop_work[bt].copy())
+            hit_target[gi] = int(tgt_orig_idx[bt]) if (tgt_orig_idx is not None) else bt
           still_going[hit_turn] = False
           handled |= hit_turn
 
@@ -2464,13 +4242,20 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
     prev_dir = new_dir[still_going]
     rho_cur = rho_nxt[still_going]
     g_cur = g_nxt[still_going]
+    if has_targets:
+      min_dst = np.sqrt(best_d2_arr[still_going])
 
   return ([np.array(p, dtype=np.float64) for p in paths], hit_target)
 
 
 def _fallback_box_spec(field):
   if isinstance(field, SplineGridDensityField):
-    return {'r0': field.r0, 'A': field.A, 'J': field.J, 'ngrid': field.ngrid}
+    closed_ng = tuple((field.ngrid[d] + 1) if field.pbc[d] else field.ngrid[d] for d in range(3))
+    return {
+      'r0': field.r0, 'A': field.A, 'J': field.J,
+      'ngrid': closed_ng, 'unique_shape': field.ngrid,
+      'pbc': field.pbc, 'lattice': field.lattice,
+    }
   if field.centers:
     coords = np.array([c['xyz'] for c in field.centers], dtype=np.float64)
     bmin = np.min(coords, axis=0) - 6.0
@@ -2510,8 +4295,10 @@ def trace_bond_paths(field, cps, accuracy='Medium', progress_fn=None, interrupt_
 
   n_bcps = len(bcps)
   _emit_progress(progress_fn, 'Tracing bond path 1/{0} ...'.format(n_bcps), 45)
-  att_xyz = np.array([cp['xyz'] for _, cp in attractors], dtype=np.float64)
-  att_global_idx = [i for i, _ in attractors]
+  att_xyz_base = np.array([cp['xyz'] for _, cp in attractors], dtype=np.float64)
+  att_global_base = np.array([i for i, _ in attractors], dtype=np.int32)
+  att_xyz, att_global_idx = _expand_periodic_targets(att_xyz_base, att_global_base, field=field, max_shell=1)
+  att_global_idx = att_global_idx.tolist()
   delta0 = 0.015
 
   starts = []
@@ -2596,7 +4383,7 @@ def trace_bond_paths(field, cps, accuracy='Medium', progress_fn=None, interrupt_
     bcp['connected_cps'] = conns
     if (a1 >= 0) and (a2 >= 0):
       bcp['connectivity'] = u'{0}–{1}'.format(cps[a1]['label'], cps[a2]['label'])
-      bcp['geom_length'] = float(np.linalg.norm(cps[a1]['xyz'] - cps[a2]['xyz']))
+      bcp['geom_length'] = float(np.linalg.norm(p_plus[-1] - p_minus[-1]))
     elif (a1 >= 0):
       bcp['connectivity'] = u'{0}–?'.format(cps[a1]['label'])
     elif (a2 >= 0):
@@ -2607,6 +4394,7 @@ def trace_bond_paths(field, cps, accuracy='Medium', progress_fn=None, interrupt_
       'bcp_idx': b_idx,
       'att_indices': (a1, a2),
       'points': full_poly,
+      'segments': _fold_polyline_pbc(full_poly, field),
       'length': plen,
     })
 
@@ -2625,8 +4413,10 @@ def trace_cage_paths(field, cps, box_spec=None, accuracy='Medium', progress_fn=N
   if (box_spec is None):
     box_spec = _fallback_box_spec(field)
 
-  ccp_xyz = np.array([cp['xyz'] for _, cp in ccps], dtype=np.float64)
-  ccp_global_idx = [i for i, _ in ccps]
+  ccp_xyz_base = np.array([cp['xyz'] for _, cp in ccps], dtype=np.float64)
+  ccp_global_base = np.array([i for i, _ in ccps], dtype=np.int32)
+  ccp_xyz, ccp_global_arr = _expand_periodic_targets(ccp_xyz_base, ccp_global_base, field=field, max_shell=1, box_spec=box_spec)
+  ccp_global_idx = ccp_global_arr.tolist()
   delta0 = 0.015
   c_starts = []
   c_dirs = []
@@ -2655,6 +4445,7 @@ def trace_cage_paths(field, cps, box_spec=None, accuracy='Medium', progress_fn=N
         'rcp_idx': r_idx,
         'ccp_idx': c_idx,
         'points': poly,
+        'segments': _fold_polyline_pbc(poly, field, box_spec=box_spec),
       })
       if (r_idx not in cps[c_idx]['connected_cps']):
         cps[c_idx]['connected_cps'].append(r_idx)
@@ -2680,11 +4471,22 @@ def trace_ring_paths(field, cps, box_spec=None, accuracy='Medium', progress_fn=N
   if (box_spec is None):
     box_spec = _fallback_box_spec(field)
 
-  rcp_xyz = np.array([cp['xyz'] for _, cp in rcps], dtype=np.float64)
-  rcp_v1 = np.array([cp['evecs'][:, 0] for _, cp in rcps], dtype=np.float64)
-  rcp_global_idx = [i for i, _ in rcps]
-  ccp_xyz = np.array([cp['xyz'] for _, cp in ccps], dtype=np.float64) if ccps else None
-  rcp_rhos = np.array([cp['rho'] for _, cp in rcps], dtype=np.float64)
+  rcp_xyz_base = np.array([cp['xyz'] for _, cp in rcps], dtype=np.float64)
+  rcp_v1_base = np.array([cp['evecs'][:, 0] for _, cp in rcps], dtype=np.float64)
+  rcp_global_base = np.array([i for i, _ in rcps], dtype=np.int32)
+  rcp_rhos_base = np.array([cp['rho'] for _, cp in rcps], dtype=np.float64)
+  rcp_xyz, rcp_global_arr, rcp_v1 = _expand_periodic_targets(
+    rcp_xyz_base, rcp_global_base, extras=rcp_v1_base, field=field, max_shell=1, box_spec=box_spec
+  )
+  _, _, rcp_rhos = _expand_periodic_targets(
+    rcp_xyz_base, rcp_global_base, extras=rcp_rhos_base, field=field, max_shell=1, box_spec=box_spec
+  )
+  rcp_global_idx = rcp_global_arr.tolist()
+  if ccps:
+    ccp_xyz_base = np.array([cp['xyz'] for _, cp in ccps], dtype=np.float64)
+    ccp_xyz, _ = _expand_periodic_targets(ccp_xyz_base, field=field, max_shell=1, box_spec=box_spec)
+  else:
+    ccp_xyz = None
 
   # Candidate BCPs within 5.5 bohr of at least one RCP with rho(BCP) >= rho(RCP) - 1e-3
   cand_bcps = []
@@ -2762,24 +4564,54 @@ def trace_ring_paths(field, cps, box_spec=None, accuracy='Medium', progress_fn=N
       return _closest_approach_to_point(poly, target)
 
     # Bracket sign changes of (p_closest - r_RCP) . v1_RCP across adjacent angles
+    hot_rp_fns = _get_qtaim_hot_numba_fns()
+    nb_scan_br = hot_rp_fns['scan_ring_brackets'] if (hot_rp_fns is not None) else None
+    nb_bis_ca = hot_rp_fns['bisect_closest_away'] if (hot_rp_fns is not None) else None
+
     brackets = []
     for cb_i, (b_idx, bcp, near_r, _) in enumerate(cand_bcps):
       i0, i1 = b_slices[cb_i]
       polys_b = scan_polys[i0:i1]
       th_b = b_thetas[cb_i]
       n_th = th_b.size
-      for r_loc in near_r:
-        target = rcp_xyz[r_loc]
-        d_br = float(np.linalg.norm(target - bcp['xyz']))
-        min_leave = min(0.25, 0.30 * d_br)
-        max_reach = max(1.4, 1.38 * d_br)
-        n_vec = rcp_v1[r_loc]
-        dists = np.empty(n_th, dtype=np.float64)
-        sigs = np.empty(n_th, dtype=np.float64)
-        for k in range(n_th):
-          dk, pk, _ = _closest_away_from_bcp(polys_b[k], bcp['xyz'], target, min_leave, max_reach)
-          dists[k] = dk
-          sigs[k] = float(np.dot(pk - target, n_vec))
+      near_r_arr = np.asarray(near_r, dtype=np.int32)
+      if (near_r_arr.size == 0) or (n_th == 0):
+        continue
+      rcp_t_sub = np.ascontiguousarray(rcp_xyz[near_r_arr], dtype=np.float64)
+      rcp_n_sub = np.ascontiguousarray(rcp_v1[near_r_arr], dtype=np.float64)
+      d_br_arr = np.linalg.norm(rcp_t_sub - bcp['xyz'][None, :], axis=1)
+      ml_arr = np.minimum(0.25, 0.30 * d_br_arr)
+      mr_arr = np.maximum(1.4, 1.38 * d_br_arr)
+      if (nb_scan_br is not None):
+        p_lens = np.array([p.shape[0] for p in polys_b], dtype=np.int32)
+        p_offs = np.empty(n_th + 1, dtype=np.int32)
+        p_offs[0] = 0
+        np.cumsum(p_lens, out=p_offs[1:])
+        flat_b = np.ascontiguousarray(np.vstack(polys_b), dtype=np.float64)
+        dists_mat, sigs_mat = nb_scan_br(
+          flat_b, p_offs, np.ascontiguousarray(bcp['xyz'], dtype=np.float64),
+          rcp_t_sub, rcp_n_sub, ml_arr, mr_arr
+        )
+      else:
+        dists_mat = None
+        sigs_mat = None
+
+      for r_ii, r_loc in enumerate(near_r):
+        d_br = float(d_br_arr[r_ii])
+        if (dists_mat is not None):
+          dists = dists_mat[r_ii]
+          sigs = sigs_mat[r_ii]
+        else:
+          target = rcp_xyz[r_loc]
+          min_leave = float(ml_arr[r_ii])
+          max_reach = float(mr_arr[r_ii])
+          n_vec = rcp_v1[r_loc]
+          dists = np.empty(n_th, dtype=np.float64)
+          sigs = np.empty(n_th, dtype=np.float64)
+          for k in range(n_th):
+            dk, pk, _ = _closest_away_from_bcp(polys_b[k], bcp['xyz'], target, min_leave, max_reach)
+            dists[k] = dk
+            sigs[k] = float(np.dot(pk - target, n_vec))
         used_k = set()
         max_br_d = min(0.85, 0.85 * d_br)
         for k in range(n_th):
@@ -2788,7 +4620,7 @@ def trace_ring_paths(field, cps, box_spec=None, accuracy='Medium', progress_fn=N
           if (d_ang < 0.38) and (min(dists[k], dists[kn]) < max_br_d) and (max(dists[k], dists[kn]) < 3.5) and (sigs[k] * sigs[kn] <= 0.0):
             th_a = float(th_b[k])
             th_hi = float(th_b[kn]) if (kn > k) else float(th_b[kn] + two_pi)
-            brackets.append([b_idx, bcp, int(r_loc), th_a, th_hi, sigs[k], d_br, float(sigs[k])])
+            brackets.append([b_idx, bcp, int(r_loc), th_a, th_hi, float(sigs[k]), d_br, float(sigs[k])])
             used_k.add(k)
             used_k.add(kn)
         best_k = int(np.argmin(dists))
@@ -2799,7 +4631,7 @@ def trace_ring_paths(field, cps, box_spec=None, accuracy='Medium', progress_fn=N
           th_hi = float(th_b[kp])
           if (th_hi <= th_a):
             th_hi += two_pi
-          brackets.append([b_idx, bcp, int(r_loc), th_a, th_hi, sigs[km], d_br, float(sigs[km])])
+          brackets.append([b_idx, bcp, int(r_loc), th_a, th_hi, float(sigs[km]), d_br, float(sigs[km])])
 
     if brackets:
       n_bis = max(26, int(acc['ring_bisect'])) if field.is_analytical else max(16, int(acc['ring_bisect']))
@@ -2831,17 +4663,42 @@ def trace_ring_paths(field, cps, box_spec=None, accuracy='Medium', progress_fn=N
           stop_targets=ccp_xyz, max_steps=step_lim, ds_base=ds_rp, max_dist_from_start=m_maxd,
           interrupt_fn=interrupt_fn
         )
+        if (nb_bis_ca is not None) and m_polys:
+          m_cnt = len(active_br)
+          m_lens = np.array([p.shape[0] for p in m_polys], dtype=np.int32)
+          m_offs = np.empty(m_cnt + 1, dtype=np.int32)
+          m_offs[0] = 0
+          np.cumsum(m_lens, out=m_offs[1:])
+          flat_m = np.ascontiguousarray(np.vstack(m_polys), dtype=np.float64)
+          b_xyz_m = np.array([brackets[bi][1]['xyz'] for bi in active_br], dtype=np.float64)
+          r_ids_m = np.array([brackets[bi][2] for bi in active_br], dtype=np.int32)
+          d_br_m = np.array([brackets[bi][6] for bi in active_br], dtype=np.float64)
+          dks_m, sigs_m, cis_m = nb_bis_ca(
+            flat_m, m_offs, b_xyz_m,
+            np.ascontiguousarray(rcp_xyz[r_ids_m], dtype=np.float64),
+            np.ascontiguousarray(rcp_v1[r_ids_m], dtype=np.float64),
+            np.minimum(0.25, 0.30 * d_br_m),
+            np.maximum(1.4, 1.38 * d_br_m),
+          )
+        else:
+          dks_m, sigs_m, cis_m = (None, None, None)
+
         next_active = []
         for loc_k, bi in enumerate(active_br):
           br = brackets[bi]
           b_idx, bcp, r_loc, th_a, th_b, s_a, d_br, _ = br
           th_m = m_ths[loc_k]
-          dk_m, pm, ci_m = _closest_away_from_bcp(
-            m_polys[loc_k], bcp['xyz'], rcp_xyz[r_loc], min(0.25, 0.30 * d_br), max(1.4, 1.38 * d_br)
-          )
+          if (dks_m is not None):
+            dk_m = float(dks_m[loc_k])
+            s_m = float(sigs_m[loc_k])
+            ci_m = int(cis_m[loc_k])
+          else:
+            dk_m, pm, ci_m = _closest_away_from_bcp(
+              m_polys[loc_k], bcp['xyz'], rcp_xyz[r_loc], min(0.25, 0.30 * d_br), max(1.4, 1.38 * d_br)
+            )
+            s_m = float(np.dot(pm - rcp_xyz[r_loc], rcp_v1[r_loc]))
           if (dk_m < best_track[bi][0]):
             best_track[bi] = (dk_m, th_m % two_pi, (m_polys[loc_k], ci_m))
-          s_m = float(np.dot(pm - rcp_xyz[r_loc], rcp_v1[r_loc]))
           if (s_a * s_m <= 0.0):
             br[4] = th_m
           else:
@@ -2884,6 +4741,7 @@ def trace_ring_paths(field, cps, box_spec=None, accuracy='Medium', progress_fn=N
           'bcp_idx': b_idx,
           'rcp_idx': r_idx,
           'points': poly_trunc,
+          'segments': _fold_polyline_pbc(poly_trunc, field, box_spec=box_spec),
           'theta': th_star,
         })
         side_lo = +1 if (lo_sig >= 0.0) else -1
@@ -2950,10 +4808,22 @@ def trace_basin_surfaces(field, cps, bcp_seam_info=None, bound_mode='box', rho_b
   if (box_spec is None):
     box_spec = _fallback_box_spec(field)
 
+  any_pbc_ias, _, _, _, _, _, _ = _field_pbc_info(field, box_spec=box_spec)
   ccps = [(i, cp) for i, cp in enumerate(cps) if (cp['type'] == 'CCP')]
-  ccp_xyz = np.array([cp['xyz'] for _, cp in ccps], dtype=np.float64) if ccps else None
+  if ccps:
+    ccp_xyz_base = np.array([cp['xyz'] for _, cp in ccps], dtype=np.float64)
+    ccp_xyz, _ = _expand_periodic_targets(ccp_xyz_base, field=field, max_shell=(2 if any_pbc_ias else 1), box_spec=box_spec)
+  else:
+    ccp_xyz = None
   delta0 = 0.008 if field.is_analytical else 0.020
   two_pi = 2.0 * math.pi
+
+  def _resolve_ccp_img_idx(pt_xyz):
+    if (ccp_xyz is None) or (ccp_xyz.shape[0] == 0):
+      return -1
+    d2_c = np.sum((ccp_xyz - pt_xyz[None, :]) ** 2, axis=1)
+    bi_c = int(np.argmin(d2_c))
+    return bi_c if (float(d2_c[bi_c]) <= (0.08 * 0.08)) else -1
 
   # Pre-trace the 2 downhill unstable branches (+v1 and -v1) from every RCP up to CCP or box boundary
   rcp_branches = {}
@@ -3011,8 +4881,21 @@ def trace_basin_surfaces(field, cps, bcp_seam_info=None, bound_mode='box', rho_b
           keep_entries.append({'theta': float(th_o), 'poly': None, 'is_seam': False, 'slit_after': False, 'hit_ccp': -1})
 
       if (r_idx is not None) and (r_idx in rcp_branches):
-        br_lo, hit_lo = rcp_branches[r_idx][side_lo]
-        br_hi, hit_hi = rcp_branches[r_idx][-side_lo]
+        br_lo0, hit_lo0 = rcp_branches[r_idx][side_lo]
+        br_hi0, hit_hi0 = rcp_branches[r_idx][-side_lo]
+        if any_pbc_ias and (spoly is not None) and (spoly.shape[0] > 0):
+          rcp_sh = spoly[-1] - cps[r_idx]['xyz']
+          if (float(np.dot(rcp_sh, rcp_sh)) > 1.0e-8):
+            br_lo = br_lo0 + rcp_sh[None, :]
+            br_hi = br_hi0 + rcp_sh[None, :]
+            hit_lo = _resolve_ccp_img_idx(br_lo[-1]) if (hit_lo0 >= 0) else -1
+            hit_hi = _resolve_ccp_img_idx(br_hi[-1]) if (hit_hi0 >= 0) else -1
+          else:
+            br_lo, hit_lo = br_lo0, hit_lo0
+            br_hi, hit_hi = br_hi0, hit_hi0
+        else:
+          br_lo, hit_lo = br_lo0, hit_lo0
+          br_hi, hit_hi = br_hi0, hit_hi0
         full_lo = np.vstack([spoly, br_lo[1:]])
         full_hi = np.vstack([spoly, br_hi[1:]])
         th_lo_s = (sth - 5e-7) % two_pi
@@ -3164,15 +5047,15 @@ def trace_basin_surfaces(field, cps, bcp_seam_info=None, bound_mode='box', rho_b
 
   # Adaptive angular subdivision within each continuous sector (arc-fraction aligned)
   max_gap = float(acc['ias_max_gap'])
-  ccp_max_gap = min(max_gap, 0.14)
+  ccp_max_gap = max_gap if any_pbc_ias else min(max_gap, 0.14)
   large_gap_thr = max(1.50, 2.20 * max_gap)
   n_sub_passes = int(acc['ias_subdiv_passes'])
-  n_tot_passes = n_sub_passes + 2
+  n_tot_passes = (n_sub_passes + 1) if any_pbc_ias else (n_sub_passes + 2)
   for sub_i in range(n_tot_passes):
     if (interrupt_fn is not None) and interrupt_fn():
       break
     extra_pass = (sub_i >= n_sub_passes)
-    do_ccp_extra = (sub_i == n_sub_passes) and (ccp_xyz is not None)
+    do_ccp_extra = (not any_pbc_ias) and (sub_i == n_sub_passes) and (ccp_xyz is not None)
     insert_plans = []
     for b_loc, (b_idx, bcp) in enumerate(bcps):
       rays = bcp_rays[b_loc]
@@ -3270,7 +5153,21 @@ def trace_basin_surfaces(field, cps, bcp_seam_info=None, bound_mode='box', rho_b
       out[:, d] = np.interp(targets, coord_arr, poly[:, d])
     return out
 
+  hot_reg_fns = _get_qtaim_hot_numba_fns()
+  nb_reg_ring = hot_reg_fns['regularize_cross_ring'] if (hot_reg_fns is not None) else None
+  empty_sm = np.empty((0, 3), dtype=np.float64)
+
   def _regularize_cross_ring(pts_ring, seam_l_pts=None, seam_r_pts=None, blend_w=1.0, seam_scale=1.0, curv_3d=0.0, is_ccp=False):
+    if (nb_reg_ring is not None):
+      has_l = (seam_l_pts is not None) and (seam_l_pts.shape[0] > 0)
+      has_r = (seam_r_pts is not None) and (seam_r_pts.shape[0] > 0)
+      sm_l_c = np.ascontiguousarray(seam_l_pts, dtype=np.float64) if has_l else empty_sm
+      sm_r_c = np.ascontiguousarray(seam_r_pts, dtype=np.float64) if has_r else empty_sm
+      nb_reg_ring(
+        pts_ring, sm_l_c, bool(has_l), sm_r_c, bool(has_r),
+        float(blend_w), float(seam_scale), float(curv_3d), bool(is_ccp)
+      )
+      return
     m_tot = pts_ring.shape[0]
     if (m_tot < 4) or (blend_w <= 1e-6):
       return
@@ -3540,7 +5437,7 @@ def trace_basin_surfaces(field, cps, bcp_seam_info=None, bound_mode='box', rho_b
             tgt_t = np.linspace(0.0, sg_rcp_t, k_rcp + 1)[1:]
             pts_t = _interp_along_coord(sg_t, t_poly, tgt_t)
             if (r_idx_s is not None):
-              pts_t[-1] = cps[r_idx_s]['xyz']
+              pts_t[-1] = t_poly[-1] if any_pbc_ias else cps[r_idx_s]['xyz']
             vids_t = _alloc_verts(pts_t)
             seam_trunk_cache[sm_id] = (pts_t, vids_t, sg_rcp_t)
           else:
@@ -3700,6 +5597,20 @@ def trace_basin_surfaces(field, cps, bcp_seam_info=None, bound_mode='box', rho_b
 
     verts = np.array(vert_list, dtype=np.float64)
     max_cross_chord = max(2.20, 3.20 * max_gap)
+    hot_tri_fns = _get_qtaim_hot_numba_fns()
+    if (hot_tri_fns is not None):
+      slit_arr = np.array([bool(rays[r_i].get('slit_after')) for r_i in range(nr)], dtype=np.bool_)
+      tris_arr = hot_tri_fns['triangulate_ias'](verts, vids, slit_arr, float(max_cross_chord))
+      if (tris_arr.shape[0] > 0):
+        surfaces.append({
+          'bcp_idx': b_idx,
+          'vertices': verts,
+          'triangles': tris_arr,
+          'rho': None,
+        })
+        all_vert_blocks.append(verts)
+      continue
+
     tris = []
     for r_i in range(nr):
       if rays[r_i].get('slit_after'):
@@ -3810,11 +5721,17 @@ def trace_basin_surfaces(field, cps, bcp_seam_info=None, bound_mode='box', rho_b
   raw_surfs = []
   for s in surfaces:
     if (s['triangles'].shape[0] > 0):
-      s_raw = dict(s)
-      bi_s = int(s_raw['bcp_idx'])
-      s_raw['bcp_rho'] = float(cps[bi_s]['rho'])
-      s_raw['normals'] = _compute_mesh_vertex_normals(s_raw['vertices'], s_raw['triangles'])
-      raw_surfs.append(s_raw)
+      bi_s = int(s['bcp_idx'])
+      if any_pbc_ias:
+        pieces = _fold_ias_surface_pbc(s, field, box_spec=box_spec)
+        for p_s in pieces:
+          p_s['bcp_rho'] = float(cps[bi_s]['rho'])
+          raw_surfs.append(p_s)
+      else:
+        s_raw = dict(s)
+        s_raw['bcp_rho'] = float(cps[bi_s]['rho'])
+        s_raw['normals'] = _compute_mesh_vertex_normals(s_raw['vertices'], s_raw['triangles'])
+        raw_surfs.append(s_raw)
   if (not merge_ias) or ((interrupt_fn is not None) and interrupt_fn()):
     return raw_surfs
   rho_3d = grid_info.get('rho_3d') if (grid_info is not None) else None
@@ -3835,26 +5752,64 @@ def _compute_mesh_vertex_normals(V, F):
   return vn / np.maximum(nlen, 1e-30)
 
 
-def _build_4th_order_grad_flat(rho_3d, J_grid):
+def _build_4th_order_grad_flat(rho_3d, J_grid, pbc=(False, False, False)):
+  pbc_t = tuple(bool(pbc[d]) for d in range(3))
+  if (not any(pbc_t)):
+    nx, ny, nz = rho_3d.shape
+    gu = np.empty((nx, ny, nz, 3), dtype=np.float64)
+    for ax, n_ax in enumerate((nx, ny, nz)):
+      if (n_ax >= 5):
+        so, sp2, sp1, sm1, sm2 = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3, [slice(None)] * 3, [slice(None)] * 3
+        so[ax], sp2[ax], sp1[ax], sm1[ax], sm2[ax] = slice(2, -2), slice(4, None), slice(3, -1), slice(1, -3), slice(0, -4)
+        gu[tuple(so)] = (-rho_3d[tuple(sp2)] + 8.0 * rho_3d[tuple(sp1)] - 8.0 * rho_3d[tuple(sm1)] + rho_3d[tuple(sm2)]) / 12.0
+        for idx_b, sl_a, sl_b in ((1, 2, 0), (-2, -1, -3)):
+          so_b, sa_b, sb_b = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
+          so_b[ax], sa_b[ax], sb_b[ax] = idx_b, sl_a, sl_b
+          gu[tuple(so_b)] = 0.5 * (rho_3d[tuple(sa_b)] - rho_3d[tuple(sb_b)])
+      elif (n_ax >= 3):
+        so_c, sa_c, sb_c = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
+        so_c[ax], sa_c[ax], sb_c[ax] = slice(1, -1), slice(2, None), slice(0, -2)
+        gu[tuple(so_c)] = 0.5 * (rho_3d[tuple(sa_c)] - rho_3d[tuple(sb_c)])
+      for idx_e, sl_a, sl_b in ((0, 1, 0), (-1, -1, -2)):
+        so_e, sa_e, sb_e = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
+        so_e[ax], sa_e[ax], sb_e[ax] = idx_e, sl_a, sl_b
+        gu[tuple(so_e)] = rho_3d[tuple(sa_e)] - rho_3d[tuple(sb_e)]
+    return np.ascontiguousarray(np.dot(gu.reshape(-1, 3), J_grid), dtype=np.float64)
+
   nx, ny, nz = rho_3d.shape
-  gu = np.empty((nx, ny, nz, 3), dtype=np.float64)
-  for ax, n_ax in enumerate((nx, ny, nz)):
-    if (n_ax >= 5):
-      so, sp2, sp1, sm1, sm2 = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3, [slice(None)] * 3, [slice(None)] * 3
-      so[ax], sp2[ax], sp1[ax], sm1[ax], sm2[ax] = slice(2, -2), slice(4, None), slice(3, -1), slice(1, -3), slice(0, -4)
-      gu[tuple(so)] = (-rho_3d[tuple(sp2)] + 8.0 * rho_3d[tuple(sp1)] - 8.0 * rho_3d[tuple(sm1)] + rho_3d[tuple(sm2)]) / 12.0
-      for idx_b, sl_a, sl_b in ((1, 2, 0), (-2, -1, -3)):
-        so_b, sa_b, sb_b = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
-        so_b[ax], sa_b[ax], sb_b[ax] = idx_b, sl_a, sl_b
-        gu[tuple(so_b)] = 0.5 * (rho_3d[tuple(sa_b)] - rho_3d[tuple(sb_b)])
-    elif (n_ax >= 3):
-      so_c, sa_c, sb_c = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
-      so_c[ax], sa_c[ax], sb_c[ax] = slice(1, -1), slice(2, None), slice(0, -2)
-      gu[tuple(so_c)] = 0.5 * (rho_3d[tuple(sa_c)] - rho_3d[tuple(sb_c)])
-    for idx_e, sl_a, sl_b in ((0, 1, 0), (-1, -1, -2)):
-      so_e, sa_e, sb_e = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
-      so_e[ax], sa_e[ax], sb_e[ax] = idx_e, sl_a, sl_b
-      gu[tuple(so_e)] = rho_3d[tuple(sa_e)] - rho_3d[tuple(sb_e)]
+  ux = (nx - 1) if pbc_t[0] else nx
+  uy = (ny - 1) if pbc_t[1] else ny
+  uz = (nz - 1) if pbc_t[2] else nz
+  ru = rho_3d[:ux, :uy, :uz]
+  gu_u = np.empty((ux, uy, uz, 3), dtype=np.float64)
+  for ax, (n_ax, is_p) in enumerate(zip((ux, uy, uz), pbc_t)):
+    if is_p:
+      if (n_ax >= 5):
+        gu_u[..., ax] = (
+          -np.roll(ru, -2, axis=ax) + 8.0 * np.roll(ru, -1, axis=ax)
+          - 8.0 * np.roll(ru, 1, axis=ax) + np.roll(ru, 2, axis=ax)
+        ) / 12.0
+      else:
+        gu_u[..., ax] = 0.5 * (np.roll(ru, -1, axis=ax) - np.roll(ru, 1, axis=ax))
+    else:
+      if (n_ax >= 5):
+        so, sp2, sp1, sm1, sm2 = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3, [slice(None)] * 3, [slice(None)] * 3
+        so[ax], sp2[ax], sp1[ax], sm1[ax], sm2[ax] = slice(2, -2), slice(4, None), slice(3, -1), slice(1, -3), slice(0, -4)
+        gu_u[tuple(so)] = (-ru[tuple(sp2)] + 8.0 * ru[tuple(sp1)] - 8.0 * ru[tuple(sm1)] + ru[tuple(sm2)]) / 12.0
+        for idx_b, sl_a, sl_b in ((1, 2, 0), (-2, -1, -3)):
+          so_b, sa_b, sb_b = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
+          so_b[ax], sa_b[ax], sb_b[ax] = idx_b, sl_a, sl_b
+          gu_u[tuple(so_b)] = 0.5 * (ru[tuple(sa_b)] - ru[tuple(sb_b)])
+      elif (n_ax >= 3):
+        so_c, sa_c, sb_c = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
+        so_c[ax], sa_c[ax], sb_c[ax] = slice(1, -1), slice(2, None), slice(0, -2)
+        gu_u[tuple(so_c)] = 0.5 * (ru[tuple(sa_c)] - ru[tuple(sb_c)])
+      for idx_e, sl_a, sl_b in ((0, 1, 0), (-1, -1, -2)):
+        so_e, sa_e, sb_e = [slice(None)] * 3 + [ax], [slice(None)] * 3, [slice(None)] * 3
+        so_e[ax], sa_e[ax], sb_e[ax] = idx_e, sl_a, sl_b
+        gu_u[tuple(so_e)] = ru[tuple(sa_e)] - ru[tuple(sb_e)]
+  pad_w = tuple((0, 1 if pbc_t[d] else 0) for d in range(3)) + ((0, 0),)
+  gu = np.pad(gu_u, pad_w, mode='wrap')
   return np.ascontiguousarray(np.dot(gu.reshape(-1, 3), J_grid), dtype=np.float64)
 
 
@@ -4031,19 +5986,22 @@ def _get_ias_merge_backends():
       has_del[qi] = True
     return (reach_p, reach_m, has_del, sid_mask)
 
-  def py_climb_grad3d_rk2(pts_in, grad_flat, r0, J, nx, ny, nz, att_xyz, att_ids, r_trap2, max_steps):
+  def py_climb_grad3d_rk2(pts_in, grad_flat, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, att_xyz, att_ids, r_trap2, max_steps):
     cur = pts_in.copy()
     assigned = np.full(pts_in.shape[0], -1, dtype=np.int32)
     act = np.arange(pts_in.shape[0], dtype=np.int32)
     s_x, s_y = ny * nz, nz
     s_xy = s_x + s_y
     att_n2 = np.sum(att_xyz * att_xyz, axis=1)[None, :]
+    per_x = float(max(1, nx - 1))
+    per_y = float(max(1, ny - 1))
+    per_z = float(max(1, nz - 1))
 
     def _ig(p_arr):
       sc = np.dot(p_arr - r0[None, :], J.T)
-      u = np.clip(sc[:, 0], 0.0, max(0.0, nx - 1.000001))
-      v = np.clip(sc[:, 1], 0.0, max(0.0, ny - 1.000001))
-      w = np.clip(sc[:, 2], 0.0, max(0.0, nz - 1.000001))
+      u = np.mod(sc[:, 0], per_x) if pbc_x else np.clip(sc[:, 0], 0.0, max(0.0, nx - 1.000001))
+      v = np.mod(sc[:, 1], per_y) if pbc_y else np.clip(sc[:, 1], 0.0, max(0.0, ny - 1.000001))
+      w = np.mod(sc[:, 2], per_z) if pbc_z else np.clip(sc[:, 2], 0.0, max(0.0, nz - 1.000001))
       i0 = np.clip(np.floor(u).astype(np.int32), 0, max(0, nx - 2))
       j0 = np.clip(np.floor(v).astype(np.int32), 0, max(0, ny - 2))
       k0 = np.clip(np.floor(w).astype(np.int32), 0, max(0, nz - 2))
@@ -4244,8 +6202,25 @@ def _merge_coinciding_ias_surfaces(field, cps, surfaces, rho_3d=None, box_spec=N
 
   _emit_progress(progress_fn, 'Merging coincident basin boundaries ...', 96)
   fn_build_grid, fn_closest, fn_stack_reach, fn_climb_g3d = _get_ias_merge_backends()
+  any_pbc_m, pbc_m, _, _, _, _, _ = _field_pbc_info(field, box_spec=box_spec)
+  if all(pbc_m):
+    out_3d = []
+    for surf in surfaces:
+      s_c = dict(surf)
+      bi_c = int(s_c['bcp_idx'])
+      conn_c = cps[bi_c].get('connected_cps', ())
+      s_c['bcp_indices'] = (bi_c,)
+      s_c['att_indices'] = (
+        (min(int(conn_c[0]), int(conn_c[1])), max(int(conn_c[0]), int(conn_c[1])))
+        if (len(conn_c) >= 2) else tuple(int(c) for c in conn_c)
+      )
+      s_c['bcp_rho'] = float(cps[bi_c]['rho'])
+      if ('normals' not in s_c) or (s_c['normals'] is None):
+        s_c['normals'] = _compute_mesh_vertex_normals(s_c['vertices'], s_c['triangles'])
+      out_3d.append(s_c)
+    return out_3d
 
-  order = sorted(range(n_sheets), key=lambda i: -float(cps[surfaces[i]['bcp_idx']]['rho']))
+  order = sorted(range(n_sheets), key=lambda i: (-float(cps[surfaces[i]['bcp_idx']]['rho']), i))
   all_v_min = np.min([np.min(s['vertices'], axis=0) for s in surfaces], axis=0) - 0.5
   all_v_max = np.max([np.max(s['vertices'], axis=0) for s in surfaces], axis=0) + 0.5
   cell_h = 0.48
@@ -4254,8 +6229,16 @@ def _merge_coinciding_ias_surfaces(field, cps, surfaces, rho_3d=None, box_spec=N
   gny = max(1, int(math.ceil((all_v_max[1] - all_v_min[1]) * inv_cell)) + 1)
   gnz = max(1, int(math.ceil((all_v_max[2] - all_v_min[2]) * inv_cell)) + 1)
 
-  rcp_pts = np.array([c['xyz'] for c in cps if (c['type'] == 'RCP')], dtype=np.float64) if any(c['type'] == 'RCP' for c in cps) else None
-  ccp_pts = np.array([c['xyz'] for c in cps if (c['type'] == 'CCP')], dtype=np.float64) if any(c['type'] == 'CCP' for c in cps) else None
+  rcp_pts_raw = np.array([c['xyz'] for c in cps if (c['type'] == 'RCP')], dtype=np.float64) if any(c['type'] == 'RCP' for c in cps) else None
+  ccp_pts_raw = np.array([c['xyz'] for c in cps if (c['type'] == 'CCP')], dtype=np.float64) if any(c['type'] == 'CCP' for c in cps) else None
+  if any_pbc_m:
+    rcp_pts = _expand_periodic_targets(rcp_pts_raw, field=field, max_shell=1, box_spec=box_spec)[0] if (rcp_pts_raw is not None) else None
+    ccp_pts = _expand_periodic_targets(ccp_pts_raw, field=field, max_shell=1, box_spec=box_spec)[0] if (ccp_pts_raw is not None) else None
+    shifts_m, _ = _periodic_image_shifts(field, max_shell=1, box_spec=box_spec)
+  else:
+    rcp_pts = rcp_pts_raw
+    ccp_pts = ccp_pts_raw
+    shifts_m = None
 
   # Step 1: Smooth inductive master-sheet geometric deduplication + flush Y-junction snapping
   seen_V_blocks, seen_F_blocks, seen_fn_blocks, seen_master_blocks = [], [], [], []
@@ -4300,7 +6283,12 @@ def _merge_coinciding_ias_surfaces(field, cps, surfaces, rho_3d=None, box_spec=N
         V, vnorms, -1, sn_V, sn_F, sn_fn, sn_own,
         all_v_min, inv_cell, gnx, gny, gnz, sn_offs, sn_ctris, search_rad, 0.74
       )
-      prot_v = (np.linalg.norm(V - bcp_pt[None, :], axis=1) < 0.24)
+      if any_pbc_m and (shifts_m is not None):
+        bcp_imgs = bcp_pt[None, :] + shifts_m
+        prot_v = (np.min(np.linalg.norm(V[:, None, :] - bcp_imgs[None, :, :], axis=2), axis=1) < 0.24)
+      else:
+        bcp_imgs = None
+        prot_v = (np.linalg.norm(V - bcp_pt[None, :], axis=1) < 0.24)
       if (rcp_pts is not None):
         prot_v |= (np.min(np.linalg.norm(V[:, None, :] - rcp_pts[None, :, :], axis=2), axis=1) < 0.16)
       if (ccp_pts is not None):
@@ -4332,7 +6320,10 @@ def _merge_coinciding_ias_surfaces(field, cps, surfaces, rho_3d=None, box_spec=N
           c_pts, fn_chk / fn_cl, -1, sn_V, sn_F, sn_fn, sn_own,
           all_v_min, inv_cell, gnx, gny, gnz, sn_offs, sn_ctris, 0.85 * eps_coinc, 0.74
         )
-        c_prot = (np.linalg.norm(c_pts - bcp_pt[None, :], axis=1) < 0.24)
+        if any_pbc_m and (bcp_imgs is not None):
+          c_prot = (np.min(np.linalg.norm(c_pts[:, None, :] - bcp_imgs[None, :, :], axis=2), axis=1) < 0.24)
+        else:
+          c_prot = (np.linalg.norm(c_pts - bcp_pt[None, :], axis=1) < 0.24)
         if (rcp_pts is not None):
           c_prot |= (np.min(np.linalg.norm(c_pts[:, None, :] - rcp_pts[None, :, :], axis=2), axis=1) < 0.16)
         if (ccp_pts is not None):
@@ -4591,17 +6582,27 @@ def _merge_coinciding_ias_surfaces(field, cps, surfaces, rho_3d=None, box_spec=N
     start_gap = max(1.75 * eps_coinc, 0.032)
     chain_gap = max(2.10 * eps_coinc, 0.040)
 
-    att_ids = np.array([i for i, c in enumerate(cps) if c['type'] in ('NCP', 'NNA')], dtype=np.int32)
-    if (att_ids.size >= 2):
-      att_xyz = np.array([cps[i]['xyz'] for i in att_ids], dtype=np.float64)
-      bcp_xyz = np.array([c['xyz'] for c in cps if (c['type'] == 'BCP')], dtype=np.float64)
-      r_trap = (
-        np.clip(0.45 * np.min(np.linalg.norm(att_xyz[:, None, :] - bcp_xyz[None, :, :], axis=2), axis=1), 0.16, 0.36)
-        if (bcp_xyz.shape[0] > 0) else np.full(att_xyz.shape[0], 0.25, dtype=np.float64)
+    att_ids_base = np.array([i for i, c in enumerate(cps) if c['type'] in ('NCP', 'NNA')], dtype=np.int32)
+    if (att_ids_base.size >= 2) or (any_pbc_m and (att_ids_base.size >= 1)):
+      att_xyz_base = np.array([cps[i]['xyz'] for i in att_ids_base], dtype=np.float64)
+      bcp_xyz_base = np.array([c['xyz'] for c in cps if (c['type'] == 'BCP')], dtype=np.float64)
+      if any_pbc_m and (bcp_xyz_base.shape[0] > 0):
+        bcp_xyz, _ = _expand_periodic_targets(bcp_xyz_base, field=field, max_shell=1, box_spec=box_spec)
+      else:
+        bcp_xyz = bcp_xyz_base
+      r_trap_base = (
+        np.clip(0.45 * np.min(np.linalg.norm(att_xyz_base[:, None, :] - bcp_xyz[None, :, :], axis=2), axis=1), 0.16, 0.36)
+        if (bcp_xyz.shape[0] > 0) else np.full(att_xyz_base.shape[0], 0.25, dtype=np.float64)
       )
+      if any_pbc_m:
+        att_xyz, att_ids, r_trap = _expand_periodic_targets(
+          att_xyz_base, att_ids_base, extras=r_trap_base, field=field, max_shell=1, box_spec=box_spec
+        )
+      else:
+        att_xyz, att_ids, r_trap = (att_xyz_base, att_ids_base, r_trap_base)
       r_trap2 = r_trap * r_trap
       has_g3d = (rho_3d is not None) and (box_spec is not None)
-      grad_flat = _build_4th_order_grad_flat(rho_3d, box_spec['J']) if has_g3d else None
+      grad_flat = _build_4th_order_grad_flat(rho_3d, box_spec['J'], pbc=pbc_m) if has_g3d else None
       rho_shape = rho_3d.shape if has_g3d else None
       n_an_adapt = 62 if has_g3d else 68
 
@@ -4646,6 +6647,7 @@ def _merge_coinciding_ias_surfaces(field, cps, surfaces, rho_3d=None, box_spec=N
             assigned[active] = fn_climb_g3d(
               cur, grad_flat, box_spec['r0'], box_spec['J'],
               rho_shape[0], rho_shape[1], rho_shape[2],
+              bool(pbc_m[0]), bool(pbc_m[1]), bool(pbc_m[2]),
               att_xyz, att_ids, r_trap2, 65
             )
           else:
@@ -5339,27 +7341,51 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
     return (ga, b_map)
 
   _emit_progress(progress_fn, 'Partitioning atomic basins: 1/{0} ...'.format(att_ids.size))
-  att_xyz = np.array([cps[i]['xyz'] for i in att_ids], dtype=np.float64)
-  bcp_xyz = np.array([cp['xyz'] for cp in cps if cp['type'] == 'BCP'], dtype=np.float64)
-  if (bcp_xyz.shape[0] > 0):
-    d_bcp = np.min(np.linalg.norm(att_xyz[:, None, :] - bcp_xyz[None, :, :], axis=2), axis=1)
+  any_pbc_p, pbc_p, _, _, _, ushape_p, _ = _field_pbc_info(field, box_spec=box_spec)
+  rho_orig_shape = (nx, ny, nz)
+  if any_pbc_p:
+    ux = int(ushape_p[0]) if pbc_p[0] else nx
+    uy = int(ushape_p[1]) if pbc_p[1] else ny
+    uz = int(ushape_p[2]) if pbc_p[2] else nz
+    rho_work = rho_3d[:ux, :uy, :uz]
+    nx, ny, nz = (ux, uy, uz)
   else:
-    dm_aa = np.linalg.norm(att_xyz[:, None, :] - att_xyz[None, :, :], axis=2)
+    rho_work = rho_3d
+
+  att_xyz_base = np.array([cps[i]['xyz'] for i in att_ids], dtype=np.float64)
+  bcp_xyz_base = np.array([cp['xyz'] for cp in cps if cp['type'] == 'BCP'], dtype=np.float64)
+  if any_pbc_p and (bcp_xyz_base.shape[0] > 0):
+    bcp_xyz, _ = _expand_periodic_targets(bcp_xyz_base, field=field, max_shell=1, box_spec=box_spec)
+  else:
+    bcp_xyz = bcp_xyz_base
+  if (bcp_xyz.shape[0] > 0):
+    d_bcp = np.min(np.linalg.norm(att_xyz_base[:, None, :] - bcp_xyz[None, :, :], axis=2), axis=1)
+  else:
+    dm_aa = np.linalg.norm(att_xyz_base[:, None, :] - att_xyz_base[None, :, :], axis=2)
     np.fill_diagonal(dm_aa, np.inf)
     d_bcp = 0.45 * np.min(dm_aa, axis=1)
-  r_trap = np.maximum(0.38, 0.82 * d_bcp)
+  r_trap_base = np.maximum(0.38, 0.82 * d_bcp)
+  if any_pbc_p:
+    att_xyz, att_ids_exp, r_trap = _expand_periodic_targets(
+      att_xyz_base, att_ids, extras=r_trap_base, field=field, max_shell=1, box_spec=box_spec
+    )
+    _, _, d_bcp_exp = _expand_periodic_targets(
+      att_xyz_base, att_ids, extras=d_bcp, field=field, max_shell=1, box_spec=box_spec
+    )
+  else:
+    att_xyz, att_ids_exp, r_trap, d_bcp_exp = (att_xyz_base, att_ids, r_trap_base, d_bcp)
 
   r0 = box_spec['r0']
   A = box_spec['A']
   J_grid = box_spec['J']
   ntot = nx * ny * nz
 
-  # Pin grid points strictly inside each attractor's BCP-bounded trap ball in index bounding boxes (avoids full-grid meshgrid)
+  # Pin grid points strictly inside each attractor's BCP-bounded trap ball in index bounding boxes
   pinned_3d = np.full((nx, ny, nz), -1, dtype=np.int32)
   j_norms = np.linalg.norm(J_grid, axis=1)
   pinned_d2 = {}
-  for loc_a in range(att_ids.size):
-    aid = int(att_ids[loc_a])
+  for loc_a in range(att_ids_exp.size):
+    aid = int(att_ids_exp[loc_a])
     ac = att_xyz[loc_a]
     rt = float(r_trap[loc_a])
     rt2 = rt * rt
@@ -5387,21 +7413,12 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
           pinned_3d[gi, gj, gk] = aid
           pinned_d2[key_g] = dv
           found_any = True
-    if (not found_any) and (not np.any(pinned_3d == aid)):
-      ci0 = int(np.clip(math.floor(uc[0]), 0, nx - 1))
-      cj0 = int(np.clip(math.floor(uc[1]), 0, ny - 1))
-      ck0 = int(np.clip(math.floor(uc[2]), 0, nz - 1))
-      best_c = (ci0, cj0, ck0)
-      best_cd2 = np.inf
-      for ci in range(ci0, min(nx, ci0 + 2)):
-        for cj in range(cj0, min(ny, cj0 + 2)):
-          for ck in range(ck0, min(nz, ck0 + 2)):
-            px = r0 + A[:, 0] * ci + A[:, 1] * cj + A[:, 2] * ck
-            cd2 = float(np.sum((px - ac) ** 2))
-            if (cd2 < best_cd2):
-              best_cd2 = cd2
-              best_c = (ci, cj, ck)
-      pinned_3d[best_c] = aid
+    if (loc_a < att_ids.size) and (not found_any) and (not np.any(pinned_3d == aid)):
+      uc_w = [float(uc[d]) % float(nx_d) if pbc_p[d] else float(uc[d]) for d, nx_d in enumerate((nx, ny, nz))]
+      ci0 = int(np.clip(math.floor(uc_w[0]), 0, nx - 1))
+      cj0 = int(np.clip(math.floor(uc_w[1]), 0, ny - 1))
+      ck0 = int(np.clip(math.floor(uc_w[2]), 0, nz - 1))
+      pinned_3d[ci0, cj0, ck0] = aid
 
   pinned = pinned_3d.ravel()
   is_pinned_3d = (pinned_3d >= 0)
@@ -5419,18 +7436,38 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
         dist = float(np.linalg.norm(np.dot(A, np.array([di, dj, dk], dtype=np.float64))))
         if (dist <= 1e-12):
           continue
-        si0, si1 = max(0, -di), nx - max(0, di)
-        sj0, sj1 = max(0, -dj), ny - max(0, dj)
-        sk0, sk1 = max(0, -dk), nz - max(0, dk)
-        ti0, ti1 = si0 + di, si1 + di
-        tj0, tj1 = sj0 + dj, sj1 + dj
-        tk0, tk1 = sk0 + dk, sk1 + dk
-        slope = (rho_3d[ti0:ti1, tj0:tj1, tk0:tk1] - rho_3d[si0:si1, sj0:sj1, sk0:sk1]) / dist
-        cur_best = best_slope[si0:si1, sj0:sj1, sk0:sk1]
-        better = (slope > cur_best) & (~is_pinned_3d[si0:si1, sj0:sj1, sk0:sk1])
-        if np.any(better):
-          cur_best[better] = slope[better]
-          parent[si0:si1, sj0:sj1, sk0:sk1][better] = idx_3d[ti0:ti1, tj0:tj1, tk0:tk1][better]
+        if any_pbc_p:
+          rho_nb = rho_work
+          idx_nb = idx_3d
+          valid_m = ~is_pinned_3d
+          for ax_n, d_step, n_ax in ((0, di, nx), (1, dj, ny), (2, dk, nz)):
+            if (d_step == 0):
+              continue
+            rho_nb = np.roll(rho_nb, -d_step, axis=ax_n)
+            idx_nb = np.roll(idx_nb, -d_step, axis=ax_n)
+            if (not pbc_p[ax_n]):
+              sl_inv = [slice(None), slice(None), slice(None)]
+              sl_inv[ax_n] = (n_ax - 1) if (d_step > 0) else 0
+              valid_m = valid_m.copy()
+              valid_m[tuple(sl_inv)] = False
+          slope = (rho_nb - rho_work) / dist
+          better = (slope > best_slope) & valid_m
+          if np.any(better):
+            best_slope[better] = slope[better]
+            parent[better] = idx_nb[better]
+        else:
+          si0, si1 = max(0, -di), nx - max(0, di)
+          sj0, sj1 = max(0, -dj), ny - max(0, dj)
+          sk0, sk1 = max(0, -dk), nz - max(0, dk)
+          ti0, ti1 = si0 + di, si1 + di
+          tj0, tj1 = sj0 + dj, sj1 + dj
+          tk0, tk1 = sk0 + dk, sk1 + dk
+          slope = (rho_work[ti0:ti1, tj0:tj1, tk0:tk1] - rho_work[si0:si1, sj0:sj1, sk0:sk1]) / dist
+          cur_best = best_slope[si0:si1, sj0:sj1, sk0:sk1]
+          better = (slope > cur_best) & (~is_pinned_3d[si0:si1, sj0:sj1, sk0:sk1])
+          if np.any(better):
+            cur_best[better] = slope[better]
+            parent[si0:si1, sj0:sj1, sk0:sk1][better] = idx_3d[ti0:ti1, tj0:tj1, tk0:tk1][better]
 
   p_flat = parent.ravel()
   for _ in range(14):
@@ -5440,40 +7477,13 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
     p_flat = p_next
 
   # Build 4th-order grid gradient for fast continuous RK2 basin-boundary refinement
-  gu = np.empty((nx, ny, nz, 3), dtype=np.float64)
-  if (nx >= 5):
-    gu[2:-2, :, :, 0] = (-rho_3d[4:, :, :] + 8.0 * rho_3d[3:-1, :, :] - 8.0 * rho_3d[1:-3, :, :] + rho_3d[:-4, :, :]) / 12.0
-    gu[1, :, :, 0] = 0.5 * (rho_3d[2, :, :] - rho_3d[0, :, :])
-    gu[-2, :, :, 0] = 0.5 * (rho_3d[-1, :, :] - rho_3d[-3, :, :])
-  elif (nx >= 3):
-    gu[1:-1, :, :, 0] = 0.5 * (rho_3d[2:, :, :] - rho_3d[:-2, :, :])
-  gu[0, :, :, 0] = rho_3d[1, :, :] - rho_3d[0, :, :]
-  gu[-1, :, :, 0] = rho_3d[-1, :, :] - rho_3d[-2, :, :]
-
-  if (ny >= 5):
-    gu[:, 2:-2, :, 1] = (-rho_3d[:, 4:, :] + 8.0 * rho_3d[:, 3:-1, :] - 8.0 * rho_3d[:, 1:-3, :] + rho_3d[:, :-4, :]) / 12.0
-    gu[:, 1, :, 1] = 0.5 * (rho_3d[:, 2, :] - rho_3d[:, 0, :])
-    gu[:, -2, :, 1] = 0.5 * (rho_3d[:, -1, :] - rho_3d[:, -3, :])
-  elif (ny >= 3):
-    gu[:, 1:-1, :, 1] = 0.5 * (rho_3d[:, 2:, :] - rho_3d[:, :-2, :])
-  gu[:, 0, :, 1] = rho_3d[:, 1, :] - rho_3d[:, 0, :]
-  gu[:, -1, :, 1] = rho_3d[:, -1, :] - rho_3d[:, -2, :]
-
-  if (nz >= 5):
-    gu[:, :, 2:-2, 2] = (-rho_3d[:, :, 4:] + 8.0 * rho_3d[:, :, 3:-1] - 8.0 * rho_3d[:, :, 1:-3] + rho_3d[:, :, :-4]) / 12.0
-    gu[:, :, 1, 2] = 0.5 * (rho_3d[:, :, 2] - rho_3d[:, :, 0])
-    gu[:, :, -2, 2] = 0.5 * (rho_3d[:, :, -1] - rho_3d[:, :, -3])
-  elif (nz >= 3):
-    gu[:, :, 1:-1, 2] = 0.5 * (rho_3d[:, :, 2:] - rho_3d[:, :, :-2])
-  gu[:, :, 0, 2] = rho_3d[:, :, 1] - rho_3d[:, :, 0]
-  gu[:, :, -1, 2] = rho_3d[:, :, -1] - rho_3d[:, :, -2]
-
-  grad_flat = np.ascontiguousarray(np.dot(gu.reshape(-1, 3), J_grid), dtype=np.float64)
-  s_x = ny * nz
-  s_y = nz
+  grad_flat = _build_4th_order_grad_flat(rho_3d, J_grid, pbc=pbc_p)
+  gnx_c, gny_c, gnz_c = rho_orig_shape
+  s_x = gny_c * gnz_c
+  s_y = gnz_c
   s_xy = s_x + s_y
   att_norm2 = np.sum(att_xyz * att_xyz, axis=1)[None, :]
-  r_trap_trace = np.clip(0.45 * d_bcp, 0.14, 0.35)
+  r_trap_trace = np.clip(0.45 * d_bcp_exp, 0.14, 0.35)
   r_trap_trace2 = r_trap_trace * r_trap_trace
   min_h_p = max(float(np.min(np.linalg.norm(A, axis=0))), 1e-3)
   n_ref_vox = 3 if (min(nx, ny, nz) <= 45) else 2
@@ -5481,13 +7491,13 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
 
   def _interp_g3d(pts_q):
     sc = np.dot(pts_q - r0[None, :], J_grid.T)
-    u = np.clip(sc[:, 0], 0.0, max(0.0, nx - 1.000001))
-    v = np.clip(sc[:, 1], 0.0, max(0.0, ny - 1.000001))
-    w = np.clip(sc[:, 2], 0.0, max(0.0, nz - 1.000001))
-    i0 = np.clip(np.floor(u).astype(np.int32), 0, max(0, nx - 2))
-    j0 = np.clip(np.floor(v).astype(np.int32), 0, max(0, ny - 2))
-    k0 = np.clip(np.floor(w).astype(np.int32), 0, max(0, nz - 2))
-    base = (i0 * ny + j0) * nz + k0
+    u = np.mod(sc[:, 0], float(nx)) if pbc_p[0] else np.clip(sc[:, 0], 0.0, max(0.0, gnx_c - 1.000001))
+    v = np.mod(sc[:, 1], float(ny)) if pbc_p[1] else np.clip(sc[:, 1], 0.0, max(0.0, gny_c - 1.000001))
+    w = np.mod(sc[:, 2], float(nz)) if pbc_p[2] else np.clip(sc[:, 2], 0.0, max(0.0, gnz_c - 1.000001))
+    i0 = np.clip(np.floor(u).astype(np.int32), 0, max(0, gnx_c - 2))
+    j0 = np.clip(np.floor(v).astype(np.int32), 0, max(0, gny_c - 2))
+    k0 = np.clip(np.floor(w).astype(np.int32), 0, max(0, gnz_c - 2))
+    base = (i0 * gny_c + j0) * gnz_c + k0
     tx = (u - i0)[:, None]
     ty = (v - j0)[:, None]
     tz = (w - k0)[:, None]
@@ -5498,6 +7508,45 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
     return (c00 * (1.0 - ty) + c10 * ty) * (1.0 - tz) + (c01 * (1.0 - ty) + c11 * ty) * tz
 
   def _trace_on_g3d(pts_w0, safe_mask=None, ga_lookup=None, max_steps=42):
+    n_pw = pts_w0.shape[0]
+    if (n_pw == 0):
+      return np.zeros(0, dtype=np.int32)
+    hot_g_fns = _get_qtaim_hot_numba_fns()
+    if (hot_g_fns is not None):
+      nb_g3d = hot_g_fns['trace_on_g3d']
+      pts_c = np.ascontiguousarray(pts_w0, dtype=np.float64)
+      r0_c = np.ascontiguousarray(r0, dtype=np.float64)
+      J_c = np.ascontiguousarray(J_grid, dtype=np.float64)
+      att_c = np.ascontiguousarray(att_xyz, dtype=np.float64)
+      ids_c = np.ascontiguousarray(att_ids_exp, dtype=np.int32)
+      rt2_c = np.ascontiguousarray(r_trap_trace2, dtype=np.float64)
+      has_sf = (safe_mask is not None) and (ga_lookup is not None)
+      sm_c = np.ascontiguousarray(safe_mask, dtype=np.bool_) if has_sf else np.empty((0, 0, 0), dtype=np.bool_)
+      ga_c = np.ascontiguousarray(ga_lookup, dtype=np.int32) if has_sf else np.empty((0, 0, 0), dtype=np.int32)
+      out_ass = np.full(n_pw, -1, dtype=np.int32)
+      threads = _config['threads']
+      if (n_pw <= 1024) or (threads <= 1):
+        nb_g3d(
+          pts_c, 0, n_pw, grad_flat, r0_c, J_c,
+          int(nx), int(ny), int(nz), int(gnx_c), int(gny_c), int(gnz_c),
+          bool(pbc_p[0]), bool(pbc_p[1]), bool(pbc_p[2]),
+          att_c, ids_c, rt2_c, bool(has_sf), sm_c, ga_c, float(safe_disp2), int(max_steps), out_ass
+        )
+      else:
+        blk = max(1024, (n_pw + max(1, threads) - 1) // max(1, threads))
+        _run_numpy_slices(
+          n_pw, threads,
+          lambda s0, s1: nb_g3d(
+            pts_c, int(s0), int(s1), grad_flat, r0_c, J_c,
+            int(nx), int(ny), int(nz), int(gnx_c), int(gny_c), int(gnz_c),
+            bool(pbc_p[0]), bool(pbc_p[1]), bool(pbc_p[2]),
+            att_c, ids_c, rt2_c, bool(has_sf), sm_c, ga_c, float(safe_disp2), int(max_steps), out_ass
+          ),
+          interrupt=(bool(interrupt_fn()) if (interrupt_fn is not None) else False),
+          blk=blk, use_blas=False
+        )
+      return out_ass
+
     cur_w = pts_w0.copy()
     ass_w = np.full(pts_w0.shape[0], -1, dtype=np.int32)
     act_w = np.arange(pts_w0.shape[0], dtype=np.int32)
@@ -5511,15 +7560,15 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
       hit = (md2 <= r_trap_trace2[bl])
       done = hit.copy()
       if np.any(hit):
-        ass_w[act_w[hit]] = att_ids[bl[hit]]
+        ass_w[act_w[hit]] = att_ids_exp[bl[hit]]
       if (safe_mask is not None) and (st_i >= 4):
         rem = ~hit
         if np.any(rem):
           disp2 = np.sum((cur_w[rem] - pts_w0[act_w[rem]]) ** 2, axis=1)
           sc = np.dot(cur_w[rem] - r0[None, :], J_grid.T)
-          ir = np.clip(np.rint(sc[:, 0]).astype(np.int32), 0, nx - 1)
-          jr = np.clip(np.rint(sc[:, 1]).astype(np.int32), 0, ny - 1)
-          kr = np.clip(np.rint(sc[:, 2]).astype(np.int32), 0, nz - 1)
+          ir = (np.rint(sc[:, 0]).astype(np.int32) % nx) if pbc_p[0] else np.clip(np.rint(sc[:, 0]).astype(np.int32), 0, nx - 1)
+          jr = (np.rint(sc[:, 1]).astype(np.int32) % ny) if pbc_p[1] else np.clip(np.rint(sc[:, 1]).astype(np.int32), 0, ny - 1)
+          kr = (np.rint(sc[:, 2]).astype(np.int32) % nz) if pbc_p[2] else np.clip(np.rint(sc[:, 2]).astype(np.int32), 0, nz - 1)
           ok_s = (disp2 >= safe_disp2) & safe_mask[ir, jr, kr]
           if np.any(ok_s):
             ri = np.flatnonzero(rem)[ok_s]
@@ -5546,7 +7595,7 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
     if (act_w.size > 0):
       c2 = np.sum(cur_w * cur_w, axis=1, keepdims=True)
       dm2 = np.maximum(0.0, c2 + att_norm2 - 2.0 * np.dot(cur_w, att_xyz.T))
-      ass_w[act_w] = att_ids[np.argmin(dm2, axis=1)]
+      ass_w[act_w] = att_ids_exp[np.argmin(dm2, axis=1)]
     return ass_w
 
   roots, inv = np.unique(p_flat, return_inverse=True)
@@ -5557,10 +7606,10 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
     upts = r0[None, :] + np.dot(np.column_stack([ui, uj, uk]).astype(np.float64), A.T)
     root_att[unpinned] = _trace_on_g3d(upts, max_steps=65)
     if field.is_analytical and (min(nx, ny, nz) <= 45):
-      hi_u = (rho_3d[ui, uj, uk] > 1e-5)
+      hi_u = (rho_work[ui, uj, uk] > 1e-5)
       if np.any(hi_u):
         root_att[unpinned[hi_u]] = _assign_points_to_attractors(
-          field, upts[hi_u], att_xyz, att_ids, max_steps=55, r_trap=r_trap_trace
+          field, upts[hi_u], att_xyz, att_ids_exp, max_steps=55, r_trap=r_trap_trace
         )
 
   grid_att = root_att[inv].reshape(nx, ny, nz)
@@ -5569,29 +7618,36 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
   def _boundary_band(ga_arr, n_layers):
     bm = np.zeros((nx, ny, nz), dtype=np.bool_)
     for ax in range(3):
-      sa = [slice(None)] * 3
-      sb = [slice(None)] * 3
-      sa[ax] = slice(0, -1)
-      sb[ax] = slice(1, None)
-      diff = (ga_arr[tuple(sa)] != ga_arr[tuple(sb)])
-      bm[tuple(sa)] |= diff
-      bm[tuple(sb)] |= diff
-    out_m = bm.copy()
-    for _ in range(n_layers - 1):
-      nb = out_m.copy()
-      for ax in range(3):
+      if pbc_p[ax]:
+        diff_p = (ga_arr != np.roll(ga_arr, -1, axis=ax))
+        bm |= diff_p | np.roll(diff_p, 1, axis=ax)
+      else:
         sa = [slice(None)] * 3
         sb = [slice(None)] * 3
         sa[ax] = slice(0, -1)
         sb[ax] = slice(1, None)
-        nb[tuple(sa)] |= out_m[tuple(sb)]
-        nb[tuple(sb)] |= out_m[tuple(sa)]
+        diff = (ga_arr[tuple(sa)] != ga_arr[tuple(sb)])
+        bm[tuple(sa)] |= diff
+        bm[tuple(sb)] |= diff
+    out_m = bm.copy()
+    for _ in range(n_layers - 1):
+      nb = out_m.copy()
+      for ax in range(3):
+        if pbc_p[ax]:
+          nb |= np.roll(out_m, -1, axis=ax) | np.roll(out_m, 1, axis=ax)
+        else:
+          sa = [slice(None)] * 3
+          sb = [slice(None)] * 3
+          sa[ax] = slice(0, -1)
+          sb[ax] = slice(1, None)
+          nb[tuple(sa)] |= out_m[tuple(sb)]
+          nb[tuple(sb)] |= out_m[tuple(sa)]
       out_m = nb
     return out_m
 
   bmask_wide = _boundary_band(grid_att, n_ref_vox)
   safe_interior = (~_boundary_band(grid_att, n_ref_vox + 1)) & (grid_att >= 0)
-  bmask_wide &= (rho_3d > 1e-6) & (~is_pinned_3d)
+  bmask_wide &= (rho_work > 1e-6) & (~is_pinned_3d)
   bi, bj, bk = np.nonzero(bmask_wide)
   if (bi.size > 0) and (not (interrupt_fn and interrupt_fn())):
     _emit_progress(progress_fn, 'Refining basin boundaries on grid ({0} pts) ...'.format(bi.size))
@@ -5602,14 +7658,19 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
 
     # Stage 3: 2-voxel analytical RK2 polish on coarse grids down to low isodensities (rho > 1e-5)
     if field.is_analytical and (min(nx, ny, nz) <= 45) and (not (interrupt_fn and interrupt_fn())):
-      bmask_thin = _boundary_band(grid_att, 2) & (rho_3d > 1e-5) & (~is_pinned_3d)
+      bmask_thin = _boundary_band(grid_att, 2) & (rho_work > 1e-5) & (~is_pinned_3d)
       ti, tj, tk = np.nonzero(bmask_thin)
       if (ti.size > 0):
         tcur = r0[None, :] + np.dot(np.column_stack([ti, tj, tk]).astype(np.float64), A.T)
         grid_att[ti, tj, tk] = _assign_points_to_attractors(
-          field, tcur, att_xyz, att_ids, max_steps=65,
+          field, tcur, att_xyz, att_ids_exp, max_steps=65,
           grid_att=grid_att, box_spec=box_spec, r_trap=r_trap_trace
         )
+
+  if any_pbc_p and (grid_att.shape != rho_orig_shape):
+    pad_ga = tuple((0, max(0, rho_orig_shape[d] - grid_att.shape[d])) for d in range(3))
+    if any((pw[1] > 0) for pw in pad_ga):
+      grid_att = np.ascontiguousarray(np.pad(grid_att, pad_ga, mode='wrap'), dtype=np.int32)
 
   basin_map = compute_basin_electrons_from_partition(quad_data, grid_att, cps) if (quad_data is not None) else {}
   return (grid_att, basin_map)
@@ -5903,6 +7964,7 @@ from pegamoid.functions import background_color, fix_box, parse_size, qt_to_py, 
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper,
   get_input_type, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
+  clone_translated_actors, set_actor_group_visibility, vtkPeriodicGradientNormalsFilter,
 )
 from pegamoid.widgets import SimpleVTK, ScrollMessageBox
 from pegamoid.dialogs import TakeScreenshot
@@ -6376,6 +8438,12 @@ def _trilinear_interp_grid(vol_3d, box_spec, pts):
   if (pts.shape[0] == 0) or (nx < 2) or (ny < 2) or (nz < 2):
     return np.zeros(pts.shape[0], dtype=np.float64)
   sc = np.dot(pts - box_spec['r0'][None, :], box_spec['J'].T)
+  pbc_t = box_spec.get('pbc')
+  ushape_t = box_spec.get('unique_shape')
+  if pbc_t and (ushape_t is not None) and any(pbc_t):
+    for d_ax in range(3):
+      if pbc_t[d_ax]:
+        sc[:, d_ax] = np.mod(sc[:, d_ax], float(ushape_t[d_ax]))
   x = np.clip(sc[:, 0], 0.0, float(nx - 1))
   y = np.clip(sc[:, 1], 0.0, float(ny - 1))
   z = np.clip(sc[:, 2], 0.0, float(nz - 1))
@@ -6500,7 +8568,12 @@ def build_qtaim_representation_data(cps, visible_cp_types, bond_paths=None, ring
   ):
     if (not p_list):
       continue
-    polys = [p['points'] for p in p_list if (p.get('points') is not None) and (len(p['points']) >= 2)]
+    polys = [
+      seg
+      for p in p_list
+      for seg in (p.get('segments') or ([p['points']] if (p.get('points') is not None) else ()))
+      if (seg is not None) and (len(seg) >= 2)
+    ]
     if (not polys):
       continue
     pd_lines = _polyline_list_to_polydata(polys)
@@ -6629,6 +8702,9 @@ def _assign_points_to_attractors(field, pts, att_xyz, att_global_ids, max_steps=
     gnx, gny, gnz = grid_att.shape
     gr0 = box_spec['r0']
     gJ = box_spec['J']
+    gpbc = box_spec.get('pbc') or (False, False, False)
+    gushape = box_spec.get('unique_shape')
+    g_any_pbc = bool(any(gpbc) and (gushape is not None))
 
   for step_i in range(max_steps):
     if (active.size == 0):
@@ -6647,6 +8723,10 @@ def _assign_points_to_attractors(field, pts, att_xyz, att_global_ids, max_steps=
       if np.any(rem):
         disp = np.linalg.norm(cur[rem] - pts0[active[rem]], axis=1)
         sc = np.dot(cur[rem] - gr0[None, :], gJ.T)
+        if g_any_pbc:
+          for d_ax in range(3):
+            if gpbc[d_ax]:
+              sc[:, d_ax] = np.mod(sc[:, d_ax], float(gushape[d_ax]))
         in_b = (
           (sc[:, 0] >= 0.0) & (sc[:, 0] <= gnx - 1.001) &
           (sc[:, 1] >= 0.0) & (sc[:, 1] <= gny - 1.001) &
@@ -6698,6 +8778,10 @@ def _assign_points_to_attractors(field, pts, att_xyz, att_global_ids, max_steps=
   if (active.size > 0):
     if has_ga:
       sc = np.dot(cur - gr0[None, :], gJ.T)
+      if g_any_pbc:
+        for d_ax in range(3):
+          if gpbc[d_ax]:
+            sc[:, d_ax] = np.mod(sc[:, d_ax], float(gushape[d_ax]))
       ir = np.clip(np.rint(sc[:, 0]).astype(np.int32), 0, gnx - 1)
       jr = np.clip(np.rint(sc[:, 1]).astype(np.int32), 0, gny - 1)
       kr = np.clip(np.rint(sc[:, 2]).astype(np.int32), 0, gnz - 1)
@@ -6957,51 +9041,42 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
     pd_out = _build_polydata_with_normals(V_all, F_out, normals_arr=N_all) if (F_out.shape[0] > 0) else None
     return (pd_in, pd_out, None)
 
-  att_global_ids = np.array([i for i, _ in att_entries], dtype=np.int32)
-  att_xyz = np.array([xyz for _, xyz in att_entries], dtype=np.float64)
-  bcp_xyz = np.array([cp['xyz'] for cp in cps if cp['type'] == 'BCP'], dtype=np.float64)
-  non_att_xyz = np.array([cp['xyz'] for cp in cps if cp['type'] not in ('NCP', 'NNA')], dtype=np.float64)
+  any_pbc_sp, pbc_sp, _, _, _, ushape_sp, L_sp = _field_pbc_info(field, box_spec=box_spec)
+  att_global_base = np.array([i for i, _ in att_entries], dtype=np.int32)
+  att_xyz_base = np.array([xyz for _, xyz in att_entries], dtype=np.float64)
+  bcp_xyz_base = np.array([cp['xyz'] for cp in cps if cp['type'] == 'BCP'], dtype=np.float64)
+  non_att_xyz_base = np.array([cp['xyz'] for cp in cps if cp['type'] not in ('NCP', 'NNA')], dtype=np.float64)
+  if any_pbc_sp:
+    bcp_xyz = _expand_periodic_targets(bcp_xyz_base, field=field, max_shell=1, box_spec=box_spec)[0] if (bcp_xyz_base.shape[0] > 0) else bcp_xyz_base
+    non_att_xyz = _expand_periodic_targets(non_att_xyz_base, field=field, max_shell=1, box_spec=box_spec)[0] if (non_att_xyz_base.shape[0] > 0) else non_att_xyz_base
+  else:
+    bcp_xyz = bcp_xyz_base
+    non_att_xyz = non_att_xyz_base
   if (bcp_xyz.shape[0] > 0):
-    d_min_bcp = np.min(np.linalg.norm(att_xyz[:, None, :] - bcp_xyz[None, :, :], axis=2), axis=1)
-    r_trap = np.clip(0.45 * d_min_bcp, 0.14, 0.35)
-  elif (att_xyz.shape[0] > 1):
-    dm_aa = np.linalg.norm(att_xyz[:, None, :] - att_xyz[None, :, :], axis=2)
+    d_min_bcp = np.min(np.linalg.norm(att_xyz_base[:, None, :] - bcp_xyz[None, :, :], axis=2), axis=1)
+    r_trap_base = np.clip(0.45 * d_min_bcp, 0.14, 0.35)
+  elif (att_xyz_base.shape[0] > 1):
+    dm_aa = np.linalg.norm(att_xyz_base[:, None, :] - att_xyz_base[None, :, :], axis=2)
     np.fill_diagonal(dm_aa, np.inf)
-    r_trap = np.clip(0.18 * np.min(dm_aa, axis=1), 0.14, 0.34 if field.is_analytical else 0.40)
+    r_trap_base = np.clip(0.18 * np.min(dm_aa, axis=1), 0.14, 0.34 if field.is_analytical else 0.40)
   else:
-    r_trap = np.full(att_xyz.shape[0], 0.30, dtype=np.float64)
+    r_trap_base = np.full(att_xyz_base.shape[0], 0.30, dtype=np.float64)
   if (non_att_xyz.shape[0] > 0):
-    d_min_crit = np.min(np.linalg.norm(att_xyz[:, None, :] - non_att_xyz[None, :, :], axis=2), axis=1)
-    r_core = np.maximum(r_trap, np.clip(0.68 * d_min_crit, 0.16, 0.88))
+    d_min_crit = np.min(np.linalg.norm(att_xyz_base[:, None, :] - non_att_xyz[None, :, :], axis=2), axis=1)
+    r_core_base = np.maximum(r_trap_base, np.clip(0.68 * d_min_crit, 0.16, 0.88))
   else:
-    r_core = r_trap.copy()
+    r_core_base = r_trap_base.copy()
+  if any_pbc_sp:
+    att_xyz, att_global_ids, r_trap = _expand_periodic_targets(
+      att_xyz_base, att_global_base, extras=r_trap_base, field=field, max_shell=1, box_spec=box_spec
+    )
+    _, _, r_core = _expand_periodic_targets(
+      att_xyz_base, att_global_base, extras=r_core_base, field=field, max_shell=1, box_spec=box_spec
+    )
+  else:
+    att_xyz, att_global_ids, r_trap, r_core = (att_xyz_base, att_global_base, r_trap_base, r_core_base)
 
   # Build or reuse OBB locator strictly for target_cp_idx's own bounding IAS patches (never unrelated sheets or outer fins)
-  t_sheets = None
-  other_merged_sheets = None
-  merge_eps_eff = None
-  is_merged_ias = bool(basin_surfaces) and any(('att_indices' in s) for s in basin_surfaces)
-  if basin_surfaces:
-    if is_merged_ias:
-      t_sheets = [s for s in basin_surfaces if (t_id in s.get('att_indices', ()))]
-      other_merged_sheets = [s for s in basin_surfaces if (t_id not in s.get('att_indices', ()))]
-      for s in basin_surfaces:
-        if ('merge_eps' in s) and (s['merge_eps'] is not None):
-          merge_eps_eff = float(s['merge_eps'])
-          break
-      if (merge_eps_eff is None):
-        merge_eps_eff = 0.022
-    else:
-      t_sheets = list(basin_surfaces)
-
-  obb_use = target_ias_obb
-  if (obb_use is None) and basin_surfaces:
-    if t_sheets:
-      obb_use = _build_ias_obb_locator(t_sheets)
-    elif (not is_merged_ias):
-      obb_use = ias_obb if (ias_obb is not None) else _build_ias_obb_locator(basin_surfaces)
-
-  # Fast spatial distance fields to target_cp_idx's IAS patches (and non-target merged patches)
   med_edge0 = float(np.median(np.linalg.norm(V[F[:, 1]] - V[F[:, 0]], axis=1))) if (F.shape[0] > 0) else 0.35
   if has_ga:
     step_norms0 = np.linalg.norm(box_spec['A'], axis=0)
@@ -7011,6 +9086,65 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
     min_h = med_edge0
     max_h = med_edge0
   ias_band_rad = max(0.95, 2.2 * med_edge0, 1.25 * max_h)
+
+  def _expand_sheets_periodic_bbox(sheet_list, pad_rad):
+    if (not any_pbc_sp) or (L_sp is None) or (not sheet_list):
+      return sheet_list
+    vmin_p = V.min(axis=0) - pad_rad
+    vmax_p = V.max(axis=0) + pad_rad
+    s_meta = []
+    for s in sheet_list:
+      Vs, Fs = s['vertices'], s['triangles']
+      if (Vs.shape[0] > 0) and (Fs.shape[0] > 0):
+        s_meta.append((s, Vs, Fs, Vs.min(axis=0), Vs.max(axis=0)))
+    if (not s_meta):
+      return sheet_list
+    rx = (-1, 0, 1) if pbc_sp[0] else (0,)
+    ry = (-1, 0, 1) if pbc_sp[1] else (0,)
+    rz = (-1, 0, 1) if pbc_sp[2] else (0,)
+    out_sh = list(sheet_list)
+    for sx in rx:
+      for sy in ry:
+        for sz in rz:
+          if (sx == 0) and (sy == 0) and (sz == 0):
+            continue
+          sh_v = sx * L_sp[:, 0] + sy * L_sp[:, 1] + sz * L_sp[:, 2]
+          for _, Vs, Fs, b0, b1 in s_meta:
+            if np.all(((b1 + sh_v) >= vmin_p) & ((b0 + sh_v) <= vmax_p)):
+              out_sh.append({'vertices': Vs + sh_v[None, :], 'triangles': Fs})
+    return out_sh
+
+  t_sheets = None
+  other_merged_sheets = None
+  merge_eps_eff = None
+  has_ias_att = bool(basin_surfaces) and any(('att_indices' in s) for s in basin_surfaces)
+  is_merged_ias = has_ias_att and any((s.get('merge_eps') is not None) for s in basin_surfaces)
+  if basin_surfaces:
+    if has_ias_att:
+      t_sheets = [s for s in basin_surfaces if (t_id in s.get('att_indices', ()))]
+      if is_merged_ias:
+        other_merged_sheets = [s for s in basin_surfaces if (t_id not in s.get('att_indices', ()))]
+        for s in basin_surfaces:
+          if ('merge_eps' in s) and (s['merge_eps'] is not None):
+            merge_eps_eff = float(s['merge_eps'])
+            break
+        if (merge_eps_eff is None):
+          merge_eps_eff = 0.022
+    else:
+      t_sheets = list(basin_surfaces)
+
+  if any_pbc_sp and t_sheets:
+    t_sheets = _expand_sheets_periodic_bbox(t_sheets, ias_band_rad)
+  if any_pbc_sp and is_merged_ias and other_merged_sheets:
+    other_merged_sheets = _expand_sheets_periodic_bbox(other_merged_sheets, max(2.0 * float(merge_eps_eff or 0.022), 0.12))
+
+  obb_use = None if (any_pbc_sp and t_sheets) else target_ias_obb
+  if (obb_use is None) and basin_surfaces:
+    if t_sheets:
+      obb_use = _build_ias_obb_locator(t_sheets)
+    elif (not has_ias_att):
+      obb_use = ias_obb if (ias_obb is not None) else _build_ias_obb_locator(basin_surfaces)
+
   fn_build_ts, fn_closest_ts, _, _ = _get_ias_merge_backends()
   dummy_n = np.array([[1.0, 0.0, 0.0]], dtype=np.float64)
 
@@ -7080,6 +9214,13 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
         nd[tuple(sb)] |= dil[tuple(sa)]
         ne[tuple(sa)] &= ero[tuple(sb)]
         ne[tuple(sb)] &= ero[tuple(sa)]
+        if any_pbc_sp and pbc_sp[ax]:
+          s0_p, sN_p = [slice(None)] * 3, [slice(None)] * 3
+          s0_p[ax], sN_p[ax] = 0, -1
+          nd[tuple(s0_p)] |= nd[tuple(sN_p)]
+          nd[tuple(sN_p)] = nd[tuple(s0_p)]
+          ne[tuple(s0_p)] &= ne[tuple(sN_p)]
+          ne[tuple(sN_p)] = ne[tuple(s0_p)]
       dil, ero = nd, ne
     dil_wide = dil.copy()
     for ax in range(3):
@@ -7089,6 +9230,11 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
       sb[ax] = slice(1, None)
       dil_wide[tuple(sa)] |= dil[tuple(sb)]
       dil_wide[tuple(sb)] |= dil[tuple(sa)]
+      if any_pbc_sp and pbc_sp[ax]:
+        s0_p, sN_p = [slice(None)] * 3, [slice(None)] * 3
+        s0_p[ax], sN_p[ax] = 0, -1
+        dil_wide[tuple(s0_p)] |= dil_wide[tuple(sN_p)]
+        dil_wide[tuple(sN_p)] = dil_wide[tuple(s0_p)]
 
     has_r3d = (rho_3d is not None) and (rho_3d.shape == grid_att.shape)
     if (nx >= 2) and (ny >= 2) and (nz >= 2):
@@ -7137,6 +9283,10 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
       if (cell_cert is None):
         return np.full(pts.shape[0], -1, dtype=np.int32)
       sc = np.dot(pts - box_spec['r0'][None, :], box_spec['J'].T)
+      if any_pbc_sp:
+        for d_ax in range(3):
+          if pbc_sp[d_ax]:
+            sc[:, d_ax] = np.mod(sc[:, d_ax], float(ushape_sp[d_ax]))
       ib = (
         (sc[:, 0] >= 0.0) & (sc[:, 0] <= nx - 1.001) &
         (sc[:, 1] >= 0.0) & (sc[:, 1] <= ny - 1.001) &
@@ -7150,6 +9300,10 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
 
     def _voxel_masks(pts):
       sc = np.dot(pts - box_spec['r0'][None, :], box_spec['J'].T)
+      if any_pbc_sp:
+        for d_ax in range(3):
+          if pbc_sp[d_ax]:
+            sc[:, d_ax] = np.mod(sc[:, d_ax], float(ushape_sp[d_ax]))
       ib = (
         (sc[:, 0] >= 0.0) & (sc[:, 0] <= nx - 1.001) &
         (sc[:, 1] >= 0.0) & (sc[:, 1] <= ny - 1.001) &
@@ -7175,20 +9329,52 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
   safe_cert_ias = max(0.38, 0.70 * max_h)
 
   r_trap2 = r_trap * r_trap
+  att_xyz_c = np.ascontiguousarray(att_xyz, dtype=np.float64)
+  att_norm2_sp = np.sum(att_xyz_c * att_xyz_c, axis=1)[None, :]
+  att_ids_c = np.ascontiguousarray(att_global_ids, dtype=np.int32)
+  r_trap2_c = np.ascontiguousarray(r_trap2, dtype=np.float64)
+  r_core_c = np.ascontiguousarray(r_core, dtype=np.float64)
+  hot_sp_fns = _get_qtaim_hot_numba_fns() if isinstance(field, SplineGridDensityField) else None
 
   def _trace_attractors(pts, max_steps=64):
-    pts_in = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    pts_in = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
     n_p = pts_in.shape[0]
     if (n_p == 0):
       return np.zeros(0, dtype=np.int32)
+    if (hot_sp_fns is not None):
+      nb_att = hot_sp_fns['trace_spline_attractors']
+      r0_c = np.ascontiguousarray(field.r0, dtype=np.float64)
+      J_c = np.ascontiguousarray(field.J, dtype=np.float64)
+      fnx, fny, fnz = int(field.ngrid[0]), int(field.ngrid[1]), int(field.ngrid[2])
+      fpx, fpy, fpz = bool(field.pbc[0]), bool(field.pbc[1]), bool(field.pbc[2])
+      out_res = np.full(n_p, -1, dtype=np.int32)
+      threads = _config['threads']
+      if (n_p <= 256) or (threads <= 1):
+        nb_att(
+          pts_in, 0, n_p,
+          field.coeffs, r0_c, J_c, fnx, fny, fnz, fpx, fpy, fpz, bool(field._use_log), float(field._eps0),
+          att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), out_res
+        )
+      else:
+        blk = max(256, (n_p + max(1, threads) - 1) // max(1, threads))
+        _run_numpy_slices(
+          n_p, threads,
+          lambda s0, s1: nb_att(
+            pts_in, int(s0), int(s1),
+            field.coeffs, r0_c, J_c, fnx, fny, fnz, fpx, fpy, fpz, bool(field._use_log), float(field._eps0),
+            att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), out_res
+          ),
+          blk=blk, use_blas=False
+        )
+      return out_res
+
     cur = pts_in.copy()
     res = np.full(n_p, -1, dtype=np.int32)
     act = np.arange(n_p, dtype=np.int32)
     for step_i in range(max_steps):
       if (act.size == 0):
         break
-      diff_a = cur[:, None, :] - att_xyz[None, :, :]
-      d2_mat = np.sum(diff_a * diff_a, axis=2)
+      d2_mat = np.maximum(0.0, np.sum(cur * cur, axis=1, keepdims=True) + att_norm2_sp - 2.0 * np.dot(cur, att_xyz_c.T))
       bl = np.argmin(d2_mat, axis=1)
       md2 = d2_mat[np.arange(act.size), bl]
       hit = (md2 <= r_trap2[bl])
@@ -7261,8 +9447,8 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
       u2 = g2 / np.maximum(np.linalg.norm(g2, axis=1, keepdims=True), 1e-30)
       cur = cur + ds[:, None] * u2
     if (act.size > 0):
-      diff_a = cur[:, None, :] - att_xyz[None, :, :]
-      res[act] = att_global_ids[np.argmin(np.sum(diff_a * diff_a, axis=2), axis=1)]
+      d2_end = np.maximum(0.0, np.sum(cur * cur, axis=1, keepdims=True) + att_norm2_sp - 2.0 * np.dot(cur, att_xyz_c.T))
+      res[act] = att_global_ids[np.argmin(d2_end, axis=1)]
     return res
 
   def _suppress_merged_tail(pts_chk, in_chk, d_ts_chk):
@@ -7303,6 +9489,10 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
     att_v = cached_vert_att.astype(np.int32, copy=True)
   elif has_ga:
     sc0 = np.dot(V - box_spec['r0'][None, :], box_spec['J'].T)
+    if any_pbc_sp:
+      for d_ax in range(3):
+        if pbc_sp[d_ax]:
+          sc0[:, d_ax] = np.mod(sc0[:, d_ax], float(ushape_sp[d_ax]))
     gi0 = np.clip(np.rint(sc0[:, 0]).astype(np.int32), 0, nx - 1)
     gj0 = np.clip(np.rint(sc0[:, 1]).astype(np.int32), 0, ny - 1)
     gk0 = np.clip(np.rint(sc0[:, 2]).astype(np.int32), 0, nz - 1)
@@ -7959,7 +10149,12 @@ class QTAIMWorker(QThread):
       if self.need_laplacian_grid and (self.box_spec is not None):
         if self.num_laplacian and (self.grid_info is not None) and (self.grid_info.get('rho_3d') is not None):
           self._emit_progress_msg('Computing numerical Laplacian ...')
-          lapl_3d = compute_numerical_laplacian_3d(self.grid_info['rho_3d'], self.box_spec['A'])
+          lapl_3d = compute_numerical_laplacian_3d(
+            self.grid_info['rho_3d'],
+            self.box_spec['A'],
+            pbc=self.box_spec.get('pbc', (False, False, False)),
+            unique_shape=self.box_spec.get('unique_shape'),
+          )
           lapl_flat = lapl_3d.flatten('F')
           lapl_is_num = True
         else:
@@ -8252,6 +10447,21 @@ class QTAIMWindow(QMainWindow):
     self._cage_path_actors = []  # list of (rcp_idx, ccp_idx, vtkActor, vtkTubeFilter)
     self._basin_actors = []      # list of (bcp_idx, vtkActor, vtkPolyData, vtkClipPolyData, vtkPolyDataMapper)
     self.selected_cp_idx = None
+    self._selected_cp_shift = np.zeros(3, dtype=np.float64)
+
+    # Periodic multi-cell state & shared-mapper clone lists
+    self._cell_counts = (1, 1, 1)
+    self._built_clone_counts = (1, 1, 1)
+    self._surface_clones = []
+    self._surf_highlight_clones = []
+    self._surf_rest_clones = []
+    self._laplacian_clones = []
+    self._gradient_clones = []
+    self._cp_actor_clones = []   # list of (cp_idx, vtkActor)
+    self._bond_path_clones = []
+    self._ring_path_clones = []
+    self._cage_path_clones = []
+    self._basin_actor_clones = []
 
     # Configure non-collapsible, detachable bottom optionsDock and separate tableDock (off by default)
     self.optionsDock.setObjectName('Options')
@@ -8311,6 +10521,8 @@ class QTAIMWindow(QMainWindow):
     self.gradDirectionGroup.setId(self.gradDownButton, vtk.vtkStreamTracer.BACKWARD)
     self.gradDirectionGroup.setId(self.gradBothButton, vtk.vtkStreamTracer.BOTH)
     self.gradDirectionGroup.setId(self.gradUpButton, vtk.vtkStreamTracer.FORWARD)
+
+    self.cellsGroup.hide()
 
     self._init_vtk(initialize_gl=False)
     self._connect_signals()
@@ -8461,6 +10673,9 @@ class QTAIMWindow(QMainWindow):
       self._rebuild_or_update_gradient(render=False)
     if (self.qtaim_state is not None):
       self._sync_qtaim_actors_and_visibility()
+    if (self._cell_counts != self._built_clone_counts):
+      self._rebuild_periodic_clones()
+    self._update_periodic_ui_state()
     self._update_summary_labels()
 
     if self.tableButton.isChecked() and (not self.tableDock.isVisible()):
@@ -8533,22 +10748,32 @@ class QTAIMWindow(QMainWindow):
           self.axisWidget = None
 
         self._cp_actors = []
+        self._cp_actor_clones = []
         self._cp_label_actor = None
         self._highlight_actor = None
         self._highlight_transform = None
         self._bond_path_actors = []
+        self._bond_path_clones = []
         self._ring_path_actors = []
+        self._ring_path_clones = []
         self._cage_path_actors = []
+        self._cage_path_clones = []
         self._basin_actors = []
+        self._basin_actor_clones = []
         self._surf_highlight_actor = None
+        self._surf_highlight_clones = []
         self._surf_rest_actor = None
+        self._surf_rest_clones = []
         self._surf_split_built_key = None
         self._surf_normals_filter = None
         self.surface = None
+        self._surface_clones = []
         self.laplacian_surface = None
+        self._laplacian_clones = []
         self._lapl_lut = None
         self._built_sec_field_img_id = None
         self.gradient = None
+        self._gradient_clones = []
         self._grad_built_sig = None
         self._panel_actor = None
         self._built_cps_id = None
@@ -8556,6 +10781,7 @@ class QTAIMWindow(QMainWindow):
         self._built_rp_id = None
         self._built_cp_id = None
         self._built_basins_id = None
+        self._built_clone_counts = (1, 1, 1)
 
         w = self.vtkWidget
         self.vtkWidget = None
@@ -8632,9 +10858,13 @@ class QTAIMWindow(QMainWindow):
     self.decMoreOpacShortcut = QShortcut(QKeySequence('Shift+T'), self)
     self.decMoreOpacShortcut.activated.connect(partial(self.step_opacity, -1, True))
 
-    # Top bar: state-specific density selector, accuracy preset, recompute, CP table
+    # Top bar: state-specific density selector, accuracy preset, periodic cells, recompute, CP table
     self.densityCombo.currentIndexChanged.connect(self._on_density_combo_changed)
     self.accuracyCombo.currentIndexChanged.connect(self._on_accuracy_combo_changed)
+    self.cellsABox.valueChanged.connect(self._on_cells_spin_changed)
+    self.cellsBBox.valueChanged.connect(self._on_cells_spin_changed)
+    self.cellsCBox.valueChanged.connect(self._on_cells_spin_changed)
+    self.cellsResetButton.clicked.connect(self.reset_cells)
     self.useInMainButton.clicked.connect(self.apply_to_main_window)
     self.recomputeButton.clicked.connect(self.recompute_enabled)
     self.cancelButton.clicked.connect(self.cancel_computation)
@@ -8825,6 +11055,134 @@ class QTAIMWindow(QMainWindow):
 
   def current_accuracy(self):
     return self.accuracyCombo.currentText().split()[0]
+
+  def _is_periodic_grid(self):
+    main = self.parent()
+    return bool((main is not None) and getattr(main, 'isPeriodicGrid', False) and (getattr(main, 'orbitals', None) is not None))
+
+  def _current_cell_translations(self):
+    if (not self._is_periodic_grid()):
+      return [np.zeros(3, dtype=np.float64)]
+    _, t_vecs = self.parent().orbitals.cell_translations(self._cell_counts)
+    return t_vecs
+
+  def _remove_clone_list(self, attr_name):
+    items = getattr(self, attr_name, None) or []
+    if (self.ren is not None):
+      for it in items:
+        act = it[1] if isinstance(it, tuple) else it
+        if (act is not None):
+          self.ren.RemoveActor(act)
+    setattr(self, attr_name, [])
+
+  def _rebuild_single_actor_clones(self, base_actor, attr_name):
+    self._remove_clone_list(attr_name)
+    if (self.ren is None) or (base_actor is None) or (not self._is_periodic_grid()) or (self._cell_counts == (1, 1, 1)):
+      return
+    clones = clone_translated_actors(base_actor, self._current_cell_translations())
+    for act in clones:
+      self.ren.AddActor(act)
+    setattr(self, attr_name, clones)
+
+  def _rebuild_qtaim_topo_clones(self):
+    self._remove_clone_list('_cp_actor_clones')
+    self._remove_clone_list('_bond_path_clones')
+    self._remove_clone_list('_ring_path_clones')
+    self._remove_clone_list('_cage_path_clones')
+    self._remove_clone_list('_basin_actor_clones')
+    self._built_clone_counts = self._cell_counts
+    if (self.ren is None) or (not self._is_periodic_grid()) or (self._cell_counts == (1, 1, 1)):
+      return
+    t_vecs = self._current_cell_translations()
+    for cp_idx, act, _, _ in self._cp_actors:
+      for c_act in clone_translated_actors(act, t_vecs):
+        self.ren.AddActor(c_act)
+        self._cp_actor_clones.append((cp_idx, c_act))
+    for _, act, _ in self._bond_path_actors:
+      for c_act in clone_translated_actors(act, t_vecs):
+        self.ren.AddActor(c_act)
+        self._bond_path_clones.append(c_act)
+    for _, _, act, _ in self._ring_path_actors:
+      for c_act in clone_translated_actors(act, t_vecs):
+        self.ren.AddActor(c_act)
+        self._ring_path_clones.append(c_act)
+    for _, _, act, _ in self._cage_path_actors:
+      for c_act in clone_translated_actors(act, t_vecs):
+        self.ren.AddActor(c_act)
+        self._cage_path_clones.append(c_act)
+    for _, act, _, _, _ in self._basin_actors:
+      for c_act in clone_translated_actors(act, t_vecs):
+        self.ren.AddActor(c_act)
+        self._basin_actor_clones.append(c_act)
+
+  def _rebuild_periodic_clones(self):
+    self._rebuild_single_actor_clones(self.surface, '_surface_clones')
+    self._rebuild_single_actor_clones(self._surf_highlight_actor, '_surf_highlight_clones')
+    self._rebuild_single_actor_clones(self._surf_rest_actor, '_surf_rest_clones')
+    self._rebuild_single_actor_clones(self.laplacian_surface, '_laplacian_clones')
+    self._rebuild_single_actor_clones(self.gradient, '_gradient_clones')
+    self._rebuild_qtaim_topo_clones()
+
+  def _update_periodic_ui_state(self):
+    is_per = self._is_periodic_grid()
+    if is_per:
+      pbc = self.parent().orbitals.pbc
+      self.cellsGroup.show()
+      for box, idx, flag in (
+        (self.cellsABox, 0, pbc[0]),
+        (self.cellsBBox, 1, pbc[1]),
+        (self.cellsCBox, 2, pbc[2]),
+      ):
+        box.blockSignals(True)
+        box.setValue(int(self._cell_counts[idx]) if flag else 1)
+        box.setEnabled(bool(flag))
+        box.blockSignals(False)
+      self.cellsResetButton.setEnabled(self._cell_counts != (1, 1, 1))
+    else:
+      self.cellsGroup.hide()
+
+  def _on_cells_spin_changed(self, _val=None):
+    if (not self.ready):
+      return
+    self.set_cell_counts(
+      (self.cellsABox.value(), self.cellsBBox.value(), self.cellsCBox.value()),
+      fit_view=True,
+      sync_main=True,
+    )
+
+  def reset_cells(self):
+    self.set_cell_counts((1, 1, 1), fit_view=True, sync_main=True)
+
+  def set_cell_counts(self, counts, fit_view=True, sync_main=True):
+    if (not self._is_periodic_grid()):
+      norm_counts = (1, 1, 1)
+    else:
+      pbc = self.parent().orbitals.pbc
+      norm_counts = (
+        max(1, min(9, int(counts[0]))) if pbc[0] else 1,
+        max(1, min(9, int(counts[1]))) if pbc[1] else 1,
+        max(1, min(9, int(counts[2]))) if pbc[2] else 1,
+      )
+    changed = (norm_counts != self._cell_counts)
+    self._cell_counts = norm_counts
+    self._update_periodic_ui_state()
+    if (not changed) and (self._built_clone_counts == self._cell_counts):
+      return
+    t_vecs = self._current_cell_translations()
+    if not any(np.allclose(self._selected_cp_shift, tv, atol=1e-6) for tv in t_vecs):
+      self._selected_cp_shift = np.zeros(3, dtype=np.float64)
+    self._rebuild_periodic_clones()
+    self._update_cp_visibility(render=False)
+    self._apply_selection_highlight(render=False, rebuild_surface_patch=False)
+    self._update_summary_labels()
+    if (self.ren is not None) and self.ready:
+      if fit_view:
+        self.reset_camera(restore=False, align=False)
+      else:
+        self.vtk_update()
+    main = self.parent()
+    if sync_main and (main is not None) and hasattr(main, 'set_cell_counts'):
+      main.set_cell_counts(self._cell_counts, fit_view=True, sync_qtaim=False)
 
   def _current_density_choice(self):
     idx = self.densityCombo.currentIndex()
@@ -9091,12 +11449,9 @@ class QTAIMWindow(QMainWindow):
     has_split = show_surf and self._is_attractor_selected() and (
       (self._surf_highlight_actor is not None) or (self._surf_rest_actor is not None)
     )
-    if (self.surface is not None):
-      self.surface.SetVisibility(show_surf and (not has_split))
-    if (self._surf_highlight_actor is not None):
-      self._surf_highlight_actor.SetVisibility(has_split)
-    if (self._surf_rest_actor is not None):
-      self._surf_rest_actor.SetVisibility(has_split)
+    set_actor_group_visibility(self.surface, self._surface_clones, show_surf and (not has_split))
+    set_actor_group_visibility(self._surf_highlight_actor, self._surf_highlight_clones, has_split)
+    set_actor_group_visibility(self._surf_rest_actor, self._surf_rest_clones, has_split)
     if render:
       self.vtk_update()
 
@@ -9194,7 +11549,7 @@ class QTAIMWindow(QMainWindow):
     if self.laplacianBox.isChecked():
       if need_recompute:
         if (self.laplacian_surface is not None):
-          self.laplacian_surface.VisibilityOff()
+          set_actor_group_visibility(self.laplacian_surface, self._laplacian_clones, False)
           self.vtk_update()
         self._ensure_needed_stages()
         return
@@ -9202,10 +11557,11 @@ class QTAIMWindow(QMainWindow):
         self._build_laplacian_surface_actor()
       else:
         self._apply_laplacian_contours(render=False)
-        self.laplacian_surface.SetVisibility(True)
+        set_actor_group_visibility(self.laplacian_surface, self._laplacian_clones, True)
       self.vtk_update()
     else:
       if (self.laplacian_surface is not None) and ((act_img is None) or (self._built_sec_field_img_id != id(act_img))):
+        self._remove_clone_list('_laplacian_clones')
         if (self.ren is not None):
           self.ren.RemoveActor(self.laplacian_surface)
         self.laplacian_surface = None
@@ -9386,7 +11742,7 @@ class QTAIMWindow(QMainWindow):
       if (self.laplacian_surface is None) or (self._built_sec_field_img_id != id(act_img)):
         self._build_laplacian_surface_actor()
     if (self.laplacian_surface is not None):
-      self.laplacian_surface.SetVisibility(bool(checked))
+      set_actor_group_visibility(self.laplacian_surface, self._laplacian_clones, bool(checked))
     self.vtk_update()
 
   def sync_laplacian_texture_from_main(self, render=True):
@@ -9422,6 +11778,7 @@ class QTAIMWindow(QMainWindow):
           pass
 
   def _clear_laplacian_data(self):
+    self._remove_clone_list('_laplacian_clones')
     if (self.laplacian_surface is not None):
       if (self.ren is not None):
         self.ren.RemoveActor(self.laplacian_surface)
@@ -9498,6 +11855,7 @@ class QTAIMWindow(QMainWindow):
     act_img, act_tr, _, act_is_num = self._active_secondary_volume()
     if (self.ren is None) or (act_img is None) or (act_tr is None):
       return
+    self._remove_clone_list('_laplacian_clones')
     if (self.laplacian_surface is not None):
       self.ren.RemoveActor(self.laplacian_surface)
       self.laplacian_surface = None
@@ -9524,19 +11882,38 @@ class QTAIMWindow(QMainWindow):
       self._lapl_lut.SetTableRange(-eps_f, eps_f)
     self._lapl_lut.SetNanColor(1, 1, 1, 1)
 
+    is_per = self._is_periodic_grid()
+    orb_l = getattr(main, 'orbitals', None) if is_per else None
+    pbc_l = orb_l.pbc if (orb_l is not None) else (False, False, False)
+    ushape_l = orb_l.unique_shape if (orb_l is not None) else None
     c = make_image_contour_filter()
     ext = list(act_img.GetExtent())
-    if act_is_num and ((ext[1] - ext[0]) >= 2) and ((ext[3] - ext[2]) >= 2) and ((ext[5] - ext[4]) >= 2):
+    if act_is_num and ((ext[1] - ext[0]) >= 2) and ((ext[3] - ext[2]) >= 2) and ((ext[5] - ext[4]) >= 2) and (not all(pbc_l)):
       voi = vtk.vtkExtractVOI()
       _set_vtk_input(voi, act_img)
-      voi.SetVOI([ext[0] + 1, ext[1] - 1, ext[2] + 1, ext[3] - 1, ext[4] + 1, ext[5] - 1])
+      voi.SetVOI([
+        ext[0] if pbc_l[0] else (ext[0] + 1), ext[1] if pbc_l[0] else (ext[1] - 1),
+        ext[2] if pbc_l[1] else (ext[2] + 1), ext[3] if pbc_l[1] else (ext[3] - 1),
+        ext[4] if pbc_l[2] else (ext[4] + 1), ext[5] if pbc_l[2] else (ext[5] - 1),
+      ])
+      voi.Update()
+      img_for_norm = voi.GetOutput()
       c.SetInputConnection(voi.GetOutputPort())
     else:
+      img_for_norm = act_img
       _set_vtk_input(c, act_img)
+
+    if is_per:
+      pnf = vtkPeriodicGradientNormalsFilter()
+      pnf.SetInputConnection(c.GetOutputPort())
+      pnf.configure(img_for_norm, pbc_l, ushape_l)
+      geom_port = pnf.GetOutputPort()
+    else:
+      geom_port = c.GetOutputPort()
 
     t = vtk.vtkTransformPolyDataFilter()
     t.SetTransform(act_tr)
-    t.SetInputConnection(c.GetOutputPort())
+    t.SetInputConnection(geom_port)
 
     if is_nonneg:
       rv = vtk.vtkReverseSense()
@@ -9581,8 +11958,10 @@ class QTAIMWindow(QMainWindow):
     self._apply_laplacian_contours(render=False)
     self.laplacian_surface.SetVisibility(bool(self.laplacianBox.isChecked()))
     self.ren.AddActor(self.laplacian_surface)
+    self._rebuild_single_actor_clones(self.laplacian_surface, '_laplacian_clones')
 
   def _clear_gradient_actor(self):
+    self._remove_clone_list('_gradient_clones')
     if (self.gradient is not None):
       if (self.ren is not None):
         self.ren.RemoveActor(self.gradient)
@@ -9675,7 +12054,9 @@ class QTAIMWindow(QMainWindow):
     sl.SetMaximumNumberOfSteps(max_steps)
     sl.SetIntegrationDirection(dir_id)
     self._grad_built_sig = (grid_key, line_dens, start_rad, init_step, max_steps, dir_id)
-    self.gradient.SetVisibility(bool(self.gradientBox.isChecked()))
+    vis_g = bool(self.gradientBox.isChecked())
+    self.gradient.SetVisibility(vis_g)
+    self._rebuild_single_actor_clones(self.gradient, '_gradient_clones')
     if render:
       self.vtk_update()
 
@@ -9686,8 +12067,7 @@ class QTAIMWindow(QMainWindow):
         return
       self._rebuild_or_update_gradient(render=True)
     else:
-      if (self.gradient is not None):
-        self.gradient.VisibilityOff()
+      set_actor_group_visibility(self.gradient, self._gradient_clones, False)
       self.vtk_update()
 
   def _on_grad_direction_changed(self, _btn=None):
@@ -9823,13 +12203,22 @@ class QTAIMWindow(QMainWindow):
 
     if (mode == 'Grid'):
       sf_tmp = SplineGridDensityField.from_grid_object(orb, selected_idx=int(key))
-      box_spec = {'r0': sf_tmp.r0, 'A': sf_tmp.A, 'J': sf_tmp.J, 'ngrid': sf_tmp.ngrid}
+      vol_disp = sf_tmp.closed_volume()
+      nx, ny, nz = vol_disp.shape
+      box_spec = {
+        'r0': sf_tmp.r0,
+        'A': sf_tmp.A,
+        'J': sf_tmp.J,
+        'ngrid': (nx, ny, nz),
+        'unique_shape': sf_tmp.ngrid,
+        'pbc': sf_tmp.pbc,
+        'lattice': sf_tmp.lattice,
+      }
       img = vtk.vtkImageData()
-      nx, ny, nz = sf_tmp.ngrid
       img.SetDimensions(nx, ny, nz)
       img.SetOrigin(0.0, 0.0, 0.0)
       img.SetSpacing(1.0, 1.0, 1.0)
-      vtk_arr = numpy_support.numpy_to_vtk(sf_tmp.vol.flatten('F'), deep=True, array_type=vtk.VTK_DOUBLE)
+      vtk_arr = numpy_support.numpy_to_vtk(vol_disp.flatten('F'), deep=True, array_type=vtk.VTK_DOUBLE)
       vtk_arr.SetName('Values')
       img.GetPointData().SetScalars(vtk_arr)
       mat = vtk.vtkMatrix4x4()
@@ -9840,7 +12229,7 @@ class QTAIMWindow(QMainWindow):
           mat.SetElement(r, c, float(sf_tmp.A[r, c]))
       tr = vtk.vtkTransform()
       tr.SetMatrix(mat)
-      return (box_spec, (img, tr, sf_tmp.vol), None)
+      return (box_spec, (img, tr, vol_disp), None)
 
     if (getattr(main, 'xyz', None) is None):
       return (None, None, None)
@@ -9910,6 +12299,10 @@ class QTAIMWindow(QMainWindow):
     self._populated_orb_id = None
     self._density_signature = None
     self._grid_signature = None
+    self._cell_counts = (1, 1, 1)
+    self._built_clone_counts = (1, 1, 1)
+    self._selected_cp_shift = np.zeros(3, dtype=np.float64)
+    self._update_periodic_ui_state()
 
   def purge_disk_cache(self):
     self._state_cache.purge_disk()
@@ -10095,12 +12488,17 @@ class QTAIMWindow(QMainWindow):
       tip_txt += u' (∑ N(Ω) = {0:.4f} e)'.format(sum(st['basin_electrons'].values()))
     self.phLabel.setToolTip(tip_txt)
 
+    is_per = self._is_periodic_grid()
     if (st is not None) and (st.get('cps') is not None):
       c = st['counts']
       ph = st['poincare_hopf']
       nna_str = '+{0} NNA'.format(c['NNA']) if (c['NNA'] > 0) else ''
-      cp_html = u'NCP: <b>{0}</b>{1} &nbsp; BCP: <b>{2}</b> &nbsp; RCP: <b>{3}</b> &nbsp; CCP: <b>{4}</b> &nbsp; (PH = <b>{5}</b>)'.format(
-        c['NCP'], nna_str, c['BCP'], c['RCP'], c['CCP'], ph
+      if is_per:
+        inv_html = u'(Morse = <b>{0}</b>{1})'.format(ph, u' \u2713' if (ph == 0) else '')
+      else:
+        inv_html = u'(PH = <b>{0}</b>{1})'.format(ph, u' \u2713' if (ph == 1) else '')
+      cp_html = u'NCP: <b>{0}</b>{1} &nbsp; BCP: <b>{2}</b> &nbsp; RCP: <b>{3}</b> &nbsp; CCP: <b>{4}</b> &nbsp; {5}'.format(
+        c['NCP'], nna_str, c['BCP'], c['RCP'], c['CCP'], inv_html
       )
       self.phLabel.setText(u'{0} &nbsp;&bull;&nbsp; {1} &nbsp;&bull;&nbsp; {2}'.format(cp_html, iso_html, basin_html))
     else:
@@ -10113,7 +12511,12 @@ class QTAIMWindow(QMainWindow):
         elec_line = 'Electrons: {0:.4f} (integrated: {1})'.format(self._total_electrons, int_str)
       else:
         elec_line = 'Electrons (integrated): {0}'.format(int_str)
-      self.panel.SetInput('{0}\n{1}'.format(self._field_label, elec_line))
+      hdr_lbl = self._field_label
+      if is_per and (self._cell_counts != (1, 1, 1)):
+        hdr_lbl = u'{0} [{1}\u00d7{2}\u00d7{3} cells]'.format(
+          hdr_lbl, self._cell_counts[0], self._cell_counts[1], self._cell_counts[2]
+        )
+      self.panel.SetInput(u'{0}\n{1}'.format(hdr_lbl, elec_line))
 
   def _cancel_active_worker(self):
     if (self._worker is not None):
@@ -10141,10 +12544,15 @@ class QTAIMWindow(QMainWindow):
     self._clear_surface_split_actors(restore_full=False)
     self._clear_laplacian_data()
     self._clear_gradient_actor()
+    self._remove_clone_list('_surface_clones')
     if (self.surface is not None):
       if (self.ren is not None):
         self.ren.RemoveActor(self.surface)
       self.surface = None
+    self._cell_counts = (1, 1, 1)
+    self._built_clone_counts = (1, 1, 1)
+    self._selected_cp_shift = np.zeros(3, dtype=np.float64)
+    self._update_periodic_ui_state()
     self._surf_normals_filter = None
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
@@ -10189,6 +12597,11 @@ class QTAIMWindow(QMainWindow):
 
     self.sync_scene_from_main()
 
+    want_cells = tuple(getattr(main, 'cell_counts', (1, 1, 1))) if self._is_periodic_grid() else (1, 1, 1)
+    cells_changed = (want_cells != self._cell_counts)
+    self._cell_counts = want_cells
+    self._update_periodic_ui_state()
+
     dens_sig = self._compute_density_signature()
     box_spec, ready_grid, pending_eval = self._extract_main_box_and_grid()
     if (box_spec is None):
@@ -10210,6 +12623,7 @@ class QTAIMWindow(QMainWindow):
       self.selected_cp_idx = None
       self._populate_table()
     elif grid_changed and (self.qtaim_state is not None):
+      self._remove_clone_list('_basin_actor_clones')
       if (self.ren is not None):
         for _, act, _, _, _ in self._basin_actors:
           self.ren.RemoveActor(act)
@@ -10253,6 +12667,10 @@ class QTAIMWindow(QMainWindow):
     if dens_changed and (not force_recompute):
       if self._restore_topology_from_cache(dens_sig, box_spec):
         self._populate_table()
+
+    if cells_changed or (self._cell_counts != self._built_clone_counts):
+      self._rebuild_periodic_clones()
+      self._update_cp_visibility(render=False)
 
     self._update_summary_labels()
     self._ensure_needed_stages(pending_eval=pending_eval if (self._density_img is None) else None)
@@ -10334,6 +12752,7 @@ class QTAIMWindow(QMainWindow):
     if (self.ren is None) or (self._density_img is None) or (self._density_transform is None):
       return
     self._clear_surface_split_actors(restore_full=False)
+    self._remove_clone_list('_surface_clones')
     if (self.surface is not None):
       self.ren.RemoveActor(self.surface)
       self.surface = None
@@ -10343,22 +12762,37 @@ class QTAIMWindow(QMainWindow):
     c.SetNumberOfContours(1)
     c.SetValue(0, self._isovalue)
 
+    is_per = self._is_periodic_grid()
+    if is_per:
+      orb = self.parent().orbitals
+      pnf = vtkPeriodicGradientNormalsFilter()
+      pnf.SetInputConnection(c.GetOutputPort())
+      pnf.configure(self._density_img, orb.pbc, orb.unique_shape)
+      geom_port = pnf.GetOutputPort()
+    else:
+      geom_port = c.GetOutputPort()
+
     t = vtk.vtkTransformPolyDataFilter()
     t.SetTransform(self._density_transform)
-    t.SetInputConnection(c.GetOutputPort())
+    t.SetInputConnection(geom_port)
 
     rv = vtk.vtkReverseSense()
     rv.SetInputConnection(t.GetOutputPort())
     rv.SetReverseCells(self._density_transform.GetMatrix().Determinant() < 0)
 
-    nf = vtk.vtkPolyDataNormals()
-    nf.SetInputConnection(rv.GetOutputPort())
-    nf.SplittingOff()
-    nf.ComputePointNormalsOn()
-    self._surf_normals_filter = nf
+    if is_per:
+      self._surf_normals_filter = rv
+      out_port = rv.GetOutputPort()
+    else:
+      nf = vtk.vtkPolyDataNormals()
+      nf.SetInputConnection(rv.GetOutputPort())
+      nf.SplittingOff()
+      nf.ComputePointNormalsOn()
+      self._surf_normals_filter = nf
+      out_port = nf.GetOutputPort()
 
     m = vtk.vtkPolyDataMapper()
-    m.SetInputConnection(nf.GetOutputPort())
+    m.SetInputConnection(out_port)
     m.ScalarVisibilityOff()
 
     self.surface = vtk.vtkActor()
@@ -10366,6 +12800,7 @@ class QTAIMWindow(QMainWindow):
     _apply_sheet_material(self.surface, _DENSITY_SURF_COLOR, self._opacity)
     self.surface.SetVisibility(bool(self.surfaceBox.isChecked()))
     self.ren.AddActor(self.surface)
+    self._rebuild_single_actor_clones(self.surface, '_surface_clones')
 
   def _ensure_needed_stages(self, pending_eval=None):
     main = self.parent()
@@ -10671,6 +13106,8 @@ class QTAIMWindow(QMainWindow):
       self._surf_split_timer.stop()
       self._surf_split_needs_refine = False
     self._surf_split_built_key = None
+    self._remove_clone_list('_surf_highlight_clones')
+    self._remove_clone_list('_surf_rest_clones')
     if (self._surf_highlight_actor is not None):
       if (self.ren is not None):
         self.ren.RemoveActor(self._surf_highlight_actor)
@@ -10680,7 +13117,7 @@ class QTAIMWindow(QMainWindow):
         self.ren.RemoveActor(self._surf_rest_actor)
       self._surf_rest_actor = None
     if restore_full and (self.surface is not None):
-      self.surface.SetVisibility(bool(self.surfaceBox.isChecked()))
+      set_actor_group_visibility(self.surface, self._surface_clones, bool(self.surfaceBox.isChecked()))
 
   def _is_attractor_selected(self):
     st = self.qtaim_state
@@ -10746,6 +13183,8 @@ class QTAIMWindow(QMainWindow):
         _apply_sheet_material(act_out, _DENSITY_SURF_COLOR, max(0.08, 0.45 * self._opacity))
         self.ren.AddActor(act_out)
         self._surf_rest_actor = act_out
+      self._rebuild_single_actor_clones(self._surf_highlight_actor, '_surf_highlight_clones')
+      self._rebuild_single_actor_clones(self._surf_rest_actor, '_surf_rest_clones')
       self._surf_split_built_key = want_split_key
       self._update_surface_visibility_state(render=render)
       return
@@ -10827,6 +13266,8 @@ class QTAIMWindow(QMainWindow):
         self.ren.AddActor(act_out)
         self._surf_rest_actor = act_out
 
+      self._rebuild_single_actor_clones(self._surf_highlight_actor, '_surf_highlight_clones')
+      self._rebuild_single_actor_clones(self._surf_rest_actor, '_surf_rest_clones')
       self._surf_split_built_key = want_split_key
       self._update_surface_visibility_state(render=render)
     finally:
@@ -10834,6 +13275,11 @@ class QTAIMWindow(QMainWindow):
         QApplication.restoreOverrideCursor()
 
   def _clear_qtaim_actors(self):
+    self._remove_clone_list('_cp_actor_clones')
+    self._remove_clone_list('_bond_path_clones')
+    self._remove_clone_list('_ring_path_clones')
+    self._remove_clone_list('_cage_path_clones')
+    self._remove_clone_list('_basin_actor_clones')
     if (self.ren is not None):
       for _, act, _, _ in self._cp_actors:
         self.ren.RemoveActor(act)
@@ -10881,9 +13327,11 @@ class QTAIMWindow(QMainWindow):
 
     scale = self._glyph_scale()
     cps = st.get('cps')
+    topo_rebuilt = False
 
     # 1. Critical point ellipsoids (shaped by |lambda_k|^1/2 along Hessian eigenvectors)
     if (cps is not None) and (id(cps) != self._built_cps_id):
+      topo_rebuilt = True
       for _, act, _, _ in self._cp_actors:
         self.ren.RemoveActor(act)
       self._cp_actors = []
@@ -10959,11 +13407,12 @@ class QTAIMWindow(QMainWindow):
     # 2. Bond paths
     bps = st.get('bond_paths')
     if (bps is not None) and (id(bps) != self._built_bp_id):
+      topo_rebuilt = True
       for _, act, _ in self._bond_path_actors:
         self.ren.RemoveActor(act)
       self._bond_path_actors = []
       for bp in bps:
-        pd = _polyline_list_to_polydata([bp['points']])
+        pd = _polyline_list_to_polydata(bp.get('segments') or [bp['points']])
         tf = vtk.vtkTubeFilter()
         _set_vtk_input(tf, pd)
         tf.SetRadius(0.030 * scale)
@@ -10983,11 +13432,12 @@ class QTAIMWindow(QMainWindow):
     # 3. Ring paths
     rps = st.get('ring_paths')
     if (rps is not None) and (id(rps) != self._built_rp_id):
+      topo_rebuilt = True
       for _, _, act, _ in self._ring_path_actors:
         self.ren.RemoveActor(act)
       self._ring_path_actors = []
       for rp in rps:
-        pd = _polyline_list_to_polydata([rp['points']])
+        pd = _polyline_list_to_polydata(rp.get('segments') or [rp['points']])
         tf = vtk.vtkTubeFilter()
         _set_vtk_input(tf, pd)
         tf.SetRadius(0.018 * scale)
@@ -11006,11 +13456,12 @@ class QTAIMWindow(QMainWindow):
     # 4. Cage paths
     cgs = st.get('cage_paths')
     if (cgs is not None) and (id(cgs) != self._built_cp_id):
+      topo_rebuilt = True
       for _, _, act, _ in self._cage_path_actors:
         self.ren.RemoveActor(act)
       self._cage_path_actors = []
       for cg in cgs:
-        pd = _polyline_list_to_polydata([cg['points']])
+        pd = _polyline_list_to_polydata(cg.get('segments') or [cg['points']])
         tf = vtk.vtkTubeFilter()
         _set_vtk_input(tf, pd)
         tf.SetRadius(0.018 * scale)
@@ -11029,6 +13480,7 @@ class QTAIMWindow(QMainWindow):
     # 5. Basin boundary zero-flux surfaces (full box mesh + dynamic grid-consistent rho vtkClipPolyData)
     basins = st.get('basin_surfaces')
     if (basins is not None) and (id(basins) != self._built_basins_id):
+      topo_rebuilt = True
       for _, act, _, _, _ in self._basin_actors:
         self.ren.RemoveActor(act)
       self._basin_actors = []
@@ -11060,6 +13512,9 @@ class QTAIMWindow(QMainWindow):
         a_set = frozenset(int(x) for x in surf.get('att_indices', ()))
         self._basin_actors.append(((b_primary, b_set, a_set), act, pd, clip, m))
       self._built_basins_id = id(basins)
+
+    if topo_rebuilt or (self._cell_counts != self._built_clone_counts):
+      self._rebuild_qtaim_topo_clones()
 
     self._update_cp_visibility(render=False)
     self._update_path_visibility(render=False)
@@ -11110,13 +13565,17 @@ class QTAIMWindow(QMainWindow):
     lbls.SetName('cp_labels')
     show_lbl = self.cpLabelsBox.isChecked()
 
+    t_vecs = self._current_cell_translations()
     for cp_idx, act, _, _ in self._cp_actors:
       cp = cps[cp_idx]
       vis = self._is_cp_type_visible(cp['type'])
       act.SetVisibility(vis)
       if vis and show_lbl:
-        pts.InsertNextPoint(*cp['xyz'])
-        lbls.InsertNextValue(cp['label'])
+        for t_vec in t_vecs:
+          pts.InsertNextPoint(*(cp['xyz'] + t_vec))
+          lbls.InsertNextValue(cp['label'])
+    for cp_idx, c_act in self._cp_actor_clones:
+      c_act.SetVisibility(self._is_cp_type_visible(cps[cp_idx]['type']))
 
     if (self._cp_label_actor is not None):
       pd = vtk.vtkPolyData()
@@ -11134,10 +13593,16 @@ class QTAIMWindow(QMainWindow):
     show_c = self.cagePathsBox.isChecked()
     for _, act, _ in self._bond_path_actors:
       act.SetVisibility(show_b)
+    for c_act in self._bond_path_clones:
+      c_act.SetVisibility(show_b)
     for _, _, act, _ in self._ring_path_actors:
       act.SetVisibility(show_r)
+    for c_act in self._ring_path_clones:
+      c_act.SetVisibility(show_r)
     for _, _, act, _ in self._cage_path_actors:
       act.SetVisibility(show_c)
+    for c_act in self._cage_path_clones:
+      c_act.SetVisibility(show_c)
     if render:
       self.vtk_update()
 
@@ -11145,6 +13610,8 @@ class QTAIMWindow(QMainWindow):
     show = self.basinsBox.isChecked()
     for _, act, _, _, _ in self._basin_actors:
       act.SetVisibility(show)
+    for c_act in self._basin_actor_clones:
+      c_act.SetVisibility(show)
     if render:
       self.vtk_update()
 
@@ -11284,6 +13751,7 @@ class QTAIMWindow(QMainWindow):
 
   def clear_cp_selection(self):
     self.selected_cp_idx = None
+    self._selected_cp_shift = np.zeros(3, dtype=np.float64)
     self.cpTable.blockSignals(True)
     self.cpTable.clearSelection()
     self.cpTable.blockSignals(False)
@@ -11291,12 +13759,16 @@ class QTAIMWindow(QMainWindow):
     self._update_summary_labels()
     self._apply_selection_highlight(render=True, rebuild_surface_patch=True)
 
-  def select_cp_by_index(self, cp_idx):
+  def select_cp_by_index(self, cp_idx, cp_shift=None):
     st = self.qtaim_state
     if (st is None) or (st.get('cps') is None) or (cp_idx is None) or (cp_idx < 0) or (cp_idx >= len(st['cps'])):
       self.clear_cp_selection()
       return
     self.selected_cp_idx = int(cp_idx)
+    if (cp_shift is None):
+      self._selected_cp_shift = np.zeros(3, dtype=np.float64)
+    else:
+      self._selected_cp_shift = np.asarray(cp_shift, dtype=np.float64).reshape(3).copy()
     found_row = None
     for row_i in range(self.cpTable.rowCount()):
       it = self.cpTable.item(row_i, 0)
@@ -11334,6 +13806,7 @@ class QTAIMWindow(QMainWindow):
     id_item = self.cpTable.item(row, 0)
     cp_idx = id_item.data(Qt.UserRole) if (id_item is not None) else None
     self.selected_cp_idx = int(cp_idx) if (cp_idx is not None) else None
+    self._selected_cp_shift = np.zeros(3, dtype=np.float64)
     self._update_detail_panel()
     self._update_summary_labels()
     self._apply_selection_highlight(render=True, rebuild_surface_patch=True)
@@ -11406,7 +13879,8 @@ class QTAIMWindow(QMainWindow):
         scale = self._glyph_scale()
         rel_s = _cp_ellipsoid_scales(cp['evals'])
         semi_halo = (_CP_BASE_RADII[tp] * scale * 1.48) * rel_s
-        self._highlight_transform.SetMatrix(_make_ellipsoid_vtk_matrix(cp['xyz'], cp['evecs'], semi_halo))
+        halo_xyz = cp['xyz'] + self._selected_cp_shift
+        self._highlight_transform.SetMatrix(_make_ellipsoid_vtk_matrix(halo_xyz, cp['evecs'], semi_halo))
         self._highlight_actor.VisibilityOn()
       elif (self._highlight_actor is not None):
         self._highlight_actor.VisibilityOff()
@@ -11424,6 +13898,14 @@ class QTAIMWindow(QMainWindow):
               sel_bcps.add(b_i)
           else:
             dv = cp['xyz'] - bcp['xyz']
+            if self._is_periodic_grid() and (self._box_spec is not None):
+              _, dv_mat = _min_image_dist2_and_vec(
+                bcp['xyz'][None, :],
+                cp['xyz'][None, :],
+                self._box_spec.get('pbc', (False, False, False)),
+                self._box_spec.get('lattice'),
+              )
+              dv = dv_mat[0]
             dist = float(np.linalg.norm(dv))
             if (0.05 < dist < 4.5) and (abs(float(np.dot(dv / dist, bcp['evecs'][:, 2]))) > 0.7):
               sel_bcps.add(b_i)
@@ -11509,7 +13991,7 @@ class QTAIMWindow(QMainWindow):
       self._pick_scene(*pos)
 
   def _pick_scene(self, x, y):
-    if (not self._opengl_enabled) or (self.ren is None):
+    if (self.ren is None):
       return
     st = self.qtaim_state
     if (st is None) or (st.get('cps') is None) or (not self._cp_actors):
@@ -11535,33 +14017,39 @@ class QTAIMWindow(QMainWindow):
 
     cps = st['cps']
     scale = self._glyph_scale()
+    t_vecs = self._current_cell_translations()
     best_t = np.inf
     best_cp = None
+    best_shift = None
     for cp_idx, act, _, rel_s in self._cp_actors:
       if (not act.GetVisibility()):
         continue
       cp = cps[cp_idx]
       semi = np.maximum((_CP_BASE_RADII[cp['type']] * scale * 1.25) * rel_s, 1e-6)
       vec = cp['evecs']
-      o_loc = np.dot(vec.T, p0 - cp['xyz']) / semi
       d_loc = np.dot(vec.T, d) / semi
       qa = float(np.dot(d_loc, d_loc))
-      qb = float(np.dot(o_loc, d_loc))
-      qc = float(np.dot(o_loc, o_loc)) - 1.0
-      disc = qb * qb - qa * qc
-      if (qa > 0.0) and (disc >= 0.0):
-        t_hit = (-qb - math.sqrt(disc)) / qa
-        if (t_hit < 0.0):
-          t_hit = (-qb + math.sqrt(disc)) / qa
-        if (0.0 <= t_hit < best_t):
-          best_t = t_hit
-          best_cp = cp_idx
+      if (qa <= 0.0):
+        continue
+      for t_vec in t_vecs:
+        o_loc = np.dot(vec.T, p0 - (cp['xyz'] + t_vec)) / semi
+        qb = float(np.dot(o_loc, d_loc))
+        qc = float(np.dot(o_loc, o_loc)) - 1.0
+        disc = qb * qb - qa * qc
+        if (disc >= 0.0):
+          t_hit = (-qb - math.sqrt(disc)) / qa
+          if (t_hit < 0.0):
+            t_hit = (-qb + math.sqrt(disc)) / qa
+          if (0.0 <= t_hit < best_t):
+            best_t = t_hit
+            best_cp = cp_idx
+            best_shift = t_vec
 
     if (best_cp is not None):
-      if (self.selected_cp_idx == best_cp):
+      if (self.selected_cp_idx == best_cp) and np.allclose(self._selected_cp_shift, best_shift, atol=1e-6):
         self.clear_cp_selection()
       else:
-        self.select_cp_by_index(best_cp)
+        self.select_cp_by_index(best_cp, cp_shift=best_shift)
 
   def vtk_update(self):
     if (not self.ready) or (not self._opengl_enabled) or (self.vtkWidget is None) or (self.ren is None):
@@ -11733,9 +14221,18 @@ class QTAIMWindow(QMainWindow):
     r0_w = np.array(self._box_spec['r0'], dtype=np.float64)
     A_w = np.array(self._box_spec['A'], dtype=np.float64)
     vol_w = np.asarray(vol_3d, dtype=np.float64)
-    if is_num and (vol_w.shape[0] >= 3) and (vol_w.shape[1] >= 3) and (vol_w.shape[2] >= 3):
-      vol_w = vol_w[1:-1, 1:-1, 1:-1]
-      r0_w = r0_w + A_w[:, 0] + A_w[:, 1] + A_w[:, 2]
+    pbc_w = self._box_spec.get('pbc') or (False, False, False)
+    if self._is_periodic_grid() and hasattr(main.orbitals, 'native_volume'):
+      vol_w = main.orbitals.native_volume(vol_w)
+    if is_num:
+      sl = []
+      for d in range(3):
+        if (not pbc_w[d]) and (vol_w.shape[d] >= 3):
+          sl.append(slice(1, -1))
+          r0_w = r0_w + A_w[:, d]
+        else:
+          sl.append(slice(None))
+      vol_w = vol_w[tuple(sl)]
     vol_w = np.nan_to_num(vol_w, nan=0.0, posinf=0.0, neginf=0.0)
     ng_w = vol_w.shape
 
@@ -11788,6 +14285,7 @@ class QTAIMWindow(QMainWindow):
       <p><b>Density, Accuracy &amp; Integrated Electrons</b>:<br>
       &nbsp;&nbsp;• <b>Density</b>: Selects among state-specific electron densities in the loaded file (average, spin, difference, and transition densities are excluded). Computed volumes and QTAIM results are cached automatically across electronic states when memory/scratch allow.<br>
       &nbsp;&nbsp;• <b>Accuracy</b>: Adjusts seed density, Newton–Raphson convergence tolerances, RK4 integration step sizes, and IAS mesh resolution (<i>Low</i>, <i>Medium</i>, <i>High</i>, <i>Ultra</i>).<br>
+      &nbsp;&nbsp;• <b>Cells (periodic grids)</b>: Replicates unit-cell isosurfaces, critical points, folded paths, and zero-flux basin sheets across <i>N<sub>a</sub></i> × <i>N<sub>b</sub></i> × <i>N<sub>c</sub></i> cells using referenced clones (synchronized with the main window) and reports the periodic Morse invariant (<i>Morse</i> = 0).<br>
       &nbsp;&nbsp;• <b>Density surface &amp; Basin electrons</b>: Controls the electron density isosurface ρ(<b>r</b>) = ρ<sub>iso</sub> and reports the integrated electron count inside ρ(<b>r</b>) ≥ ρ<sub>iso</sub> and inside the currently selected atomic/NNA basin Ω (both bounded by ρ<sub>iso</sub> and unbounded total <i>N</i>(Ω); <i>N</i>(Ω) is also listed in the critical-point table).</p>
       <p><b>Laplacian, 1-RDM ELF &amp; LOL</b> (<b>Alt+PgUp</b>/<b>PgDown</b> to switch, <b>Ctrl+N</b> to toggle):<br>
       &nbsp;&nbsp;• <b>Laplacian (∇²ρ)</b>: Displays ∇²ρ isosurfaces (+, −, or + &amp; −; <b>Ctrl+Shift+PgUp</b>/<b>PgDown</b>) on an inverse log scale. Evaluated analytically by default (or via cubic B-spline on grid files); press <b>Ctrl+Shift+L</b> (or set <code>PEGAMOID_NUMERICAL_LAPLACIAN=1</code>) to toggle numerical finite-difference evaluation.<br>

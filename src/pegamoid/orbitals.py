@@ -16,7 +16,7 @@ import numpy as np
 from pegamoid.functions import isEmpty
 from pegamoid.compute import (
   eval_ao, eval_mo_coeffs, eval_dens,
-  eval_esp, build_esp_hermite_data, eval_grid_esp_fft,
+  eval_esp, build_esp_hermite_data, eval_grid_esp_fft, eval_grid_esp_periodic,
 )
 
 _SPH_C_CACHE = {}
@@ -1456,7 +1456,9 @@ class ArrayVolumeProvider(object):
 class Grid(object):
 
   def __init__(self, centers, ngrid, origin, step_matrix, volumes,
-               volume_provider=None, title='', irrep=None, source=None):
+               volume_provider=None, title='', irrep=None, source=None,
+               pbc=(False, False, False), lattice=None,
+               periodic_endpoints=(False, False, False)):
     self.source = source if (source is not None) else SourceInfo()
     self.wf = None
     self.title = str(title or '')
@@ -1473,9 +1475,31 @@ class Grid(object):
       }
       for c in (centers or ())
     ]
-    self.ngrid = [int(n) for n in ngrid]
+    self.raw_ngrid = [int(n) for n in ngrid]
     self.origin = np.asarray(origin, dtype=np.float64).reshape(3).copy()
     self.step_matrix = np.asarray(step_matrix, dtype=np.float64).reshape(3, 3).copy()
+
+    self.pbc = tuple(bool(pbc[d]) and (self.raw_ngrid[d] >= 2) for d in range(3))
+    self.periodic_endpoints = tuple(bool(periodic_endpoints[d]) for d in range(3))
+    self.unique_shape = tuple(
+      (self.raw_ngrid[d] - 1) if (self.pbc[d] and self.periodic_endpoints[d] and (self.raw_ngrid[d] > 2))
+      else self.raw_ngrid[d]
+      for d in range(3)
+    )
+    self._wrap_axes = tuple(bool(self.pbc[d] and (not self.periodic_endpoints[d])) for d in range(3))
+    self.closed_shape = tuple(
+      (self.unique_shape[d] + 1) if self.pbc[d] else self.raw_ngrid[d]
+      for d in range(3)
+    )
+    # Use closed_shape for display / VTK contouring so periodic cells span [0, 1]^d without boundary gaps
+    self.ngrid = list(self.closed_shape)
+
+    if (lattice is not None):
+      self.lattice = np.asarray(lattice, dtype=np.float64).reshape(3, 3).copy()
+    elif any(self.pbc):
+      self.lattice = self.step_matrix * np.array([float(n) for n in self.unique_shape], dtype=np.float64)[np.newaxis, :]
+    else:
+      self.lattice = None
 
     # Canonical index bounds [0..nx-1, 0..ny-1, 0..nz-1] and 4x4 affine matrix
     self.orig = np.array([0.0, 0.0, 0.0], dtype=np.float64)
@@ -1484,7 +1508,7 @@ class Grid(object):
     self.transform[0:3, 0:3] = self.step_matrix
     self.transform[0:3, 3] = self.origin
 
-    if self.centers:
+    if self.centers and (not any(self.pbc)):
       xyz = [c['xyz'] for c in self.centers]
       self.geomcenter = 0.5 * (np.amin(xyz, axis=0) + np.amax(xyz, axis=0))
     else:
@@ -1507,7 +1531,8 @@ class Grid(object):
     self._volume_provider = volume_provider
 
   @classmethod
-  def from_array(cls, centers, origin, step_matrix, data, labels=None, title='', source=None):
+  def from_array(cls, centers, origin, step_matrix, data, labels=None, title='', source=None,
+                 pbc=(False, False, False), lattice=None, periodic_endpoints=(False, False, False)):
     provider = ArrayVolumeProvider(data)
     vols_arr = provider._arrays
     ngrid = list(vols_arr[0].shape) if vols_arr else [0, 0, 0]
@@ -1520,7 +1545,56 @@ class Grid(object):
     return cls(
       centers=centers, ngrid=ngrid, origin=origin, step_matrix=step_matrix,
       volumes=volumes, volume_provider=provider, title=title, irrep=['z'], source=source,
+      pbc=pbc, lattice=lattice, periodic_endpoints=periodic_endpoints,
     )
+
+  @property
+  def is_periodic(self):
+    return any(self.pbc)
+
+  def wrap_volume_for_display(self, vol_3d):
+    arr = np.asarray(vol_3d, dtype=np.float64)
+    if (arr.ndim != 3) or (tuple(arr.shape) == self.closed_shape):
+      return arr
+    if (tuple(arr.shape) == self.unique_shape) and any(self.pbc):
+      pad_w = tuple((0, 1 if self.pbc[d] else 0) for d in range(3))
+      return np.ascontiguousarray(np.pad(arr, pad_w, mode='wrap'), dtype=np.float64)
+    if any(self._wrap_axes) and (list(arr.shape) == self.raw_ngrid):
+      pad_w = tuple((0, 1 if self._wrap_axes[d] else 0) for d in range(3))
+      return np.ascontiguousarray(np.pad(arr, pad_w, mode='wrap'), dtype=np.float64)
+    return arr
+
+  def unique_volume(self, vol_3d):
+    arr = np.asarray(vol_3d, dtype=np.float64)
+    if (arr.ndim != 3):
+      return arr
+    ux, uy, uz = self.unique_shape
+    return arr[:ux, :uy, :uz]
+
+  def native_volume(self, vol_3d):
+    arr = np.asarray(vol_3d, dtype=np.float64)
+    if (arr.ndim != 3):
+      return arr
+    rx, ry, rz = self.raw_ngrid
+    return arr[:rx, :ry, :rz]
+
+  def cell_translations(self, counts=(1, 1, 1)):
+    na = max(1, int(counts[0])) if self.pbc[0] else 1
+    nb = max(1, int(counts[1])) if self.pbc[1] else 1
+    nc = max(1, int(counts[2])) if self.pbc[2] else 1
+    L = self.lattice if (self.lattice is not None) else (
+      self.step_matrix * np.array([float(n) for n in self.unique_shape], dtype=np.float64)[np.newaxis, :]
+    )
+    cells = [(0, 0, 0)]
+    vecs = [np.zeros(3, dtype=np.float64)]
+    for ia in range(na):
+      for ib in range(nb):
+        for ic in range(nc):
+          if (ia == 0) and (ib == 0) and (ic == 0):
+            continue
+          cells.append((ia, ib, ic))
+          vecs.append(ia * L[:, 0] + ib * L[:, 1] + ic * L[:, 2])
+    return (cells, vecs)
 
   @property
   def file(self):
@@ -1538,20 +1612,24 @@ class Grid(object):
   def random_access(self):
     return bool(getattr(self._volume_provider, 'random_access', False))
 
-  # Read and return a single 3D volume
+  # Read and return a single 3D volume (wrapped to closed_shape on periodic grids)
   def mo(self, n, x=None, y=None, z=None, spin=None, cache=None, precomp=None, callback=None, interrupt=False):
     if (self._volume_provider is None):
       return np.zeros(tuple(self.ngrid), dtype=np.float64)
-    return self._volume_provider.read_volume(int(n), interrupt=interrupt)
+    vol = self._volume_provider.read_volume(int(n), interrupt=interrupt)
+    if interrupt:
+      return np.zeros(tuple(self.ngrid), dtype=np.float64)
+    return self.wrap_volume_for_display(vol)
 
-  # Read and return multiple 3D volumes
+  # Read and return multiple 3D volumes (wrapped to closed_shape on periodic grids)
   def mos(self, indices, interrupt=False):
     indices = [int(i) for i in indices]
     if (len(indices) == 0):
       return []
     if (self._volume_provider is None):
       return [np.zeros(tuple(self.ngrid), dtype=np.float64) for _ in indices]
-    return self._volume_provider.read_volumes(indices, interrupt=interrupt)
+    vols = self._volume_provider.read_volumes(indices, interrupt=interrupt)
+    return [self.wrap_volume_for_display(v) for v in vols]
 
   # Return (r0, step_matrix) in bohr for regular grid coordinates
   def get_grid_geometry(self):
@@ -1590,7 +1668,7 @@ class Grid(object):
     self._esp_sources_cache = items
     return list(items)
 
-  # Compute 3D ESP grid (nx, ny, nz) via isolated-boundary FFT Poisson solver
+  # Compute 3D ESP grid via periodic Ewald+FFT or isolated-boundary FFT Poisson solver
   def esp(self, src_idx, include_nuc=True, interrupt=False):
     key = (int(src_idx), bool(include_nuc))
     cached = self._esp_grid_cache.get(key)
@@ -1603,9 +1681,19 @@ class Grid(object):
       return np.zeros_like(rho_3d)
     r0, step_matrix = self.get_grid_geometry()
     dv = abs(float(np.linalg.det(step_matrix)))
-    nelec = float(np.sum(rho_3d)) * dv
-    self.total_occup = nelec
-    vol = eval_grid_esp_fft(rho_3d, r0, step_matrix, centers=self.centers, include_nuc=bool(include_nuc))
+    if self.is_periodic:
+      rho_u = self.unique_volume(rho_3d)
+      nelec = float(np.sum(rho_u)) * dv
+      self.total_occup = nelec
+      vol_u = eval_grid_esp_periodic(
+        rho_u, r0, step_matrix, pbc=self.pbc,
+        centers=self.centers, include_nuc=bool(include_nuc),
+      )
+      vol = self.wrap_volume_for_display(vol_u)
+    else:
+      nelec = float(np.sum(rho_3d)) * dv
+      self.total_occup = nelec
+      vol = eval_grid_esp_fft(rho_3d, r0, step_matrix, centers=self.centers, include_nuc=bool(include_nuc))
     self._esp_grid_cache[key] = (vol, nelec)
     return vol
 

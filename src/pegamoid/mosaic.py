@@ -19,6 +19,8 @@ from pegamoid.functions import background_color, qt_to_py, qt_to_bool, snap
 from pegamoid.compute import is_gpu_backend, needs_compilation, ensure_backend_ready
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
+  clone_translated_actors, set_actor_group_visibility, clone_intercell_bond_actors,
+  vtkPeriodicGradientNormalsFilter,
 )
 from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox
 from pegamoid.qtaim import make_qtaim_representation_actors
@@ -1237,14 +1239,21 @@ class MosaicWindow(QDialog):
     transform = main.xyz.GetTransform()
     rev_cells = (transform.GetMatrix().Determinant() < 0)
 
+    is_per = bool(getattr(main, 'isPeriodicGrid', False))
+    pbc_cfg = main.orbitals.pbc if is_per else (False, False, False)
+    ushape_cfg = main.orbitals.unique_shape if is_per else None
+
     c = make_image_contour_filter()
     try:
       c.SetInputData(points)
     except AttributeError:
       c.SetInput(points)
+    pnorm = vtkPeriodicGradientNormalsFilter()
+    pnorm.configure(points, pbc_cfg, ushape_cfg)
+    pnorm.SetInputConnection(c.GetOutputPort())
     t = vtk.vtkTransformPolyDataFilter()
     t.SetTransform(transform)
-    t.SetInputConnection(c.GetOutputPort())
+    t.SetInputConnection(pnorm.GetOutputPort())
     pos = vtk.vtkClipPolyData()
     pos.SetInputConnection(t.GetOutputPort())
     neg = vtk.vtkClipPolyData()
@@ -1287,9 +1296,12 @@ class MosaicWindow(QDialog):
       cn.SetInput(points)
     cn.SetNumberOfContours(1)
     cn.SetValue(0, 0.0)
+    pnorm_nodes = vtkPeriodicGradientNormalsFilter()
+    pnorm_nodes.configure(points, pbc_cfg, ushape_cfg)
+    pnorm_nodes.SetInputConnection(cn.GetOutputPort())
     tn = vtk.vtkTransformPolyDataFilter()
     tn.SetTransform(transform)
-    tn.SetInputConnection(cn.GetOutputPort())
+    tn.SetInputConnection(pnorm_nodes.GetOutputPort())
     rvn = vtk.vtkReverseSense()
     rvn.SetInputConnection(tn.GetOutputPort())
     rvn.SetReverseCells(rev_cells)
@@ -1343,17 +1355,37 @@ class MosaicWindow(QDialog):
     names.SetMapper(lm)
     ren.AddActor(names)
 
+    interbond_mappers = []
+    for shift_key, src_ibm in getattr(main, '_mol_interbond_mappers', []):
+      ibm = vtk.vtkMoleculeMapper()
+      ibm.SetInputData(src_ibm.GetInput())
+      ibm.SetRenderAtoms(False)
+      ibm.SetRenderBonds(True)
+      ibm.SetBondRadius(0.075)
+      interbond_mappers.append((shift_key, ibm))
+
     return {
       'points': points,
       'contour': c,
+      'pnorm': pnorm,
+      'pnorm_nodes': pnorm_nodes,
       'surf': surf,
+      'surf_clones': [],
       'nodes': nodes,
+      'nodes_clones': [],
       'mol': mol,
+      'mol_clones': [],
+      'interbond_mappers': interbond_mappers,
+      'mol_interbond_actors': [],
       'mol_nb': mol_nb,
+      'mol_nb_clones': [],
       'box': box,
+      'box_clones': [],
       'names': names,
       'qtaim_actors': [],
+      'qtaim_clones': [],
       'qtaim_data_id': None,
+      'cell_sig': None,
     }
 
   def capture_from_renderer(self, ren, rw):
@@ -1938,6 +1970,14 @@ class MosaicWindow(QDialog):
       for i in range(0, 6, 2):
         bounds[i] = min(bounds[i], mb[i])
         bounds[i+1] = max(bounds[i+1], mb[i+1])
+    if getattr(main, 'isPeriodicGrid', False) and (main.cell_counts != (1, 1, 1)):
+      base_b = list(bounds)
+      _, t_vecs = main.orbitals.cell_translations(main.cell_counts)
+      for t_vec in t_vecs[1:]:
+        for ax in range(3):
+          sh = float(t_vec[ax])
+          bounds[2 * ax] = min(bounds[2 * ax], base_b[2 * ax] + sh)
+          bounds[2 * ax + 1] = max(bounds[2 * ax + 1], base_b[2 * ax + 1] + sh)
     return bounds
 
   def tile_at_global_pos(self, global_pos):
@@ -2556,10 +2596,44 @@ class MosaicWindow(QDialog):
       except AttributeError:
         val = main.signButton.itemData(main.signButton.currentIndex())
 
+    is_per = bool(getattr(main, 'isPeriodicGrid', False))
+    counts = main.cell_counts if is_per else (1, 1, 1)
+    cell_sig = (id(main.orbitals), counts) if (is_per and (counts != (1, 1, 1))) else None
+    t_vecs = main.orbitals.cell_translations(counts)[1] if (cell_sig is not None) else None
+
+    if (cell_sig != data.get('cell_sig')):
+      for k_cl in ('surf_clones', 'nodes_clones', 'mol_clones', 'mol_interbond_actors', 'mol_nb_clones', 'box_clones', 'qtaim_clones'):
+        for old_act in data.get(k_cl, []):
+          ren.RemoveActor(old_act)
+        data[k_cl] = []
+      if (cell_sig is not None):
+        for base_k, cl_k in (('surf', 'surf_clones'), ('nodes', 'nodes_clones'), ('mol', 'mol_clones'), ('mol_nb', 'mol_nb_clones'), ('box', 'box_clones')):
+          cl_list = clone_translated_actors(data[base_k], t_vecs)
+          for act in cl_list:
+            ren.AddActor(act)
+          data[cl_k] = cl_list
+        ib_acts = clone_intercell_bond_actors(
+          data.get('interbond_mappers', []),
+          counts,
+          main.orbitals.pbc,
+          main.orbitals.lattice,
+          base_property=data['mol'].GetProperty(),
+          visible=True,
+        )
+        for act in ib_acts:
+          ren.AddActor(act)
+        data['mol_interbond_actors'] = ib_acts
+        for q_act in data.get('qtaim_actors', []):
+          q_cl = clone_translated_actors(q_act, t_vecs)
+          for act in q_cl:
+            ren.AddActor(act)
+          data['qtaim_clones'].extend(q_cl)
+      data['cell_sig'] = cell_sig
+
     ren.SetUseFXAA(main.antialiasAction.isChecked())
-    data['surf'].SetVisibility(main.surfaceBox.isChecked())
-    data['nodes'].SetVisibility(main.nodesBox.isChecked())
-    data['box'].SetVisibility((main.box is not None) and bool(main.box.GetVisibility()))
+    set_actor_group_visibility(data['surf'], data['surf_clones'], main.surfaceBox.isChecked())
+    set_actor_group_visibility(data['nodes'], data['nodes_clones'], main.nodesBox.isChecked())
+    set_actor_group_visibility(data['box'], data['box_clones'], (main.box is not None) and bool(main.box.GetVisibility()))
     names_pd = main.names.GetMapper().GetInput() if (main.names is not None) else None
     if (names_pd is not None):
       try:
@@ -2571,32 +2645,41 @@ class MosaicWindow(QDialog):
     rep = main.moleculeButton.currentIndex()
     hide_mm = main.hideMMAction.isChecked()
     if (rep == 2):
-      data['mol'].VisibilityOff()
-      data['mol_nb'].VisibilityOff()
+      set_actor_group_visibility(data['mol'], data['mol_clones'], False)
+      set_actor_group_visibility(None, data['mol_interbond_actors'], False)
+      set_actor_group_visibility(data['mol_nb'], data['mol_nb_clones'], False)
       qdata = getattr(main, '_qtaim_mol_data', None)
       qid = id(qdata) if (qdata is not None) else None
       if (qid != data.get('qtaim_data_id')):
+        for old_act in data.get('qtaim_clones', []):
+          ren.RemoveActor(old_act)
+        data['qtaim_clones'] = []
         for old_act in data.get('qtaim_actors', []):
           ren.RemoveActor(old_act)
         new_acts = make_qtaim_representation_actors(qdata) if (qdata is not None) else []
         for a in new_acts:
           ren.AddActor(a)
         data['qtaim_actors'] = new_acts
+        if (cell_sig is not None) and new_acts:
+          for q_act in new_acts:
+            q_cl = clone_translated_actors(q_act, t_vecs)
+            for act in q_cl:
+              ren.AddActor(act)
+            data['qtaim_clones'].extend(q_cl)
         data['qtaim_data_id'] = qid
-      for a in data.get('qtaim_actors', []):
-        a.VisibilityOn()
+      set_actor_group_visibility(None, data.get('qtaim_actors', []), True)
+      set_actor_group_visibility(None, data.get('qtaim_clones', []), True)
     else:
-      for a in data.get('qtaim_actors', []):
-        a.VisibilityOff()
+      set_actor_group_visibility(None, data.get('qtaim_actors', []), False)
+      set_actor_group_visibility(None, data.get('qtaim_clones', []), False)
       if (rep == 4):
-        data['mol'].VisibilityOff()
-        data['mol_nb'].VisibilityOff()
+        set_actor_group_visibility(data['mol'], data['mol_clones'], False)
+        set_actor_group_visibility(None, data['mol_interbond_actors'], False)
+        set_actor_group_visibility(data['mol_nb'], data['mol_nb_clones'], False)
       else:
-        data['mol'].VisibilityOn()
-        if (hide_mm):
-          data['mol_nb'].VisibilityOff()
-        else:
-          data['mol_nb'].VisibilityOn()
+        set_actor_group_visibility(data['mol'], data['mol_clones'], True)
+        set_actor_group_visibility(None, data['mol_interbond_actors'], rep in (0, 1))
+        set_actor_group_visibility(data['mol_nb'], data['mol_nb_clones'], not hide_mm)
         mm = data['mol'].GetMapper()
         mm_nb = data['mol_nb'].GetMapper()
         if (rep == 0):
