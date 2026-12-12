@@ -129,6 +129,93 @@ def write_file(format_id, filepath, payload, **kwargs):
   writer.write(filepath, payload, **kwargs)
 
 
+# Read a file, optionally on top of a basis file and/or paired with an imaginary
+# companion; returns (data, paired_ok)
+def read_files(filename, ftype=None, paired_im_filename=None, basis_filename=None, basis_ftype=None,
+               strict_pair=False, fallback_filename=None, target=None):
+  from pegamoid.orbitals import Orbitals, Grid
+  if (ftype is None):
+    ftype = detect_format(filename)
+  target_orb = target
+  if (basis_filename is not None):
+    target_orb = read_file(basis_filename, ftype=basis_ftype, target=None)
+  if (paired_im_filename is None):
+    return (read_file(filename, ftype=ftype, target=target_orb), False)
+  if (ftype == 'inporb'):
+    p_re = parse_inporb_mos(filename, target=target_orb)
+    p_im = parse_inporb_mos(paired_im_filename, target=target_orb)
+    if are_inporb_mos_pairable(p_re, p_im):
+      return (apply_paired_inporb_overlay(target_orb, filename, paired_im_filename, p_re, p_im), True)
+    if strict_pair:
+      raise FormatError('Selected real and imaginary InpOrb files do not have matching orbital counts.')
+    return (read_file(fallback_filename or filename, ftype=ftype, target=target_orb), False)
+  obj_re = read_file(filename, ftype=ftype, target=target_orb)
+  obj_im = read_file(paired_im_filename, ftype=ftype, target=target_orb)
+  if isinstance(obj_re, Orbitals) and are_orbitals_pairable(obj_re, obj_im):
+    return (combine_re_im_orbitals(obj_re, obj_im), True)
+  if isinstance(obj_re, Grid) and are_grids_pairable(obj_re, obj_im):
+    return (combine_re_im_grids(obj_re, obj_im), True)
+  if strict_pair:
+    raise FormatError(
+      'Selected real and imaginary files do not have matching geometry, basis/grid dimensions, or orbital counts.'
+    )
+  fb = fallback_filename or filename
+  return ((obj_im if (fb == paired_im_filename) else obj_re), False)
+
+
+# Non-interactive loading of 1..3 files, as given on the command line:
+# a single file, a basis file plus an overlay, a real/imaginary pair, or a basis
+# file plus a real/imaginary InpOrb pair. With pair='auto' a companion file
+# (e.g. *.Re -> *.Im) is used if found; pair='never' disables this.
+def load_files(paths, pair='auto', target=None):
+  ordered = order_cli_file_list([os.path.abspath(str(p)) for p in paths if p])
+  if (not ordered) or (len(ordered) > 3):
+    raise ValueError('Between 1 and 3 files must be given')
+  ftypes = []
+  for p in ordered:
+    ft = detect_format(p)
+    if (ft is None):
+      raise FileNotFoundError('File {0} not found'.format(p))
+    if (ft == 'unknown') or (get_reader(ft) is None):
+      raise FormatError('Format of {0} not recognized'.format(p))
+    ftypes.append(ft)
+  readers = [get_reader(ft) for ft in ftypes]
+  auto = (pair != 'never')
+
+  if (len(ordered) == 3):
+    if (not ((readers[0].kind == 'orbitals') and (ftypes[1] == ftypes[2] == 'inporb'))):
+      raise FormatError('Opening 3 files requires one basis/HDF5 file and two matching real/imaginary InpOrb files.')
+    re_f, im_f, _ = order_re_im_pair(ordered[1], ordered[2])
+    return read_files(re_f, ftypes[1], paired_im_filename=im_f, basis_filename=ordered[0],
+                      basis_ftype=ftypes[0], strict_pair=True)[0]
+
+  if (len(ordered) == 2):
+    if (readers[0].kind == 'orbitals') and (readers[1].kind == 'overlay'):
+      if auto and (ftypes[1] in PAIRABLE_FORMATS):
+        role, comp = detect_re_im_companion(ordered[1])
+        if (comp is not None):
+          re_f, im_f = (ordered[1], comp) if (role == 're') else (comp, ordered[1])
+          return read_files(re_f, ftypes[1], paired_im_filename=im_f, basis_filename=ordered[0],
+                            basis_ftype=ftypes[0], fallback_filename=ordered[1])[0]
+      return read_files(ordered[1], ftypes[1], basis_filename=ordered[0], basis_ftype=ftypes[0])[0]
+    if (ftypes[0] == ftypes[1]) and (ftypes[0] in PAIRABLE_FORMATS):
+      re_f, im_f, _ = order_re_im_pair(ordered[0], ordered[1])
+      return read_files(re_f, ftypes[0], paired_im_filename=im_f, strict_pair=True, target=target)[0]
+    raise FormatError(
+      'Cannot open {0} and {1} together: expected either a basis file + InpOrb overlay, or a matching real/imaginary pair of {2} files.'.format(
+        os.path.basename(ordered[0]), os.path.basename(ordered[1]), ', '.join(PAIRABLE_FORMATS)
+      )
+    )
+
+  new = ordered[0]
+  if auto and (ftypes[0] in PAIRABLE_FORMATS):
+    role, comp = detect_re_im_companion(new)
+    if (comp is not None):
+      re_f, im_f = (new, comp) if (role == 're') else (comp, new)
+      return read_files(re_f, ftypes[0], paired_im_filename=im_f, fallback_filename=new, target=target)[0]
+  return read_files(new, ftypes[0], target=target)[0]
+
+
 # Check whether the currently active file on `data` can be overwritten in place
 def get_overwrite_writer(data, context=None):
   if (data is None) or (getattr(data, 'source', None) is None):
@@ -234,7 +321,7 @@ __all__ = [
   'BaseStateProvider', 'BaseVolumeProvider',
   'register_reader', 'unregister_reader', 'get_reader', 'get_readers',
   'register_writer', 'unregister_writer', 'get_writer', 'get_writers',
-  'detect_format', 'read_file', 'write_file',
+  'detect_format', 'read_file', 'read_files', 'load_files', 'write_file',
   'get_overwrite_writer', 'can_overwrite', 'overwrite_file',
   'order_cli_files', 'order_cli_file_list', 'get_open_dialog_filter', 'get_save_dialog_filter',
   'create_index', 'parse_inporb_mos', 'apply_single_molden_re_im_pairing', 'write_cube_file',

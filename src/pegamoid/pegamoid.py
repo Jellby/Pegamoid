@@ -25,20 +25,23 @@ from pegamoid.importqt import (
   QLabel, QPushButton, QCheckBox, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QStyle,
   QtVersion, uic, exec_qt, qt_to_qsize,
 )
+from pegamoid.gridspec import default_box, box_grid_shape
+from pegamoid.render import (
+  resolve_fonts, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
+  fill_continuous_lut, build_molecule_actors, set_molecule_mappers, IsosurfacePipeline,
+  make_surface_actor, make_nodes_actor,
+)
 from pegamoid.functions import (
   background_color, qt_to_py, qt_to_bool, wrap_list, parse_size,
   isEmpty, snap, fortran_float, fix_box, MutableBool, common_phase, classify_common_phase,
 )
 from pegamoid.vtk_tools import (
-  vtk, numpy_support, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
-  AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, get_input_type,
-  clone_translated_actors, set_actor_group_visibility,
-  build_periodic_intercell_bond_mappers, clone_intercell_bond_actors,
-  vtkPeriodicGradientNormalsFilter, vtkPeriodicProbeCoordsFilter,
-  vtkRestoreProbedGeometryFilter, vtkComplexPhaseFilter, build_cyclic_phase_lut, build_phase_sign_lut,
+  vtk, numpy_support, IMAGE_CONTOUR_TYPES, AOIShader, set_opacity_wrapper, get_input_type,
+  clone_translated_actors, set_actor_group_visibility, clone_intercell_bond_actors,
+  vtkPeriodicProbeCoordsFilter, vtkRestoreProbedGeometryFilter, build_phase_sign_lut,
 )
 from pegamoid.orbitals import (
-  angstrom, Orbitals, Grid,
+  Orbitals, Grid, available_densities,
   parse_density_label, normalize_density_label, is_so_density_label,
 )
 from pegamoid.fileio import (
@@ -61,57 +64,7 @@ from pegamoid.docks import ListDock, TransformDock, TextureDock
 from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog, ComputeDialog
 
 
-_FONT_PATHS_CACHE = None
-
-
-def _resolve_droid_fonts():
-  global _FONT_PATHS_CACHE
-  if (_FONT_PATHS_CACHE is not None):
-    return _FONT_PATHS_CACHE
-
-  def _first_existing(paths):
-    for p in paths:
-      if os.path.isfile(p):
-        return p
-    return None
-
-  sans = _first_existing((
-    '/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf',
-    '/usr/share/fonts/truetype/droid/DroidSans.ttf',
-    '/usr/share/fonts/droid/DroidSans.ttf',
-  ))
-  sans_bold = _first_existing((
-    '/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf',
-    '/usr/share/fonts/truetype/droid/DroidSans-Bold.ttf',
-    '/usr/share/fonts/droid/DroidSans-Bold.ttf',
-  ))
-  mono = _first_existing((
-    '/usr/share/fonts/google-droid-sans-mono-fonts/DroidSansMono.ttf',
-    '/usr/share/fonts/truetype/droid/DroidSansMono.ttf',
-    '/usr/share/fonts/droid/DroidSansMono.ttf',
-  ))
-  if (sans is None) or (sans_bold is None) or (mono is None):
-    try:
-      from ttfquery._scriptregistry import registry
-      if (sans is None):
-        try:
-          sans = registry.fontFile('Droid Sans')
-        except KeyError:
-          pass
-      if (sans_bold is None):
-        try:
-          sans_bold = registry.fontFile('Droid Sans Bold')
-        except KeyError:
-          pass
-      if (mono is None):
-        try:
-          mono = registry.fontFile('Droid Sans Mono')
-        except KeyError:
-          pass
-    except ImportError:
-      pass
-  _FONT_PATHS_CACHE = (sans, sans_bold, mono)
-  return _FONT_PATHS_CACHE
+_resolve_droid_fonts = resolve_fonts
 
 
 def _get_qtaim_mod():
@@ -671,21 +624,9 @@ class MainWindow(QMainWindow):
       self.axisWidget.SetInteractor(self.iren)
       self.axisWidget.SetViewport(0.8, 0.8, 1.0, 1.0)
 
-    self.lut = vtk.vtkLookupTable()
-    self.lut.SetNumberOfTableValues(3)
-    self.lut.SetTableValue(0, *self.textureDock.negcolor)
-    self.lut.SetTableValue(1, *self.textureDock.zerocolor)
-    self.lut.SetTableValue(2, *self.textureDock.poscolor)
-    self.lut.SetTableRange(-np.finfo(float).eps, np.finfo(float).eps)
-    self.lut.SetNanColor(1, 1, 1, 1)
-
-    self.imag_lut = vtk.vtkLookupTable()
-    self.imag_lut.SetNumberOfTableValues(3)
-    self.imag_lut.SetTableValue(0, *self.textureDock.negicolor)
-    self.imag_lut.SetTableValue(1, *self.textureDock.zerocolor)
-    self.imag_lut.SetTableValue(2, *self.textureDock.posicolor)
-    self.imag_lut.SetTableRange(-np.finfo(float).eps, np.finfo(float).eps)
-    self.imag_lut.SetNanColor(1, 1, 1, 1)
+    td = self.textureDock
+    self.lut = make_sign_lut(td.negcolor, td.zerocolor, td.poscolor)
+    self.imag_lut = make_sign_lut(td.negicolor, td.zerocolor, td.posicolor)
     # Flat two-color table for complex fields with a common phase factor
     self.rot_lut = vtk.vtkLookupTable()
 
@@ -694,26 +635,7 @@ class MainWindow(QMainWindow):
     self._rebuild_phase_lut()
 
     # lighting
-    light1 = vtk.vtkLight()
-    light1.SetColor(1.0, 1.0, 1.0)
-    light2 = vtk.vtkLight()
-    light1.DeepCopy(light2)
-    light3 = vtk.vtkLight()
-    light1.DeepCopy(light3)
-    light1.SetIntensity(1.0)
-    light1.SetPosition(self.light_pos(45, 45))
-    light1.SetLightTypeToCameraLight()
-    light2.SetIntensity(0.6)
-    light2.SetPosition(self.light_pos(-30, -60))
-    light2.SetLightTypeToCameraLight()
-    light3.SetIntensity(0.5)
-    light3.SetPosition(self.light_pos(-30, 60))
-    light3.SetLightTypeToCameraLight()
-    self.ren.AutomaticLightCreationOff()
-    self.ren.RemoveAllLights()
-    self.ren.AddLight(light1)
-    self.ren.AddLight(light2)
-    self.ren.AddLight(light3)
+    set_renderer_lights(self.ren, make_lights())
 
     # fonts
     self.sansFont, self.sansBoldFont, self.monoFont = _resolve_droid_fonts()
@@ -1157,14 +1079,7 @@ class MainWindow(QMainWindow):
   def _rebuild_phase_lut(self):
     if (self.phase_lut is None):
       return
-    build_cyclic_phase_lut(
-      self.phase_lut,
-      self.textureDock.negcolor,
-      self.textureDock.negicolor,
-      self.textureDock.poscolor,
-      self.textureDock.posicolor,
-    )
-    self.phase_lut.Modified()
+    make_phase_lut(self.textureDock, self.phase_lut)
 
   def sync_phase_texture_colors(self):
     self._rebuild_phase_lut()
@@ -1337,45 +1252,13 @@ class MainWindow(QMainWindow):
   def _rebuild_esp_lut(self):
     if (self.esp_lut is None):
       return
-    pal = self.espPaletteButton.currentText()
-    if (pal == 'Rainbow'):
-      stops = np.array([0.0, 0.25, 0.50, 0.75, 1.0], dtype=np.float64)
-      cols = np.array([
-        [0.88, 0.08, 0.08],
-        [0.95, 0.85, 0.10],
-        [0.15, 0.80, 0.20],
-        [0.10, 0.82, 0.90],
-        [0.10, 0.20, 0.88],
-      ], dtype=np.float64)
-    elif (pal == 'Texture'):
-      stops = np.array([0.0, 0.5, 1.0], dtype=np.float64)
-      cols = np.array([
-        list(self.textureDock.negcolor),
-        list(self.textureDock.zerocolor),
-        list(self.textureDock.poscolor),
-      ], dtype=np.float64)
-    else:
-      stops = np.array([0.0, 0.5, 1.0], dtype=np.float64)
-      cols = np.array([
-        [0.80, 0.08, 0.10],
-        [1.00, 1.00, 1.00],
-        [0.08, 0.20, 0.82],
-      ], dtype=np.float64)
-    if self.espInvertBox.isChecked():
-      stops = (1.0 - stops)[::-1]
-      cols = cols[::-1]
-    ts = np.linspace(0.0, 1.0, 256)
-    r_ch = np.interp(ts, stops, cols[:, 0])
-    g_ch = np.interp(ts, stops, cols[:, 1])
-    b_ch = np.interp(ts, stops, cols[:, 2])
-    set_tv = self.esp_lut.SetTableValue
-    for idx in range(256):
-      set_tv(idx, float(r_ch[idx]), float(g_ch[idx]), float(b_ch[idx]), 1.0)
+    stops, cols = esp_palette_stops(
+      self.espPaletteButton.currentText(), self.textureDock, self.espInvertBox.isChecked()
+    )
     vmin, vmax = self._esp_active_range
     if (not np.isfinite(vmin)) or (not np.isfinite(vmax)) or (vmax <= vmin):
       vmin, vmax = (-0.05, 0.05)
-    self.esp_lut.SetTableRange(float(vmin), float(vmax))
-    self.esp_lut.Modified()
+    fill_continuous_lut(self.esp_lut, stops, cols, vmin, vmax)
 
     if (self.esp_bar_lut is not None):
       if (not self._esp_custom_range) and (self._esp_actual_sign > 0) and (vmax > 0.0):
@@ -1385,16 +1268,9 @@ class MainWindow(QMainWindow):
         bar_ts = np.linspace(0.0, 0.5, 256)
         bar_vmin, bar_vmax = (float(vmin), 0.0)
       else:
-        bar_ts = ts
+        bar_ts = np.linspace(0.0, 1.0, 256)
         bar_vmin, bar_vmax = (float(vmin), float(vmax))
-      br_ch = np.interp(bar_ts, stops, cols[:, 0])
-      bg_ch = np.interp(bar_ts, stops, cols[:, 1])
-      bb_ch = np.interp(bar_ts, stops, cols[:, 2])
-      set_btv = self.esp_bar_lut.SetTableValue
-      for idx in range(256):
-        set_btv(idx, float(br_ch[idx]), float(bg_ch[idx]), float(bb_ch[idx]), 1.0)
-      self.esp_bar_lut.SetTableRange(bar_vmin, bar_vmax)
-      self.esp_bar_lut.Modified()
+      fill_continuous_lut(self.esp_bar_lut, stops, cols, bar_vmin, bar_vmax, ts=bar_ts)
 
   def sync_esp_texture_colors(self):
     if (self.esp_lut is not None) and (self.espPaletteButton.currentText() == 'Texture'):
@@ -1995,45 +1871,7 @@ class MainWindow(QMainWindow):
     self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     has_so = bool(enabled and getattr(new, 'has_so', False))
     so_roots = getattr(new, 'so_roots', []) if has_so else []
-    densities = []
-    if (enabled and isinstance(new, Orbitals)):
-      densities.append('AO')
-      densities.append('Löwdin AO')
-    if has_so:
-      densities.append('State (SF)')
-      try:
-        if (self.orbitals.sdm):
-          densities.append('Spin (SF)')
-      except Exception:
-        pass
-      if (len(roots) > 2):
-        densities.append('Difference (SF)')
-        if (self.orbitals.tdm):
-          densities.append('Transition (SF)')
-          if (self.orbitals.tsdm):
-            densities.append('Transition (SF, alpha)')
-            densities.append('Transition (SF, beta)')
-      densities.append('State (SO)')
-      if (len(so_roots) > 2):
-        densities.append('Difference (SO)')
-        if getattr(new, 'so_tdm', False):
-          densities.append('Transition (SO)')
-    else:
-      densities.append('State')
-      try:
-        if (self.orbitals.sdm):
-          densities.append('Spin')
-      except Exception:
-        pass
-      if (len(roots) > 2):
-        densities.append('Difference')
-        if (self.orbitals.tdm):
-          densities.append('Transition')
-          if (self.orbitals.tsdm):
-            densities.append('Transition (alpha)')
-            densities.append('Transition (beta)')
-    if (hasattr(new, 'wfa_orbs') and (len(new.wfa_orbs) > 0)):
-      densities.append('WFA')
+    densities = available_densities(new) if enabled else ['State']
     if ((len(roots) > 2) or has_so or (enabled and ((new.wf == 'PT2') or ('WFA' in densities)))):
       self.rootGroup.setEnabled(True)
       self.rootGroup.show()
@@ -3467,82 +3305,17 @@ class MainWindow(QMainWindow):
         self.namesBox.blockSignals(False)
       self._show_names = [self.namesBox.checkState() == Qt.Checked] * len(self.orbitals.centers)
     # Add actor for molecule (nb = no basis)
-    mol = vtk.vtkMolecule()
-    mol_nb = vtk.vtkMolecule()
-    vtkr = vtk.vtkDoubleArray()
-    vtkr.SetName('radii')
-    vtkr_nb = vtk.vtkDoubleArray()
-    vtkr_nb.SetName('radii')
-    # Change coordinates to angstrom for setting bonds
     has_basis_list = [not isEmpty(c.get('basis', [0])) for c in self.orbitals.centers]
-    inv_ang = 1.0 / angstrom
-    for i, (c, has_b) in enumerate(zip(self.orbitals.centers, has_basis_list)):
-      xyz = c['xyz']
-      if (not has_b):
-        mol_nb.AppendAtom(c['Z'], *xyz)
-        vtkr_nb.InsertNextValue(0.1*r[i])
-      else:
-        mol.AppendAtom(c['Z'], *(xyz*inv_ang))
-        vtkr.InsertNextValue(0.1*r[i])
-    bp = vtk.vtkSimpleBondPerceiver()
-    bp.SetInputData(mol)
-    bp.Update()
-    molb = vtk.vtkMolecule()
-    molb.DeepCopy(bp.GetOutput())
     pt = vtk.vtkPeriodicTable()
     self._atom_xyz = np.array([c['xyz'] for c in self.orbitals.centers])
     self._atom_r_vdw = np.array([0.3*pt.GetVDWRadius(c['Z']) for c in self.orbitals.centers])
     self._atom_r_nuc = 0.1*r
     self._atom_has_basis = np.array(has_basis_list, dtype=bool)
-    # Fix default bonds
-    for i in range(molb.GetNumberOfBonds()):
-      bond = molb.GetBond(i)
-      Z1 = bond.GetBeginAtom().GetAtomicNumber()
-      Z2 = bond.GetEndAtom().GetAtomicNumber()
-      # Remove (hide) bonds with ghost and MM atoms
-      if ((Z1 < 1) or (Z2 < 1)):
-        molb.SetBondOrder(i, 0)
-      # Fix missing radii being taken as 1e38 (use 1.6 instead)
-      r1 = pt.GetCovalentRadius(Z1)
-      r1 = 1.6 if (r1 > 10.0) else r1
-      r2 = pt.GetCovalentRadius(Z2)
-      r2 = 1.6 if (r2 > 10.0) else r2
-      if (bond.GetLength() > r1+r2+bp.GetTolerance()):
-        molb.SetBondOrder(i, 0)
-    # Change coordinates back to bohr
-    for i in range(molb.GetNumberOfAtoms()):
-      xyz = np.array(molb.GetAtomPosition(i))*angstrom
-      molb.SetAtomPosition(i, *xyz)
-    molb.GetVertexData().AddArray(vtkr)
-    mol_nb.GetVertexData().AddArray(vtkr_nb)
-    mm = vtk.vtkMoleculeMapper()
-    mm.SetInputData(molb)
-    mm.SetRenderAtoms(True)
-    mm.SetAtomicRadiusScaleFactor(0.3)
-    mm.SetBondRadius(0.075)
-    mm.SetAtomicRadiusTypeToVDWRadius()
-    mm.SetRenderBonds(True)
-    mm_nb = vtk.vtkMoleculeMapper()
-    mm_nb.SetInputData(mol_nb)
-    mm_nb.SetRenderAtoms(True)
-    mm_nb.SetAtomicRadiusScaleFactor(0.3)
-    mm_nb.SetRenderBonds(False)
-    self.mol = vtk.vtkActor()
-    self.mol.SetMapper(mm)
-    self.mol_nb = vtk.vtkActor()
-    self.mol_nb.SetMapper(mm_nb)
-    set_opacity_wrapper(self.mol_nb, 0.3)
-    if self.isPeriodicGrid:
-      self._mol_interbond_mappers = build_periodic_intercell_bond_mappers(
-        self.orbitals.centers,
-        has_basis_list,
-        self.orbitals.pbc,
-        self.orbitals.lattice,
-        angstrom,
-        bond_radius=0.075,
-      )
-    else:
-      self._mol_interbond_mappers = []
+    pbc = self.orbitals.pbc if self.isPeriodicGrid else None
+    lattice = self.orbitals.lattice if self.isPeriodicGrid else None
+    mol, mol_nb, self._mol_interbond_mappers = build_molecule_actors(self.orbitals.centers, has_basis_list, pbc=pbc, lattice=lattice)
+    self.mol = mol
+    self.mol_nb = mol_nb
     self._cell_atom_names = {(0, 0, 0): list(self._show_names)}
     self.set_representation(self.moleculeButton.currentIndex())
     # Add actor for names
@@ -3572,23 +3345,7 @@ class MainWindow(QMainWindow):
     self.boxSize = self.default_box()[0]
 
   def default_box(self, clearance=4.0):
-    # Center molecule and compute max/min extent
-    xyz = np.array([c['xyz'] for c in self.orbitals.centers if (not isEmpty(c.get('basis', [0])))]) - self.orbitals.geomcenter
-    vec = np.reshape(self.transform, (4,4))[0:3,0:3]
-    xyz = np.dot(xyz, np.linalg.inv(vec).T)
-    extent = np.array([np.amin(xyz, axis=0), np.amax(xyz, axis=0)])
-    center = (np.amin(xyz, axis=0) + np.amax(xyz, axis=0))/2
-    center = np.dot(vec, center)
-    # To add correct clearance, normalize edges and find angles
-    norm = np.linalg.norm(vec, axis=0)
-    vec = vec/norm
-    ang = np.zeros_like(norm)
-    for i in range(len(ang)):
-      plane = np.cross(vec[:,(i+1)%3], vec[:,(i+2)%3])
-      plane /= np.linalg.norm(plane)
-      ang[i] = abs(np.dot(vec[:,i], plane))
-    size = extent[1] - extent[0] + 2*clearance/ang/norm
-    return (np.ceil(size).tolist(), center)
+    return default_box(self.orbitals, self.transform, clearance=clearance)
 
   def reset_box(self):
     box, center = self.default_box()
@@ -3641,11 +3398,7 @@ class MainWindow(QMainWindow):
       boxSize = self.boxSize
       lims = np.array([[-0.5*x for x in self.boxSize], [0.5*x for x in self.boxSize]])
       # Get the actual number of points according to the maximum set on the UI
-      dim = [abs(x-y) for x,y in zip(lims[1], lims[0])]
-      size = max(dim)/(self.gridPoints-1)
-      if (size == 0.0):
-        size = 1.0
-      ngrid = [min(int(np.ceil(x/size))+1,self.gridPoints) for x in dim]
+      ngrid = box_grid_shape(boxSize, self.gridPoints)
       matrix = self.transform[:]
       matrix[3]  += self.orbitals.geomcenter[0]
       matrix[7]  += self.orbitals.geomcenter[1]
@@ -4103,40 +3856,12 @@ class MainWindow(QMainWindow):
       self.ready = False
       self._newgrid = False
       transform = self.xyz.GetTransform()
-      # Create the isosurface
-      c = make_image_contour_filter()
-      try:
-        c.SetInputData(points)
-      except AttributeError:
-        c.SetInput(points)
-      self._periodic_norm_filter = vtkPeriodicGradientNormalsFilter()
-      self._periodic_norm_filter.SetInputConnection(c.GetOutputPort())
-      t = vtk.vtkTransformPolyDataFilter()
-      t.SetTransform(transform)
-      t.SetInputConnection(self._periodic_norm_filter.GetOutputPort())
-      # split positive and negative parts to get good normals
-      pos = vtk.vtkClipPolyData()
-      pos.SetInputConnection(t.GetOutputPort())
-      neg = vtk.vtkClipPolyData()
-      neg.InsideOutOn()
-      neg.SetInputConnection(t.GetOutputPort())
-      rvneg = vtk.vtkReverseSense()
-      rvneg.SetInputConnection(neg.GetOutputPort())
-      rvneg.ReverseCellsOn()
-      rvneg.ReverseNormalsOn()
-      fix_normals = vtkRenameArrayFilter()
-      fix_normals.SetInputConnection(rvneg.GetOutputPort())
-      fix_normals.SetIndex(1)
-      fix_normals.SetName('Normals')
-      tot = vtk.vtkAppendPolyData()
-      tot.AddInputConnection(pos.GetOutputPort())
-      tot.AddInputConnection(fix_normals.GetOutputPort())
-      rv = vtk.vtkReverseSense()
-      rv.SetInputConnection(tot.GetOutputPort())
-      rv.SetReverseCells(transform.GetMatrix().Determinant() < 0)
-      self._phase_surface_filter = vtkComplexPhaseFilter()
-      self._phase_surface_filter.SetInputConnection(rv.GetOutputPort())
-      self._surface_geom_port = self._phase_surface_filter.GetOutputPort()
+      # Create the isosurface and nodal surface
+      pipe = IsosurfacePipeline(points, transform)
+      self._periodic_norm_filter = pipe.norm_filter
+      self._periodic_nodes_norm_filter = pipe.nodes_norm_filter
+      self._phase_surface_filter = pipe.phase_filter
+      self._surface_geom_port = pipe.output_port
       cf = vtkPeriodicProbeCoordsFilter()
       cf.SetInputConnection(self._surface_geom_port)
       probe = vtk.vtkProbeFilter()
@@ -4154,52 +3879,8 @@ class MainWindow(QMainWindow):
       self._esp_surface_filter = rf
       self._bound_vtk_color_source = None
       self._esp_last_probed_mtime = None
-      self.surface = vtk.vtkActor()
-      sh = AOIShader(texture=self.textureDock)
-      if (isinstance(sh, vtk.vtkOpenGLPolyDataMapper)):
-        m = sh
-      else:
-        m = vtk.vtkOpenGLPolyDataMapper()
-        self.surface.SetShaderProperty(sh)
-      m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
-      m.SetInputConnection(self._surface_geom_port)
-      m.UseLookupTableScalarRangeOn()
-      m.SetLookupTable(self.lut)
-      self.surface.SetMapper(m)
-      self.surface.GetProperty().SetColor(self.textureDock.zerocolor)
-      set_opacity_wrapper(self.surface, self.opacity)
-      self.surface.GetProperty().SetAmbient(self.textureDock.ambient)
-      self.surface.GetProperty().SetDiffuse(self.textureDock.diffuse)
-      self.surface.GetProperty().SetSpecular(self.textureDock.specular)
-      self.surface.GetProperty().SetSpecularPower(self.textureDock.power)
-      self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
-      self.surface.GetProperty().SetInterpolation(self.textureDock.interpolation)
-      self.surface.GetProperty().SetRepresentation(self.textureDock.representation)
-      self.surface.GetProperty().SetLineWidth(self.textureDock.size)
-      self.surface.GetProperty().SetPointSize(self.textureDock.size)
-      # Create the nodal surface
-      cn = make_image_contour_filter()
-      try:
-        cn.SetInputData(points)
-      except AttributeError:
-        cn.SetInput(points)
-      cn.SetNumberOfContours(1)
-      cn.SetValue(0, 0.0)
-      self._periodic_nodes_norm_filter = vtkPeriodicGradientNormalsFilter()
-      self._periodic_nodes_norm_filter.SetInputConnection(cn.GetOutputPort())
-      tn = vtk.vtkTransformPolyDataFilter()
-      tn.SetTransform(transform)
-      tn.SetInputConnection(self._periodic_nodes_norm_filter.GetOutputPort())
-      rvn = vtk.vtkReverseSense()
-      rvn.SetInputConnection(tn.GetOutputPort())
-      rvn.SetReverseCells(transform.GetMatrix().Determinant() < 0)
-      mn = vtk.vtkPolyDataMapper()
-      mn.SetInputConnection(rvn.GetOutputPort())
-      mn.ScalarVisibilityOff()
-      self.nodes = vtk.vtkActor()
-      self.nodes.SetMapper(mn)
-      self.nodes.GetProperty().SetColor(1, 1, 1)
-      set_opacity_wrapper(self.nodes, 0.5)
+      self.surface = make_surface_actor(self._surface_geom_port, self.textureDock, self.lut, self.opacity)
+      self.nodes = make_nodes_actor(pipe.nodes_port)
     pbc_cfg = self.orbitals.pbc if self.isPeriodicGrid else (False, False, False)
     ushape_cfg = self.orbitals.unique_shape if self.isPeriodicGrid else None
     if (self._periodic_norm_filter is not None):
@@ -4747,22 +4428,7 @@ class MainWindow(QMainWindow):
       set_actor_group_visibility(self.mol, self._mol_clones, True)
       set_actor_group_visibility(None, self._mol_interbond_actors, rep in (0, 1))
       self.toggleMM(self.hideMMAction.isChecked())
-      mm = self.mol.GetMapper()
-      mm_nb = self.mol_nb.GetMapper()
-      if (rep == 0):
-        mm.SetAtomicRadiusTypeToVDWRadius()
-        mm.SetAtomicRadiusScaleFactor(0.3)
-        mm.SetRenderBonds(True)
-        mm_nb.SetAtomicRadiusTypeToVDWRadius()
-      elif (rep == 1):
-        mm.SetAtomicRadiusTypeToUnitRadius()
-        mm.SetAtomicRadiusScaleFactor(0.075)
-        mm.SetRenderBonds(True)
-        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
-      elif (rep == 3):
-        mm.SetAtomicRadiusTypeToCustomArrayRadius()
-        mm.SetRenderBonds(False)
-        mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+      set_molecule_mappers(self.mol, self.mol_nb, rep)
 
   def update_names(self):
     if ((self.names is None) or (self.orbitals is None)):

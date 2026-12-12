@@ -10,6 +10,13 @@ import sys
 
 
 def main():
+  # Headless operation (export or listing) without the GUI
+  from pegamoid.cli import is_headless
+  if is_headless(sys.argv[1:]):
+    from pegamoid.cli import main as cli_main
+    cli_main(sys.argv[1:])
+    return
+
   # VTK & Qt not supported on Wayland yet...
   if os.environ.get('XDG_SESSION_TYPE') == 'wayland':
     os.environ['QT_QPA_PLATFORM'] = 'xcb'

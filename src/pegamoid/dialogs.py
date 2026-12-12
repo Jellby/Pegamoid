@@ -7,11 +7,10 @@
 
 import os
 import os.path
-from copy import deepcopy
 from functools import partial
-import numpy as np
 
-from pegamoid.vtk_tools import vtk, numpy_support
+from pegamoid.vtk_tools import vtk
+from pegamoid.render import transparent_image
 
 from pegamoid.importqt import (
   QTimer, QApplication, QDialog, QDialogButtonBox, QFileDialog, uic,
@@ -388,20 +387,7 @@ class TakeScreenshot(QDialog):
   # have to use a trick similar to that used in ParaView: get images with black
   # and white backgrounds and figure out the transparency from their difference
   def set_transparency(self, white_background, black_background):
-    wdata = numpy_support.vtk_to_numpy(white_background.GetPointData().GetScalars()).astype(float)
-    bdata = numpy_support.vtk_to_numpy(black_background.GetPointData().GetScalars()).astype(float)
-    if (bdata.shape[1] == 3):
-      output = np.hstack((bdata, np.ones((bdata.shape[0], 1))))
-    else:
-      output = deepcopy(bdata)
-    alpha = 255 - (wdata[:,0:3].max(1) - bdata[:,0:3].max(1))
-    mask = alpha > 0
-    output[:,0:3] *= 255/np.where(mask[:,np.newaxis], alpha[:,np.newaxis], 255)
-    output[:,3] = alpha
-    oi = vtk.vtkImageData()
-    oi.CopyStructure(black_background)
-    oi.GetPointData().SetScalars(numpy_support.numpy_to_vtk(output, 1, vtk.VTK_UNSIGNED_CHAR))
-    return oi
+    return transparent_image(white_background, black_background)
 
 
 class BGColorDialog(QDialog):

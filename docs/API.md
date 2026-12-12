@@ -1,0 +1,220 @@
+# Pegamoid Python API
+
+The `pegamoid.api` module gives access to Pegamoid's file readers, orbital and
+density evaluation, analysis functions, file writers and image rendering from
+Python scripts, without the graphical interface. It does not need Qt (Qt is
+only used, if installed, to *read* the appearance and computation settings
+saved by the GUI; they are never modified).
+
+The same operations are available on the command line with `pegamoid --cube`,
+`pegamoid --png` and `pegamoid --list` (see `pegamoid --help`).
+
+```python
+import pegamoid.api as pg
+
+s = pg.load('samples/uracil.rasscf.h5')    # Session
+s.select(set='State', root=1)              # as the GUI selectors
+grid = s.grid(points=60)                   # GridSpec (GUI default box)
+v = s.orbital('homo', grid)                # Volume
+v.write_cube('homo.cube')
+v.render_png('homo.png', isovalue=0.05, size=(1200, 900))
+```
+
+All lengths are in bohr and all values in atomic units.
+
+## Loading files
+
+`pg.load(*paths, pair='auto', use_settings=True)` → `Session`
+
+Accepts the same 1–3 file combinations as the GUI:
+
+- a single file in any supported format (OpenMolcas HDF5, InpOrb overlays need
+  a basis, Molden, Gaussian fchk, WFN/WFX, ORCA JSON, TREXIO, cube, grid,
+  Luscus, XSF, VASP);
+- a basis file plus an orbital overlay, e.g. `pg.load('x.rasscf.h5', 'x.RasOrb')`;
+- a real/imaginary pair, e.g. `pg.load('x.Re.molden', 'x.Im.molden')`;
+- a basis file plus a real/imaginary InpOrb pair.
+
+With `pair='auto'` a companion file (`*.Re` ↔ `*.Im`, `*.R` ↔ `*.I`, …) is
+used automatically when it exists; `pair='never'` loads only the given file.
+
+`use_settings=False` ignores the GUI settings (default grid points, colors,
+compute backend…).
+
+## Sessions: selecting what to compute
+
+A `Session` holds the loaded data (`s.data`, an `Orbitals` or `Grid` object)
+and the current selection, with the same meaning as the GUI selectors.
+
+| Attribute / method | Description |
+| :--- | :--- |
+| `s.source` | Source file name(s) |
+| `s.is_grid`, `s.is_periodic` | Whether the data are precomputed volumes (and periodic) |
+| `s.centers` | Atoms: list of dicts with `name`, `Z`, `xyz` (bohr), … |
+| `s.sets` | Available orbital sets (GUI "Set" selector): `'State'`, `'Spin'`, `'Difference'`, `'Transition'`, `'State (SO)'`, `'WFA'`, `'AO'`, … |
+| `s.roots(set=None)` | `(key, label)` choices for an orbital set: integers for states, `(i, j)` pairs for differences/transitions |
+| `s.select(set=None, root=None, spin=None)` | Change the selection (returns the session); unspecified values keep the current choice when valid |
+| `s.set`, `s.root`, `s.spin` | Current selection |
+| `s.spins` | Available spin choices: `'alpha'`, `'beta'` (or `'hole'`, `'particle'` for transitions) |
+| `s.orbitals` | List of `OrbitalInfo(index, label, sym, sym_index, energy, occupation, type, is_complex)` for the visible orbitals |
+| `s.homo(offset=0)`, `s.lumo(offset=0)` | Frontier orbital indices (for natural orbitals, by occupation) |
+| `s.resolve_orbital(spec)` | Index from `23`, `'homo'`, `'homo-1'`, `'lumo+2'`, … |
+| `s.density_kinds()` | Density kinds available for the current orbital set |
+
+Errors in selections raise `pg.PegamoidError` (a `ValueError`).
+
+```python
+s = pg.load('samples/formaldehyde.rassi.h5')
+print(s.sets)
+print(s.roots('Difference'))
+s.select('Transition', (1, 2), spin='hole')
+for o in s.orbitals:
+  print(o.index, o.sym, o.occupation)
+```
+
+## Grids
+
+`s.grid(points=None, box=None, clearance=4.0, transform=None, align=False)` → `GridSpec`
+
+- By default the GUI box is reproduced: centered on the atoms with basis
+  functions, with `clearance` (bohr) around them, and at most `points` points
+  (default 30, or the GUI setting) along each axis.
+- `box=(x, y, z)` sets the box size explicitly; `transform` is a 4×4 (or flat
+  16-element) matrix rotating/translating the box relative to the geometric
+  center; `align=True` aligns it with the principal axes of the molecule.
+- For grid files, the native grid is returned (other arguments are ignored).
+
+A `GridSpec(origin, axes, shape)` can also be created directly: point
+`(i, j, k)` is at `origin + axes @ (i, j, k)`, where the columns of `axes` are
+the step vectors. `grid.points()` returns flat `x, y, z` arrays (first index
+running fastest), `grid.npoints` and `grid.box_size` are also available.
+
+## Volumes
+
+All these methods return a `Volume`; `grid` defaults to `s.grid()`.
+
+| Method | Description |
+| :--- | :--- |
+| `s.orbital(index, grid=None)` | Orbital (or stored volume for grid files); complex for complex orbitals |
+| `s.density(grid=None, kind='total')` | Density of the current selection; `kind` from `s.density_kinds()`: `'total'`, `'spin'`, `'difference'`, `'attachment'`, `'detachment'`, `'transition'`, `'hole'`, `'particle'`, `'unrelaxed'` |
+| `s.esp(grid=None, source=None)` | Electrostatic potential of the state density (nuclei included) or difference ESP; FFT/Ewald on grid files (`source` from `s.esp_sources()`) |
+| `s.laplacian(grid=None)` | Laplacian of a state-specific density (numerical for grid files) |
+| `s.elf(grid=None)`, `s.lol(grid=None)` | 1-RDM electron localization function and localized orbital locator (gauge-invariant current-corrected for complex wavefunctions) |
+
+Laplacian, ELF, LOL and QTAIM require a state-specific density: a single-state
+wavefunction, or a specific root (`s.select('State', 1)`), `'State (SO)'`
+root, or WFA natural orbitals.
+
+A `Volume` has:
+
+| Attribute / method | Description |
+| :--- | :--- |
+| `v.values` | 3D array with shape `v.grid.shape` (real or complex) |
+| `v.grid`, `v.centers`, `v.label`, `v.description` | Geometry and descriptive text |
+| `v.is_complex`, `v.common_phase` | For complex volumes, θ if `v = exp(iθ)·g` with real `g` (else `None`) |
+| `v.component(which='auto')` | Real volume: `'re'`, `'im'`, `'abs'`, or `'auto'` (`exp(-iθ)·v` if there is a common phase, else `'abs'`) |
+| `v.write_cube(path, component='auto')` | Gaussian cube file (as saved by the GUI) |
+| `v.render_png(path, **options)` | PNG image, see below |
+| `v.to_payload(component='auto')` | Data for `pegamoid.fileio` writers |
+
+```python
+import numpy as np
+s = pg.load('samples/uracil.rasscf.h5').select('State', 1)
+g = s.grid(points=60)
+rho = s.density(g)
+print('electrons:', rho.values.sum() * abs(np.linalg.det(g.axes)))
+s.elf(g).write_cube('elf.cube')
+```
+
+## Rendering images
+
+`v.render_png(path, ...)` or `pg.render_png(volume, path, ...)` renders an
+isosurface and the molecule offscreen (no display server needed with VTK EGL
+or OSMesa support), with the same look as the GUI.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `isovalue` | `0.05` | Contour value |
+| `sign` | `'both'` | `'both'`, `'+'` or `'-'` surfaces for signed volumes (total densities, ELF and LOL show one surface) |
+| `component` | `'auto'` | Complex volumes: `'auto'` (constant-\|ϕ\| surface colored by phase, or flat-colored ± surfaces with a common phase factor), `'abs'`, `'re'`, `'im'` |
+| `size` | `(800, 600)` | Image size in pixels |
+| `transparent` | `False` | Transparent background |
+| `view` | `'z'` | Viewing direction: `'x'`, `'y'`, `'z'`, `'-x'`, `'-y'`, `'-z'` |
+| `rotate` | `None` | `(azimuth, elevation)` rotation in degrees after `view` |
+| `zoom` | `1.0` | Zoom factor |
+| `molecule` | settings | `'balls'`, `'sticks'`, `'nuclei'` or `'none'` |
+| `names`, `box`, `nodes` | settings | Atom names, grid outline, nodal surface |
+| `opacity` | settings | Surface opacity |
+| `color_by` | `None` | Color the surface by another `Volume` (e.g. `s.esp(g)`) or a grid file path |
+| `color_range`, `palette`, `invert_palette` | auto, `'Red-White-Blue'`, `False` | Coloring range (default symmetric), palette (`'Rainbow'`, `'Texture'`) |
+| `cells` | `(1, 1, 1)` | Cells shown along each lattice vector (periodic grids) |
+| `panel` | `False` | Show the description panel (`True`) or a custom text |
+| `appearance` | settings | An `Appearance` object (see below) |
+| `use_settings` | `True` | Use the GUI settings for unspecified options |
+
+```python
+s = pg.load('samples/BiO.rassi.h5').select('State (SO)', 1)
+s.orbital(46).render_png('bio_46.png')            # phase-colored complex orbital
+
+u = pg.load('samples/CHGCAR.urea')
+u.orbital(1).render_png('urea.png', isovalue=0.1, cells=(2, 2, 1))
+
+s = pg.load('samples/uracil.rasscf.h5').select('State', 1)
+g = s.grid(points=60)
+s.density(g).render_png('esp.png', isovalue=0.002, color_by=s.esp(g), transparent=True)
+```
+
+### Appearance
+
+`pg.get_appearance(use_settings=True)` returns an `Appearance` with the GUI
+settings (or the defaults). Its attributes can be changed before rendering:
+
+- Colors (RGB tuples 0–1): `negcolor`, `zerocolor`, `poscolor`, `negicolor`,
+  `posicolor`, `specularcolor`; `set_preset(name)` with `'GBS'`, `'B&W'`,
+  `'RGB'`, `'CMY'`.
+- Material: `ambient`, `diffuse`, `dpower`, `specular`, `power`, `shift`,
+  `transparency`, `fresnel`, `interpolation` (0 flat, 1 smooth),
+  `representation` (0 points, 1 wireframe, 2 surface), `size`.
+- Scene: `background_colors` (by orbital type), `background_by_type`, `lights`
+  (list of `(position, intensity)`), `molecule`, `names`, `opacity`, `nodes`,
+  `box`, `antialias`, `orthographic`.
+
+```python
+app = pg.get_appearance(use_settings=False)
+app.set_preset('RGB')
+app.background_by_type = False
+app.background_colors['?'] = (1.0, 1.0, 1.0)
+v.render_png('mo.png', appearance=app)
+```
+
+## QTAIM analysis
+
+`s.qtaim(grid=None, accuracy='Medium', paths=True)` analyzes the selected
+state density and returns a dict with `critical_points` (each with `type`,
+`label`, `position`, `rho`, `laplacian`, `ellipticity`, and `electrons` for
+attractor basins), `bond_paths`, `counts`, `poincare_hopf` and `total_electrons`
+(`raw` contains the complete result of `pegamoid.analysis.run_qtaim_stages`).
+The lower-level analysis functions are in the Qt-free `pegamoid.analysis`
+module.
+
+```python
+s = pg.load('samples/uracil.rasscf.h5').select('State', 1)
+q = s.qtaim(s.grid(points=40), accuracy='Low')
+for cp in q['critical_points']:
+  if cp['type'] == 'NCP':
+    print(cp['label'], cp['electrons'])
+```
+
+## Writing orbitals
+
+`s.write(path, fmt=None)` writes the current orbitals in OpenMolcas HDF5
+(`fmt='hdf5'`, default for `.h5`) or InpOrb (`fmt='inporb'`) format, when the
+data allow it (real orbitals from a compatible source).
+
+## Computation settings
+
+`pg.set_compute(backend=None, threads=None, use_settings=True)` selects the
+backend (`'auto'`, `'numpy'`, `'numba'`, `'cupy'`, `'torch'`, `'cpu'`,
+`'gpu'`) and number of threads. Defaults come from `PEGAMOID_BACKEND` /
+`PEGAMOID_THREADS`, then the GUI settings, then built-in defaults. It is
+called automatically by the first `pg.load()`.

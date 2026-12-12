@@ -6,6 +6,7 @@
 ################################################################################
 
 import re
+import warnings
 import numpy as np
 
 from pegamoid.functions import fortran_float
@@ -16,9 +17,14 @@ _FORTRAN_NUMS_RE = re.compile(r'-?\d*\.\d*(?:[EeDd][+-]?\d+|[+-]\d+)(?!\.)')
 
 
 def parse_float_text_fast(txt, expected_n=None):
+  # Unparsable text (e.g. Fortran numbers without separation) only stops the fast
+  # parser with a DeprecationWarning (a ValueError in future NumPy): treat both as
+  # failure and use the slower fallback
   try:
-    arr = np.fromstring(txt.translate(D_TO_E_STR), dtype=np.float64, sep=' ')
-  except ValueError:
+    with warnings.catch_warnings():
+      warnings.simplefilter('error', DeprecationWarning)
+      arr = np.fromstring(txt.translate(D_TO_E_STR), dtype=np.float64, sep=' ')
+  except (ValueError, DeprecationWarning):
     arr = None
   if (arr is not None) and ((expected_n is None) or (arr.size == expected_n)):
     return arr

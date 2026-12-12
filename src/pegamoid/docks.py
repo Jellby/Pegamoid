@@ -14,7 +14,8 @@ import numpy as np
 from pegamoid.importqt import (
   Qt, QDockWidget, QLabel, QCheckBox, QLineEdit, QMessageBox, uic, exec_qt,
 )
-from pegamoid.functions import isEmpty, fix_box
+from pegamoid.functions import fix_box
+from pegamoid.gridspec import align_transform
 
 
 class ListDock(QDockWidget):
@@ -245,20 +246,7 @@ class TransformDock(QDockWidget):
       self.set_boxes()
 
   def align(self):
-    orbitals = self.parent().orbitals
-    xyz = np.array([c['xyz'] for c in orbitals.centers if (not isEmpty(c.get('basis', [0])))]) - orbitals.geomcenter
-    if (xyz.shape[0] > 1):
-      ev, vec = np.linalg.eigh(np.cov(xyz.T))
-      vec = vec[:,np.argsort(ev)[::-1]]
-      if (np.linalg.det(vec) < 0):
-        vec[:,2] *= -1
-    else:
-      vec = np.eye(3)
-    xyz = np.dot(xyz, vec)
-    center = (np.amin(xyz, axis=0) + np.amax(xyz, axis=0))/2
-    value = np.eye(4)
-    value[0:3,0:3] = vec
-    value[0:3,3] = np.dot(vec, center)
+    value = align_transform(self.parent().orbitals)
     self.set_boxes(np.round(value.flatten(), decimals=6).tolist())
     return value
 

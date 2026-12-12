@@ -241,6 +241,50 @@ for a Qt binding if none is installed):
   directories), `numba` (for faster multithreaded CPU JIT evaluation), or
   `cupy` / `torch` (for GPU evaluation on CUDA/ROCm devices).
 
+Command-line export
+-------------------
+
+Volumes can be computed and saved as cube files or PNG images without opening
+the graphical interface, by adding `--cube`, `--png` or `--list` to the
+command line (see `pegamoid --help` for all options):
+
+    pegamoid --list uracil.rasscf.h5
+    pegamoid --orbital homo --cube homo.cube --png homo.png uracil.rasscf.h5
+    pegamoid --set State --root 1 --orbital 25-30 --points 60 --png 'mo_{orbital}.png' uracil.rasscf.h5
+    pegamoid --orbital density --color-by esp --isovalue 0.002 --png esp.png --transparent uracil.rasscf.h5
+    pegamoid --set "State (SO)" --root 1 --orbital 46 --png bio.png BiO.rassi.h5
+    pegamoid --orbital 1 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea
+
+`--orbital` accepts orbital numbers, ranges and lists, `homo`/`lumo` (with
+offsets like `homo-1`), and `density`, `spin`, `difference`, `attachment`,
+`detachment`, `transition`, `hole`, `particle`, `unrelaxed`, `esp`,
+`laplacian`, `elf` or `lol`. Images are rendered offscreen (no display server
+is needed when VTK supports EGL or OSMesa) and use the colors, materials and
+lights saved in the GUI settings, unless `--defaults` is given; these settings
+are never modified.
+
+Python API
+----------
+
+The same functionality is available from Python scripts, without Qt, through
+the `pegamoid.api` module:
+
+    import pegamoid.api as pg
+
+    s = pg.load('uracil.rasscf.h5')
+    s.select(set='State', root=1)
+    grid = s.grid(points=60)
+    v = s.orbital('homo', grid)
+    v.write_cube('homo.cube')
+    v.render_png('homo.png', isovalue=0.05)
+    rho = s.density(grid)
+    rho.render_png('esp.png', isovalue=0.002, color_by=s.esp(grid))
+
+See [docs/API.md](docs/API.md) for the complete description.
+
+The test suite (requiring `pytest`) can be run with `pytest tests` from the
+source directory.
+
 Computation backend and multithreading
 --------------------------------------
 

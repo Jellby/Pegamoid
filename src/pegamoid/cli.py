@@ -1,0 +1,249 @@
+################################################################################
+# Command-line (headless) interface for Pegamoid
+################################################################################
+# License: GPL v3.0
+# © 2018–2020,2022–2026, Ignacio Fdez. Galván
+################################################################################
+
+import argparse
+import os
+import sys
+
+from pegamoid import __appname__, __version__
+
+_EXPORT_OPTIONS = ('--cube', '--png', '--list')
+
+_DENSITY_SPECS = {
+  'density': 'total', 'spin': 'spin', 'difference': 'difference', 'attachment': 'attachment',
+  'detachment': 'detachment', 'transition': 'transition', 'hole': 'hole', 'particle': 'particle',
+  'unrelaxed': 'unrelaxed',
+}
+_FIELD_SPECS = ('esp', 'laplacian', 'elf', 'lol')
+
+
+# Whether the command line asks for headless operation
+def is_headless(argv):
+  for a in argv:
+    if (a in ('-h', '--help', '--version')) or any((a == o) or a.startswith(o + '=') for o in _EXPORT_OPTIONS):
+      return True
+  return False
+
+
+def _floats(txt, n, name):
+  try:
+    vals = [float(x) for x in str(txt).replace('x', ',').split(',')]
+  except ValueError:
+    raise argparse.ArgumentTypeError('invalid {0}: {1}'.format(name, txt))
+  if (len(vals) != n):
+    raise argparse.ArgumentTypeError('{0} needs {1} values: {2}'.format(name, n, txt))
+  return vals
+
+
+def build_parser():
+  p = argparse.ArgumentParser(
+    prog='pegamoid',
+    description='{0} {1}: orbital viewer. Without --cube, --png or --list, the graphical interface is opened '
+                'with the given files. With any of these options, volumes are computed and saved without the GUI.'.format(__appname__, __version__),
+    epilog='Output file names can contain the placeholders {orbital}, {set}, {root}, {spin} and {sym}, '
+           'e.g. --orbital 20-25 --png "mo_{orbital}.png".',
+  )
+  p.add_argument('files', nargs='+', metavar='FILE', help='input files (1 to 3, as for the GUI)')
+  p.add_argument('--version', action='version', version='{0} {1}'.format(__appname__, __version__))
+
+  out = p.add_argument_group('output')
+  out.add_argument('--list', action='store_true', help='list available orbital sets, roots and orbitals and exit')
+  out.add_argument('--cube', metavar='OUT', help='write a cube file')
+  out.add_argument('--png', metavar='OUT', help='render an isosurface to a PNG file')
+
+  sel = p.add_argument_group('selection')
+  sel.add_argument('--set', metavar='SET', help='orbital set as in the GUI "Set" selector, e.g. "State", "Difference (SO)" (default: State)')
+  sel.add_argument('--root', metavar='N', help='root/state number, or "N,M" for differences and transitions')
+  sel.add_argument('--spin', choices=('alpha', 'beta', 'hole', 'particle'), help='spin (or transition) orbital set')
+  sel.add_argument('--orbital', metavar='SPEC', default=None,
+                   help='what to compute: orbital index, range "10-15", list "3,7", homo, lumo, homo-1, lumo+2, '
+                        'or one of: density, spin, difference, attachment, detachment, transition, hole, particle, '
+                        'unrelaxed, esp, laplacian, elf, lol (default: HOMO, or the first volume of grid files)')
+  sel.add_argument('--component', choices=('auto', 'abs', 're', 'im'), default='auto',
+                   help='part of complex volumes to write/draw (default: auto)')
+  sel.add_argument('--pair', choices=('auto', 'never'), default='auto',
+                   help='pair real/imaginary companion files automatically (default: auto)')
+
+  grd = p.add_argument_group('grid')
+  grd.add_argument('--points', type=int, metavar='N', help='maximum grid points per axis (default: GUI setting, 30)')
+  grd.add_argument('--box', metavar='X,Y,Z', type=lambda t: _floats(t, 3, 'box'), help='box size in bohr')
+  grd.add_argument('--clearance', type=float, default=4.0, metavar='BOHR', help='box clearance around the molecule (default: 4)')
+  grd.add_argument('--align', action='store_true', help='align the box with the principal axes of the molecule')
+
+  ren = p.add_argument_group('rendering')
+  ren.add_argument('--isovalue', type=float, default=0.05, metavar='V', help='isosurface value (default: 0.05)')
+  ren.add_argument('--sign', choices=('both', '+', '-'), default='both', help='surfaces to draw for signed volumes')
+  ren.add_argument('--opacity', type=float, metavar='O', help='surface opacity (0-1)')
+  ren.add_argument('--size', metavar='WxH', type=lambda t: [int(v) for v in _floats(t, 2, 'size')], default=[800, 600],
+                   help='image size in pixels (default: 800x600)')
+  ren.add_argument('--transparent', action='store_true', help='transparent background')
+  ren.add_argument('--view', choices=('x', 'y', 'z', '-x', '-y', '-z'), default='z', help='viewing direction (default: z)')
+  ren.add_argument('--rotate', metavar='AZ,EL', type=lambda t: _floats(t, 2, 'rotate'), help='rotate the view (degrees)')
+  ren.add_argument('--zoom', type=float, default=1.0, metavar='F', help='zoom factor')
+  ren.add_argument('--molecule', choices=('balls', 'sticks', 'nuclei', 'none'), help='molecule representation')
+  ren.add_argument('--names', action='store_true', default=None, help='show atom names')
+  ren.add_argument('--box-outline', action='store_true', default=None, help='show the grid box')
+  ren.add_argument('--nodes', action='store_true', default=None, help='show the nodal surface')
+  ren.add_argument('--panel', action='store_true', help='show the description panel')
+  ren.add_argument('--color-by', metavar='esp|FILE', help='color the surface by the ESP or by a grid file')
+  ren.add_argument('--color-range', metavar='MIN,MAX', type=lambda t: _floats(t, 2, 'color range'), help='range for --color-by')
+  ren.add_argument('--palette', choices=('Red-White-Blue', 'Rainbow', 'Texture'), default='Red-White-Blue', help='palette for --color-by')
+  ren.add_argument('--cells', metavar='A,B,C', type=lambda t: [int(v) for v in _floats(t, 3, 'cells')], default=[1, 1, 1],
+                   help='number of periodic cells to draw')
+
+  misc = p.add_argument_group('miscellaneous')
+  misc.add_argument('--backend', choices=('auto', 'numpy', 'numba', 'cupy', 'torch', 'cpu', 'gpu'), help='computation backend')
+  misc.add_argument('--threads', type=int, metavar='N', help='number of threads')
+  misc.add_argument('--defaults', action='store_true', help='ignore the settings saved by the GUI')
+  misc.add_argument('-q', '--quiet', action='store_true', help='do not print progress information')
+  return p
+
+
+# Expand an orbital specification into a list of items: ('orbital', index) or ('density', kind) or ('field', name)
+def expand_spec(session, spec):
+  items = []
+  if (spec is None):
+    if session.is_grid:
+      return [('orbital', 1)]
+    try:
+      return [('orbital', session.homo())]
+    except Exception:
+      return [('orbital', 1)]
+  for part in str(spec).split(','):
+    part = part.strip().lower()
+    if (not part):
+      continue
+    if (part in _DENSITY_SPECS):
+      items.append(('density', _DENSITY_SPECS[part]))
+    elif (part in _FIELD_SPECS):
+      items.append(('field', part))
+    elif ('-' in part) and (not part.startswith(('homo', 'lumo', '-'))):
+      a, b = part.split('-', 1)
+      lo, hi = int(a), int(b)
+      items.extend(('orbital', i) for i in range(lo, hi + 1))
+    else:
+      items.append(('orbital', session.resolve_orbital(part)))
+  return items
+
+
+def _compute(session, item, grid):
+  kind, what = item
+  if (kind == 'orbital'):
+    return session.orbital(what, grid)
+  if (kind == 'density'):
+    return session.density(grid, kind=what)
+  return getattr(session, what)(grid)
+
+
+def _fmt_name(template, session, item, vol, multi):
+  fields = {
+    'orbital': (str(vol.index) if (vol.index is not None) else str(item[1])),
+    'set': str(session.set or '').replace(' ', '_').replace('(', '').replace(')', '').replace(',', ''),
+    'root': '-'.join(str(r) for r in session.root) if isinstance(session.root, tuple) else str(session.root),
+    'spin': str(session.spin or ''),
+    'sym': str(vol.sym or ''),
+  }
+  name = template
+  for k, v in fields.items():
+    name = name.replace('{' + k + '}', v)
+  if multi and (name == template):
+    base, ext = os.path.splitext(template)
+    name = '{0}_{1}{2}'.format(base, fields['orbital'], ext)
+  return name
+
+
+def print_listing(session, out=None):
+  out = sys.stdout if (out is None) else out
+  print('Source: {0}'.format(session.source), file=out)
+  if session.is_grid:
+    print('Grid: {0} points{1}'.format('x'.join(str(n) for n in session.data.ngrid),
+                                      ' (periodic)' if session.is_periodic else ''), file=out)
+    print('Volumes:', file=out)
+    for o in session.orbitals:
+      print('  {0:4d}  {1}'.format(o.index, o.label), file=out)
+    return
+  print('Sets:', file=out)
+  for d in session.sets:
+    print('  {0}'.format(d), file=out)
+    if (d in ('AO', u'Löwdin AO')):
+      continue
+    for k, lbl in session.roots(d):
+      print('      root {0!s:8}  {1}'.format(','.join(map(str, k)) if isinstance(k, tuple) else k, lbl), file=out)
+  print('Current selection: set={0!r} root={1!r} spin={2!r}'.format(session.set, session.root, session.spin), file=out)
+  if session.spins:
+    print('Spins: {0}'.format(', '.join(session.spins)), file=out)
+  kinds = session.density_kinds()
+  if kinds:
+    print('Density kinds: {0}'.format(', '.join(kinds)), file=out)
+  print('Orbitals ({0}):'.format(len(session.orbitals)), file=out)
+  print('  {0:>4}  {1:>5}  {2:>14}  {3:>10}  {4:4}  {5}'.format('#', 'sym', 'energy', 'occup', 'type', ''), file=out)
+  try:
+    homo = session.homo()
+  except Exception:
+    homo = None
+  for o in session.orbitals:
+    mark = ' <- HOMO' if (o.index == homo) else ''
+    cplx = ' (complex)' if o.is_complex else ''
+    print('  {0:4d}  {1:>5}  {2:14.6f}  {3:10.6f}  {4:4}{5}{6}'.format(
+      o.index, '{0}{1}'.format(o.sym, '' if o.sym == 'z' else ''), o.energy, o.occupation, o.type, cplx, mark), file=out)
+
+
+def run(argv=None):
+  import pegamoid.api as pg
+  parser = build_parser()
+  args = parser.parse_args(argv)
+  if not (args.list or args.cube or args.png):
+    parser.error('one of --list, --cube or --png is required for headless operation')
+  use_settings = not args.defaults
+  log = (lambda *a: None) if args.quiet else (lambda *a: print(*a, file=sys.stderr))
+  try:
+    summary = pg.set_compute(backend=args.backend, threads=args.threads, use_settings=use_settings)
+    pg._COMPUTE_SET = True
+    log('Compute: {0}'.format(summary))
+    session = pg.load(*args.files, pair=args.pair, use_settings=use_settings)
+    if (args.set is not None) or (args.root is not None) or (args.spin is not None):
+      session.select(set=args.set, root=args.root, spin=args.spin)
+    if args.list:
+      print_listing(session)
+      if not (args.cube or args.png):
+        return 0
+    grid = None if session.is_grid else session.grid(points=args.points, box=args.box, clearance=args.clearance, align=args.align)
+    if (grid is not None):
+      log('Grid: {0} points'.format('x'.join(str(n) for n in grid.shape)))
+    items = expand_spec(session, args.orbital)
+    multi = (len(items) > 1)
+    color = None
+    if args.color_by and (args.color_by.lower() == 'esp'):
+      log('Computing ESP for surface coloring...')
+      color = session.esp(grid)
+    elif args.color_by:
+      color = args.color_by
+    for item in items:
+      log('Computing {0} {1}...'.format(*item))
+      vol = _compute(session, item, grid)
+      if args.cube:
+        fn = _fmt_name(args.cube, session, item, vol, multi)
+        vol.write_cube(fn, component=args.component)
+        log('Wrote {0}'.format(fn))
+      if args.png:
+        fn = _fmt_name(args.png, session, item, vol, multi)
+        vol.render_png(
+          fn, isovalue=args.isovalue, sign=args.sign, component=args.component, size=args.size,
+          transparent=args.transparent, view=args.view, rotate=args.rotate, zoom=args.zoom,
+          molecule=args.molecule, names=args.names, box=args.box_outline, nodes=args.nodes,
+          opacity=args.opacity, color_by=color, color_range=args.color_range, palette=args.palette,
+          cells=args.cells, panel=args.panel, use_settings=use_settings,
+        )
+        log('Wrote {0}'.format(fn))
+  except (pg.PegamoidError, ValueError, FileNotFoundError, KeyError, IndexError) as e:
+    print('pegamoid: error: {0}'.format(e), file=sys.stderr)
+    return 1
+  return 0
+
+
+def main(argv=None):
+  sys.exit(run(argv))

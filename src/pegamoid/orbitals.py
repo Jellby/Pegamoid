@@ -1719,6 +1719,45 @@ class PairedVolumeProvider(object):
 # Coordinates of voxel (i, j, k) in bohr are:
 #   r(i, j, k) = origin + i * step_matrix[:, 0] + j * step_matrix[:, 1] + k * step_matrix[:, 2]
 
+# Density types available for some loaded data (labels as shown in the GUI)
+def available_densities(data):
+  try:
+    roots = data.roots
+  except AttributeError:
+    roots = [(0, 'Average')]
+  has_so = bool(getattr(data, 'has_so', False))
+  so_roots = getattr(data, 'so_roots', []) if has_so else []
+  densities = []
+  if isinstance(data, Orbitals):
+    densities.append('AO')
+    densities.append(u'Löwdin AO')
+  sf = ' (SF)' if has_so else ''
+  def _flag(name):
+    try:
+      return bool(getattr(data, name, False))
+    except Exception:
+      return False
+  densities.append('State' + sf)
+  if _flag('sdm'):
+    densities.append('Spin' + sf)
+  if (len(roots) > 2):
+    densities.append('Difference' + sf)
+    if _flag('tdm'):
+      densities.append('Transition' + sf)
+      if _flag('tsdm'):
+        densities.append('Transition ({0}alpha)'.format('SF, ' if has_so else ''))
+        densities.append('Transition ({0}beta)'.format('SF, ' if has_so else ''))
+  if has_so:
+    densities.append('State (SO)')
+    if (len(so_roots) > 2):
+      densities.append('Difference (SO)')
+      if _flag('so_tdm'):
+        densities.append('Transition (SO)')
+  if (len(getattr(data, 'wfa_orbs', None) or []) > 0):
+    densities.append('WFA')
+  return densities
+
+
 class Grid(object):
 
   def __init__(self, centers, ngrid, origin, step_matrix, volumes,
