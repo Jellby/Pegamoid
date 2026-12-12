@@ -14,28 +14,16 @@ def main():
   if os.environ.get('XDG_SESSION_TYPE') == 'wayland':
     os.environ['QT_QPA_PLATFORM'] = 'xcb'
 
-  from pegamoid.fileio import order_cli_files
+  from pegamoid.fileio import order_cli_file_list
   from pegamoid.importqt import QApplication, exec_qt
   from pegamoid.pegamoid import MainWindow
 
   app = QApplication(sys.argv)
   win = MainWindow()
-  f1 = None
-  f2 = None
-  try:
-    f1 = os.path.abspath(sys.argv[1])
-    try:
-      f2 = os.path.abspath(sys.argv[2])
-    except IndexError:
-      pass
-  except IndexError:
-    pass
-  if f2:
-    first, second = order_cli_files(f1, f2)
-    win.otherfile = second
-    win.filename = first
-  else:
-    win.filename = f1
+  cli_files = [os.path.abspath(p) for p in sys.argv[1:4] if p]
+  if cli_files:
+    ordered = order_cli_file_list(cli_files)
+    win.load_files(ordered, explicit_multi=(len(ordered) > 1), from_dialog=False)
   rc = exec_qt(app)
   # orderly cleanup
   del win

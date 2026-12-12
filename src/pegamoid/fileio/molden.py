@@ -12,7 +12,7 @@ import numpy as np
 from pegamoid.functions import fortran_float
 from pegamoid.orbitals import (
   Orbitals, SourceInfo, angstrom, maxZ, name_to_Z,
-  cartesian_m, cartesian_norm_factor,
+  cartesian_m, cartesian_norm_factor, normalize_coeff_dtype,
 )
 from pegamoid.fileio.base import FormatError, ReaderSpec
 
@@ -134,9 +134,287 @@ def _double_fact_odd(k):
 def _orthonormality_err_from_S(S_int, eff_scale, raw_cffs):
   if (not raw_cffs) or (S_int.shape[0] == 0):
     return 0.0
-  C_peg = np.asarray(raw_cffs, dtype=np.float64) * eff_scale[np.newaxis, :]
-  ovl = np.dot(C_peg, np.dot(S_int, C_peg.T))
+  dt = np.complex128 if any(np.iscomplexobj(v) for v in raw_cffs) else np.float64
+  C_peg = np.asarray(raw_cffs, dtype=dt) * eff_scale[np.newaxis, :]
+  ovl = np.dot(C_peg, np.dot(S_int, np.conj(C_peg).T))
   return float(np.max(np.abs(ovl - np.eye(C_peg.shape[0]))))
+
+
+_SYM_RE_IM_SUFFIX_RE = re.compile(r'^(?P<stem>.*?)(?:[._-]|(?<=[A-Za-z0-9])(?=Re$|Im$))?(?P<tag>real|imag|re|im)$', re.IGNORECASE)
+
+
+def _split_sym_re_im_tag(sym_str):
+  s = str(sym_str or '').strip()
+  if (not s):
+    return (None, None)
+  s_low = s.lower()
+  if (s_low in ('re', 'real')):
+    return ('a', 're')
+  if (s_low in ('im', 'imag')):
+    return ('a', 'im')
+  m = re.match(r'^(?P<stem>.+?)[._-](?P<tag>real|imag|re|im)$', s, flags=re.IGNORECASE)
+  if (m is not None):
+    tag_low = m.group('tag').lower()
+    role = 're' if tag_low.startswith('re') else 'im'
+    return (m.group('stem') or 'a', role)
+  return (None, None)
+
+
+def _detect_tagged_sym_pairs(raw_cff_list):
+  n = len(raw_cff_list)
+  if (n < 2) or ((n % 2) != 0):
+    return None
+  parsed = [_split_sym_re_im_tag(hdr['sym']) for hdr, _ in raw_cff_list]
+  if any((role is None) for _, role in parsed):
+    return None
+  half = n // 2
+  # Pattern 1: first half Re, second half Im
+  if all((parsed[i][1] == 're') for i in range(half)) and all((parsed[half + i][1] == 'im') for i in range(half)):
+    if all(
+      (parsed[i][0].lower() == parsed[half + i][0].lower())
+      and (raw_cff_list[i][0]['spn'] == raw_cff_list[half + i][0]['spn'])
+      for i in range(half)
+    ):
+      re_list = [(dict(raw_cff_list[i][0], sym=parsed[i][0]), raw_cff_list[i][1]) for i in range(half)]
+      im_list = [(dict(raw_cff_list[half + i][0], sym=parsed[i][0]), raw_cff_list[half + i][1]) for i in range(half)]
+      return (re_list, im_list, 'Sym= Re/Im blocks')
+  # Pattern 2: alternating (Re, Im) pairs
+  if all((parsed[2 * i][1] == 're') and (parsed[2 * i + 1][1] == 'im') for i in range(half)):
+    if all(
+      (parsed[2 * i][0].lower() == parsed[2 * i + 1][0].lower())
+      and (raw_cff_list[2 * i][0]['spn'] == raw_cff_list[2 * i + 1][0]['spn'])
+      for i in range(half)
+    ):
+      re_list = [(dict(raw_cff_list[2 * i][0], sym=parsed[2 * i][0]), raw_cff_list[2 * i][1]) for i in range(half)]
+      im_list = [(dict(raw_cff_list[2 * i + 1][0], sym=parsed[2 * i][0]), raw_cff_list[2 * i + 1][1]) for i in range(half)]
+      return (re_list, im_list, 'alternating Sym= Re/Im orbitals')
+  return None
+
+
+def _parse_molden_mo_section(f, pos):
+  f.seek(pos)
+  raw_mos = []
+  max_mo_idx = 0
+  cur_hdr = None
+  cur_pairs = []
+  while True:
+    ln = f.readline()
+    is_eof_or_sec = (ln == '') or bool(_SECTION_RE.match(ln))
+    if is_eof_or_sec:
+      if (cur_hdr is not None) and cur_pairs:
+        raw_mos.append((cur_hdr, cur_pairs))
+      break
+    s_ln = ln.strip()
+    if (not s_ln):
+      continue
+    if ('=' in s_ln):
+      if (cur_hdr is not None) and cur_pairs:
+        raw_mos.append((cur_hdr, cur_pairs))
+        cur_hdr = None
+        cur_pairs = []
+      if (cur_hdr is None):
+        cur_hdr = {'sym': '?', 'ene': 0.0, 'spn': 'a', 'occ': 0.0}
+      k_part, v_part = s_ln.split('=', 1)
+      tag = k_part.strip().lower()
+      val = v_part.strip()
+      if (tag == 'sym'):
+        cur_hdr['sym'] = re.sub(r'^\d*', '', val) or '?'
+      elif (tag == 'ene'):
+        try:
+          cur_hdr['ene'] = fortran_float(val)
+        except ValueError:
+          cur_hdr['ene'] = np.nan
+      elif (tag == 'spin'):
+        cur_hdr['spn'] = 'b' if (val.lower() == 'beta') else 'a'
+      elif (tag == 'occup'):
+        cur_hdr['occ'] = fortran_float(val)
+    else:
+      toks = s_ln.split()
+      if (len(toks) >= 2):
+        if (cur_hdr is None):
+          cur_hdr = {'sym': '?', 'ene': 0.0, 'spn': 'a', 'occ': 0.0}
+        idx_1 = int(toks[0])
+        if (idx_1 > max_mo_idx):
+          max_mo_idx = idx_1
+        val_re = fortran_float(toks[1])
+        val_c = val_re
+        if (len(toks) >= 3):
+          try:
+            val_im = fortran_float(toks[2])
+            if (val_im != 0.0):
+              val_c = val_re + 1j * val_im
+          except ValueError:
+            pass
+        cur_pairs.append((idx_1, val_c))
+  return (raw_mos, max_mo_idx)
+
+
+def _pairs_to_cff_list(raw_mos, tot_bas):
+  out = []
+  for hdr, pairs in raw_mos:
+    has_im = any(np.iscomplexobj(v) for _, v in pairs)
+    cff = np.zeros(tot_bas, dtype=(np.complex128 if has_im else np.float64))
+    for idx_1, val in pairs:
+      if (1 <= idx_1 <= tot_bas):
+        cff[idx_1 - 1] = val
+    out.append((dict(hdr), cff))
+  return out
+
+
+def _resolve_molden_dialect(orb, raw_centers, atom_shells, cart, bf_meta, bf_scale, src, title, program_hint, probe_cff_list):
+  tot_bas = len(bf_meta)
+  is_orca_hint = ('orca_2mkl' in title.lower()) or ('orca' in program_hint)
+  occ_vecs = [
+    cff for hdr, cff in probe_cff_list
+    if (abs(hdr['occ']) > 1e-3) and (hdr['spn'] == 'a') and (np.linalg.norm(cff) > 1e-6)
+  ][:16]
+  virt_vecs = [
+    cff for hdr, cff in probe_cff_list
+    if (abs(hdr['occ']) <= 1e-3) and (hdr['spn'] == 'a') and (np.linalg.norm(cff) > 1e-6)
+  ][:8]
+  if occ_vecs:
+    probe_sets = ([occ_vecs + virt_vecs, occ_vecs] if virt_vecs else [occ_vecs])
+  else:
+    nz_vecs = [cff for _, cff in probe_cff_list if (np.linalg.norm(cff) > 1e-6)][:16]
+    probe_sets = ([nz_vecs] if nz_vecs else [])
+
+  mod_fix = None
+  if probe_sets:
+    S_std = orb._compute_analytical_overlap()
+    err_primary = _orthonormality_err_from_S(S_std, bf_scale, probe_sets[0])
+    if is_orca_hint or (err_primary > 5e-4):
+      unscale_opts = (True, False) if is_orca_hint else (False, True)
+      cached_trials = []
+      for unscale in unscale_opts:
+        if (not unscale):
+          orb_try, meta_try, sc_try, S_try = (orb, bf_meta, bf_scale, S_std)
+        else:
+          c_try, meta_try, sc_try = _build_molden_basis(raw_centers, atom_shells, cart, unscale_raw_prims=True)
+          orb_try = Orbitals(centers=c_try, bf_meta=meta_try, source=src, N_bas=[tot_bas], bf_scale=sc_try)
+          S_try = orb_try._compute_analytical_overlap()
+        s_none = np.ones(tot_bas, dtype=np.float64)
+        s_m34 = np.array([
+          (-1.0 if ((not ic) and (abs(m) >= 1) and ((((abs(m) - 1) // 2) % 2) == 1)) else 1.0)
+          for (_, _, _, m, _, ic) in meta_try
+        ], dtype=np.float64)
+        s_m3 = np.array([(-1.0 if ((not ic) and (abs(m) >= 3)) else 1.0) for (_, _, _, m, _, ic) in meta_try], dtype=np.float64)
+        s_l3 = np.array([(-1.0 if ((not ic) and (l >= 3)) else 1.0) for (_, _, l, _, _, ic) in meta_try], dtype=np.float64)
+        cand_mods = [s_none, s_m34, s_m3, s_l3]
+        if any((ic and (l >= 2)) for (_, _, l, _, _, ic) in meta_try):
+          s_tm = np.array([
+            (math.sqrt(_double_fact_odd(l)) if (ic and (l >= 2)) else 1.0)
+            for (_, _, l, _, _, ic) in meta_try
+          ], dtype=np.float64)
+          s_ax = np.array([
+            ((1.0 / sc_try[idx_b]) if (ic and (l >= 2) and (sc_try[idx_b] > 0.0)) else 1.0)
+            for idx_b, (_, _, l, _, _, ic) in enumerate(meta_try)
+          ], dtype=np.float64)
+          cand_mods.extend([s_tm, s_ax])
+        cached_trials.append((orb_try, sc_try, S_try, cand_mods))
+
+      for p_vecs in probe_sets:
+        err_base = _orthonormality_err_from_S(S_std, bf_scale, p_vecs)
+        if (not is_orca_hint) and (err_base <= 5e-4):
+          break
+        best_err = err_base
+        best_cfg = None
+        for orb_try, sc_try, S_try, cand_mods in cached_trials:
+          for m_vec in cand_mods:
+            err_try = _orthonormality_err_from_S(S_try, sc_try * m_vec, p_vecs)
+            if (err_try < best_err - 1e-7):
+              best_err = err_try
+              best_cfg = (orb_try, sc_try, m_vec)
+        if (best_cfg is not None) and ((best_err < 5e-4) or (is_orca_hint and (best_err < 0.1 * err_base))):
+          orb, bf_scale, mod_fix = best_cfg
+          break
+  eff_scale = (bf_scale * mod_fix) if (mod_fix is not None) else bf_scale
+  return (orb, eff_scale)
+
+
+def _build_mo_channels(cff_list, eff_scale, eps):
+  mo_a = []
+  mo_b = []
+  for hdr, cff in cff_list:
+    entry = {
+      'ene': hdr['ene'], 'occup': hdr['occ'], 'sym': hdr['sym'],
+      'type': '?', 'coeff': normalize_coeff_dtype(eff_scale * cff, eps),
+    }
+    if (hdr['spn'] == 'b'):
+      mo_b.append(entry)
+    else:
+      mo_a.append(entry)
+  irrep = []
+  for o in (mo_a + mo_b):
+    if (o['sym'] not in irrep):
+      irrep.append(o['sym'])
+  if mo_b:
+    return ({0: [], 'a': mo_a, 'b': mo_b}, irrep)
+  return ({0: mo_a, 'a': [], 'b': []}, irrep)
+
+
+def apply_single_molden_re_im_pairing(orb, accept=True):
+  cand = orb.source.extras.pop('molden_re_im_candidate', None)
+  if (cand is None):
+    return orb
+  chosen = cand['paired'] if accept else cand['unpaired']
+  irrep = []
+  for o in (chosen[0] + chosen['a'] + chosen['b']):
+    if (o['sym'] not in irrep):
+      irrep.append(o['sym'])
+  orb.irrep = irrep
+  orb.set_wavefunction(
+    base_MO=chosen,
+    wf='SCF',
+    title=orb.title,
+    select_initial=True,
+  )
+  return orb
+
+
+def reconcile_paired_molden_orbitals(orb_re, orb_im):
+  raw_re = orb_re.source.extras.get('molden_raw_data')
+  raw_im = orb_im.source.extras.get('molden_raw_data')
+  if (raw_re is None) or (raw_im is None):
+    return None
+  cffs_re = raw_re['raw_cffs']
+  cffs_im = raw_im['raw_cffs']
+  if (len(cffs_re) != len(cffs_im)):
+    return None
+  comb_list = []
+  for (h_re, c_re), (h_im, c_im) in zip(cffs_re, cffs_im):
+    hdr = dict(h_re)
+    if (abs(hdr['occ']) <= orb_re.eps) and (abs(h_im['occ']) > orb_re.eps):
+      hdr['occ'] = h_im['occ']
+    comb_list.append((hdr, c_re + 1j * c_im))
+
+  tot_bas = len(raw_re['bf_meta'])
+  src = SourceInfo(
+    filepath=orb_re.file,
+    format_id='molden',
+    extras={'paired_im_filepath': orb_im.file},
+  )
+  base_orb = Orbitals(
+    centers=raw_re['centers'],
+    bf_meta=raw_re['bf_meta'],
+    source=src,
+    N_bas=[tot_bas],
+    bf_scale=raw_re['bf_scale'],
+  )
+  orb_out, eff_scale = _resolve_molden_dialect(
+    base_orb, raw_re['raw_centers'], raw_re['atom_shells'], raw_re['cart'],
+    raw_re['bf_meta'], raw_re['bf_scale'], src, raw_re['title'], raw_re['program_hint'],
+    comb_list,
+  )
+  base_mo, irrep = _build_mo_channels(comb_list, eff_scale, orb_out.eps)
+  orb_out.irrep = irrep
+  from pegamoid.fileio.paired import _clean_paired_title
+  orb_out.set_wavefunction(
+    base_MO=base_mo,
+    wf='SCF',
+    title=_clean_paired_title(raw_re['title']),
+    select_initial=True,
+  )
+  return orb_out
 
 
 def read_molden(filepath, target=None):
@@ -306,53 +584,19 @@ def read_molden(filepath, target=None):
           raise FormatError('Unsupported angular momentum shell "{0}" in Molden [GTO]'.format(sh_toks[0]))
       atom_shells.append((n_atom, shells))
 
-    # Parse [MO] raw records (indexing dynamically so 11H vs 21H can be auto-reconciled)
-    raw_mos = []
+    # Parse [MO] section(s) (indexing dynamically so 11H vs 21H can be auto-reconciled)
+    mo_sec_entries = [
+      (s_name, s_pos) for s_name, _, s_pos in sections
+      if (s_name in ('mo', 'mo_re', 'mo_real', 'mo_im', 'mo_imag'))
+    ]
+    parsed_mo_sections = []
     max_mo_idx = 0
-    if ('mo' in sec_map):
-      f.seek(sec_map['mo'][1])
-      cur_hdr = None
-      cur_pairs = []
-      while True:
-        ln = f.readline()
-        is_eof_or_sec = (ln == '') or bool(_SECTION_RE.match(ln))
-        if is_eof_or_sec:
-          if (cur_hdr is not None) and cur_pairs:
-            raw_mos.append((cur_hdr, cur_pairs))
-          break
-        s_ln = ln.strip()
-        if (not s_ln):
-          continue
-        if ('=' in s_ln):
-          if (cur_hdr is not None) and cur_pairs:
-            raw_mos.append((cur_hdr, cur_pairs))
-            cur_hdr = None
-            cur_pairs = []
-          if (cur_hdr is None):
-            cur_hdr = {'sym': '?', 'ene': 0.0, 'spn': 'a', 'occ': 0.0}
-          k_part, v_part = s_ln.split('=', 1)
-          tag = k_part.strip().lower()
-          val = v_part.strip()
-          if (tag == 'sym'):
-            cur_hdr['sym'] = re.sub(r'^\d*', '', val) or '?'
-          elif (tag == 'ene'):
-            try:
-              cur_hdr['ene'] = fortran_float(val)
-            except ValueError:
-              cur_hdr['ene'] = np.nan
-          elif (tag == 'spin'):
-            cur_hdr['spn'] = 'b' if (val.lower() == 'beta') else 'a'
-          elif (tag == 'occup'):
-            cur_hdr['occ'] = fortran_float(val)
-        else:
-          toks = s_ln.split()
-          if (len(toks) >= 2):
-            if (cur_hdr is None):
-              cur_hdr = {'sym': '?', 'ene': 0.0, 'spn': 'a', 'occ': 0.0}
-            idx_1 = int(toks[0])
-            if (idx_1 > max_mo_idx):
-              max_mo_idx = idx_1
-            cur_pairs.append((idx_1, fortran_float(toks[1])))
+    for s_name, s_pos in mo_sec_entries:
+      sec_mos, sec_max_idx = _parse_molden_mo_section(f, s_pos)
+      if (sec_max_idx > max_mo_idx):
+        max_mo_idx = sec_max_idx
+      if sec_mos:
+        parsed_mo_sections.append((s_name, sec_mos))
 
   title = ' '.join(title_lines)
 
@@ -367,14 +611,29 @@ def read_molden(filepath, target=None):
       centers, bf_meta, bf_scale = (c_alt, meta_alt, sc_alt)
 
   tot_bas = len(bf_meta)
-  raw_cff_list = []
-  for hdr, pairs in raw_mos:
-    cff = np.zeros(tot_bas, dtype=np.float64)
-    for idx_1, val in pairs:
-      if (1 <= idx_1 <= tot_bas):
-        cff[idx_1 - 1] = val
-    raw_cff_list.append((hdr, cff))
+  candidate_re_im = None
+  if (len(parsed_mo_sections) == 2) and (len(parsed_mo_sections[0][1]) == len(parsed_mo_sections[1][1])):
+    s0_name, mos0 = parsed_mo_sections[0]
+    s1_name, mos1 = parsed_mo_sections[1]
+    cff0 = _pairs_to_cff_list(mos0, tot_bas)
+    cff1 = _pairs_to_cff_list(mos1, tot_bas)
+    if (s1_name in ('mo_im', 'mo_imag')) or (s0_name in ('mo_re', 'mo_real') and s1_name in ('mo_im', 'mo_imag')):
+      raw_cff_list = [(dict(h0), c0 + 1j * c1) for (h0, c0), (_, c1) in zip(cff0, cff1)]
+    else:
+      raw_cff_list = cff0
+      comb_list = [(dict(h0), c0 + 1j * c1) for (h0, c0), (_, c1) in zip(cff0, cff1)]
+      candidate_re_im = ('two [MO] sections', comb_list, cff0 + cff1)
+  else:
+    all_raw_mos = [item for _, sec_mos in parsed_mo_sections for item in sec_mos]
+    raw_cff_list = _pairs_to_cff_list(all_raw_mos, tot_bas)
+    if raw_cff_list and (not any(np.iscomplexobj(c) for _, c in raw_cff_list)):
+      tagged = _detect_tagged_sym_pairs(raw_cff_list)
+      if (tagged is not None):
+        re_list, im_list, desc = tagged
+        comb_list = [(dict(hr), cr + 1j * ci) for (hr, cr), (_, ci) in zip(re_list, im_list)]
+        candidate_re_im = (desc, comb_list, raw_cff_list)
 
+  probe_cffs = candidate_re_im[1] if (candidate_re_im is not None) else raw_cff_list
   src = SourceInfo(filepath=filepath, format_id='molden')
   orb = Orbitals(
     centers=centers,
@@ -383,106 +642,38 @@ def read_molden(filepath, target=None):
     N_bas=[tot_bas],
     bf_scale=bf_scale,
   )
+  orb, eff_scale = _resolve_molden_dialect(
+    orb, raw_centers, atom_shells, cart, bf_meta, bf_scale,
+    src, title, program_hint, probe_cffs,
+  )
 
-  # Check for ORCA (orca_2mkl), Turbomole (tm2molden), or raw-primitive Molden dialects via analytical MO overlap
-  is_orca_hint = ('orca_2mkl' in title.lower()) or ('orca' in program_hint)
-  occ_vecs = [
-    cff for hdr, cff in raw_cff_list
-    if (abs(hdr['occ']) > 1e-3) and (hdr['spn'] == 'a') and (np.linalg.norm(cff) > 1e-6)
-  ][:16]
-  virt_vecs = [
-    cff for hdr, cff in raw_cff_list
-    if (abs(hdr['occ']) <= 1e-3) and (hdr['spn'] == 'a') and (np.linalg.norm(cff) > 1e-6)
-  ][:8]
-  if occ_vecs:
-    probe_sets = ([occ_vecs + virt_vecs, occ_vecs] if virt_vecs else [occ_vecs])
-  else:
-    nz_vecs = [cff for _, cff in raw_cff_list if (np.linalg.norm(cff) > 1e-6)][:16]
-    probe_sets = ([nz_vecs] if nz_vecs else [])
-
-  mod_fix = None
-  if probe_sets:
-    S_std = orb._compute_analytical_overlap()
-    err_primary = _orthonormality_err_from_S(S_std, bf_scale, probe_sets[0])
-    if is_orca_hint or (err_primary > 5e-4):
-      unscale_opts = (True, False) if is_orca_hint else (False, True)
-      cached_trials = []
-      for unscale in unscale_opts:
-        if (not unscale):
-          orb_try, meta_try, sc_try, S_try = (orb, bf_meta, bf_scale, S_std)
-        else:
-          c_try, meta_try, sc_try = _build_molden_basis(raw_centers, atom_shells, cart, unscale_raw_prims=True)
-          orb_try = Orbitals(centers=c_try, bf_meta=meta_try, source=src, N_bas=[tot_bas], bf_scale=sc_try)
-          S_try = orb_try._compute_analytical_overlap()
-        # Candidate AO-coefficient modifiers:
-        # - s_none: standard Molden
-        # - s_m34:  ORCA real solid harmonic sign (-1 for |m| in {3, 4}, +1 for |m|=0,1,2,5)
-        # - s_m3:   sign flip for all spherical |m| >= 3
-        # - s_l3:   sign flip for entire spherical shells l >= 3
-        # - s_tm:   Turbomole tm2molden Cartesian scaling sqrt((2l-1)!!) for l >= 2
-        # - s_ax:   unnormalized off-axial Cartesian scaling (1 / cartesian_norm_factor) for l >= 2
-        s_none = np.ones(tot_bas, dtype=np.float64)
-        s_m34 = np.array([
-          (-1.0 if ((not ic) and (abs(m) >= 1) and ((((abs(m) - 1) // 2) % 2) == 1)) else 1.0)
-          for (_, _, _, m, _, ic) in meta_try
-        ], dtype=np.float64)
-        s_m3 = np.array([(-1.0 if ((not ic) and (abs(m) >= 3)) else 1.0) for (_, _, _, m, _, ic) in meta_try], dtype=np.float64)
-        s_l3 = np.array([(-1.0 if ((not ic) and (l >= 3)) else 1.0) for (_, _, l, _, _, ic) in meta_try], dtype=np.float64)
-        cand_mods = [s_none, s_m34, s_m3, s_l3]
-        if any((ic and (l >= 2)) for (_, _, l, _, _, ic) in meta_try):
-          s_tm = np.array([
-            (math.sqrt(_double_fact_odd(l)) if (ic and (l >= 2)) else 1.0)
-            for (_, _, l, _, _, ic) in meta_try
-          ], dtype=np.float64)
-          s_ax = np.array([
-            ((1.0 / sc_try[idx_b]) if (ic and (l >= 2) and (sc_try[idx_b] > 0.0)) else 1.0)
-            for idx_b, (_, _, l, _, _, ic) in enumerate(meta_try)
-          ], dtype=np.float64)
-          cand_mods.extend([s_tm, s_ax])
-        cached_trials.append((orb_try, sc_try, S_try, cand_mods))
-
-      for p_vecs in probe_sets:
-        err_base = _orthonormality_err_from_S(S_std, bf_scale, p_vecs)
-        if (not is_orca_hint) and (err_base <= 5e-4):
-          break
-        best_err = err_base
-        best_cfg = None
-        for orb_try, sc_try, S_try, cand_mods in cached_trials:
-          for m_vec in cand_mods:
-            err_try = _orthonormality_err_from_S(S_try, sc_try * m_vec, p_vecs)
-            if (err_try < best_err - 1e-7):
-              best_err = err_try
-              best_cfg = (orb_try, sc_try, m_vec)
-        if (best_cfg is not None) and ((best_err < 5e-4) or (best_err < 0.1 * err_base)):
-          orb, bf_scale, mod_fix = best_cfg
-          break
-
-  MO_a = []
-  MO_b = []
-  eff_scale = (bf_scale * mod_fix) if (mod_fix is not None) else bf_scale
-  for hdr, cff in raw_cff_list:
-    entry = {
-      'ene': hdr['ene'], 'occup': hdr['occ'], 'sym': hdr['sym'],
-      'type': '?', 'coeff': eff_scale * cff,
+  if (not any(np.iscomplexobj(c) for _, c in raw_cff_list)) and (candidate_re_im is None):
+    orb.source.extras['molden_raw_data'] = {
+      'raw_centers': raw_centers,
+      'atom_shells': atom_shells,
+      'cart': list(cart),
+      'centers': centers,
+      'bf_meta': bf_meta,
+      'bf_scale': bf_scale,
+      'title': title,
+      'program_hint': program_hint,
+      'raw_cffs': raw_cff_list,
     }
-    if (hdr['spn'] == 'b'):
-      MO_b.append(entry)
-    else:
-      MO_a.append(entry)
 
-  irrep = []
-  for o in (MO_a + MO_b):
-    if (o['sym'] not in irrep):
-      irrep.append(o['sym'])
+  if (candidate_re_im is not None):
+    desc, comb_list, unp_list = candidate_re_im
+    paired_mo, _ = _build_mo_channels(comb_list, eff_scale, orb.eps)
+    unpaired_mo, _ = _build_mo_channels(unp_list, eff_scale, orb.eps)
+    orb.source.extras['molden_re_im_candidate'] = {
+      'description': desc,
+      'paired': paired_mo,
+      'unpaired': unpaired_mo,
+    }
+
+  base_mo, irrep = _build_mo_channels(raw_cff_list, eff_scale, orb.eps)
   orb.irrep = irrep
-  if MO_b:
-    MO_0 = []
-  else:
-    MO_0 = MO_a
-    MO_a = []
-
   orb.set_wavefunction(
-    base_MO={0: MO_0, 'a': MO_a, 'b': MO_b},
+    base_MO=base_mo,
     wf='SCF',
     title=title,
     select_initial=True,

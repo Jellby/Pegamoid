@@ -22,12 +22,12 @@ from pegamoid import __appname__, __author__, __copyright__, __version__
 from pegamoid.importqt import (
   Qt, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap,
   QApplication, QMainWindow, QDialog, QDockWidget, QAction, QShortcut, QWhatsThis,
-  QLabel, QPushButton, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QStyle,
+  QLabel, QPushButton, QCheckBox, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QStyle,
   QtVersion, uic, exec_qt, qt_to_qsize,
 )
 from pegamoid.functions import (
   background_color, qt_to_py, qt_to_bool, wrap_list, parse_size,
-  isEmpty, snap, fortran_float, fix_box, MutableBool,
+  isEmpty, snap, fortran_float, fix_box, MutableBool, common_phase, classify_common_phase,
 )
 from pegamoid.vtk_tools import (
   vtk, numpy_support, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
@@ -35,15 +35,21 @@ from pegamoid.vtk_tools import (
   clone_translated_actors, set_actor_group_visibility,
   build_periodic_intercell_bond_mappers, clone_intercell_bond_actors,
   vtkPeriodicGradientNormalsFilter, vtkPeriodicProbeCoordsFilter,
-  vtkRestoreProbedGeometryFilter,
+  vtkRestoreProbedGeometryFilter, vtkComplexPhaseFilter, build_cyclic_phase_lut, build_phase_sign_lut,
 )
-from pegamoid.orbitals import angstrom, Orbitals, Grid
+from pegamoid.orbitals import (
+  angstrom, Orbitals, Grid,
+  parse_density_label, normalize_density_label, is_so_density_label,
+)
 from pegamoid.fileio import (
   WriterContext, VolumePayload,
   detect_format as detect_file_format,
   get_reader, get_readers, get_writer, get_writers,
   read_file, get_overwrite_writer, can_overwrite,
-  get_open_dialog_filter, get_save_dialog_filter,
+  order_cli_file_list, get_open_dialog_filter, get_save_dialog_filter,
+  apply_single_molden_re_im_pairing,
+  PAIRABLE_FORMATS, infer_re_im_role, detect_re_im_companion,
+  order_re_im_pair, format_paired_display_path,
 )
 from pegamoid.compute import (
   default_threads, parse_threads, normalize_backend_name,
@@ -359,6 +365,17 @@ class MainWindow(QMainWindow):
     self.esp_lut = None
     self.esp_bar_lut = None
     self.esp_bar = None
+    self._phase_surface_filter = None
+    self._complex_volume_data = None
+    self._complex_phase = None
+    self._active_complex_comp = None
+    self._sign_combo_is_complex = False
+    self._saved_real_sign_idx = 2
+    self._saved_complex_sign_idx = 0
+    self._remember_re_im_choice = None
+    self.phase_lut = None
+    self.imag_lut = None
+    self.rot_lut = None
 
   def init_properties(self):
     self.otherfile = None
@@ -419,10 +436,8 @@ class MainWindow(QMainWindow):
     self.boxicon = QIcon(self.boxicon)
     self.transformButton.setIcon(self.boxicon)
 
-    self.signButton.addItem('+', [True, False])
-    self.signButton.addItem('−', [False, True])
-    self.signButton.addItem('+ & −', [True, True])
-    self.signButton.setCurrentIndex(2)
+    self._sign_combo_is_complex = None
+    self._set_sign_combo_mode(False)
     self.moleculeButton.setCurrentIndex(0)
 
     self.boxSizeBox.setButton('⇔')
@@ -664,6 +679,20 @@ class MainWindow(QMainWindow):
     self.lut.SetTableRange(-np.finfo(float).eps, np.finfo(float).eps)
     self.lut.SetNanColor(1, 1, 1, 1)
 
+    self.imag_lut = vtk.vtkLookupTable()
+    self.imag_lut.SetNumberOfTableValues(3)
+    self.imag_lut.SetTableValue(0, *self.textureDock.negicolor)
+    self.imag_lut.SetTableValue(1, *self.textureDock.zerocolor)
+    self.imag_lut.SetTableValue(2, *self.textureDock.posicolor)
+    self.imag_lut.SetTableRange(-np.finfo(float).eps, np.finfo(float).eps)
+    self.imag_lut.SetNanColor(1, 1, 1, 1)
+    # Flat two-color table for complex fields with a common phase factor
+    self.rot_lut = vtk.vtkLookupTable()
+
+    self.phase_lut = vtk.vtkLookupTable()
+    self.phase_lut.SetNanColor(1, 1, 1, 1)
+    self._rebuild_phase_lut()
+
     # lighting
     light1 = vtk.vtkLight()
     light1.SetColor(1.0, 1.0, 1.0)
@@ -764,28 +793,7 @@ class MainWindow(QMainWindow):
     if (new is None):
       self.filenameLabel.setText('')
       return
-    ftype = self.detect_format(new)
-    if (ftype is None):
-      error = 'File {0} not found'.format(new)
-      self.show_error(error)
-      return
-    reader = get_reader(ftype)
-    if ((ftype == 'unknown') or (reader is None)):
-      error = 'Format of {0} not recognized'.format(new)
-      self.show_error(error)
-      return
-    elif (reader.kind == 'overlay'):
-      ok, err = reader.can_overlay_on(self.orbitals)
-      if (not ok):
-        self.show_error(err)
-        return
-    self.setStatus('Reading...')
-    if (self._fileReadThread is not None):
-      self._fileReadThread.wait()
-    self._fileReadThread = FileRead(self, filename=new, ftype=ftype)
-    self._fileReadThread.disable_list = [self.loadAction, self.saveMenu, self.clearAction, self.fileButton]
-    self._fileReadThread.finished.connect(self.file_read)
-    self._fileReadThread.start()
+    self.load_files([new], explicit_multi=False, from_dialog=False)
 
   @property
   def isGrid(self):
@@ -1069,7 +1077,98 @@ class MainWindow(QMainWindow):
         info = self._grid_dens_map.get(self.orbital - 1)
         return bool(info[2]) if (info is not None) else False
       return False
-    return (self.dens == 'Difference') or ((self.dens == 'WFA') and ('_NDO' in self.rootButton.currentText()))
+    return (normalize_density_label(self.dens) == 'Difference') or ((self.dens == 'WFA') and ('_NDO' in self.rootButton.currentText()))
+
+  def _set_sign_combo_mode(self, is_complex):
+    if (not hasattr(self, 'signButton')):
+      return
+    is_complex = bool(is_complex)
+    if (getattr(self, '_sign_combo_is_complex', None) == is_complex) and (self.signButton.count() > 0):
+      return
+    cur_idx = self.signButton.currentIndex()
+    if (self.signButton.count() > 0) and (cur_idx >= 0):
+      if getattr(self, '_sign_combo_is_complex', False):
+        self._saved_complex_sign_idx = cur_idx
+      else:
+        self._saved_real_sign_idx = cur_idx
+    self._sign_combo_is_complex = is_complex
+    self.signButton.blockSignals(True)
+    try:
+      self.signButton.clear()
+      if is_complex:
+        self.signButton.addItem(u'|ϕ| (phase)', ('abs_phase', True, False))
+        self.signButton.addItem(u'Re (+ & −)', ('re', True, True))
+        self.signButton.addItem('Re (+)', ('re', True, False))
+        self.signButton.addItem(u'Re (−)', ('re', False, True))
+        self.signButton.addItem(u'Im (+i & −i)', ('im', True, True))
+        self.signButton.addItem('Im (+i)', ('im', True, False))
+        self.signButton.addItem(u'Im (−i)', ('im', False, True))
+        idx = min(max(0, int(self._saved_complex_sign_idx)), self.signButton.count() - 1)
+      else:
+        self.signButton.addItem('+', ('real', True, False))
+        self.signButton.addItem(u'−', ('real', False, True))
+        self.signButton.addItem(u'+ & −', ('real', True, True))
+        idx = min(max(0, int(self._saved_real_sign_idx)), self.signButton.count() - 1)
+      self.signButton.setCurrentIndex(idx)
+      self.signButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
+      self.signButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    finally:
+      self.signButton.blockSignals(False)
+
+  def get_sign_spec(self):
+    idx = self.signButton.currentIndex()
+    if (idx < 0) or (idx >= self.signButton.count()):
+      if getattr(self, '_sign_combo_is_complex', False):
+        return ('abs_phase', True, False)
+      return ('real', True, True)
+    d = self.signButton.itemData(idx)
+    if hasattr(d, 'toPyObject'):
+      d = d.toPyObject()
+    elif hasattr(d, 'toList'):
+      lst = d.toList()
+      d = (
+        str(lst[0].toString() if hasattr(lst[0], 'toString') else lst[0]),
+        bool(lst[1].toBool() if hasattr(lst[1], 'toBool') else lst[1]),
+        bool(lst[2].toBool() if hasattr(lst[2], 'toBool') else lst[2]),
+      )
+    if isinstance(d, (tuple, list)):
+      if (len(d) == 3):
+        return (str(d[0]), bool(d[1]), bool(d[2]))
+      if (len(d) == 2):
+        return ('real', bool(d[0]), bool(d[1]))
+    return ('abs_phase', True, False) if getattr(self, '_sign_combo_is_complex', False) else ('real', True, True)
+
+  # Sign spec actually applied: in |phi| mode, volumes with a common phase factor
+  # exp(i*theta) are shown as separate +/- surfaces of the real field exp(-i*theta)*phi
+  def get_effective_sign_spec(self):
+    spec = self.get_sign_spec()
+    if ((spec[0] == 'abs_phase') and (self._complex_volume_data is not None) and (self._complex_phase is not None)):
+      return (classify_common_phase(self._complex_phase), True, True)
+    return spec
+
+  def _update_rot_lut(self):
+    if (self.rot_lut is None) or (self.phase_lut is None) or (self._complex_phase is None):
+      return
+    build_phase_sign_lut(self.rot_lut, self.phase_lut, self._complex_phase, self.textureDock.zerocolor)
+
+  def _is_complex_abs_phase_active(self):
+    return (self._complex_volume_data is not None) and (self.get_effective_sign_spec()[0] == 'abs_phase')
+
+  def _rebuild_phase_lut(self):
+    if (self.phase_lut is None):
+      return
+    build_cyclic_phase_lut(
+      self.phase_lut,
+      self.textureDock.negcolor,
+      self.textureDock.negicolor,
+      self.textureDock.poscolor,
+      self.textureDock.posicolor,
+    )
+    self.phase_lut.Modified()
+
+  def sync_phase_texture_colors(self):
+    self._rebuild_phase_lut()
+    self._update_rot_lut()
 
   def _combo_data_str(self, combo, index):
     if (index < 0) or (index >= combo.count()):
@@ -1578,11 +1677,34 @@ class MainWindow(QMainWindow):
           self._rebuild_surface_clones()
         if (self._surface_geom_port is not None):
           m.SetInputConnection(self._surface_geom_port)
-        m.SetLookupTable(self.lut)
-        m.UseLookupTableScalarRangeOn()
-        m.SetScalarModeToDefault()
-        m.InterpolateScalarsBeforeMappingOff()
-        m.SetScalarVisibility(self.orbital != 0)
+        comp, _, _ = self.get_effective_sign_spec()
+        is_cplx = (self._complex_volume_data is not None)
+        if is_cplx and (comp == 'abs_phase'):
+          m.SetLookupTable(self.phase_lut)
+          m.UseLookupTableScalarRangeOn()
+          m.SetScalarModeToUsePointFieldData()
+          m.SelectColorArray('Phase')
+          m.InterpolateScalarsBeforeMappingOff()
+          m.SetScalarVisibility(self.orbital != 0)
+        elif is_cplx and (comp == 'rot'):
+          self._update_rot_lut()
+          m.SetLookupTable(self.rot_lut)
+          m.UseLookupTableScalarRangeOn()
+          m.SetScalarModeToDefault()
+          m.InterpolateScalarsBeforeMappingOff()
+          m.SetScalarVisibility(self.orbital != 0)
+        elif is_cplx and (comp == 'im'):
+          m.SetLookupTable(self.imag_lut)
+          m.UseLookupTableScalarRangeOn()
+          m.SetScalarModeToDefault()
+          m.InterpolateScalarsBeforeMappingOff()
+          m.SetScalarVisibility(self.orbital != 0)
+        else:
+          m.SetLookupTable(self.lut)
+          m.UseLookupTableScalarRangeOn()
+          m.SetScalarModeToDefault()
+          m.InterpolateScalarsBeforeMappingOff()
+          m.SetScalarVisibility(self.orbital != 0)
       self.surface.GetProperty().SetColor(self.textureDock.zerocolor)
       self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
     self._update_esp_bar_visibility()
@@ -1811,12 +1933,13 @@ class MainWindow(QMainWindow):
       else:
         self.rootGroup.hide()
     else:
-      self.rootLabel.setText('Root:')
-      self.rootButton.setToolTip('Select root for natural active orbitals')
-      self.rootButton.setWhatsThis('Select a root to compute the natural active orbitals for, if the file contains root-specific density matrices.<br>Keys: <b>Shift+PgUp</b>, <b>Shift+PgDown</b>')
-      roots = getattr(self.orbitals, 'roots', [(0, 'Average')])
+      is_so = (self.orbitals is not None) and is_so_density_label(self.dens)
+      self.rootLabel.setText('State:' if is_so else 'Root:')
+      self.rootButton.setToolTip('Select state/root for natural orbitals')
+      self.rootButton.setWhatsThis('Select a root or spin-orbit state to compute the natural orbitals for, if the file contains state-specific density matrices.<br>Keys: <b>Shift+PgUp</b>, <b>Shift+PgDown</b>')
+      roots = getattr(self.orbitals, 'so_roots' if is_so else 'roots', [(0, 'Average')])
       has_wfa = hasattr(self.orbitals, 'wfa_orbs') and (len(self.orbitals.wfa_orbs) > 0)
-      show_root = (len(roots) > 2) or (getattr(self.orbitals, 'wf', '') == 'PT2') or has_wfa
+      show_root = (len(roots) > (1 if is_so else 2)) or (getattr(self.orbitals, 'wf', '') == 'PT2') or has_wfa
       self.rootGroup.setEnabled(show_root)
       if show_root:
         self.rootGroup.show()
@@ -1870,26 +1993,48 @@ class MainWindow(QMainWindow):
       self.rootButton.addItem(r[1], r[0])
     self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
     self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    has_so = bool(enabled and getattr(new, 'has_so', False))
+    so_roots = getattr(new, 'so_roots', []) if has_so else []
     densities = []
     if (enabled and isinstance(new, Orbitals)):
       densities.append('AO')
       densities.append('Löwdin AO')
-    densities.append('State')
-    try:
-      if (self.orbitals.sdm):
-        densities.append('Spin')
-    except:
-      pass
-    if (len(roots) > 2):
-      densities.append('Difference')
-      if (self.orbitals.tdm):
-        densities.append('Transition')
-        if (self.orbitals.tsdm):
-          densities.append('Transition (alpha)')
-          densities.append('Transition (beta)')
+    if has_so:
+      densities.append('State (SF)')
+      try:
+        if (self.orbitals.sdm):
+          densities.append('Spin (SF)')
+      except Exception:
+        pass
+      if (len(roots) > 2):
+        densities.append('Difference (SF)')
+        if (self.orbitals.tdm):
+          densities.append('Transition (SF)')
+          if (self.orbitals.tsdm):
+            densities.append('Transition (SF, alpha)')
+            densities.append('Transition (SF, beta)')
+      densities.append('State (SO)')
+      if (len(so_roots) > 2):
+        densities.append('Difference (SO)')
+        if getattr(new, 'so_tdm', False):
+          densities.append('Transition (SO)')
+    else:
+      densities.append('State')
+      try:
+        if (self.orbitals.sdm):
+          densities.append('Spin')
+      except Exception:
+        pass
+      if (len(roots) > 2):
+        densities.append('Difference')
+        if (self.orbitals.tdm):
+          densities.append('Transition')
+          if (self.orbitals.tsdm):
+            densities.append('Transition (alpha)')
+            densities.append('Transition (beta)')
     if (hasattr(new, 'wfa_orbs') and (len(new.wfa_orbs) > 0)):
       densities.append('WFA')
-    if ((len(roots) > 2) or (enabled and ((new.wf == 'PT2') or ('WFA' in densities)))):
+    if ((len(roots) > 2) or has_so or (enabled and ((new.wf == 'PT2') or ('WFA' in densities)))):
       self.rootGroup.setEnabled(True)
       self.rootGroup.show()
     else:
@@ -1899,7 +2044,7 @@ class MainWindow(QMainWindow):
     self.densityTypeButton.clear()
     for d in densities:
       self.densityTypeButton.addItem(d)
-    state_idx = self.densityTypeButton.findText('State')
+    state_idx = self.densityTypeButton.findText('State (SF)' if has_so else 'State')
     if (state_idx >= 0):
       self.densityTypeButton.setCurrentIndex(state_idx)
     self.densityTypeButton.blockSignals(False)
@@ -2088,7 +2233,7 @@ class MainWindow(QMainWindow):
     self._nodes_changed(value)
 
   def _nodes_changed(self, new):
-    enabled = new is not None
+    enabled = (new is not None) and (not self._is_complex_abs_phase_active())
     self.nodesBox.setEnabled(enabled)
 
   @property
@@ -2229,31 +2374,34 @@ class MainWindow(QMainWindow):
         self._saved_mo_notes = self.notes
       elif (old_in_ao and (self.notes is not None)):
         self._ao_notes_cache[(old, self.root)] = self.notes
+    base_dens, is_so = parse_density_label(new)
     try:
-      roots = self.orbitals.roots
+      roots = self.orbitals.so_roots if is_so else self.orbitals.roots
     except AttributeError:
       roots = [(0, 'Average')]
+    have_tdm_mat = getattr(self.orbitals, 'have_so_tdm' if is_so else 'have_tdm', None)
     if new_in_ao:
       has_sym = (self.orbitals is not None) and hasattr(self.orbitals, 'N_bas') and (len(self.orbitals.N_bas) > 1)
       if has_sym:
         items = [('sym', 'Symmetry-adapted'), ('atom', 'Atom-centered')]
       else:
         items = [('atom', 'Atom-centered')]
-    elif (new in ['State', 'Spin']):
+    elif (base_dens in ['State', 'Spin']):
       items = roots
-    elif (new.split()[0] in ['Difference', 'Transition']):
+    elif (base_dens.split()[0] in ['Difference', 'Transition']):
       rootids = []
       for r in roots:
         i = r[1].find(':')
         if (i > 0):
           rootids.append(r[0])
       items = []
-      for i,r1 in enumerate(rootids):
+      is_tr = (base_dens.split()[0] == 'Transition')
+      for i, r1 in enumerate(rootids):
         for r2 in rootids[i+1:]:
-          if ((new.split()[0] == 'Transition') and (not self.orbitals.have_tdm[r1-1,r2-1])):
+          if (is_tr and (have_tdm_mat is not None) and (not have_tdm_mat[r1-1, r2-1])):
             continue
           items.append(((r1, r2), u'{0} → {1}'.format(r1, r2)))
-    elif (new == 'WFA'):
+    elif (base_dens == 'WFA'):
       items = enumerate(self.orbitals.wfa_orbs)
     else:
       items = roots
@@ -2261,11 +2409,14 @@ class MainWindow(QMainWindow):
       self._tainted = True
     self._update_ao_ui_state()
     old_root = self.rootButton.currentText()
+    prev_root_data = self._root
     self.rootButton.blockSignals(True)
     self.rootButton.clear()
     for r in items:
       self.rootButton.addItem(r[1], r[0])
     index = self.rootButton.findText(old_root)
+    if (index < 0) and isinstance(prev_root_data, int) and (base_dens in ('State', 'Spin')):
+      index = self.rootButton.findData(prev_root_data)
     if (index >= 0):
       self.rootButton.setCurrentIndex(index)
     self.rootButton.blockSignals(False)
@@ -2327,9 +2478,10 @@ class MainWindow(QMainWindow):
     elif (self._saved_mo_notes is not None):
       self.notes = self._saved_mo_notes
       self._saved_mo_notes = None
-    if (self.dens.startswith('Transition')):
+    base_dens = normalize_density_label(self.dens)
+    if (base_dens.startswith('Transition')):
       spinlist = ['hole', 'particle']
-    elif ((self.dens == 'WFA') and (len(self.orbitals.MO_a) > 0)):
+    elif ((base_dens == 'WFA') and (len(self.orbitals.MO_a) > 0)):
       spinlist = ['hole', 'particle']
     else:
       try:
@@ -2342,13 +2494,15 @@ class MainWindow(QMainWindow):
           spinlist.insert(0, u'—')
         if (not spinlist):
           spinlist = ['']
-      except:
+      except Exception:
         spinlist = ['']
     self._spin_selected_flag = False
     if (set(spinlist) != set(self.spinlist)):
       self.spinlist = spinlist
     if (not self._spin_selected_flag):
       self.spin_select(self.spin)
+    inporb_w = get_writer('inporb')
+    self.haveInpOrb = (inporb_w is not None) and inporb_w.can_write(self.orbitals, self._writer_context())
     if (self.ready and (self.surface is not None)):
       self.set_panel()
 
@@ -2455,15 +2609,10 @@ class MainWindow(QMainWindow):
     if (self.surface is not None):
       contour = get_input_type(self.surface.GetMapper(), IMAGE_CONTOUR_TYPES)
       if (self.orbital == 0):
-        val = [True, False]
+        val = (True, False)
       else:
-        try:
-          val = [i.toBool() for i in self.signButton.currentData().toList()]
-        except AttributeError:
-          try:
-            val = [i.toBool() for i in self.signButton.itemData(self.signButton.currentIndex()).toList()]
-          except AttributeError:
-            val = self.signButton.itemData(self.signButton.currentIndex())
+        _, pos_on, neg_on = self.get_effective_sign_spec()
+        val = (pos_on, neg_on)
       contour.SetNumberOfContours(np.count_nonzero(val))
       i = 0
       if (val[0]):
@@ -2596,6 +2745,8 @@ class MainWindow(QMainWindow):
     self.settings.setValue('negcolor', ' '.join([str(i) for i in self.textureDock.negcolor]))
     self.settings.setValue('zerocolor', ' '.join([str(i) for i in self.textureDock.zerocolor]))
     self.settings.setValue('poscolor', ' '.join([str(i) for i in self.textureDock.poscolor]))
+    self.settings.setValue('negicolor', ' '.join([str(i) for i in self.textureDock.negicolor]))
+    self.settings.setValue('posicolor', ' '.join([str(i) for i in self.textureDock.posicolor]))
     self.settings.setValue('specularcolor', ' '.join([str(i) for i in self.textureDock.specularcolor]))
     self.settings.endGroup()
     self.settings.setValue('bgcolor', ' '.join([str(i) for i in background_color['?']]))
@@ -2698,6 +2849,12 @@ class MainWindow(QMainWindow):
     poscolor = qt_to_py(self.settings.value('poscolor'), str)
     if (poscolor != 'None'):
       self.textureDock.poscolor = tuple(map(float, poscolor.split()))
+    negicolor = qt_to_py(self.settings.value('negicolor'), str)
+    if (negicolor != 'None'):
+      self.textureDock.negicolor = tuple(map(float, negicolor.split()))
+    posicolor = qt_to_py(self.settings.value('posicolor'), str)
+    if (posicolor != 'None'):
+      self.textureDock.posicolor = tuple(map(float, posicolor.split()))
     specularcolor = qt_to_py(self.settings.value('specularcolor'), str)
     if (specularcolor != 'None'):
       self.textureDock.specularcolor = tuple(map(float, specularcolor.split()))
@@ -2786,6 +2943,11 @@ class MainWindow(QMainWindow):
     self.axes = None
     self.panel = None
     self._surface_geom_port = None
+    self._phase_surface_filter = None
+    self._complex_volume_data = None
+    self._complex_phase = None
+    self._active_complex_comp = None
+    self._set_sign_combo_mode(False)
     self._periodic_norm_filter = None
     self._periodic_nodes_norm_filter = None
     self._cell_counts = (1, 1, 1)
@@ -2808,15 +2970,208 @@ class MainWindow(QMainWindow):
     self.ren.SetBackground(*background_color['?'])
     self.vtk_update()
 
+  def _confirm_re_im_pairing(self, message, title='Complex orbitals'):
+    if (self._remember_re_im_choice is not None):
+      return bool(self._remember_re_im_choice)
+    cb = QCheckBox('Remember choice for this session')
+    msg = QMessageBox(self)
+    msg.setIcon(QMessageBox.Question)
+    msg.setWindowTitle(title)
+    msg.setText(message)
+    msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+    msg.setDefaultButton(QMessageBox.Yes)
+    msg.setCheckBox(cb)
+    ans = (exec_qt(msg) == QMessageBox.Yes)
+    if cb.isChecked():
+      self._remember_re_im_choice = ans
+    del msg
+    return ans
+
+  def _resolve_explicit_re_im_order(self, f1, f2, from_dialog=False):
+    re_f, im_f, confident = order_re_im_pair(f1, f2)
+    if confident or (not from_dialog):
+      return (re_f, im_f)
+    b1 = os.path.basename(str(f1))
+    b2 = os.path.basename(str(f2))
+    choices = [
+      u'Real: {0}  |  Imaginary: {1}'.format(b1, b2),
+      u'Real: {0}  |  Imaginary: {1}'.format(b2, b1),
+    ]
+    chosen, ok = QInputDialog.getItem(
+      self, 'Assign real and imaginary files',
+      'Could not infer real/imaginary roles from filenames.\nSelect assignment:',
+      choices, 0, False,
+    )
+    if (not ok) or (chosen not in choices):
+      return (None, None)
+    return (f1, f2) if (choices.index(chosen) == 0) else (f2, f1)
+
+  def _start_file_read(self, filename, ftype, paired_im_filename=None,
+                       basis_filename=None, basis_ftype=None,
+                       strict_pair=False, fallback_filename=None):
+    self._filename = filename
+    self.setStatus('Reading...')
+    if (self._fileReadThread is not None):
+      self._fileReadThread.wait()
+    self._fileReadThread = FileRead(
+      self,
+      filename=filename,
+      ftype=ftype,
+      paired_im_filename=paired_im_filename,
+      basis_filename=basis_filename,
+      basis_ftype=basis_ftype,
+      strict_pair=strict_pair,
+      fallback_filename=fallback_filename,
+    )
+    self._fileReadThread.disable_list = [self.loadAction, self.saveMenu, self.clearAction, self.fileButton]
+    self._fileReadThread.finished.connect(self.file_read)
+    self._fileReadThread.start()
+
+  def load_files(self, paths, explicit_multi=False, from_dialog=False):
+    clean = [str(p) for p in (paths or ()) if p]
+    if (not clean):
+      return False
+    if (len(clean) > 3):
+      self.show_error('At most 3 files can be opened simultaneously (e.g. an HDF5 basis file plus real and imaginary InpOrb files).')
+      return False
+    for p in clean:
+      ft = self.detect_format(p)
+      if (ft is None):
+        self.show_error('File {0} not found'.format(p))
+        return False
+      rd = get_reader(ft)
+      if ((ft == 'unknown') or (rd is None)):
+        self.show_error('Format of {0} not recognized'.format(p))
+        return False
+
+    ordered = order_cli_file_list(clean)
+    ftypes = [self.detect_format(p) for p in ordered]
+    readers = [get_reader(ft) for ft in ftypes]
+
+    if (len(ordered) == 3):
+      if (not ((readers[0].kind == 'orbitals') and (ftypes[1] == ftypes[2]) and (ftypes[1] == 'inporb'))):
+        self.show_error('Opening 3 files requires one basis/HDF5 file and two matching real/imaginary InpOrb files.')
+        return False
+      re_f, im_f = self._resolve_explicit_re_im_order(ordered[1], ordered[2], from_dialog=from_dialog)
+      if (re_f is None):
+        return False
+      self._start_file_read(
+        re_f, ftypes[1], paired_im_filename=im_f,
+        basis_filename=ordered[0], basis_ftype=ftypes[0], strict_pair=True,
+      )
+      return True
+
+    if (len(ordered) == 2):
+      if (readers[0].kind == 'orbitals') and (readers[1].kind == 'overlay'):
+        if (ftypes[1] in PAIRABLE_FORMATS):
+          role, comp = detect_re_im_companion(ordered[1], detect_fn=self.detect_format)
+          if (comp is not None):
+            re_cand, im_cand = (ordered[1], comp) if (role == 're') else (comp, ordered[1])
+            ans = self._confirm_re_im_pairing(
+              u'Companion file "{0}" detected for "{1}".\nLoad both as paired real and imaginary orbitals?'.format(
+                os.path.basename(comp), os.path.basename(ordered[1])
+              )
+            )
+            if ans:
+              self._start_file_read(
+                re_cand, ftypes[1], paired_im_filename=im_cand,
+                basis_filename=ordered[0], basis_ftype=ftypes[0],
+                strict_pair=False, fallback_filename=ordered[1],
+              )
+              return True
+        self._start_file_read(
+          ordered[1], ftypes[1], basis_filename=ordered[0], basis_ftype=ftypes[0],
+        )
+        return True
+      if (ftypes[0] == ftypes[1]) and (ftypes[0] in PAIRABLE_FORMATS):
+        if (readers[0].kind == 'overlay'):
+          ok, err = readers[0].can_overlay_on(self.orbitals)
+          if (not ok):
+            self.show_error(err)
+            return False
+        re_f, im_f = self._resolve_explicit_re_im_order(ordered[0], ordered[1], from_dialog=from_dialog)
+        if (re_f is None):
+          return False
+        self._start_file_read(re_f, ftypes[0], paired_im_filename=im_f, strict_pair=True)
+        return True
+      self.show_error(
+        'Cannot open {0} and {1} together: expected either a basis file + InpOrb overlay, or a matching real/imaginary pair of {2} files.'.format(
+          os.path.basename(ordered[0]), os.path.basename(ordered[1]), ', '.join(PAIRABLE_FORMATS)
+        )
+      )
+      return False
+
+    new = ordered[0]
+    ftype = ftypes[0]
+    reader = readers[0]
+    if (reader.kind == 'overlay'):
+      ok, err = reader.can_overlay_on(self.orbitals)
+      if (not ok):
+        self.show_error(err)
+        return False
+
+    asked_paths = set()
+    cur = self.orbitals
+    if (
+      (cur is not None)
+      and (getattr(cur, 'source', None) is not None)
+      and ('paired_im_filepath' not in cur.source.extras)
+      and (cur.source.format_id == ftype)
+      and (ftype in PAIRABLE_FORMATS)
+      and cur.source.filepath
+      and os.path.isfile(cur.source.filepath)
+      and (os.path.abspath(cur.source.filepath) != os.path.abspath(new))
+    ):
+      r_cur = infer_re_im_role(cur.source.filepath)
+      r_new = infer_re_im_role(new)
+      if ({r_cur, r_new} == {'re', 'im'}):
+        re_seq, im_seq, _ = order_re_im_pair(cur.source.filepath, new)
+        asked_paths.add(os.path.abspath(cur.source.filepath))
+        ans = self._confirm_re_im_pairing(
+          u'Combine "{0}" with currently loaded "{1}" as paired real and imaginary data?'.format(
+            os.path.basename(new), os.path.basename(cur.source.filepath)
+          )
+        )
+        if ans:
+          self._start_file_read(
+            re_seq, ftype, paired_im_filename=im_seq,
+            strict_pair=False, fallback_filename=new,
+          )
+          return True
+
+    if (ftype in PAIRABLE_FORMATS):
+      role, comp = detect_re_im_companion(new, detect_fn=self.detect_format)
+      if (comp is not None) and (os.path.abspath(comp) not in asked_paths):
+        re_cand, im_cand = (new, comp) if (role == 're') else (comp, new)
+        ans = self._confirm_re_im_pairing(
+          u'Companion file "{0}" detected for "{1}".\nLoad both as paired real and imaginary data?'.format(
+            os.path.basename(comp), os.path.basename(new)
+          )
+        )
+        if ans:
+          self._start_file_read(
+            re_cand, ftype, paired_im_filename=im_cand,
+            strict_pair=False, fallback_filename=new,
+          )
+          return True
+
+    self._start_file_read(new, ftype)
+    return True
+
   def load_file(self):
     flt = get_open_dialog_filter(all_files_first=True)
-    result = QFileDialog.getOpenFileName(self, 'Load file', '', flt)
+    result = QFileDialog.getOpenFileNames(self, 'Load file', '', flt)
     try:
-      filename, _ = result
+      filenames, _ = result
     except ValueError:
-      filename = result
-    if (filename):
-      self.filename = str(filename)
+      filenames = result
+    if filenames:
+      if isinstance(filenames, str):
+        filenames = [filenames]
+      else:
+        filenames = [str(f) for f in filenames if f]
+      if filenames:
+        self.load_files(filenames, explicit_multi=(len(filenames) > 1), from_dialog=True)
 
   # Detect the format of an input file via the pluggable fileio registry
   def detect_format(self, infile):
@@ -2831,16 +3186,44 @@ class MainWindow(QMainWindow):
       else:
         QTimer.singleShot(0, partial(self.statusLabel.setText, str(text)))
 
+  def _display_source_path(self, orb=None):
+    if (orb is None):
+      orb = self.orbitals
+    if (orb is not None) and (getattr(orb, 'source', None) is not None):
+      im_fp = orb.source.extras.get('paired_im_filepath')
+      re_fp = orb.source.filepath or self._filename
+      if im_fp and re_fp:
+        return format_paired_display_path(re_fp, im_fp)
+      if orb.source.filepath:
+        return str(orb.source.filepath)
+    return str(self._filename or '')
+
   def file_read(self):
     self.setStatus('Ready.', force=True)
-    if (self._fileReadThread.error is None):
-      self.filenameLabel.setText(self.filename)
-    else:
+    if (self._fileReadThread.error is not None):
       self.show_error(self._fileReadThread.error)
       return
     self._fileReadThread.quit()
     self._fileReadThread.wait()
-    self.orbitals = self._fileReadThread.orbitals
+    orb = self._fileReadThread.orbitals
+    if (
+      (orb is not None)
+      and (getattr(orb, 'source', None) is not None)
+      and ('molden_re_im_candidate' in orb.source.extras)
+    ):
+      cand = orb.source.extras.get('molden_re_im_candidate') or {}
+      desc = cand.get('description', 'Re/Im orbital blocks')
+      p_mo = cand.get('paired') or {}
+      n_pairs = len(p_mo.get(0) or p_mo.get('a') or ())
+      msg = u'File "{0}" contains {1} ({2} orbital pairs).\nCombine them as paired real and imaginary complex orbitals?'.format(
+        os.path.basename(str(orb.source.filepath or self._filename)), desc, n_pairs
+      )
+      ans = self._confirm_re_im_pairing(msg)
+      apply_single_molden_re_im_pairing(orb, accept=ans)
+    if (orb is not None) and (getattr(orb, 'source', None) is not None) and orb.source.filepath:
+      self._filename = orb.source.filepath
+    self.filenameLabel.setText(self._display_source_path(orb))
+    self.orbitals = orb
     if self.orbitals.title:
       self.filenameLabel.setText(self.filenameLabel.text() + f' [{self.orbitals.title}]')
     if (self.otherfile):
@@ -2924,16 +3307,17 @@ class MainWindow(QMainWindow):
             orblist[key_esp] = esp_lbl
       if all_irrep:
         if ((not self.isGrid) and any((o['occup'] != 0.0) for o in self.MO)):
-          is_it_spin = (self.dens == 'State') and any((o['occup'] < -1e-4) for o in self.MO)
-          if (self.dens == 'State'):
+          base_dens, is_so = parse_density_label(self.dens)
+          is_it_spin = (base_dens == 'State') and (not is_so) and any((o['occup'] < -1e-4) for o in self.MO)
+          if (base_dens == 'State'):
             if (not is_it_spin):
               orblist[0] = 'Density'
               orblist[-7] = 'Electrostatic potential'
-            if (is_it_spin or ('beta' in self.spinlist)):
+            if ((not is_so) and (is_it_spin or ('beta' in self.spinlist))):
               orblist[-1] = 'Spin density'
-          elif (self.dens == 'Spin'):
+          elif (base_dens == 'Spin'):
             orblist[-3] = 'Spin density'
-          elif ((self.dens == 'Difference') or ((self.dens == 'WFA') and ('_NDO' in self.rootButton.currentText()))):
+          elif ((base_dens == 'Difference') or ((self.dens == 'WFA') and ('_NDO' in self.rootButton.currentText()))):
             orblist[-3] = 'Difference density'
             orblist[-4] = 'Attachment density'
             orblist[-5] = 'Detachment density'
@@ -3608,6 +3992,55 @@ class MainWindow(QMainWindow):
     self._computeVolumeThread.finished.connect(self.volume_computed)
     self._computeVolumeThread.start()
 
+  def _apply_volume_scalars(self, points, flat_raw=None):
+    pd = points.GetPointData()
+    if (self._complex_volume_data is not None):
+      comp, _, _ = self.get_effective_sign_spec()
+      if (comp not in ('abs_phase', 're', 'im', 'rot')):
+        comp = 'abs_phase'
+      self._active_complex_comp = comp
+      if (comp == 'abs_phase'):
+        mag = np.ascontiguousarray(np.abs(self._complex_volume_data), dtype=np.float64)
+        vtkmo = numpy_support.numpy_to_vtk(mag, 1, vtk.VTK_DOUBLE)
+        vtkmo.SetName('Values')
+        pd.SetScalars(vtkmo)
+        re_im = np.empty((self._complex_volume_data.size, 2), dtype=np.float32)
+        re_im[:, 0] = np.real(self._complex_volume_data)
+        re_im[:, 1] = np.imag(self._complex_volume_data)
+        vtk_ri = numpy_support.numpy_to_vtk(re_im, 1, vtk.VTK_FLOAT)
+        vtk_ri.SetName('ComplexReIm')
+        pd.AddArray(vtk_ri)
+      elif (comp == 'rot'):
+        pd.RemoveArray('ComplexReIm')
+        th = self._complex_phase
+        rot_v = np.real(self._complex_volume_data) * np.cos(th) + np.imag(self._complex_volume_data) * np.sin(th)
+        vtkmo = numpy_support.numpy_to_vtk(np.ascontiguousarray(rot_v, dtype=np.float64), 1, vtk.VTK_DOUBLE)
+        vtkmo.SetName('Values')
+        pd.SetScalars(vtkmo)
+      elif (comp == 'im'):
+        pd.RemoveArray('ComplexReIm')
+        im_v = np.ascontiguousarray(np.imag(self._complex_volume_data), dtype=np.float64)
+        vtkmo = numpy_support.numpy_to_vtk(im_v, 1, vtk.VTK_DOUBLE)
+        vtkmo.SetName('Values')
+        pd.SetScalars(vtkmo)
+      else:
+        pd.RemoveArray('ComplexReIm')
+        re_v = np.ascontiguousarray(np.real(self._complex_volume_data), dtype=np.float64)
+        vtkmo = numpy_support.numpy_to_vtk(re_v, 1, vtk.VTK_DOUBLE)
+        vtkmo.SetName('Values')
+        pd.SetScalars(vtkmo)
+    else:
+      self._active_complex_comp = None
+      pd.RemoveArray('ComplexReIm')
+      vtkmo = numpy_support.numpy_to_vtk(flat_raw, 1, vtk.VTK_DOUBLE)
+      vtkmo.SetName('Values')
+      pd.SetScalars(vtkmo)
+    points.Modified()
+    if (self._periodic_norm_filter is not None):
+      self._periodic_norm_filter.Modified()
+    if (self._periodic_nodes_norm_filter is not None):
+      self._periodic_nodes_norm_filter.Modified()
+
   def volume_computed(self):
     self.cancelButton.setEnabled(False)
     self.cancelButton.hide()
@@ -3636,16 +4069,35 @@ class MainWindow(QMainWindow):
       self.vtk_update()
       return
     points = self.xyz.GetInput()
-    try:
-      vtkmo = numpy_support.numpy_to_vtk(self._computeVolumeThread.data.flatten('F'), 1, vtk.VTK_DOUBLE)
-    except AttributeError:
-      if (type(self._computeVolumeThread.data) is str):
-        self.show_error(self._computeVolumeThread.data)
-      vtkmo = numpy_support.numpy_to_vtk(1e-6*(np.random.rand(points.GetNumberOfPoints())-0.5), 1, vtk.VTK_DOUBLE)
-    vtkmo.SetName('Values')
+    raw_data = self._computeVolumeThread.data
+    esp_grid_data = getattr(self._computeVolumeThread, 'esp_grid_data', None)
     self._computeVolumeThread.quit()
     self._computeVolumeThread.wait()
-    points.GetPointData().SetScalars(vtkmo)
+    is_cplx = False
+    if isinstance(raw_data, np.ndarray):
+      flat_raw = np.ascontiguousarray(raw_data.flatten('F'))
+      is_cplx = bool(np.iscomplexobj(flat_raw) and np.any(np.abs(flat_raw.imag) > np.finfo(float).eps))
+      if is_cplx:
+        self._complex_volume_data = flat_raw
+        self._complex_phase = common_phase(flat_raw)
+      else:
+        self._complex_volume_data = None
+        self._complex_phase = None
+        if np.iscomplexobj(flat_raw):
+          flat_raw = np.ascontiguousarray(flat_raw.real, dtype=np.float64)
+        else:
+          flat_raw = np.ascontiguousarray(flat_raw, dtype=np.float64)
+    else:
+      self._complex_volume_data = None
+      self._complex_phase = None
+      if isinstance(raw_data, str):
+        self.show_error(raw_data)
+      flat_raw = 1e-6*(np.random.rand(points.GetNumberOfPoints())-0.5)
+    if (self.orbital == 0) and (not is_cplx) and (self.orbitals is not None) and hasattr(self.orbitals, 'has_complex_mos') and self.orbitals.has_complex_mos():
+      self._set_sign_combo_mode(True)
+    else:
+      self._set_sign_combo_mode(is_cplx)
+    self._apply_volume_scalars(points, flat_raw)
     was_newgrid = bool(self._newgrid)
     if (self._newgrid):
       self.ready = False
@@ -3682,7 +4134,9 @@ class MainWindow(QMainWindow):
       rv = vtk.vtkReverseSense()
       rv.SetInputConnection(tot.GetOutputPort())
       rv.SetReverseCells(transform.GetMatrix().Determinant() < 0)
-      self._surface_geom_port = rv.GetOutputPort()
+      self._phase_surface_filter = vtkComplexPhaseFilter()
+      self._phase_surface_filter.SetInputConnection(rv.GetOutputPort())
+      self._surface_geom_port = self._phase_surface_filter.GetOutputPort()
       cf = vtkPeriodicProbeCoordsFilter()
       cf.SetInputConnection(self._surface_geom_port)
       probe = vtk.vtkProbeFilter()
@@ -3763,15 +4217,15 @@ class MainWindow(QMainWindow):
       self._update_esp_bar_visibility()
     else:
       if (not self.isGrid):
-        if (getattr(self._computeVolumeThread, 'esp_grid_data', None) is not None):
-          self._store_esp_3d_grid(self._computeVolumeThread.esp_grid_data)
+        if (esp_grid_data is not None):
+          self._store_esp_3d_grid(esp_grid_data)
         elif (
           (self.orbital is not None)
           and (self.orbital <= -7)
           and (not self.is_difference_density_mode())
-          and isinstance(self._computeVolumeThread.data, np.ndarray)
+          and isinstance(raw_data, np.ndarray)
         ):
-          self._store_esp_3d_grid(self._computeVolumeThread.data)
+          self._store_esp_3d_grid(raw_data)
       self.update_range()
       self._apply_surface_color_mode()
     if (self.interrupt):
@@ -3973,12 +4427,29 @@ class MainWindow(QMainWindow):
     self.vtk_update()
 
   def sign_changed(self):
+    idx = self.signButton.currentIndex()
+    if (idx >= 0):
+      if getattr(self, '_sign_combo_is_complex', False):
+        self._saved_complex_sign_idx = idx
+      else:
+        self._saved_real_sign_idx = idx
+    if (self._complex_volume_data is not None) and (self.xyz is not None):
+      comp, _, _ = self.get_effective_sign_spec()
+      if (comp != self._active_complex_comp):
+        self._apply_volume_scalars(self.xyz.GetInput(), None)
+        self.update_range()
+        self._apply_surface_color_mode()
+        self.toggle_nodes()
     self.isovalue += 0
 
   def toggle_nodes(self):
     if (self.nodes is None):
+      self.nodesBox.setEnabled(False)
       return
-    set_actor_group_visibility(self.nodes, self._nodes_clones, self.nodesBox.isChecked())
+    abs_phase = self._is_complex_abs_phase_active()
+    self.nodesBox.setEnabled(not abs_phase)
+    show_nodes = (not abs_phase) and bool(self.nodesBox.isChecked())
+    set_actor_group_visibility(self.nodes, self._nodes_clones, show_nodes)
     self.vtk_update()
 
   def _restore_qtaim_disabled_widgets(self):
@@ -4042,9 +4513,11 @@ class MainWindow(QMainWindow):
     busy = (self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning()
     img_src = self.xyz.GetInput()
     scalars = img_src.GetPointData().GetScalars() if (img_src is not None) else None
+    base_d, is_so_d = parse_density_label(self.dens)
+    canon_d = '{0} (SO)'.format(base_d) if is_so_d else base_d
     matches_state = (
       (mode == 'SCF')
-      or ((mode == 'State') and (self.dens == 'State') and (self.root == key))
+      or ((mode in ('State', 'State (SO)')) and (canon_d == mode) and (self.root == key))
       or ((mode == 'WFA') and (self.dens == 'WFA') and (self.root == key))
     )
     if busy or (not matches_state) or (self.orbital != 0) or (scalars is None):
@@ -4661,6 +5134,8 @@ class MainWindow(QMainWindow):
         modified = True
     except (TypeError, KeyError, AttributeError):
       modified = False
+    base_dens, is_so = parse_density_label(self.dens)
+    so_tag = ' (SO)' if is_so else (' (SF)' if getattr(self.orbitals, 'has_so', False) else '')
     if self.is_ao_view():
       if (hasattr(self.orbitals, 'N_bas') and (len(self.orbitals.N_bas) > 1)):
         bmode = 'atom-centered' if (self.root == 'atom') else 'symmetry-adapted'
@@ -4668,37 +5143,37 @@ class MainWindow(QMainWindow):
       else:
         text = '{0}\n'.format(self.dens)
     elif (self.rootGroup.isEnabled()):
-      if (self.orbitals.wf in ['PT2', 'SI']):
+      if is_so or (self.orbitals.wf in ['PT2', 'SI']):
         state = 'State'
       else:
         state = 'Root'
       if (len(self.MO) == 0):
         text = 'Nothing\n'
-      elif ((not modified) and (self.orbital > 0)):
+      elif ((not modified) and (self.orbital > 0) and (not is_so)):
         if (self.orbitals.wf == 'PT2'):
           text = 'Reference\n'
         else:
-          text = 'State average\n'
-      elif (self.dens in ['State', 'Spin']):
+          text = 'State average{0}\n'.format(so_tag)
+      elif (base_dens in ['State', 'Spin']):
         if (self.root == 0):
-          if (self.orbitals.wf == 'PT2'):
+          if (self.orbitals.wf == 'PT2') and (not is_so):
             text = 'Reference\n'
-          elif (self.orbitals.wf == 'SI'):
-            text = 'Average\n'
+          elif is_so or (self.orbitals.wf == 'SI'):
+            text = 'Average{0}\n'.format(so_tag)
           else:
-            text = 'State average\n'
+            text = 'State average{0}\n'.format(so_tag)
         else:
-          text = '{0} {1}\n'.format(state, self.rootButton.currentText().split(':')[0])
-      elif (self.dens == 'Difference'):
-        text = 'Difference from {0} {1} to {2}\n'.format(state.lower(), *self.rootButton.currentText().split(u' → '))
-      elif (self.dens.startswith('Transition')):
+          text = '{0}{1} {2}\n'.format(state, so_tag, self.rootButton.currentText().split(':')[0])
+      elif (base_dens == 'Difference'):
+        text = 'Difference{0} from {1} {2} to {3}\n'.format(so_tag, state.lower(), *self.rootButton.currentText().split(u' → '))
+      elif (base_dens.startswith('Transition')):
         ttype = self.spin
-        if ('(alpha)' in self.dens):
+        if ('alpha' in self.dens):
           ttype = 'alpha, {0}'.format(ttype)
-        elif ('(beta)' in self.dens):
+        elif ('beta' in self.dens):
           ttype = 'beta, {0}'.format(ttype)
-        text = 'Transition ({0}) from {1} {2} to {3}\n'.format(ttype, state.lower(), *self.rootButton.currentText().split(u' → '))
-      elif (self.dens == 'WFA'):
+        text = 'Transition{0} ({1}) from {2} {3} to {4}\n'.format(so_tag, ttype, state.lower(), *self.rootButton.currentText().split(u' → '))
+      elif (base_dens == 'WFA'):
         text = 'WFA ({0})'.format(self.rootButton.currentText())
         if (self.spin):
           text += ' ({0})'.format(self.spin)
@@ -4864,6 +5339,13 @@ class MainWindow(QMainWindow):
         note = ''
     else:
       note = ''
+    comp_tag = ''
+    if (self._complex_volume_data is not None):
+      comp_eff = self.get_effective_sign_spec()[0]
+      if (comp_eff == 'rot'):
+        comp_tag = ' [Re(exp(-i*{0:.6f})*phi)]'.format(self._complex_phase)
+      else:
+        comp_tag = {'abs_phase': ' [|phi|]', 're': ' [Re]', 'im': ' [Im]'}.get(comp_eff, '')
     vol = numpy_support.vtk_to_numpy(data.GetPointData().GetScalars()).reshape(ngrid[::-1]).T
     if self.isPeriodicGrid:
       vol = self.orbitals.native_volume(vol)
@@ -4872,8 +5354,8 @@ class MainWindow(QMainWindow):
       origin=origin,
       step_matrix=step_matrix,
       volume=vol,
-      comment1='File generated by {0} from {1}'.format(__appname__, self.filename),
-      comment2='{0} {1}'.format(self.orbitalButton.currentText(), note),
+      comment1='File generated by {0} from {1}'.format(__appname__, self._display_source_path()),
+      comment2='{0}{1} {2}'.format(self.orbitalButton.currentText(), comp_tag, note),
     )
 
   def save_as_format(self, format_id, filename=None):

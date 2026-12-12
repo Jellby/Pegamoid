@@ -11,8 +11,9 @@ import numpy as np
 
 from pegamoid.compute import (
   eval_qtaim_field, eval_qtaim_rho_or_lapl, eval_qtaim_elf_and_lol,
-  _probe_numba, _run_numpy_slices, _config,
+  expand_real_density_components, _probe_numba, _run_numpy_slices, _config,
 )
+from pegamoid.orbitals import is_complex_orbital, parse_density_label
 
 
 _spline_numba_fn = None
@@ -2065,15 +2066,17 @@ def list_state_densities(orb, is_grid=False):
     items = []
     mos = getattr(orb, 'MO', None) or []
     for i, m in enumerate(mos):
+      if isinstance(m, dict) and is_complex_orbital(m):
+        continue
       lbl = m.get('label') if isinstance(m, dict) else None
       lbl_str = str(lbl) if (lbl is not None) else str(i + 1)
       low = lbl_str.lower()
       if (('dens' in low) or ('rho' in low)) and ('spin' not in low) and ('diff' not in low) and ('trans' not in low):
         items.append(('Grid', i, lbl_str))
-    if (not items) and (len(mos) == 1):
+    if (not items) and (len(mos) == 1) and (not (isinstance(mos[0], dict) and is_complex_orbital(mos[0]))):
       try:
         vals = orb.mo(0, 0, 0, 0)
-        if (float(np.nanmin(vals)) >= -1e-4) and (float(np.nanmax(vals)) > 1e-4):
+        if (not np.iscomplexobj(vals)) and (float(np.nanmin(vals)) >= -1e-4) and (float(np.nanmax(vals)) > 1e-4):
           lbl = mos[0].get('label') if isinstance(mos[0], dict) else None
           items.append(('Grid', 0, str(lbl) if lbl else 'Grid density'))
       except Exception:
@@ -2082,9 +2085,11 @@ def list_state_densities(orb, is_grid=False):
 
   items = []
   roots = getattr(orb, 'roots', None)
+  has_so = bool(getattr(orb, 'has_so', False))
+  so_roots = getattr(orb, 'so_roots', None)
   wf = getattr(orb, 'wf', '') or ''
   if roots and (len(roots) > 1):
-    prefix = 'State' if (wf in ('PT2', 'SI')) else 'Root'
+    prefix = 'State (SF)' if has_so else ('State' if (wf in ('PT2', 'SI')) else 'Root')
     for r_id, r_lbl in roots:
       if (r_id != 0):
         items.append(('State', int(r_id), '{0} {1}'.format(prefix, r_lbl)))
@@ -2099,6 +2104,11 @@ def list_state_densities(orb, is_grid=False):
       e_val = getattr(orb, 'energy', None)
       scf_lbl = 'SCF: {0:.6f}'.format(float(e_val)) if (e_val is not None) else 'SCF'
       items.append(('SCF', 0, scf_lbl))
+
+  if has_so and so_roots:
+    for r_id, r_lbl in so_roots:
+      if (r_id != 0):
+        items.append(('State (SO)', int(r_id), 'State (SO) {0}'.format(r_lbl)))
 
   wfa_orbs = getattr(orb, 'wfa_orbs', None) or []
   for idx, wlbl in enumerate(wfa_orbs):
@@ -2128,12 +2138,14 @@ def resolve_active_main_density(main):
     return (choices, None)
 
   dens_mode = getattr(main, 'dens', '') or ''
+  base_d, is_so_d = parse_density_label(dens_mode)
+  canon_d = '{0} (SO)'.format(base_d) if is_so_d else base_d
   root_val = getattr(main, 'root', None)
-  if (dens_mode == 'State') and (root_val is not None) and (root_val != 0):
+  if (canon_d in ('State', 'State (SO)')) and (root_val is not None) and (root_val != 0):
     for item in choices:
-      if (item[0] == 'State') and (item[1] == int(root_val)):
+      if (item[0] == canon_d) and (item[1] == int(root_val)):
         return (choices, item)
-  elif (dens_mode == 'WFA') and (root_val is not None):
+  elif (canon_d == 'WFA') and (root_val is not None):
     for item in choices:
       if (item[0] == 'WFA') and (item[1] == int(root_val)):
         return (choices, item)
@@ -2148,7 +2160,10 @@ def compute_main_density_signature(main, choice):
   if (mode == 'Grid'):
     return ('grid', getattr(orb, 'file', ''), id(orb), int(key))
   eff_mask = None
-  if (mode == 'SCF') or ((mode == getattr(main, 'dens', '')) and (key == getattr(main, 'root', None))):
+  main_d = getattr(main, 'dens', '') or ''
+  base_d, is_so_d = parse_density_label(main_d)
+  canon_main_d = '{0} (SO)'.format(base_d) if is_so_d else base_d
+  if (mode == 'SCF') or ((mode == canon_main_d) and (key == getattr(main, 'root', None))):
     in_ao = hasattr(main, 'is_ao_view') and main.is_ao_view()
     notes = getattr(main, '_saved_mo_notes', None) if in_ao else getattr(main, 'notes', None)
     if notes:
@@ -2200,13 +2215,14 @@ class AnalyticalDensityField(object):
         finally:
           orb.MO, orb.MO_a, orb.MO_b, orb.current_orbs = saved
       self.label = label
-    self.occups = np.asarray(occups, dtype=np.float64)
-    self.coeffs_sorted = np.asarray(coeffs_sorted, dtype=np.float64)
+    raw_occups = np.asarray(occups, dtype=np.float64)
+    raw_coeffs = np.asarray(coeffs_sorted)
     if (spin_channels is None):
-      self.spin_channels = ((self.occups, self.coeffs_sorted), None, False)
+      self.spin_channels = ((raw_occups, raw_coeffs), None, False)
     else:
       self.spin_channels = spin_channels
-    self.total_electrons = float(np.sum(self.occups))
+    self.total_electrons = float(np.sum(raw_occups))
+    self.occups, self.coeffs_sorted = expand_real_density_components(raw_occups, raw_coeffs, orb.eps)
     if (self.occups.size > 0):
       self.active_bf = np.any(np.abs(self.coeffs_sorted) > orb.eps, axis=0)
       self.active_idx = np.flatnonzero(self.active_bf).astype(np.int32)
@@ -2221,8 +2237,8 @@ class AnalyticalDensityField(object):
   def from_state_choice(cls, orb, mode, key, label=None, mask=None):
     saved = (orb.MO, orb.MO_a, orb.MO_b, getattr(orb, 'current_orbs', None))
     try:
-      if (mode == 'State'):
-        orb.get_orbitals('State', int(key))
+      if (mode in ('State', 'State (SO)')):
+        orb.get_orbitals(mode, int(key))
       elif (mode == 'WFA'):
         orb.get_orbitals('WFA', int(key))
       elif (mode == 'SCF') and hasattr(orb, 'get_orbitals'):
@@ -2250,10 +2266,12 @@ class AnalyticalDensityField(object):
     mask = [o.get('density', True) for o in notes] if notes else None
     if choices:
       dens_mode = getattr(main, 'dens', '') or ''
+      base_d, is_so_d = parse_density_label(dens_mode)
+      canon_d = '{0} (SO)'.format(base_d) if is_so_d else base_d
       root = getattr(main, 'root', None)
       chosen = choices[0]
       for item in choices:
-        if (item[0] == dens_mode) and (item[1] == root):
+        if (item[0] == canon_d) and (item[1] == root):
           chosen = item
           break
       return cls.from_state_choice(orb, chosen[0], chosen[1], label=chosen[2], mask=mask)
@@ -2428,24 +2446,24 @@ class SplineGridDensityField(object):
         pbc=pbc_orb, lattice=lat_orb,
       )
 
-    # 2. Otherwise reconstruct sum_i occup_i * |psi_i|^2 if occupations are present
+    # 2. Otherwise reconstruct sum_i occup_i * |phi_i|^2 if occupations are present
     occ_indices = [(idx, float(m.get('occup', 0.0))) for idx, m in enumerate(grid_orb.MO) if (float(m.get('occup', 0.0)) > 1e-8)]
     if occ_indices:
       vol = np.zeros(ngrid, dtype=np.float64)
       idxs_only = [idx for idx, _ in occ_indices]
       if hasattr(grid_orb, 'mos') and (len(idxs_only) > 1):
-        psis = grid_orb.mos(idxs_only, interrupt=interrupt)
+        phis = grid_orb.mos(idxs_only, interrupt=interrupt)
         for k_o, (_, occ) in enumerate(occ_indices):
-          if interrupt or (k_o >= len(psis)):
+          if interrupt or (k_o >= len(phis)):
             break
-          psi = psis[k_o]
-          vol += occ * (psi * psi)
+          phi = phis[k_o]
+          vol += occ * (phi * phi)
       else:
         for idx, occ in occ_indices:
           if interrupt:
             break
-          psi = grid_orb.mo(idx, None, None, None, interrupt=interrupt)
-          vol += occ * (psi * psi)
+          phi = grid_orb.mo(idx, None, None, None, interrupt=interrupt)
+          vol += occ * (phi * phi)
       return cls(
         _to_unique(vol), r0, step_matrix, centers=grid_orb.centers,
         label='Grid MO density (cubic B-spline)', log_cusp_damping=True,

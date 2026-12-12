@@ -23,6 +23,44 @@ def_background_color = {
 background_color = def_background_color.copy()
 
 
+# Return the common phase theta in (-pi/2, pi/2] if a complex array can be
+# written as exp(i*theta)*g with g real (within rtol of its largest magnitude),
+# otherwise None. Since g and -g are equivalent, theta is defined modulo pi.
+def common_phase(arr, rtol=1e-5):
+  if (arr is None) or (not np.iscomplexobj(arr)) or (arr.size == 0):
+    return 0.0
+  re = arr.real
+  im = arr.imag
+  s_rr = float(np.dot(re, re))
+  s_ii = float(np.dot(im, im))
+  s_ri = float(np.dot(re, im))
+  if (s_rr + s_ii == 0.0):
+    return 0.0
+  # sum(f^2) = exp(2i*theta) * sum(g^2) for f = exp(i*theta)*g
+  theta = 0.5 * math.atan2(2.0 * s_ri, s_rr - s_ii)
+  if (theta <= -0.5 * math.pi):
+    theta += math.pi
+  c = math.cos(theta)
+  s = math.sin(theta)
+  resid = im * c - re * s
+  max_res = max(float(np.max(resid)), -float(np.min(resid)))
+  max_abs = math.sqrt(float(np.max(re * re + im * im)))
+  if (max_res <= rtol * max_abs):
+    return theta
+  return None
+
+
+# Classify a common phase: 're' (theta ~ 0), 'im' (theta ~ +-pi/2) or 'rot'
+def classify_common_phase(theta, tol=1e-6):
+  if (theta is None):
+    return None
+  if (abs(theta) <= tol):
+    return 're'
+  if (abs(abs(theta) - 0.5 * math.pi) <= tol):
+    return 'im'
+  return 'rot'
+
+
 # Convert a (Qt) type into type tp
 def qt_to_py(string, tp):
   try:

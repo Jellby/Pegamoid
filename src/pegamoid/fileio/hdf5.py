@@ -11,7 +11,10 @@ import h5py
 import numpy as np
 
 from pegamoid import __appname__, __version__
-from pegamoid.orbitals import Orbitals, SourceInfo, maxZ, symmult, clean_center_label
+from pegamoid.orbitals import (
+  Orbitals, SourceInfo, maxZ, symmult, clean_center_label,
+  parse_density_label, is_so_density_label,
+)
 from pegamoid.fileio.base import BaseStateProvider, ReaderSpec, WriterSpec
 
 _HDF5_MAGIC = b'\x89HDF\r\n\x1a\n'
@@ -39,15 +42,135 @@ def detect_hdf5(filepath, head_bytes):
 
 class Hdf5StateProvider(BaseStateProvider):
 
-  def __init__(self, filepath, N_bas):
+  # Maximum size of SFS_TRANSITION_DENSITIES kept in memory for spin-orbit densities
+  so_tdm_cache_bytes = 512 * 1024 ** 2
+
+  def __init__(self, filepath, N_bas, so_info=None):
     self.filepath = filepath
     self.N_bas = [int(n) for n in N_bas]
     self._ao_overlap_blocks = None
+    self._so_info = so_info
+    self._so_tdm_cache = None
 
   def _open(self, _ctx=None):
     if (_ctx is not None):
       return contextlib.nullcontext(_ctx)
     return h5py.File(self.filepath, 'r')
+
+  def _unpack_sfs_tdm(self, raw_1d, sym):
+    tot = int(sum(self.N_bas))
+    out = np.zeros((tot, tot), dtype=np.result_type(raw_1d.dtype, np.float64))
+    k = 0
+    for s1, n1 in enumerate(self.N_bas):
+      j1 = int(sum(self.N_bas[:s1]))
+      s2 = int(np.flatnonzero(symmult[s1, :] == sym)[0])
+      n2 = self.N_bas[s2]
+      j2 = int(sum(self.N_bas[:s2]))
+      if (n1 > 0) and (n2 > 0):
+        out[j2:j2 + n2, j1:j1 + n1] = np.reshape(raw_1d[k:k + n1 * n2], (n2, n1))
+      k += n1 * n2
+    return out
+
+  def _get_so_info(self, f):
+    if (self._so_info is not None):
+      return self._so_info
+    mult = np.asarray(f.attrs['STATE_SPINMULT'], dtype=np.int64)
+    st_sym = np.asarray(f.attrs['STATE_IRREPS'], dtype=np.int64)
+    u_so = (
+      np.asarray(f['SOS_COEFFICIENTS_REAL'][:], dtype=np.float64)
+      + 1j * np.asarray(f['SOS_COEFFICIENTS_IMAG'][:], dtype=np.float64)
+    )
+    u_slices = []
+    pos = 0
+    for m_val in mult:
+      m_i = int(m_val)
+      u_slices.append(u_so[:, pos:pos + m_i])
+      pos += m_i
+    self._so_info = {
+      'mult': mult,
+      'st_sym': st_sym,
+      'u_slices': u_slices,
+      'nss': int(u_so.shape[0]),
+      'nz_sfs_tdm': None,
+    }
+    return self._so_info
+
+  # Weights W[k, l] such that gamma = sum_k W_kk T_kk + sum_{k<l} (W_kl T_kl + W_lk T_kl^T),
+  # with T_kl the stored (k <= l) spin-free transition densities
+  def _so_sfs_weights(self, info, base_density, root):
+    mult = info['mult']
+    u_slices = info['u_slices']
+    nss = info['nss']
+    n_sfs = len(mult)
+    W = np.zeros((n_sfs, n_sfs), dtype=np.complex128)
+    for m_val in np.unique(mult):
+      idx = np.flatnonzero(mult == m_val)
+      U = np.stack([u_slices[k] for k in idx])
+      if (base_density == 'State'):
+        if (int(root) == 0):
+          Wm = np.einsum('kim,lim->kl', np.conj(U), U) / float(max(1, nss))
+        else:
+          a = U[:, int(root) - 1, :]
+          Wm = np.dot(np.conj(a), a.T)
+      elif (base_density == 'Difference'):
+        a1 = U[:, int(root[0]) - 1, :]
+        a2 = U[:, int(root[1]) - 1, :]
+        Wm = np.dot(np.conj(a2), a2.T) - np.dot(np.conj(a1), a1.T)
+      else:
+        a1 = U[:, int(root[0]) - 1, :]
+        a2 = U[:, int(root[1]) - 1, :]
+        Wm = np.dot(np.conj(a1), a2.T)
+      W[np.ix_(idx, idx)] = Wm
+    return W
+
+  def _get_so_tdm_rows(self, tdm_ds, ks, ls):
+    if (self._so_tdm_cache is None) and (tdm_ds.size * tdm_ds.dtype.itemsize <= self.so_tdm_cache_bytes):
+      self._so_tdm_cache = np.asarray(tdm_ds[()], dtype=np.float64)
+    if (self._so_tdm_cache is not None):
+      return self._so_tdm_cache[ks, ls, :]
+    return np.array([tdm_ds[k, l, :] for k, l in zip(ks, ls)], dtype=np.float64)
+
+  def _get_so_state_matrices(self, base_density, root, _ctx=None):
+    if (base_density not in ('State', 'Difference', 'Transition')):
+      return {'algo': 'non'}
+    tot = int(sum(self.N_bas))
+    gamma = np.zeros((tot, tot), dtype=np.complex128)
+    with self._open(_ctx) as f:
+      info = self._get_so_info(f)
+      st_sym = info['st_sym']
+      nz_sfs = info.get('nz_sfs_tdm')
+      n_sfs = len(info['mult'])
+      W = self._so_sfs_weights(info, base_density, root)
+      ks, ls = np.triu_indices(n_sfs)
+      w_a = W[ks, ls]
+      w_b = np.where(ks == ls, 0.0, W[ls, ks])
+      keep = (np.maximum(np.abs(w_a), np.abs(w_b)) > 1e-14)
+      if (nz_sfs is not None):
+        keep &= nz_sfs[ks, ls]
+      ks, ls, w_a, w_b = ks[keep], ls[keep], w_a[keep], w_b[keep]
+      if (len(ks) > 0):
+        rows = self._get_so_tdm_rows(f['SFS_TRANSITION_DENSITIES'], ks, ls)
+        syms = np.where(ks == ls, 0, symmult[st_sym[ks] - 1, st_sym[ls] - 1])
+        for sym in np.unique(syms):
+          sel = (syms == sym)
+          gamma += self._unpack_sfs_tdm(np.dot(w_a[sel], rows[sel]), int(sym))
+          if np.any(w_b[sel] != 0.0):
+            gamma += self._unpack_sfs_tdm(np.dot(w_b[sel], rows[sel]), int(sym)).T
+    if (base_density == 'Transition'):
+      algo = 'svd'
+    else:
+      algo = 'eigsort'
+      gamma = 0.5 * (gamma + gamma.conj().T)
+
+    return {
+      'algo': algo,
+      'dm': gamma,
+      'sdm': False,
+      'sym': 0,
+      'transpose': False,
+      'ao_basis': True,
+      'desym': True,
+    }
 
   def get_ao_overlap_blocks(self, _ctx=None):
     if (self._ao_overlap_blocks is not None):
@@ -78,6 +201,10 @@ class Hdf5StateProvider(BaseStateProvider):
 
   def get_state_matrices(self, density, root, wf='SCF', roots=(),
                          base_MO=None, tp_act=(), sdm_available=False, _ctx=None):
+    base_density, is_so = parse_density_label(density)
+    if is_so:
+      return self._get_so_state_matrices(base_density, root, _ctx=_ctx)
+    density = base_density
     sym = 0
     transpose = False
     sdm = False
@@ -401,6 +528,11 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
   tdm = None
   tsdm = None
   have_tdm = None
+  has_so = False
+  so_roots = None
+  so_tdm = False
+  have_so_tdm = None
+  so_info = None
   energy = None
   if ('ENERGY' in f):
     try:
@@ -448,19 +580,74 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
       if any(mult != 1):
         tsdm = True
     have_tdm = np.zeros((len(ene), len(ene)), dtype=bool)
-    for ds_name in ('SFS_TRANSITION_DENSITIES', 'SFS_TRANSITION_SPIN_DENSITIES'):
-      if (ds_name in f):
-        ds = f[ds_name]
-        step = _get_step(ds, 'TDMs' if (ds_name == 'SFS_TRANSITION_DENSITIES') else 'TSDMs')
-        for k_start in range(0, ds.shape[2], step):
-          if np.all(have_tdm | np.eye(len(ene), dtype=bool)):
-            break
-          k_end = min(k_start + step, ds.shape[2])
-          nz = np.any(np.abs(ds[:, :, k_start:k_end]) > 1e-8, axis=2)
-          have_tdm |= (nz | nz.T)
+    nz_sfs_tdm = np.zeros((len(ene), len(ene)), dtype=bool)
+    if ('SFS_TRANSITION_DENSITIES' in f):
+      ds = f['SFS_TRANSITION_DENSITIES']
+      step = _get_step(ds, 'TDMs')
+      for k_start in range(0, ds.shape[2], step):
+        if np.all(nz_sfs_tdm):
+          break
+        k_end = min(k_start + step, ds.shape[2])
+        nz = np.any(np.abs(ds[:, :, k_start:k_end]) > 1e-8, axis=2)
+        nz_sfs_tdm |= (nz | nz.T)
+    have_tdm |= nz_sfs_tdm
+    if ('SFS_TRANSITION_SPIN_DENSITIES' in f):
+      ds = f['SFS_TRANSITION_SPIN_DENSITIES']
+      step = _get_step(ds, 'TSDMs')
+      for k_start in range(0, ds.shape[2], step):
+        if np.all(have_tdm | np.eye(len(ene), dtype=bool)):
+          break
+        k_end = min(k_start + step, ds.shape[2])
+        nz = np.any(np.abs(ds[:, :, k_start:k_end]) > 1e-8, axis=2)
+        have_tdm |= (nz | nz.T)
     np.fill_diagonal(have_tdm, False)
     if (not np.any(have_tdm)):
       tdm = False
+
+    if ('SOS_ENERGIES' in f) and ('SOS_COEFFICIENTS_REAL' in f) and ('SOS_COEFFICIENTS_IMAG' in f):
+      so_ene = np.asarray(f['SOS_ENERGIES'][:], dtype=np.float64).reshape(-1)
+      nss = int(so_ene.size)
+      mult_arr = np.asarray(mult, dtype=np.int64).reshape(-1)
+      st_sym_arr = np.asarray(st_sym, dtype=np.int64).reshape(-1)
+      if (nss > 0) and (int(np.sum(mult_arr)) == nss):
+        u_re = np.asarray(f['SOS_COEFFICIENTS_REAL'][:], dtype=np.float64)
+        u_im = np.asarray(f['SOS_COEFFICIENTS_IMAG'][:], dtype=np.float64)
+        if (u_re.shape == (nss, nss)) and (u_im.shape == (nss, nss)):
+          u_so = u_re + 1j * u_im
+          u_slices = []
+          pos = 0
+          for m_val in mult_arr:
+            m_i = int(m_val)
+            u_slices.append(u_so[:, pos:pos + m_i])
+            pos += m_i
+          has_so = True
+          so_roots = [(0, 'Average')]
+          so_rootlist = [(i + 1, '{0}: {1:.6f}'.format(i + 1, float(e))) for i, e in enumerate(so_ene)]
+          for i in np.argsort(so_ene):
+            so_roots.append(so_rootlist[int(i)])
+          have_so_tdm = np.zeros((nss, nss), dtype=bool)
+          n_sfs = len(mult_arr)
+          for k_sf in range(n_sfs):
+            uk = u_slices[k_sf]
+            mk = int(mult_arr[k_sf])
+            if nz_sfs_tdm[k_sf, k_sf]:
+              w_kk_ab = np.dot(np.conj(uk), uk.T)
+              have_so_tdm |= (np.abs(w_kk_ab) > 1e-8)
+            for l_sf in range(k_sf + 1, n_sfs):
+              if (int(mult_arr[l_sf]) != mk) or (not nz_sfs_tdm[k_sf, l_sf]):
+                continue
+              ul = u_slices[l_sf]
+              w_kl_ab = np.dot(np.conj(uk), ul.T)
+              have_so_tdm |= (np.abs(w_kl_ab) > 1e-8) | (np.abs(w_kl_ab.T) > 1e-8)
+          np.fill_diagonal(have_so_tdm, False)
+          so_tdm = bool(np.any(have_so_tdm))
+          so_info = {
+            'mult': mult_arr,
+            'st_sym': st_sym_arr,
+            'u_slices': u_slices,
+            'nss': nss,
+            'nz_sfs_tdm': nz_sfs_tdm,
+          }
   else:
     if ('DENSITY_MATRIX' in f):
       rootids = [i + 1 for i in range(f.attrs['NROOTS'])]
@@ -513,6 +700,11 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
     'tdm': tdm,
     'tsdm': tsdm,
     'have_tdm': have_tdm,
+    'has_so': has_so,
+    'so_roots': so_roots,
+    'so_tdm': so_tdm,
+    'have_so_tdm': have_so_tdm,
+    'so_info': so_info,
     'wfa_orbs': wfa_orbs,
     'notes': notes,
   }
@@ -522,7 +714,7 @@ def read_hdf5(filepath, target=None):
   with h5py.File(filepath, 'r') as h5f:
     binfo = _parse_h5_basis(h5f)
     winfo = _parse_h5_wavefunction(h5f, binfo['N_bas'], binfo['irrep'], binfo['mat'])
-    provider = Hdf5StateProvider(filepath, binfo['N_bas'])
+    provider = Hdf5StateProvider(filepath, binfo['N_bas'], so_info=winfo['so_info'])
     src = SourceInfo(
       filepath=filepath,
       format_id='hdf5',
@@ -556,6 +748,10 @@ def read_hdf5(filepath, target=None):
       tdm=winfo['tdm'],
       tsdm=winfo['tsdm'],
       have_tdm=winfo['have_tdm'],
+      has_so=winfo['has_so'],
+      so_roots=winfo['so_roots'],
+      so_tdm=winfo['so_tdm'],
+      have_so_tdm=winfo['have_so_tdm'],
       wfa_orbs=winfo['wfa_orbs'],
       notes=winfo['notes'],
       state_provider=provider,
@@ -566,11 +762,13 @@ def read_hdf5(filepath, target=None):
 
 
 def can_write_hdf5(data, context):
-  return (
-    isinstance(data, Orbitals)
-    and (not context.in_ao_view)
-    and bool(data.source.extras.get('hdf5_basis_file'))
-  )
+  if (not isinstance(data, Orbitals)) or context.in_ao_view:
+    return False
+  if data.has_complex_mos():
+    return False
+  if (data.current_orbs is not None) and is_so_density_label(data.current_orbs[0]):
+    return False
+  return bool(data.source.extras.get('hdf5_basis_file'))
 
 
 def write_hdf5(filepath, orbitals, notes=None, **kwargs):

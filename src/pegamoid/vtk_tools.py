@@ -98,6 +98,8 @@ def make_image_contour_filter():
     fe.ComputeNormalsOn()
     fe.ComputeGradientsOff()
     fe.ComputeScalarsOn()
+    if hasattr(fe, 'InterpolateAttributesOn'):
+      fe.InterpolateAttributesOn()
     return fe
   return vtk.vtkContourFilter()
 
@@ -137,8 +139,11 @@ class vtkRenameArrayFilter(vtk.vtkProgrammableFilter):
     input = self.GetInput()
     output = self.GetOutput()
     output.ShallowCopy(input)
-    if (output.GetPointData().GetNumberOfArrays() >= self.idx+1):
-      output.GetPointData().GetArray(self.idx).SetName(self.name)
+    pd = output.GetPointData()
+    if (self.name == 'Normals') and (pd.GetNormals() is not None):
+      pd.GetNormals().SetName(self.name)
+    elif (self.idx is not None) and (pd.GetNumberOfArrays() >= self.idx+1):
+      pd.GetArray(self.idx).SetName(self.name)
 
 
 # A shader with angle-of-incidence (aoi) dependent transparency
@@ -690,3 +695,142 @@ class vtkRestoreProbedGeometryFilter(vtk.vtkProgrammableFilter):
       restored_pts.SetData(orig_arr)
       out.SetPoints(restored_pts)
       pd.RemoveArray('_PegamoidOrigPoints')
+
+
+class vtkComplexPhaseFilter(vtk.vtkProgrammableFilter):
+  """Compute vertex phase angle phi = atan2(Im, Re) in [-pi, pi] from an
+  interpolated 2-component 'ComplexReIm' PointData array after isosurface
+  contouring, avoiding branch-cut interpolation artifacts across +-pi.
+  """
+
+  def __init__(self):
+    super().__init__()
+    self.SetExecuteMethod(self._execute)
+
+  def _execute(self):
+    inp = self.GetPolyDataInput()
+    out = self.GetPolyDataOutput()
+    if (inp is None):
+      return
+    out.ShallowCopy(inp)
+    re_im_vtk = inp.GetPointData().GetArray('ComplexReIm')
+    if (re_im_vtk is None) or (re_im_vtk.GetNumberOfComponents() < 2):
+      out.GetPointData().RemoveArray('Phase')
+      return
+    npts = inp.GetNumberOfPoints()
+    if (npts == 0) or (re_im_vtk.GetNumberOfTuples() != npts):
+      vtk_ph = vtk.vtkFloatArray()
+      vtk_ph.SetNumberOfComponents(1)
+      vtk_ph.SetName('Phase')
+      out.GetPointData().AddArray(vtk_ph)
+      return
+    re_im = numpy_support.vtk_to_numpy(re_im_vtk)
+    phase = _np.arctan2(re_im[:, 1], re_im[:, 0])
+    vtk_ph = numpy_support.numpy_to_vtk(
+      _np.ascontiguousarray(phase, dtype=_np.float32),
+      deep=1, array_type=vtk.VTK_FLOAT,
+    )
+    vtk_ph.SetName('Phase')
+    out.GetPointData().AddArray(vtk_ph)
+
+
+def _srgb_to_oklab(rgb):
+  c = _np.clip(_np.asarray(rgb, dtype=_np.float64), 0.0, 1.0)
+  lin = _np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+  l = 0.4122214708 * lin[..., 0] + 0.5363325363 * lin[..., 1] + 0.0514459929 * lin[..., 2]
+  m = 0.2119034982 * lin[..., 0] + 0.6806995451 * lin[..., 1] + 0.1073969566 * lin[..., 2]
+  s = 0.0883024619 * lin[..., 0] + 0.2817188376 * lin[..., 1] + 0.6299787005 * lin[..., 2]
+  l_ = _np.cbrt(_np.maximum(l, 0.0))
+  m_ = _np.cbrt(_np.maximum(m, 0.0))
+  s_ = _np.cbrt(_np.maximum(s, 0.0))
+  L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+  a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+  b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+  return _np.stack([L, a, b], axis=-1)
+
+
+def _oklab_to_srgb(lab):
+  L = lab[..., 0]
+  a = lab[..., 1]
+  b = lab[..., 2]
+  l_ = L + 0.3963377774 * a + 0.2158037573 * b
+  m_ = L - 0.1055613458 * a - 0.0638541728 * b
+  s_ = L - 0.0894841775 * a - 1.2914855480 * b
+  l = l_ * l_ * l_
+  m = m_ * m_ * m_
+  s = s_ * s_ * s_
+  r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+  g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+  bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+  lin = _np.clip(_np.stack([r, g, bl], axis=-1), 0.0, 1.0)
+  srgb = _np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * (lin ** (1.0 / 2.4)) - 0.055)
+  return _np.clip(srgb, 0.0, 1.0)
+
+
+def _interp_oklab_quadrant(lab0, lab1, t_vec):
+  t = _np.asarray(t_vec, dtype=_np.float64)[:, None]
+  cart = (1.0 - t) * lab0[None, :] + t * lab1[None, :]
+  c0 = float(_np.hypot(lab0[1], lab0[2]))
+  c1 = float(_np.hypot(lab1[1], lab1[2]))
+  w_polar = min(1.0, max(0.0, min(c0, c1) / 0.04))
+  if (w_polar <= 1.0e-6):
+    return cart
+  h0 = float(_np.arctan2(lab0[2], lab0[1]))
+  h1 = float(_np.arctan2(lab1[2], lab1[1]))
+  dh = (h1 - h0 + _np.pi) % (2.0 * _np.pi) - _np.pi
+  c_t = (1.0 - t[:, 0]) * c0 + t[:, 0] * c1
+  h_t = h0 + t[:, 0] * dh
+  polar = _np.stack([cart[:, 0], c_t * _np.cos(h_t), c_t * _np.sin(h_t)], axis=-1)
+  return (1.0 - w_polar) * cart + w_polar * polar
+
+
+def build_cyclic_phase_lut(lut, negcolor, negicolor, poscolor, posicolor, n_per_quadrant=64):
+  """Populate a cyclic vtkLookupTable over [-pi, +pi] with exact cardinal colors
+  at -pi (negcolor), -pi/2 (negicolor), 0 (poscolor), +pi/2 (posicolor), +pi (negcolor),
+  using chroma-preserving Oklab interpolation between cardinal phases.
+  """
+  nq = max(4, int(n_per_quadrant))
+  n_tot = 4 * nq + 1
+  half_step = _np.pi / float(4 * nq)
+  anchors_rgb = _np.array([
+    negcolor[:3],
+    negicolor[:3],
+    poscolor[:3],
+    posicolor[:3],
+    negcolor[:3],
+  ], dtype=_np.float64)
+  anchors_lab = _srgb_to_oklab(anchors_rgb)
+  t_sub = _np.linspace(0.0, 1.0, nq, endpoint=False)
+  rgb_all = _np.empty((n_tot, 3), dtype=_np.float64)
+  for q in range(4):
+    lab_q = _interp_oklab_quadrant(anchors_lab[q], anchors_lab[q + 1], t_sub)
+    rgb_all[q * nq:(q + 1) * nq] = _oklab_to_srgb(lab_q)
+    rgb_all[q * nq] = _np.clip(anchors_rgb[q], 0.0, 1.0)
+  rgb_all[-1] = _np.clip(anchors_rgb[4], 0.0, 1.0)
+
+  lut.SetNumberOfTableValues(n_tot)
+  lut.SetTableRange(-_np.pi - half_step, _np.pi + half_step)
+  for idx in range(n_tot):
+    lut.SetTableValue(idx, float(rgb_all[idx, 0]), float(rgb_all[idx, 1]), float(rgb_all[idx, 2]), 1.0)
+  lut.Build()
+  return lut
+
+
+def build_phase_sign_lut(lut, phase_lut, theta, zerocolor):
+  """Populate a 3-entry (negative, zero, positive) vtkLookupTable for a real field g
+  displayed as exp(i*theta)*g: positive values get the phase color at theta and
+  negative values the phase color at theta + pi.
+  """
+  def _phase_rgb(ang):
+    ang = (ang + _np.pi) % (2.0 * _np.pi) - _np.pi
+    rgb = [0.0, 0.0, 0.0]
+    phase_lut.GetColor(ang, rgb)
+    return rgb
+  lut.SetNumberOfTableValues(3)
+  lut.SetTableValue(0, *_phase_rgb(theta + _np.pi), 1.0)
+  lut.SetTableValue(1, *zerocolor[:3], 1.0)
+  lut.SetTableValue(2, *_phase_rgb(theta), 1.0)
+  lut.SetTableRange(-_np.finfo(float).eps, _np.finfo(float).eps)
+  lut.SetNanColor(1, 1, 1, 1)
+  lut.Modified()
+  return lut

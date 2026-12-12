@@ -1,0 +1,117 @@
+* OpenMolcas input for BiO: strong spin-orbit coupling and Dyson orbitals
+
+&GATEWAY
+  Coord = 2
+
+    Bi  0.00000000  0.00000000  0.00000000
+    O   0.00000000  0.00000000  1.93400000
+  Basis = ANO-RCC-VDZP
+  Group = x y
+  Douglas-Kroll
+  AMFI
+  RICD
+
+&SEWARD
+
+> export MOLCAS_MOLDEN=ON
+
+&RASSCF
+  Spin      = 2
+  Symmetry  = 2
+  NActElec  = 11
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 2
+
+> copy $Project.rasscf.h5 JOB001
+
+&RASSCF
+  Spin      = 2
+  Symmetry  = 3
+  NActElec  = 11
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 2
+
+> copy $Project.rasscf.h5 JOB002
+
+&RASSCF
+  Spin      = 2
+  Symmetry  = 1
+  NActElec  = 11
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 2
+
+> copy $Project.rasscf.h5 JOB003
+
+&RASSCF
+  Spin      = 4
+  Symmetry  = 4
+  NActElec  = 11
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 1
+
+> copy $Project.rasscf.h5 JOB004
+
+&RASSCF
+  Spin      = 4
+  Symmetry  = 2
+  NActElec  = 11
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 1
+
+> copy $Project.rasscf.h5 JOB005
+
+&RASSCF
+  Spin      = 4
+  Symmetry  = 3
+  NActElec  = 11
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 1
+
+> copy $Project.rasscf.h5 JOB006
+
+&RASSCF
+  Spin      = 1
+  Symmetry  = 1
+  NActElec  = 10
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 2
+
+> copy $Project.rasscf.h5 JOB007
+
+&RASSCF
+  Spin      = 3
+  Symmetry  = 1
+  NActElec  = 10
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 1
+
+> copy $Project.rasscf.h5 JOB008
+
+&RASSCF
+  Spin      = 3
+  Symmetry  = 4
+  NActElec  = 10
+  Inactive  = 18 9 9 4
+  RAS2      =  4 2 2 0
+  StAverage = 1
+
+> copy $Project.rasscf.h5 JOB009
+
+&RASSI
+  NrOfJobIphs = 9 all
+  SpinOrbit
+  DysOrb
+  DysExport = 0 1
+
+&RASSI
+  NrOfJobIphs = 6 all
+  SpinOrbit
+  TDM

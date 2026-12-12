@@ -30,17 +30,25 @@ Some of the features to pay attention to:
 * ``azulene.lus``:
   Luscus file with a subset of all orbitals.
 
+* ``BiO.dys.molden.SO.1.Im``, ``BiO.dys.molden.SO.1.Re``:
+  Paired imaginary and real Molden files for complex spin-orbit Dyson orbitals
+  of BiO (opening either file offers to pair its companion as Re + i Im).
+
+* ``BiO.rassi.h5``:
+  Strong spin-orbit coupling in the BiO radical: complex-valued spin-orbit
+  natural orbitals, difference orbitals, transition orbitals, and
+  current-corrected 1-RDM ELF.
+
 * ``biphenyl.scf.trexio``:
   TREXIO HDF5 wavefunction file (VeloxChem SCF, spherical basis functions).
 
 * ``CF3I.fchk``:
-  Effective core potential (ECP) on iodine ($Z = 53$, $Z_{\text{eff}} = 25$)
-  with reduced nuclear charge in the electrostatic potential ($\sigma$-hole).
+  Effective core potential (ECP) on iodine (Z = 53, Zeff = 25) with reduced
+  nuclear charge in the electrostatic potential (σ-hole).
 
 * ``CHGCAR.oxygen``:
   Spin-polarized (`ISPIN = 2`) VASP charge and magnetization grid file for
-  antiferromagnetic monoclinic $\alpha$-$\text{O}_2$ (total, spin, alpha, and
-  beta densities).
+  antiferromagnetic monoclinic α-O₂ (total, spin, alpha, and beta densities).
 
 * ``CHGCAR.urea``:
   VASP charge-density grid file for the urea crystal.

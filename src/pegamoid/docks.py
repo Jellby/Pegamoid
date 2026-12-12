@@ -313,6 +313,8 @@ class TextureDock(QDockWidget):
     self._negcolor = (0, 0, 0)
     self._zerocolor = (0, 0, 0)
     self._poscolor = (0, 0, 0)
+    self._negicolor = (0, 0, 0)
+    self._posicolor = (0, 0, 0)
     self._specularcolor = (0, 0, 0)
     self._transparency_warning = False
     self.init_UI()
@@ -330,6 +332,8 @@ class TextureDock(QDockWidget):
     self.negColorButton.set_color(self._negcolor)
     self.zeroColorButton.set_color(self._zerocolor)
     self.posColorButton.set_color(self._poscolor)
+    self.negiColorButton.set_color(self._negicolor)
+    self.posiColorButton.set_color(self._posicolor)
     self.specColorButton.set_color(self._specularcolor)
 
     self.ambientSlider.valueChanged.connect(self.ambientSlider_changed)
@@ -371,8 +375,11 @@ class TextureDock(QDockWidget):
     self.posColorButton.clicked.connect(partial(self.choose_color, 'pos'))
     self.negColorButton.clicked.connect(partial(self.choose_color, 'neg'))
     self.zeroColorButton.clicked.connect(partial(self.choose_color, 'zero'))
+    self.posiColorButton.clicked.connect(partial(self.choose_color, 'posi'))
+    self.negiColorButton.clicked.connect(partial(self.choose_color, 'negi'))
     self.specColorButton.clicked.connect(partial(self.choose_color, 'spec'))
     self.invertButton.clicked.connect(self.invert_colors)
+    self.conjugateButton.clicked.connect(self.conjugate_colors)
     self.GBSButton.clicked.connect(partial(self.color_preset, 'GBS'))
     self.BWButton.clicked.connect(partial(self.color_preset, 'B&W'))
     self.RGBButton.clicked.connect(partial(self.color_preset, 'RGB'))
@@ -534,6 +541,30 @@ class TextureDock(QDockWidget):
     if value != self.poscolor:
       self.posColorButton.set_color(value)
     self.color_changed('pos', value, old)
+
+  @property
+  def negicolor(self):
+    return self.negiColorButton.color.getRgbF()[0:3]
+
+  @negicolor.setter
+  def negicolor(self, value):
+    old = self._negicolor
+    self._negicolor = value
+    if value != self.negicolor:
+      self.negiColorButton.set_color(value)
+    self.color_changed('negi', value, old)
+
+  @property
+  def posicolor(self):
+    return self.posiColorButton.color.getRgbF()[0:3]
+
+  @posicolor.setter
+  def posicolor(self, value):
+    old = self._posicolor
+    self._posicolor = value
+    if value != self.posicolor:
+      self.posiColorButton.set_color(value)
+    self.color_changed('posi', value, old)
 
   @property
   def specularcolor(self):
@@ -862,6 +893,8 @@ class TextureDock(QDockWidget):
     elif (which == 'zero'):
       try:
         self.parent().lut.SetTableValue(1, *new)
+        if hasattr(self.parent(), 'imag_lut') and (self.parent().imag_lut is not None):
+          self.parent().imag_lut.SetTableValue(1, *new)
         if (self.parent().surface is not None):
           self.parent().surface.GetProperty().SetAmbientColor(new)
           self.parent().surface.GetProperty().SetDiffuseColor(new)
@@ -870,6 +903,18 @@ class TextureDock(QDockWidget):
     elif (which == 'pos'):
       try:
         self.parent().lut.SetTableValue(2, *new)
+      except AttributeError:
+        pass
+    elif (which == 'negi'):
+      try:
+        if hasattr(self.parent(), 'imag_lut') and (self.parent().imag_lut is not None):
+          self.parent().imag_lut.SetTableValue(0, *new)
+      except AttributeError:
+        pass
+    elif (which == 'posi'):
+      try:
+        if hasattr(self.parent(), 'imag_lut') and (self.parent().imag_lut is not None):
+          self.parent().imag_lut.SetTableValue(2, *new)
       except AttributeError:
         pass
     elif (which == 'spec'):
@@ -881,6 +926,8 @@ class TextureDock(QDockWidget):
     self._notify_qtaim_texture()
     if hasattr(self.parent(), 'sync_esp_texture_colors'):
       self.parent().sync_esp_texture_colors()
+    if (which in ('neg', 'pos', 'negi', 'posi', 'zero')) and hasattr(self.parent(), 'sync_phase_texture_colors'):
+      self.parent().sync_phase_texture_colors()
     self.parent().vtk_update()
 
   def show_transparency_warning(self):
@@ -995,6 +1042,10 @@ class TextureDock(QDockWidget):
       self.zerocolor = self.zerocolor
     elif (which == 'pos'):
       self.poscolor = self.poscolor
+    elif (which == 'negi'):
+      self.negicolor = self.negicolor
+    elif (which == 'posi'):
+      self.posicolor = self.posicolor
     elif (which == 'spec'):
       self.specularcolor = self.specularcolor
 
@@ -1005,21 +1056,29 @@ class TextureDock(QDockWidget):
       self.negcolor =      (222/255, 119/255,  61/255)
       self.zerocolor =     (172/255, 189/255, 208/255)
       self.poscolor =      (204/255, 222/255,  61/255)
+      self.negicolor =     (148/255,  92/255, 222/255)
+      self.posicolor =     ( 61/255, 196/255, 180/255)
       self.specularcolor = (172/255, 189/255, 208/255)
     elif (preset == 'B&W'):
       self.negcolor =      ( 20/255,  20/255,  20/255)
       self.zerocolor =     (128/255, 128/255, 128/255)
       self.poscolor =      (235/255, 235/255, 235/255)
+      self.negicolor =     ( 96/255, 118/255, 148/255)
+      self.posicolor =     (168/255, 146/255, 118/255)
       self.specularcolor = (255/255, 255/255, 255/255)
     elif (preset == 'RGB'):
       self.negcolor =      (200/255,  60/255,  60/255)
       self.zerocolor =     ( 60/255, 200/255,  60/255)
       self.poscolor =      ( 60/255, 120/255, 200/255)
+      self.negicolor =     (165/255,  60/255, 200/255)
+      self.posicolor =     ( 60/255, 190/255,  75/255)
       self.specularcolor = (200/255, 200/255, 200/255)
     elif (preset == 'CMY'):
       self.negcolor =      (220/255,   0/255, 220/255)
       self.zerocolor =     (  0/255, 220/255, 220/255)
       self.poscolor =      (220/255, 220/255,   0/255)
+      self.negicolor =     (230/255,  75/255,  30/255)
+      self.posicolor =     (  0/255, 205/255, 180/255)
       self.specularcolor = (128/255, 220/255, 128/255)
     self.parent().ready = ready
     self.parent().vtk_update()
@@ -1030,6 +1089,15 @@ class TextureDock(QDockWidget):
     negcolor = self.negcolor
     self.negcolor = self.poscolor
     self.poscolor = negcolor
+    self.parent().ready = ready
+    self.parent().vtk_update()
+
+  def conjugate_colors(self):
+    ready = self.parent().ready
+    self.parent().ready = False
+    negicolor = self.negicolor
+    self.negicolor = self.posicolor
+    self.posicolor = negicolor
     self.parent().ready = ready
     self.parent().vtk_update()
 

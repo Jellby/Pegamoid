@@ -13,7 +13,13 @@ import numpy as np
 from pegamoid.importqt import Qt, QtCore, QThread, QApplication
 from pegamoid.vtk_tools import numpy_support
 from pegamoid.functions import list_pad
-from pegamoid.fileio import FormatError, read_file
+from pegamoid.orbitals import Orbitals, Grid
+from pegamoid.fileio import (
+  FormatError, read_file, parse_inporb_mos,
+  are_orbitals_pairable, combine_re_im_orbitals,
+  are_inporb_mos_pairable, apply_paired_inporb_overlay,
+  are_grids_pairable, combine_re_im_grids,
+)
 
 _Signal = getattr(QtCore, 'Signal', None) or getattr(QtCore, 'pyqtSignal')
 
@@ -47,16 +53,58 @@ class FileRead(Worker):
   def __init__(self, *args, **kwargs):
     self.filename = kwargs.pop('filename', None)
     self.ftype = kwargs.pop('ftype', None)
+    self.paired_im_filename = kwargs.pop('paired_im_filename', None)
+    self.basis_filename = kwargs.pop('basis_filename', None)
+    self.basis_ftype = kwargs.pop('basis_ftype', None)
+    self.strict_pair = bool(kwargs.pop('strict_pair', False))
+    self.fallback_filename = kwargs.pop('fallback_filename', None)
     super().__init__(*args, **kwargs)
     self.orbitals = None
     self.error = None
+    self.paired_ok = False
+
   def run(self):
     if ((self.filename is None) or (self.ftype is None)):
       return
     parent = self.parent()
     cur_orb = getattr(parent, 'orbitals', None) if (parent is not None) else None
     try:
-      self.orbitals = read_file(self.filename, ftype=self.ftype, target=cur_orb)
+      target_orb = cur_orb
+      if (self.basis_filename is not None) and (self.basis_ftype is not None):
+        target_orb = read_file(self.basis_filename, ftype=self.basis_ftype, target=None)
+
+      if (self.paired_im_filename is not None):
+        if (self.ftype == 'inporb'):
+          p_re = parse_inporb_mos(self.filename, target=target_orb)
+          p_im = parse_inporb_mos(self.paired_im_filename, target=target_orb)
+          if are_inporb_mos_pairable(p_re, p_im):
+            self.orbitals = apply_paired_inporb_overlay(
+              target_orb, self.filename, self.paired_im_filename, p_re, p_im
+            )
+            self.paired_ok = True
+          elif self.strict_pair:
+            raise FormatError('Selected real and imaginary InpOrb files do not have matching orbital counts.')
+          else:
+            fb = self.fallback_filename or self.filename
+            self.orbitals = read_file(fb, ftype=self.ftype, target=target_orb)
+        else:
+          obj_re = read_file(self.filename, ftype=self.ftype, target=target_orb)
+          obj_im = read_file(self.paired_im_filename, ftype=self.ftype, target=target_orb)
+          if isinstance(obj_re, Orbitals) and are_orbitals_pairable(obj_re, obj_im):
+            self.orbitals = combine_re_im_orbitals(obj_re, obj_im)
+            self.paired_ok = True
+          elif isinstance(obj_re, Grid) and are_grids_pairable(obj_re, obj_im):
+            self.orbitals = combine_re_im_grids(obj_re, obj_im)
+            self.paired_ok = True
+          elif self.strict_pair:
+            raise FormatError(
+              'Selected real and imaginary files do not have matching geometry, basis/grid dimensions, or orbital counts.'
+            )
+          else:
+            fb = self.fallback_filename or self.filename
+            self.orbitals = obj_im if (fb == self.paired_im_filename) else obj_re
+      else:
+        self.orbitals = read_file(self.filename, ftype=self.ftype, target=target_orb)
     except FormatError as e:
       self.error = str(e)
     except Exception as e:

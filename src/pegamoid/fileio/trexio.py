@@ -12,7 +12,7 @@ import numpy as np
 
 from pegamoid.orbitals import (
   Orbitals, SourceInfo, maxZ, name_to_Z, _SYMBOL_TO_Z,
-  cartesian_m,
+  cartesian_m, normalize_coeff_dtype, normalize_density_label,
 )
 from pegamoid.fileio.base import FormatError, BaseStateProvider, ReaderSpec
 
@@ -141,9 +141,19 @@ def detect_trexio(filepath, head_bytes):
 class _NativeTrexioStore(object):
 
   def __init__(self, root_path):
+    self._root_path = root_path
     self._tf = _trexio.File(root_path, mode='r', back_end=_trexio.TREXIO_AUTO)
+    self._h5_fallback = None
+
+  def _get_h5_fallback(self):
+    if (self._h5_fallback is None) and os.path.isfile(self._root_path) and _is_hdf5_candidate(self._root_path, b''):
+      self._h5_fallback = _H5pyTrexioStore(self._root_path)
+    return self._h5_fallback
 
   def close(self):
+    if (self._h5_fallback is not None):
+      self._h5_fallback.close()
+      self._h5_fallback = None
     _close_trexio_handle(self._tf)
     self._tf = None
 
@@ -156,13 +166,19 @@ class _NativeTrexioStore(object):
 
   def has(self, group, var):
     fn = getattr(_trexio, 'has_{0}_{1}'.format(group, var), None)
-    return bool(fn(self._tf)) if callable(fn) else False
+    if callable(fn):
+      return bool(fn(self._tf))
+    fb = self._get_h5_fallback()
+    return fb.has(group, var) if (fb is not None) else False
 
   def read(self, group, var):
     fn = getattr(_trexio, 'read_{0}_{1}'.format(group, var), None)
-    if (not callable(fn)):
-      raise KeyError('{0}/{1}'.format(group, var))
-    return fn(self._tf)
+    if callable(fn):
+      return fn(self._tf)
+    fb = self._get_h5_fallback()
+    if (fb is not None) and fb.has(group, var):
+      return fb.read(group, var)
+    raise KeyError('{0}/{1}'.format(group, var))
 
 
 class _H5pyTrexioStore(object):
@@ -281,6 +297,7 @@ class TrexioStateProvider(BaseStateProvider):
 
   def get_state_matrices(self, density, root, wf='SCF', roots=(),
                          base_MO=None, tp_act=(), sdm_available=False, _ctx=None):
+    density = normalize_density_label(density)
     if (density == 'State'):
       if (int(root) == 0) or (self._corr_dm is None):
         return {'algo': 'non'}
@@ -507,6 +524,10 @@ def read_trexio(filepath, target=None):
     if st.has('mo', 'coefficient'):
       mo_coeff_raw = np.asarray(st.read('mo', 'coefficient'), dtype=np.float64).reshape((-1, ao_num))
       mo_num = mo_coeff_raw.shape[0]
+      if (mo_num > 0) and st.has('mo', 'coefficient_im'):
+        mo_coeff_im = np.asarray(st.read('mo', 'coefficient_im'), dtype=np.float64).reshape((mo_num, ao_num))
+        if np.any(np.abs(mo_coeff_im) > 0.0):
+          mo_coeff_raw = mo_coeff_raw + 1j * mo_coeff_im
     else:
       mo_num = 0
 
@@ -535,14 +556,26 @@ def read_trexio(filepath, target=None):
       np.asarray(st.read('rdm', '1e'), dtype=np.float64).reshape((mo_num, mo_num))
       if (mo_num > 0 and st.has('rdm', '1e')) else None
     )
+    if (rdm_1e is not None) and st.has('rdm', '1e_im'):
+      rdm_1e_im = np.asarray(st.read('rdm', '1e_im'), dtype=np.float64).reshape((mo_num, mo_num))
+      if np.any(np.abs(rdm_1e_im) > 0.0):
+        rdm_1e = rdm_1e + 1j * rdm_1e_im
     rdm_1e_up = (
       np.asarray(st.read('rdm', '1e_up'), dtype=np.float64).reshape((mo_num, mo_num))
       if (mo_num > 0 and st.has('rdm', '1e_up')) else None
     )
+    if (rdm_1e_up is not None) and st.has('rdm', '1e_up_im'):
+      rdm_1e_up_im = np.asarray(st.read('rdm', '1e_up_im'), dtype=np.float64).reshape((mo_num, mo_num))
+      if np.any(np.abs(rdm_1e_up_im) > 0.0):
+        rdm_1e_up = rdm_1e_up + 1j * rdm_1e_up_im
     rdm_1e_dn = (
       np.asarray(st.read('rdm', '1e_dn'), dtype=np.float64).reshape((mo_num, mo_num))
       if (mo_num > 0 and st.has('rdm', '1e_dn')) else None
     )
+    if (rdm_1e_dn is not None) and st.has('rdm', '1e_dn_im'):
+      rdm_1e_dn_im = np.asarray(st.read('rdm', '1e_dn_im'), dtype=np.float64).reshape((mo_num, mo_num))
+      if np.any(np.abs(rdm_1e_dn_im) > 0.0):
+        rdm_1e_dn = rdm_1e_dn + 1j * rdm_1e_dn_im
 
     title_parts = []
     if st.has('metadata', 'description'):
@@ -618,22 +651,29 @@ def read_trexio(filepath, target=None):
     tp_lbl = _MO_CLASS_MAP.get(cls_raw, '?')
     ene_i = float(mo_ene[i]) if (i < mo_ene.size) else 0.0
     if is_uhf:
-      entry = {'ene': ene_i, 'occup': float(occ_vec[i]), 'sym': sym_lbl, 'type': tp_lbl, 'coeff': C_peg[i].copy()}
+      entry = {
+        'ene': ene_i, 'occup': float(occ_vec[i]), 'sym': sym_lbl, 'type': tp_lbl,
+        'coeff': normalize_coeff_dtype(C_peg[i], orb.eps),
+      }
       if (int(mo_spin[i]) == 1):
         MO_b.append(entry)
       else:
         MO_a.append(entry)
     elif split_rohf:
+      cf_norm = normalize_coeff_dtype(C_peg[i], orb.eps)
       MO_a.append({
         'ene': ene_i, 'occup': (1.0 if (i < up_num) else 0.0),
-        'sym': sym_lbl, 'type': tp_lbl, 'coeff': C_peg[i].copy(),
+        'sym': sym_lbl, 'type': tp_lbl, 'coeff': cf_norm.copy(),
       })
       MO_b.append({
         'ene': ene_i, 'occup': (1.0 if (i < dn_num) else 0.0),
-        'sym': sym_lbl, 'type': tp_lbl, 'coeff': C_peg[i].copy(),
+        'sym': sym_lbl, 'type': tp_lbl, 'coeff': cf_norm.copy(),
       })
     else:
-      MO_0.append({'ene': ene_i, 'occup': float(occ_vec[i]), 'sym': sym_lbl, 'type': tp_lbl, 'coeff': C_peg[i].copy()})
+      MO_0.append({
+        'ene': ene_i, 'occup': float(occ_vec[i]), 'sym': sym_lbl, 'type': tp_lbl,
+        'coeff': normalize_coeff_dtype(C_peg[i], orb.eps),
+      })
 
   # Map optional MO-basis 1-RDM to unit-normalized AO basis for natural orbitals & differences
   corr_dm_unit = None
@@ -641,27 +681,33 @@ def read_trexio(filepath, target=None):
   ref_dm_unit = None
   ref_sdm_unit = None
 
+  def _hermitize_dm(m_in):
+    m_h = 0.5 * (m_in + m_in.conj().T)
+    if np.iscomplexobj(m_h) and (not np.any(np.abs(m_h.imag) > orb.eps)):
+      return np.ascontiguousarray(m_h.real, dtype=np.float64)
+    return m_h
+
   if (mo_num > 0) and ((rdm_1e is not None) or ((rdm_1e_up is not None) and (rdm_1e_dn is not None))):
     C_unit = C_peg / bf_scale[np.newaxis, :]
     if (rdm_1e_up is not None) and (rdm_1e_dn is not None):
-      g_tot = 0.5 * ((rdm_1e_up + rdm_1e_dn) + (rdm_1e_up + rdm_1e_dn).T)
-      g_spn = 0.5 * ((rdm_1e_up - rdm_1e_dn) + (rdm_1e_up - rdm_1e_dn).T)
-      corr_sdm_unit = np.dot(C_unit.T, np.dot(g_spn, C_unit))
+      g_tot = 0.5 * ((rdm_1e_up + rdm_1e_dn) + (rdm_1e_up + rdm_1e_dn).conj().T)
+      g_spn = 0.5 * ((rdm_1e_up - rdm_1e_dn) + (rdm_1e_up - rdm_1e_dn).conj().T)
+      corr_sdm_unit = _hermitize_dm(np.dot(C_unit.conj().T, np.dot(g_spn, C_unit)))
     else:
-      g_tot = 0.5 * (rdm_1e + rdm_1e.T)
-    corr_dm_unit = np.dot(C_unit.T, np.dot(g_tot, C_unit))
+      g_tot = 0.5 * (rdm_1e + rdm_1e.conj().T)
+    corr_dm_unit = _hermitize_dm(np.dot(C_unit.conj().T, np.dot(g_tot, C_unit)))
 
     # Check if 1-RDM differs meaningfully from diagonal MO occupations
     ref_diag = np.diag(occ_vec)
     if (not np.allclose(g_tot, ref_diag, atol=1e-6)):
       if np.any(np.abs(occ_vec) > 1e-8):
-        ref_dm_unit = np.dot(C_unit.T * occ_vec[np.newaxis, :], C_unit)
+        ref_dm_unit = _hermitize_dm(np.dot(C_unit.conj().T * occ_vec[np.newaxis, :], C_unit))
         if is_uhf:
           spn_sgn = np.where(mo_spin == 1, -1.0, 1.0) * occ_vec
-          ref_sdm_unit = np.dot(C_unit.T * spn_sgn[np.newaxis, :], C_unit)
+          ref_sdm_unit = _hermitize_dm(np.dot(C_unit.conj().T * spn_sgn[np.newaxis, :], C_unit))
         elif split_rohf:
           spn_sgn = np.array([(1.0 if (dn_num <= k < up_num) else 0.0) for k in range(mo_num)])
-          ref_sdm_unit = np.dot(C_unit.T * spn_sgn[np.newaxis, :], C_unit)
+          ref_sdm_unit = _hermitize_dm(np.dot(C_unit.conj().T * spn_sgn[np.newaxis, :], C_unit))
     else:
       corr_dm_unit = None
 

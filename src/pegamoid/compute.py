@@ -2814,7 +2814,76 @@ def _contract_mo_2d_cpu(coeffs_2d, nz_idx, ao_0, out_mos, backend, threads):
     _run_numpy_slices(npts, threads, _slice_fn, interrupt=False, blk=np_blk)
 
 
+def is_complex_array(arr, eps=0.0):
+  if (arr is None) or (not np.iscomplexobj(arr)):
+    return False
+  a = np.asarray(arr)
+  if (a.size == 0):
+    return False
+  return bool(float(np.max(np.abs(np.imag(a)))) > float(eps))
+
+
+def expand_real_density_components(occups, coeffs_sorted, eps=0.0):
+  occ_arr = np.asarray(occups, dtype=np.float64).reshape(-1)
+  cf_raw = np.asarray(coeffs_sorted)
+  if (occ_arr.size == 0) or (cf_raw.size == 0):
+    nbas = cf_raw.shape[1] if (cf_raw.ndim == 2) else 0
+    return (np.zeros(0, dtype=np.float64), np.zeros((0, nbas), dtype=np.float64))
+  if (not is_complex_array(cf_raw, eps)):
+    return (occ_arr, np.asarray(np.real(cf_raw), dtype=np.float64))
+  cf_c = np.asarray(cf_raw, dtype=np.complex128)
+  nbas = cf_c.shape[1]
+  out_occ = []
+  out_cf = []
+  thr = float(eps)
+  for w, row in zip(occ_arr.tolist(), cf_c):
+    r_part = row.real.copy()
+    i_part = row.imag.copy()
+    r_part[np.abs(r_part) <= thr] = 0.0
+    i_part[np.abs(i_part) <= thr] = 0.0
+    has_r = bool(np.any(r_part != 0.0))
+    has_i = bool(np.any(i_part != 0.0))
+    if has_r:
+      out_occ.append(w)
+      out_cf.append(r_part)
+    if has_i:
+      out_occ.append(w)
+      out_cf.append(i_part)
+  if (not out_occ):
+    return (np.zeros(0, dtype=np.float64), np.zeros((0, nbas), dtype=np.float64))
+  return (np.asarray(out_occ, dtype=np.float64), np.asarray(out_cf, dtype=np.float64))
+
+
 def _eval_mo_coeffs_raw(orb, coeffs, x, y, z, cache=None, callback=None, interrupt=False, der=0):
+  if np.iscomplexobj(coeffs):
+    c_cplx = np.asarray(coeffs, dtype=np.complex128)
+    if (not is_complex_array(c_cplx, orb.eps)):
+      coeffs = np.real(c_cplx)
+    elif (c_cplx.ndim == 1):
+      if (der == 0):
+        pair = _eval_mo_coeffs_raw(
+          orb, np.vstack((c_cplx.real, c_cplx.imag)), x, y, z,
+          cache=cache, callback=callback, interrupt=interrupt, der=0
+        )
+        return (pair[0] + 1j * pair[1]).reshape(x.shape)
+      re_d = _eval_mo_coeffs_raw(
+        orb, c_cplx.real, x, y, z, cache=cache, callback=callback, interrupt=interrupt, der=der
+      )
+      if interrupt:
+        return np.zeros((( _der_ncomp(der),) + x.shape), dtype=np.complex128)
+      im_d = _eval_mo_coeffs_raw(
+        orb, c_cplx.imag, x, y, z, cache=cache, callback=callback, interrupt=interrupt, der=der
+      )
+      return re_d + 1j * im_d
+    else:
+      assert der == 0
+      m_rows = c_cplx.shape[0]
+      pair = _eval_mo_coeffs_raw(
+        orb, np.vstack((c_cplx.real, c_cplx.imag)), x, y, z,
+        cache=cache, callback=callback, interrupt=interrupt, der=0
+      )
+      return pair[:m_rows] + 1j * pair[m_rows:]
+
   coeffs = np.asarray(coeffs, dtype=np.float64)
   single = (coeffs.ndim == 1)
   ncomp = _der_ncomp(der)
@@ -3060,6 +3129,21 @@ def eval_mo_coeffs(orb, coeffs, x, y, z, cache=None, precomp=None, callback=None
   if ((der != 0) or (precomp is None)):
     return _eval_mo_coeffs_raw(orb, coeffs, x, y, z, cache=cache, callback=callback, interrupt=interrupt, der=der)
 
+  if np.iscomplexobj(coeffs):
+    c_cplx = np.asarray(coeffs, dtype=np.complex128)
+    if (not is_complex_array(c_cplx, orb.eps)):
+      coeffs = np.real(c_cplx)
+    else:
+      single = (c_cplx.ndim == 1)
+      c2d_c = c_cplx[np.newaxis, :] if single else c_cplx
+      m_rows = c2d_c.shape[0]
+      res_2m = eval_mo_coeffs(
+        orb, np.vstack((c2d_c.real, c2d_c.imag)), x, y, z,
+        cache=cache, precomp=precomp, callback=callback, interrupt=interrupt, der=0
+      )
+      res_c = res_2m[:m_rows] + 1j * res_2m[m_rows:]
+      return res_c[0].reshape(x.shape) if single else res_c
+
   molist, mocache = precomp[0], precomp[1]
   npoints = x.size
   if ((mocache is None) or (mocache.shape[0] <= 0) or (mocache.shape[1] != npoints)):
@@ -3147,9 +3231,9 @@ def _compute_dens_hash(MO_list, mask, spin, trans, lapl, esp=False, include_nuc=
     if (o is None):
       h.update(b'\xff')
     else:
-      h.update(b'\x01')
+      c = np.asarray(o['coeff'])
+      h.update(b'\x02' if np.iscomplexobj(c) else b'\x01')
       h.update(pack_d(float(o['occup'])))
-      c = o['coeff']
       h.update((c if c.flags['C_CONTIGUOUS'] else np.ascontiguousarray(c)).data)
   return h.digest()
 
@@ -3204,19 +3288,40 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
       if (abs(occup) > orb.eps):
         occups.append(occup)
         if trans:
-          ca = orb.MO_a[ii]['coeff'][orb.bf_sort].copy()
-          cb_vec = orb.MO_b[ii]['coeff'][orb.bf_sort].copy()
-          ca[np.abs(ca) <= orb.eps] = 0.0
-          cb_vec[np.abs(cb_vec) <= orb.eps] = 0.0
+          ca = np.asarray(orb.MO_a[ii]['coeff'])[orb.bf_sort].copy()
+          cb_vec = np.asarray(orb.MO_b[ii]['coeff'])[orb.bf_sort].copy()
+          if np.iscomplexobj(ca):
+            ca_r = ca.real.copy()
+            ca_i = ca.imag.copy()
+            ca_r[np.abs(ca_r) <= orb.eps] = 0.0
+            ca_i[np.abs(ca_i) <= orb.eps] = 0.0
+            ca = ca_r + 1j * ca_i if np.any(ca_i != 0.0) else ca_r
+          else:
+            ca[np.abs(ca) <= orb.eps] = 0.0
+          if np.iscomplexobj(cb_vec):
+            cb_r = cb_vec.real.copy()
+            cb_i = cb_vec.imag.copy()
+            cb_r[np.abs(cb_r) <= orb.eps] = 0.0
+            cb_i[np.abs(cb_i) <= orb.eps] = 0.0
+            cb_vec = cb_r + 1j * cb_i if np.any(cb_i != 0.0) else cb_r
+          else:
+            cb_vec[np.abs(cb_vec) <= orb.eps] = 0.0
           coeffs.append(ca)
           coeffs_b.append(cb_vec)
         else:
-          c = mo_item['coeff'][orb.bf_sort].copy()
-          c[np.abs(c) <= orb.eps] = 0.0
+          c = np.asarray(mo_item['coeff'])[orb.bf_sort].copy()
+          if np.iscomplexobj(c):
+            c_r = c.real.copy()
+            c_i = c.imag.copy()
+            c_r[np.abs(c_r) <= orb.eps] = 0.0
+            c_i[np.abs(c_i) <= orb.eps] = 0.0
+            c = c_r + 1j * c_i if np.any(c_i != 0.0) else c_r
+          else:
+            c[np.abs(c) <= orb.eps] = 0.0
           coeffs.append(c)
     j += 1
 
-  orb.total_occup = sum(occups)
+  orb.total_occup = float(sum(occups))
   if (len(occups) == 0):
     if (precomp is not None):
       denslist = precomp[0]
@@ -3229,11 +3334,60 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
     return dens
 
   occups = np.asarray(occups, dtype=np.float64)
-  coeffs = np.asarray(coeffs, dtype=np.float64)
   if trans:
+    is_cplx_tr = any(np.iscomplexobj(v) for v in coeffs) or any(np.iscomplexobj(v) for v in coeffs_b)
+    if is_cplx_tr:
+      ca_c = np.asarray(coeffs, dtype=np.complex128)
+      cb_c = np.asarray(coeffs_b, dtype=np.complex128)
+      m_tr = ca_c.shape[0]
+      c_stack = np.vstack((ca_c.real, ca_c.imag, cb_c.real, cb_c.imag))
+      npoints = x.size
+      x_flat = np.ascontiguousarray(x.ravel(), dtype=np.float64)
+      y_flat = np.ascontiguousarray(y.ravel(), dtype=np.float64)
+      z_flat = np.ascontiguousarray(z.ravel(), dtype=np.float64)
+      dens_c = np.zeros(npoints, dtype=np.complex128)
+      use_full_cache = (
+        (cache is not None)
+        and ((cache.shape[2] if (cache.ndim == 3) else cache.shape[1]) >= npoints)
+      )
+      if use_full_cache:
+        m_vals = _eval_mo_coeffs_raw(
+          orb, c_stack, x_flat, y_flat, z_flat,
+          cache=cache, callback=callback, interrupt=interrupt, der=0
+        )
+        if (not interrupt):
+          ar, ai = m_vals[0:m_tr], m_vals[m_tr:2 * m_tr]
+          br, bi = m_vals[2 * m_tr:3 * m_tr], m_vals[3 * m_tr:4 * m_tr]
+          dens_c.real = np.dot(occups, br * ar + bi * ai)
+          dens_c.imag = np.dot(occups, br * ai - bi * ar)
+      else:
+        tr_blk = max(8192, min(npoints, (64 * (2 ** 20)) // max(1, 4 * m_tr * 8)))
+        for p0 in range(0, npoints, tr_blk):
+          if interrupt:
+            break
+          p1 = min(p0 + tr_blk, npoints)
+          m_vals = _eval_mo_coeffs_raw(
+            orb, c_stack, x_flat[p0:p1], y_flat[p0:p1], z_flat[p0:p1],
+            cache=None, callback=callback, interrupt=interrupt, der=0
+          )
+          if interrupt:
+            break
+          ar, ai = m_vals[0:m_tr], m_vals[m_tr:2 * m_tr]
+          br, bi = m_vals[2 * m_tr:3 * m_tr], m_vals[3 * m_tr:4 * m_tr]
+          dens_c.real[p0:p1] = np.dot(occups, br * ar + bi * ai)
+          dens_c.imag[p0:p1] = np.dot(occups, br * ai - bi * ar)
+      dens_out = dens_c.reshape(x.shape)
+      if (not is_complex_array(dens_out, orb.eps)):
+        return np.ascontiguousarray(dens_out.real, dtype=x.dtype)
+      return dens_out
+
+    coeffs = np.asarray(coeffs, dtype=np.float64)
     coeffs_b = np.asarray(coeffs_b, dtype=np.float64)
     active_bf = np.any(coeffs != 0.0, axis=0) | np.any(coeffs_b != 0.0, axis=0)
   else:
+    occups, coeffs = expand_real_density_components(occups, coeffs, orb.eps)
+    if (occups.size == 0):
+      return dens
     active_bf = np.any(coeffs != 0.0, axis=0)
 
   active_idx = np.flatnonzero(active_bf).astype(np.int32)
@@ -3578,7 +3732,9 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
     return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
 
   if ((coeffs_nz is None) or (active_bf is None) or (active_idx is None)):
-    coeffs_arr = np.asarray(coeffs_sorted, dtype=np.float64)
+    occups, coeffs_arr = expand_real_density_components(occups, coeffs_sorted, orb.eps)
+    if (occups.size == 0):
+      return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
     active_bf = np.any(np.abs(coeffs_arr) > orb.eps, axis=0)
     active_idx = np.flatnonzero(active_bf).astype(np.int32)
     if (active_idx.size == 0):
@@ -3835,23 +3991,44 @@ _UEG_C_UNPOL = 0.3 * ((3.0 * (math.pi ** 2)) ** (2.0 / 3.0))
 _UEG_C_POL = 0.3 * ((6.0 * (math.pi ** 2)) ** (2.0 / 3.0))
 
 
-def _contract_spin_channel_slice(ao_act, coeffs_nz, occups):
+def _contract_spin_channel_slice(ao_act, coeffs_nz, occups, is_complex=False):
   slen = ao_act.shape[2]
   if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
     z = np.zeros(slen, dtype=np.float64)
     return (z, z, z)
+  if (not is_complex):
+    m0 = np.dot(coeffs_nz, ao_act[0])
+    mx = np.dot(coeffs_nz, ao_act[1])
+    my = np.dot(coeffs_nz, ao_act[2])
+    mz = np.dot(coeffs_nz, ao_act[3])
+    w2 = 2.0 * occups
+    rho_c = np.dot(occups, m0 * m0)
+    gx_c = np.dot(w2, m0 * mx)
+    gy_c = np.dot(w2, m0 * my)
+    gz_c = np.dot(w2, m0 * mz)
+    grad2_c = gx_c * gx_c + gy_c * gy_c + gz_c * gz_c
+    tau_c = 0.5 * np.dot(occups, mx * mx + my * my + mz * mz)
+    return (rho_c, grad2_c, tau_c)
+  m_orb = occups.size
   m0 = np.dot(coeffs_nz, ao_act[0])
   mx = np.dot(coeffs_nz, ao_act[1])
   my = np.dot(coeffs_nz, ao_act[2])
   mz = np.dot(coeffs_nz, ao_act[3])
+  m0_r, m0_i = m0[:m_orb], m0[m_orb:]
+  mx_r, mx_i = mx[:m_orb], mx[m_orb:]
+  my_r, my_i = my[:m_orb], my[m_orb:]
+  mz_r, mz_i = mz[:m_orb], mz[m_orb:]
   w2 = 2.0 * occups
-  rho_c = np.dot(occups, m0 * m0)
-  gx_c = np.dot(w2, m0 * mx)
-  gy_c = np.dot(w2, m0 * my)
-  gz_c = np.dot(w2, m0 * mz)
-  grad2_c = gx_c * gx_c + gy_c * gy_c + gz_c * gz_c
-  tau_c = 0.5 * np.dot(occups, mx * mx + my * my + mz * mz)
-  return (rho_c, grad2_c, tau_c)
+  rho_c = np.dot(occups, m0_r * m0_r + m0_i * m0_i)
+  gx_c = np.dot(w2, m0_r * mx_r + m0_i * mx_i)
+  gy_c = np.dot(w2, m0_r * my_r + m0_i * my_i)
+  gz_c = np.dot(w2, m0_r * mz_r + m0_i * mz_i)
+  jx_c = np.dot(occups, m0_r * mx_i - m0_i * mx_r)
+  jy_c = np.dot(occups, m0_r * my_i - m0_i * my_r)
+  jz_c = np.dot(occups, m0_r * mz_i - m0_i * mz_r)
+  grad2_eff = (gx_c * gx_c + gy_c * gy_c + gz_c * gz_c) + 4.0 * (jx_c * jx_c + jy_c * jy_c + jz_c * jz_c)
+  tau_c = 0.5 * np.dot(occups, mx_r * mx_r + my_r * my_r + mz_r * mz_r + mx_i * mx_i + my_i * my_i + mz_i * mz_i)
+  return (rho_c, grad2_eff, tau_c)
 
 
 def _elf_lol_from_channel_summaries(rho_a, grad2_a, tau_a, rho_b, grad2_b, tau_b, is_polarized, elf_reg):
@@ -3916,12 +4093,17 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
 
   chan_a, chan_b, is_polarized = spin_channels
   occ_a = np.asarray(chan_a[0], dtype=np.float64)
-  cf_a = np.asarray(chan_a[1], dtype=np.float64)
+  cf_a_raw = np.asarray(chan_a[1])
+  cplx_a = (occ_a.size > 0) and is_complex_array(cf_a_raw, orb.eps)
+  cf_a = np.asarray(cf_a_raw, dtype=(np.complex128 if cplx_a else np.float64)) if (occ_a.size > 0) else np.zeros((0, 0), dtype=np.float64)
   if is_polarized and (chan_b is not None):
     occ_b = np.asarray(chan_b[0], dtype=np.float64)
-    cf_b = np.asarray(chan_b[1], dtype=np.float64)
+    cf_b_raw = np.asarray(chan_b[1])
+    cplx_b = (occ_b.size > 0) and is_complex_array(cf_b_raw, orb.eps)
+    cf_b = np.asarray(cf_b_raw, dtype=(np.complex128 if cplx_b else np.float64)) if (occ_b.size > 0) else np.zeros((0, 0), dtype=np.float64)
   else:
     is_polarized = False
+    cplx_b = False
     occ_b = np.zeros(0, dtype=np.float64)
     cf_b = np.zeros((0, 0), dtype=np.float64)
 
@@ -3930,16 +4112,35 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
 
   cb = get_compiled_basis(orb)
   nbas = cb.nbas
-  act_a = np.any(np.abs(cf_a) > orb.eps, axis=0) if (occ_a.size > 0) else np.zeros(nbas, dtype=np.bool_)
-  act_b = np.any(np.abs(cf_b) > orb.eps, axis=0) if (is_polarized and (occ_b.size > 0)) else np.zeros(nbas, dtype=np.bool_)
+  act_a = (
+    (np.any(np.abs(cf_a.real) > orb.eps, axis=0) | np.any(np.abs(cf_a.imag) > orb.eps, axis=0))
+    if cplx_a else (np.any(np.abs(cf_a) > orb.eps, axis=0) if (occ_a.size > 0) else np.zeros(nbas, dtype=np.bool_))
+  )
+  act_b = (
+    (np.any(np.abs(cf_b.real) > orb.eps, axis=0) | np.any(np.abs(cf_b.imag) > orb.eps, axis=0))
+    if cplx_b else (np.any(np.abs(cf_b) > orb.eps, axis=0) if (is_polarized and (occ_b.size > 0)) else np.zeros(nbas, dtype=np.bool_))
+  )
   active_bf = act_a | act_b
   active_idx = np.flatnonzero(active_bf).astype(np.int32)
   nnz = int(active_idx.size)
   if (nnz == 0):
     return (elf_out, lol_out)
 
-  cf_a_nz = np.ascontiguousarray(cf_a[:, active_idx], dtype=np.float64) if (occ_a.size > 0) else np.zeros((0, nnz), dtype=np.float64)
-  cf_b_nz = np.ascontiguousarray(cf_b[:, active_idx], dtype=np.float64) if (is_polarized and (occ_b.size > 0)) else np.zeros((0, nnz), dtype=np.float64)
+  if (occ_a.size > 0):
+    cf_a_nz = (
+      np.ascontiguousarray(np.vstack((cf_a.real[:, active_idx], cf_a.imag[:, active_idx])), dtype=np.float64)
+      if cplx_a else np.ascontiguousarray(cf_a[:, active_idx], dtype=np.float64)
+    )
+  else:
+    cf_a_nz = np.zeros((0, nnz), dtype=np.float64)
+
+  if (is_polarized and (occ_b.size > 0)):
+    cf_b_nz = (
+      np.ascontiguousarray(np.vstack((cf_b.real[:, active_idx], cf_b.imag[:, active_idx])), dtype=np.float64)
+      if cplx_b else np.ascontiguousarray(cf_b[:, active_idx], dtype=np.float64)
+    )
+  else:
+    cf_b_nz = np.zeros((0, nnz), dtype=np.float64)
 
   backend, _ = ensure_backend_ready(orb, callback=callback)
   threads = _config['threads']
@@ -3977,14 +4178,30 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
 
       if (ca_g is not None):
         Ma_g = gpu.matmul(ca_g, ao_2d).reshape((cf_a_nz.shape[0], 4, blen))
-        m0, mx, my, mz = Ma_g[:, 0, :], Ma_g[:, 1, :], Ma_g[:, 2, :], Ma_g[:, 3, :]
-        wm0 = wa2_g * m0
-        ra_g = (wa_g * m0 * m0).sum(axis=0)
-        gx_g = (wm0 * mx).sum(axis=0)
-        gy_g = (wm0 * my).sum(axis=0)
-        gz_g = (wm0 * mz).sum(axis=0)
-        g2a_g = gx_g * gx_g + gy_g * gy_g + gz_g * gz_g
-        ta_g = (0.5 * wa_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
+        if (not cplx_a):
+          m0, mx, my, mz = Ma_g[:, 0, :], Ma_g[:, 1, :], Ma_g[:, 2, :], Ma_g[:, 3, :]
+          wm0 = wa2_g * m0
+          ra_g = (wa_g * m0 * m0).sum(axis=0)
+          gx_g = (wm0 * mx).sum(axis=0)
+          gy_g = (wm0 * my).sum(axis=0)
+          gz_g = (wm0 * mz).sum(axis=0)
+          g2a_g = gx_g * gx_g + gy_g * gy_g + gz_g * gz_g
+          ta_g = (0.5 * wa_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
+        else:
+          ma_n = occ_a.size
+          m0_r, m0_i = Ma_g[:ma_n, 0, :], Ma_g[ma_n:, 0, :]
+          mx_r, mx_i = Ma_g[:ma_n, 1, :], Ma_g[ma_n:, 1, :]
+          my_r, my_i = Ma_g[:ma_n, 2, :], Ma_g[ma_n:, 2, :]
+          mz_r, mz_i = Ma_g[:ma_n, 3, :], Ma_g[ma_n:, 3, :]
+          ra_g = (wa_g * (m0_r * m0_r + m0_i * m0_i)).sum(axis=0)
+          gx_g = (wa2_g * (m0_r * mx_r + m0_i * mx_i)).sum(axis=0)
+          gy_g = (wa2_g * (m0_r * my_r + m0_i * my_i)).sum(axis=0)
+          gz_g = (wa2_g * (m0_r * mz_r + m0_i * mz_i)).sum(axis=0)
+          jx_g = (wa_g * (m0_r * mx_i - m0_i * mx_r)).sum(axis=0)
+          jy_g = (wa_g * (m0_r * my_i - m0_i * my_r)).sum(axis=0)
+          jz_g = (wa_g * (m0_r * mz_i - m0_i * mz_r)).sum(axis=0)
+          g2a_g = (gx_g * gx_g + gy_g * gy_g + gz_g * gz_g) + 4.0 * (jx_g * jx_g + jy_g * jy_g + jz_g * jz_g)
+          ta_g = (0.5 * wa_g * (mx_r * mx_r + my_r * my_r + mz_r * mz_r + mx_i * mx_i + my_i * my_i + mz_i * mz_i)).sum(axis=0)
         pa = gpu.to_numpy(gpu.stack([ra_g, g2a_g, ta_g], axis=0))
         ra_np, g2a_np, ta_np = pa[0], pa[1], pa[2]
       else:
@@ -3995,14 +4212,30 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
       if is_polarized:
         if (cb_g is not None):
           Mb_g = gpu.matmul(cb_g, ao_2d).reshape((cf_b_nz.shape[0], 4, blen))
-          m0, mx, my, mz = Mb_g[:, 0, :], Mb_g[:, 1, :], Mb_g[:, 2, :], Mb_g[:, 3, :]
-          wm0 = wb2_g * m0
-          rb_g = (wb_g * m0 * m0).sum(axis=0)
-          gx_g = (wm0 * mx).sum(axis=0)
-          gy_g = (wm0 * my).sum(axis=0)
-          gz_g = (wm0 * mz).sum(axis=0)
-          g2b_g = gx_g * gx_g + gy_g * gy_g + gz_g * gz_g
-          tb_g = (0.5 * wb_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
+          if (not cplx_b):
+            m0, mx, my, mz = Mb_g[:, 0, :], Mb_g[:, 1, :], Mb_g[:, 2, :], Mb_g[:, 3, :]
+            wm0 = wb2_g * m0
+            rb_g = (wb_g * m0 * m0).sum(axis=0)
+            gx_g = (wm0 * mx).sum(axis=0)
+            gy_g = (wm0 * my).sum(axis=0)
+            gz_g = (wm0 * mz).sum(axis=0)
+            g2b_g = gx_g * gx_g + gy_g * gy_g + gz_g * gz_g
+            tb_g = (0.5 * wb_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
+          else:
+            mb_n = occ_b.size
+            m0_r, m0_i = Mb_g[:mb_n, 0, :], Mb_g[mb_n:, 0, :]
+            mx_r, mx_i = Mb_g[:mb_n, 1, :], Mb_g[mb_n:, 1, :]
+            my_r, my_i = Mb_g[:mb_n, 2, :], Mb_g[mb_n:, 2, :]
+            mz_r, mz_i = Mb_g[:mb_n, 3, :], Mb_g[mb_n:, 3, :]
+            rb_g = (wb_g * (m0_r * m0_r + m0_i * m0_i)).sum(axis=0)
+            gx_g = (wb2_g * (m0_r * mx_r + m0_i * mx_i)).sum(axis=0)
+            gy_g = (wb2_g * (m0_r * my_r + m0_i * my_i)).sum(axis=0)
+            gz_g = (wb2_g * (m0_r * mz_r + m0_i * mz_i)).sum(axis=0)
+            jx_g = (wb_g * (m0_r * mx_i - m0_i * mx_r)).sum(axis=0)
+            jy_g = (wb_g * (m0_r * my_i - m0_i * my_r)).sum(axis=0)
+            jz_g = (wb_g * (m0_r * mz_i - m0_i * mz_r)).sum(axis=0)
+            g2b_g = (gx_g * gx_g + gy_g * gy_g + gz_g * gz_g) + 4.0 * (jx_g * jx_g + jy_g * jy_g + jz_g * jz_g)
+            tb_g = (0.5 * wb_g * (mx_r * mx_r + my_r * my_r + mz_r * mz_r + mx_i * mx_i + my_i * my_i + mz_i * mz_i)).sum(axis=0)
           pb = gpu.to_numpy(gpu.stack([rb_g, g2b_g, tb_g], axis=0))
           rb_np, g2b_np, tb_np = pb[0], pb[1], pb[2]
         else:
@@ -4033,9 +4266,9 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
     ao_act = ao if (nnz == ao.shape[1]) else ao[:, active_idx, :]
     if ((slen <= single_c_max) or (threads <= 1)):
       with _limit_blas_threads(1):
-        ra_np, g2a_np, ta_np = _contract_spin_channel_slice(ao_act, cf_a_nz, occ_a)
+        ra_np, g2a_np, ta_np = _contract_spin_channel_slice(ao_act, cf_a_nz, occ_a, is_complex=cplx_a)
         if is_polarized:
-          rb_np, g2b_np, tb_np = _contract_spin_channel_slice(ao_act, cf_b_nz, occ_b)
+          rb_np, g2b_np, tb_np = _contract_spin_channel_slice(ao_act, cf_b_nz, occ_b, is_complex=cplx_b)
         else:
           rb_np = g2b_np = tb_np = None
     else:
@@ -4050,9 +4283,9 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
         rb_np = g2b_np = tb_np = None
       c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
       def _c_fn(s0, s1, _ao=ao_act):
-        ra_np[s0:s1], g2a_np[s0:s1], ta_np[s0:s1] = _contract_spin_channel_slice(_ao[:, :, s0:s1], cf_a_nz, occ_a)
+        ra_np[s0:s1], g2a_np[s0:s1], ta_np[s0:s1] = _contract_spin_channel_slice(_ao[:, :, s0:s1], cf_a_nz, occ_a, is_complex=cplx_a)
         if is_polarized:
-          rb_np[s0:s1], g2b_np[s0:s1], tb_np[s0:s1] = _contract_spin_channel_slice(_ao[:, :, s0:s1], cf_b_nz, occ_b)
+          rb_np[s0:s1], g2b_np[s0:s1], tb_np[s0:s1] = _contract_spin_channel_slice(_ao[:, :, s0:s1], cf_b_nz, occ_b, is_complex=cplx_b)
       _run_numpy_slices(slen, threads, _c_fn, interrupt=interrupt, blk=c_blk)
 
     elf_out[start:end], lol_out[start:end] = _elf_lol_from_channel_summaries(
@@ -4689,13 +4922,14 @@ def _hermite_e_1d_batch(degA, degB, PA_1d, PB_1d, inv_2z):
 
 def build_esp_hermite_data(orb, occups, coeffs_sorted):
   occ_arr = np.asarray(occups, dtype=np.float64)
-  cf_arr = np.asarray(coeffs_sorted, dtype=np.float64)
-  if (occ_arr.size == 0) or (cf_arr.size == 0) or (not np.any(np.abs(occ_arr) > orb.eps)):
+  cf_raw = np.asarray(coeffs_sorted)
+  if (occ_arr.size == 0) or (cf_raw.size == 0) or (not np.any(np.abs(occ_arr) > orb.eps)):
     return {'buckets': {}, 'max_L': 0, 'n_centers': 0}
 
   h = hashlib.blake2b(digest_size=16)
+  h.update(b'\x02' if np.iscomplexobj(cf_raw) else b'\x01')
   h.update(np.ascontiguousarray(occ_arr).data)
-  h.update(np.ascontiguousarray(cf_arr).data)
+  h.update(np.ascontiguousarray(cf_raw).data)
   sig = h.digest()
 
   cache_dict = getattr(orb, '_esp_hermite_cache', None)
@@ -4704,6 +4938,12 @@ def build_esp_hermite_data(orb, occups, coeffs_sorted):
     orb._esp_hermite_cache = cache_dict
   if (sig in cache_dict):
     return cache_dict[sig]
+
+  occ_arr, cf_arr = expand_real_density_components(occ_arr, cf_raw, orb.eps)
+  if (occ_arr.size == 0) or (cf_arr.size == 0):
+    res = {'buckets': {}, 'max_L': 0, 'n_centers': 0}
+    cache_dict[sig] = res
+    return res
 
   active_bf = np.any(np.abs(cf_arr) > orb.eps, axis=0)
   if (not np.any(active_bf)):

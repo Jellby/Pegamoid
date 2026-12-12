@@ -15,12 +15,13 @@ from pegamoid.importqt import (
   QApplication, QWidget, QFrame, QLabel, QToolButton, QDialog, QDialogButtonBox, QFileDialog,
   QHBoxLayout, QVBoxLayout, QSizePolicy, uic, exec_qt, qt_to_qsize,
 )
-from pegamoid.functions import background_color, qt_to_py, qt_to_bool, snap
+from pegamoid.functions import background_color, qt_to_py, qt_to_bool, snap, common_phase, classify_common_phase
 from pegamoid.compute import is_gpu_backend, needs_compilation, ensure_backend_ready
+from pegamoid.orbitals import normalize_density_label
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
   clone_translated_actors, set_actor_group_visibility, clone_intercell_bond_actors,
-  vtkPeriodicGradientNormalsFilter,
+  vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter, build_phase_sign_lut,
 )
 from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox
 from pegamoid.qtaim import make_qtaim_representation_actors
@@ -375,12 +376,12 @@ class MosaicTile(QFrame):
       self.removeButton.hide()
       self.textLabel.hide()
       if (self.paired):
-        vtkmo_h, vtkmo_p = self.mosaic.compute_pair_orbital(self.idx)
-        self.vtkWidget, self.ren, self.live_data = self._create_live_vtk_widget(self.viewContainer, self.viewLayout, vtkmo_h)
-        self.vtkWidget2, self.ren2, self.live_data2 = self._create_live_vtk_widget(self.viewContainer2, self.viewLayout2, vtkmo_p)
+        arr_h, arr_p = self.mosaic.compute_pair_orbital(self.idx)
+        self.vtkWidget, self.ren, self.live_data = self._create_live_vtk_widget(self.viewContainer, self.viewLayout, arr_h)
+        self.vtkWidget2, self.ren2, self.live_data2 = self._create_live_vtk_widget(self.viewContainer2, self.viewLayout2, arr_p)
       else:
-        vtkmo = self.mosaic.compute_single_orbital(self.idx)
-        self.vtkWidget, self.ren, self.live_data = self._create_live_vtk_widget(self.viewContainer, self.viewLayout, vtkmo)
+        arr_1 = self.mosaic.compute_single_orbital(self.idx)
+        self.vtkWidget, self.ren, self.live_data = self._create_live_vtk_widget(self.viewContainer, self.viewLayout, arr_1)
       self.update_style(force=True)
       self.mosaic.sync_tile_live_properties(self)
       self.render_live()
@@ -588,13 +589,15 @@ class MosaicTile(QFrame):
       lbl_off = max(12, int(round(20 * scale)))
       painter.drawText(QRectF(float(x0 + pad_x), float(y0 + h - lbl_off), float(w - 2 * pad_x), float(lbl_h)), Qt.AlignLeft | Qt.AlignVCenter, self.textLabel.text())
 
-  def update_live_scalars(self, vtkmo, vtkmo2=None):
+  def update_live_scalars(self, raw_arr, raw_arr2=None):
     if (self.is_live and (self.live_data is not None)):
-      self.live_data['points'].GetPointData().SetScalars(vtkmo)
-      self.live_data['points'].Modified()
-    if (self.is_live and self.paired and (self.live_data2 is not None) and (vtkmo2 is not None)):
-      self.live_data2['points'].GetPointData().SetScalars(vtkmo2)
-      self.live_data2['points'].Modified()
+      self.live_data['raw_arr'] = raw_arr
+      self.live_data['applied_comp'] = None
+      self.mosaic._apply_raw_array_to_data(self.live_data)
+    if (self.is_live and self.paired and (self.live_data2 is not None) and (raw_arr2 is not None)):
+      self.live_data2['raw_arr'] = raw_arr2
+      self.live_data2['applied_comp'] = None
+      self.mosaic._apply_raw_array_to_data(self.live_data2)
 
   def render_live(self):
     if (not self.is_live):
@@ -1145,7 +1148,7 @@ class MosaicWindow(QDialog):
     main = self.parent()
     if ((main is None) or (main.orbitals is None) or (main.dens is None)):
       return False
-    return ((main.dens == 'Difference') or
+    return ((normalize_density_label(main.dens) == 'Difference') or
             ((main.dens == 'WFA') and ('_NDO' in main.rootButton.currentText())))
 
   def is_diff_or_trans(self):
@@ -1213,14 +1216,70 @@ class MosaicWindow(QDialog):
       self.cap_rw.AddRenderer(self.cap_ren)
     self.cap_rw.SetSize(sz, sz)
     self.cap_ren.RemoveAllViewProps()
-    dummy_scalars = vtk.vtkDoubleArray()
-    dummy_scalars.SetName('Values')
-    dummy_scalars.SetNumberOfTuples(main.xyz.GetInput().GetNumberOfPoints())
-    dummy_scalars.FillComponent(0, 0.0)
-    self.cap_data = self.populate_renderer(self.cap_ren, dummy_scalars, scale=(float(sz) / float(self.tile_size)))
+    n_pts = main.xyz.GetInput().GetNumberOfPoints()
+    dummy_arr = np.zeros(n_pts, dtype=np.float64)
+    self.cap_data = self.populate_renderer(self.cap_ren, dummy_arr, scale=(float(sz) / float(self.tile_size)))
     self._sync_renderer_data(self.cap_ren, self.cap_data, force_iso=True)
 
-  def populate_renderer(self, ren, vtkmo, scale=1.0):
+  def _apply_raw_array_to_data(self, data):
+    main = self.parent()
+    raw_arr = data.get('raw_arr')
+    points = data['points']
+    pd = points.GetPointData()
+    if (raw_arr is None):
+      return
+    comp, _, _ = main.get_sign_spec()
+    is_cplx = bool(np.iscomplexobj(raw_arr) and np.any(np.abs(raw_arr.imag) > np.finfo(float).eps))
+    data['is_complex'] = is_cplx
+    if is_cplx:
+      eff_comp = 'abs_phase' if (comp == 'real') else comp
+      if (eff_comp == 'abs_phase'):
+        if ('rot_theta' not in data) or (data.get('rot_theta_src') is not raw_arr):
+          data['rot_theta'] = common_phase(raw_arr)
+          data['rot_theta_src'] = raw_arr
+        eff_comp = classify_common_phase(data['rot_theta']) or 'abs_phase'
+    else:
+      eff_comp = 'real' if (comp == 'abs_phase') else comp
+    if (data.get('applied_comp') == eff_comp):
+      return
+    if (eff_comp == 'abs_phase'):
+      mag = np.ascontiguousarray(np.abs(raw_arr), dtype=np.float64)
+      vtkmo = numpy_support.numpy_to_vtk(mag, 1, vtk.VTK_DOUBLE)
+      vtkmo.SetName('Values')
+      pd.SetScalars(vtkmo)
+      re_im = np.empty((raw_arr.size, 2), dtype=np.float32)
+      re_im[:, 0] = np.real(raw_arr)
+      re_im[:, 1] = np.imag(raw_arr)
+      vtk_ri = numpy_support.numpy_to_vtk(re_im, 1, vtk.VTK_FLOAT)
+      vtk_ri.SetName('ComplexReIm')
+      pd.AddArray(vtk_ri)
+    elif (eff_comp == 'rot'):
+      pd.RemoveArray('ComplexReIm')
+      th = data['rot_theta']
+      rot_v = np.real(raw_arr) * np.cos(th) + np.imag(raw_arr) * np.sin(th)
+      vtkmo = numpy_support.numpy_to_vtk(np.ascontiguousarray(rot_v, dtype=np.float64), 1, vtk.VTK_DOUBLE)
+      vtkmo.SetName('Values')
+      pd.SetScalars(vtkmo)
+    elif (eff_comp == 'im'):
+      pd.RemoveArray('ComplexReIm')
+      im_v = np.ascontiguousarray(np.imag(raw_arr), dtype=np.float64)
+      vtkmo = numpy_support.numpy_to_vtk(im_v, 1, vtk.VTK_DOUBLE)
+      vtkmo.SetName('Values')
+      pd.SetScalars(vtkmo)
+    else:
+      pd.RemoveArray('ComplexReIm')
+      re_v = np.ascontiguousarray(np.real(raw_arr), dtype=np.float64)
+      vtkmo = numpy_support.numpy_to_vtk(re_v, 1, vtk.VTK_DOUBLE)
+      vtkmo.SetName('Values')
+      pd.SetScalars(vtkmo)
+    points.Modified()
+    if ('pnorm' in data) and (data['pnorm'] is not None):
+      data['pnorm'].Modified()
+    if ('pnorm_nodes' in data) and (data['pnorm_nodes'] is not None):
+      data['pnorm_nodes'].Modified()
+    data['applied_comp'] = eff_comp
+
+  def populate_renderer(self, ren, raw_or_vtkmo, scale=1.0):
     main = self.parent()
     cam = vtk.vtkCamera()
     cam.DeepCopy(main.ren.GetActiveCamera())
@@ -1235,7 +1294,10 @@ class MosaicWindow(QDialog):
 
     points = vtk.vtkImageData()
     points.CopyStructure(main.xyz.GetInput())
-    points.GetPointData().SetScalars(vtkmo)
+    if isinstance(raw_or_vtkmo, np.ndarray):
+      raw_arr = raw_or_vtkmo
+    else:
+      raw_arr = numpy_support.vtk_to_numpy(raw_or_vtkmo).copy()
     transform = main.xyz.GetTransform()
     rev_cells = (transform.GetMatrix().Determinant() < 0)
 
@@ -1273,6 +1335,8 @@ class MosaicWindow(QDialog):
     rv = vtk.vtkReverseSense()
     rv.SetInputConnection(tot.GetOutputPort())
     rv.SetReverseCells(rev_cells)
+    phase_flt = vtkComplexPhaseFilter()
+    phase_flt.SetInputConnection(rv.GetOutputPort())
 
     surf = vtk.vtkActor()
     surf.SetProperty(self.surface_prop)
@@ -1283,7 +1347,7 @@ class MosaicWindow(QDialog):
       m = vtk.vtkOpenGLPolyDataMapper()
       surf.SetShaderProperty(sh)
     m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
-    m.SetInputConnection(rv.GetOutputPort())
+    m.SetInputConnection(phase_flt.GetOutputPort())
     m.UseLookupTableScalarRangeOn()
     m.SetLookupTable(main.lut)
     surf.SetMapper(m)
@@ -1364,11 +1428,15 @@ class MosaicWindow(QDialog):
       ibm.SetBondRadius(0.075)
       interbond_mappers.append((shift_key, ibm))
 
-    return {
+    data_out = {
       'points': points,
+      'raw_arr': raw_arr,
+      'applied_comp': None,
+      'is_complex': False,
       'contour': c,
       'pnorm': pnorm,
       'pnorm_nodes': pnorm_nodes,
+      'phase_flt': phase_flt,
       'surf': surf,
       'surf_clones': [],
       'nodes': nodes,
@@ -1387,6 +1455,8 @@ class MosaicWindow(QDialog):
       'qtaim_data_id': None,
       'cell_sig': None,
     }
+    self._apply_raw_array_to_data(data_out)
+    return data_out
 
   def capture_from_renderer(self, ren, rw):
     main = self.parent()
@@ -1607,9 +1677,7 @@ class MosaicWindow(QDialog):
     data = main.orbitals.mo(idx - 1, x, y, z, spin, getattr(main, '_cache_file', None), precomp=main.get_mo_precomp(), callback=self._ao_progress_callback)
     if did_compile:
       main.setStatus('Ready.', force=True)
-    vtkmo = numpy_support.numpy_to_vtk(data.flatten('F'), 1, vtk.VTK_DOUBLE)
-    vtkmo.SetName('Values')
-    return vtkmo
+    return np.ascontiguousarray(data.flatten('F'))
 
   def compute_pair_orbital(self, idx):
     main = self.parent()
@@ -1621,11 +1689,7 @@ class MosaicWindow(QDialog):
     data_p = main.orbitals.mo(idx - 1, x, y, z, 'a', cache, precomp=mo_precomp, callback=self._ao_progress_callback)
     if did_compile:
       main.setStatus('Ready.', force=True)
-    vtkmo_h = numpy_support.numpy_to_vtk(data_h.flatten('F'), 1, vtk.VTK_DOUBLE)
-    vtkmo_h.SetName('Values')
-    vtkmo_p = numpy_support.numpy_to_vtk(data_p.flatten('F'), 1, vtk.VTK_DOUBLE)
-    vtkmo_p.SetName('Values')
-    return (vtkmo_h, vtkmo_p)
+    return (np.ascontiguousarray(data_h.flatten('F')), np.ascontiguousarray(data_p.flatten('F')))
 
   def cancel_generation(self):
     if (self._computing):
@@ -1640,12 +1704,15 @@ class MosaicWindow(QDialog):
       main.qApp.processEvents()
 
   def _render_mo_array_to_pixmap(self, mo_arr):
-    vtkmo = numpy_support.numpy_to_vtk(mo_arr.copy(), 1, vtk.VTK_DOUBLE)
-    vtkmo.SetName('Values')
-    self.cap_data['points'].GetPointData().SetScalars(vtkmo)
-    self.cap_data['points'].Modified()
+    self.cap_data['raw_arr'] = np.ascontiguousarray(mo_arr)
+    self.cap_data['applied_comp'] = None
+    self._apply_raw_array_to_data(self.cap_data)
+    self._sync_renderer_data(self.cap_ren, self.cap_data)
     pix = self.capture_from_renderer(self.cap_ren, self.cap_rw)
+    self.cap_data['points'].GetPointData().RemoveArray('ComplexReIm')
     self.cap_data['points'].GetPointData().SetScalars(None)
+    self.cap_data['raw_arr'] = None
+    self.cap_data['applied_comp'] = None
     return pix
 
   def generate_snapshots(self, indices, render_size=None, out_pixmaps=None):
@@ -1714,16 +1781,27 @@ class MosaicWindow(QDialog):
         x, y, z = numpy_support.vtk_to_numpy(main.xyz.GetOutput().GetPoints().GetData()).T
         npoints = x.size
         nbas = sum(main.orbitals.N_bas)
+        def _thresh_coeff_rows(c_mat, eps):
+          if np.iscomplexobj(c_mat):
+            cr = c_mat.real.copy()
+            ci = c_mat.imag.copy()
+            cr[np.abs(cr) <= eps] = 0.0
+            ci[np.abs(ci) <= eps] = 0.0
+            return (cr + 1j * ci) if np.any(ci != 0.0) else cr
+          c_out = c_mat.copy()
+          c_out[np.abs(c_out) <= eps] = 0.0
+          return c_out
+
         if (paired):
-          coeffs_h = np.array([main.orbitals.MO_b[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices])
-          coeffs_p = np.array([main.orbitals.MO_a[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices])
-          coeffs_h[np.abs(coeffs_h) <= main.orbitals.eps] = 0.0
-          coeffs_p[np.abs(coeffs_p) <= main.orbitals.eps] = 0.0
+          coeffs_h = _thresh_coeff_rows(np.array([main.orbitals.MO_b[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices]), main.orbitals.eps)
+          coeffs_p = _thresh_coeff_rows(np.array([main.orbitals.MO_a[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices]), main.orbitals.eps)
           active_bf = np.any(coeffs_h != 0.0, axis=0) | np.any(coeffs_p != 0.0, axis=0)
+          is_cplx_batch = np.iscomplexobj(coeffs_h) or np.iscomplexobj(coeffs_p)
         else:
-          coeffs_all = np.array([mo_list[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices])
-          coeffs_all[np.abs(coeffs_all) <= main.orbitals.eps] = 0.0
+          coeffs_all = _thresh_coeff_rows(np.array([mo_list[idx - 1]['coeff'][main.orbitals.bf_sort] for idx in indices]), main.orbitals.eps)
           active_bf = np.any(coeffs_all != 0.0, axis=0)
+          is_cplx_batch = np.iscomplexobj(coeffs_all)
+        elem_bytes = 16 if is_cplx_batch else 8
 
         cache = getattr(main, '_cache_file', None)
         mo_precomp = main.get_mo_precomp()
@@ -1737,7 +1815,7 @@ class MosaicWindow(QDialog):
 
         if is_gpu_backend():
           ram_cap = max(512 * (2 ** 20), min(2048 * (2 ** 20), main.scratchsize.get('max', 0) or 0))
-          per_tile = max(1, npoints * 8 * (2 if paired else 1))
+          per_tile = max(1, npoints * elem_bytes * (2 if paired else 1))
           max_gpu_batch = 128 if paired else 256
           batch_size = max(4 if paired else 8, min(total, max_gpu_batch, int(ram_cap // per_tile)))
           for b_start in range(0, total, batch_size):
@@ -1849,7 +1927,7 @@ class MosaicWindow(QDialog):
                 main.qApp.processEvents()
           else:
             ram_cap = max(1024 * (2 ** 20), min(2048 * (2 ** 20), main.scratchsize.get('max', 0) or 0))
-            per_tile = max(1, npoints * 8 * (2 if paired else 1))
+            per_tile = max(1, npoints * elem_bytes * (2 if paired else 1))
             batch_size = max(2 if paired else 4, min(total, int(ram_cap // per_tile)))
             for b_start in range(0, total, batch_size):
               if (main.interrupt):
@@ -2534,11 +2612,11 @@ class MosaicWindow(QDialog):
         for idx, tile in self.tiles.items():
           if (tile.is_live):
             if (is_trans):
-              vtkmo_h, vtkmo_p = self.compute_pair_orbital(idx)
-              tile.update_live_scalars(vtkmo_h, vtkmo_p)
+              arr_h, arr_p = self.compute_pair_orbital(idx)
+              tile.update_live_scalars(arr_h, arr_p)
             else:
-              vtkmo = self.compute_single_orbital(idx)
-              tile.update_live_scalars(vtkmo)
+              arr_1 = self.compute_single_orbital(idx)
+              tile.update_live_scalars(arr_1)
           else:
             tile.set_pixmap(None)
         self.update_layout(force=True)
@@ -2588,13 +2666,9 @@ class MosaicWindow(QDialog):
 
   def _sync_renderer_data(self, ren, data, force_iso=False):
     main = self.parent()
-    try:
-      val = [i.toBool() for i in main.signButton.currentData().toList()]
-    except AttributeError:
-      try:
-        val = [i.toBool() for i in main.signButton.itemData(main.signButton.currentIndex()).toList()]
-      except AttributeError:
-        val = main.signButton.itemData(main.signButton.currentIndex())
+    self._apply_raw_array_to_data(data)
+    comp, pos_on, neg_on = main.get_sign_spec()
+    eff_comp = data.get('applied_comp') or comp
 
     is_per = bool(getattr(main, 'isPeriodicGrid', False))
     counts = main.cell_counts if is_per else (1, 1, 1)
@@ -2630,9 +2704,43 @@ class MosaicWindow(QDialog):
           data['qtaim_clones'].extend(q_cl)
       data['cell_sig'] = cell_sig
 
+    m_surf = data['surf'].GetMapper()
+    if (eff_comp == 'abs_phase'):
+      m_surf.SetLookupTable(main.phase_lut)
+      m_surf.UseLookupTableScalarRangeOn()
+      m_surf.SetScalarModeToUsePointFieldData()
+      m_surf.SelectColorArray('Phase')
+      m_surf.InterpolateScalarsBeforeMappingOff()
+      val = (True, False)
+      nodes_vis = False
+    elif (eff_comp == 'rot'):
+      if (data.get('rot_lut') is None):
+        data['rot_lut'] = vtk.vtkLookupTable()
+      build_phase_sign_lut(data['rot_lut'], main.phase_lut, data['rot_theta'], main.textureDock.zerocolor)
+      m_surf.SetLookupTable(data['rot_lut'])
+      m_surf.UseLookupTableScalarRangeOn()
+      m_surf.SetScalarModeToDefault()
+      m_surf.InterpolateScalarsBeforeMappingOff()
+      val = (True, True)
+      nodes_vis = main.nodesBox.isChecked()
+    elif (eff_comp == 'im'):
+      m_surf.SetLookupTable(main.imag_lut)
+      m_surf.UseLookupTableScalarRangeOn()
+      m_surf.SetScalarModeToDefault()
+      m_surf.InterpolateScalarsBeforeMappingOff()
+      val = (True, True) if (comp == 'abs_phase') else (pos_on, neg_on)
+      nodes_vis = main.nodesBox.isChecked()
+    else:
+      m_surf.SetLookupTable(main.lut)
+      m_surf.UseLookupTableScalarRangeOn()
+      m_surf.SetScalarModeToDefault()
+      m_surf.InterpolateScalarsBeforeMappingOff()
+      val = (True, True) if (comp == 'abs_phase') else (pos_on, neg_on)
+      nodes_vis = main.nodesBox.isChecked()
+
     ren.SetUseFXAA(main.antialiasAction.isChecked())
     set_actor_group_visibility(data['surf'], data['surf_clones'], main.surfaceBox.isChecked())
-    set_actor_group_visibility(data['nodes'], data['nodes_clones'], main.nodesBox.isChecked())
+    set_actor_group_visibility(data['nodes'], data['nodes_clones'], nodes_vis)
     set_actor_group_visibility(data['box'], data['box_clones'], (main.box is not None) and bool(main.box.GetVisibility()))
     names_pd = main.names.GetMapper().GetInput() if (main.names is not None) else None
     if (names_pd is not None):

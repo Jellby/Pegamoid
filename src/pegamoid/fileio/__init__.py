@@ -15,14 +15,20 @@ from pegamoid.fileio.base import (
 from pegamoid.fileio.trexio import TREXIO_READER
 from pegamoid.fileio.hdf5 import HDF5_READER, HDF5_WRITER
 from pegamoid.fileio.fchk import FCHK_READER
-from pegamoid.fileio.molden import MOLDEN_READER
+from pegamoid.fileio.molden import MOLDEN_READER, apply_single_molden_re_im_pairing
 from pegamoid.fileio.orca_json import ORCA_JSON_READER
 from pegamoid.fileio.wfn import WFX_READER, WFN_READER
-from pegamoid.fileio.inporb import INPORB_READER, INPORB_WRITER, create_index
+from pegamoid.fileio.inporb import INPORB_READER, INPORB_WRITER, create_index, parse_inporb_mos
 from pegamoid.fileio.molcas_grid import LUSCUS_READER, MOLCAS_GRID_READER
 from pegamoid.fileio.xsf import XSF_READER
 from pegamoid.fileio.vasp import VASP_READER
 from pegamoid.fileio.cube import CUBE_READER, CUBE_WRITER, write_cube_file
+from pegamoid.fileio.paired import (
+  PAIRABLE_FORMATS, infer_re_im_role, detect_re_im_companion, order_re_im_pair,
+  format_paired_display_path, are_orbitals_pairable, combine_re_im_orbitals,
+  are_inporb_mos_pairable, apply_paired_inporb_overlay,
+  are_grids_pairable, combine_re_im_grids,
+)
 
 _READERS = OrderedDict()
 _WRITERS = OrderedDict()
@@ -154,15 +160,29 @@ def overwrite_file(data, context=None, **kwargs):
 def order_cli_files(f1, f2):
   if (not f2):
     return (f1, None)
-  ft1 = detect_format(f1)
-  ft2 = detect_format(f2)
-  r1 = get_reader(ft1) if ft1 else None
-  r2 = get_reader(ft2) if ft2 else None
-  if ((r1 is not None) and (r1.kind == 'overlay')) and ((r2 is not None) and (r2.kind != 'overlay')):
-    return (f2, f1)
-  if (r2 is not None) and (r2.kind == 'orbitals') and ((r1 is None) or (r1.kind != 'orbitals')):
-    return (f2, f1)
-  return (f1, f2)
+  ordered = order_cli_file_list([f1, f2])
+  return (ordered[0], ordered[1] if (len(ordered) > 1) else None)
+
+
+# Order 1..3 CLI file arguments so standalone orbital/basis files precede overlays
+def order_cli_file_list(paths):
+  valid = [str(p) for p in (paths or ()) if p]
+  if (len(valid) <= 1):
+    return valid
+
+  def _rank(fp):
+    ft = detect_format(fp)
+    r = get_reader(ft) if ft else None
+    if (r is None):
+      return 2
+    if (r.kind == 'orbitals'):
+      return 0
+    if (r.kind == 'grid'):
+      return 1
+    return 3 # overlay last
+
+  indexed = sorted(enumerate(valid), key=lambda t: (_rank(t[1]), t[0]))
+  return [p for _, p in indexed]
 
 
 # Build QFileDialog filter string for opening files
@@ -216,6 +236,10 @@ __all__ = [
   'register_writer', 'unregister_writer', 'get_writer', 'get_writers',
   'detect_format', 'read_file', 'write_file',
   'get_overwrite_writer', 'can_overwrite', 'overwrite_file',
-  'order_cli_files', 'get_open_dialog_filter', 'get_save_dialog_filter',
-  'create_index', 'write_cube_file',
+  'order_cli_files', 'order_cli_file_list', 'get_open_dialog_filter', 'get_save_dialog_filter',
+  'create_index', 'parse_inporb_mos', 'apply_single_molden_re_im_pairing', 'write_cube_file',
+  'PAIRABLE_FORMATS', 'infer_re_im_role', 'detect_re_im_companion', 'order_re_im_pair',
+  'format_paired_display_path', 'are_orbitals_pairable', 'combine_re_im_orbitals',
+  'are_inporb_mos_pairable', 'apply_paired_inporb_overlay',
+  'are_grids_pairable', 'combine_re_im_grids',
 ]

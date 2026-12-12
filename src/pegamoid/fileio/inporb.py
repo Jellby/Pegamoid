@@ -15,7 +15,7 @@ import numpy as np
 
 from pegamoid import __appname__
 from pegamoid.functions import wrap_list
-from pegamoid.orbitals import Orbitals
+from pegamoid.orbitals import Orbitals, is_so_density_label
 from pegamoid.fileio.base import FormatError, parse_float_text_fast, ReaderSpec, WriterSpec
 
 
@@ -75,7 +75,7 @@ def create_index(MO, MO_b, nMO, old=None):
   return (index, error)
 
 
-def read_inporb(filepath, target=None):
+def parse_inporb_mos(filepath, target):
   ok, err = can_overlay_inporb(target)
   if (not ok):
     raise FormatError(err)
@@ -102,7 +102,15 @@ def read_inporb(filepath, target=None):
         raise FormatError('Incompatible InpOrb data')
     tot_mo = int(sum(nMO))
     tot_bas = int(sum(N_bas))
-    has_sym = (len(N_bas) > 1) and (target.mat is not None)
+    # OpenMolcas DO_AOTDMNTO (NTORB.SO.*) writes NSYM=1 headers while keeping
+    # orbital coefficients in the concatenated symmetry-adapted SO basis
+    is_sonto_sym = (
+      (len(N_bas) == 1)
+      and (len(target.N_bas) > 1)
+      and (target.mat is not None)
+      and ('spin-orbit natural transition orbitals' in title.strip().lower())
+    )
+    has_sym = ((len(N_bas) > 1) or is_sonto_sym) and (target.mat is not None)
 
     mo_primary = [{} for _ in range(tot_mo)]
     mo_beta = [{} for _ in range(tot_mo)] if uhf else []
@@ -238,11 +246,22 @@ def read_inporb(filepath, target=None):
   else:
     mo_0, mo_a, mo_b = (mo_primary, [], [])
 
+  return {
+    'MO': mo_0,
+    'MO_a': mo_a,
+    'MO_b': mo_b,
+    'title': title,
+  }
+
+
+def read_inporb(filepath, target=None):
+  parsed = parse_inporb_mos(filepath, target=target)
+  target.source.extras.pop('paired_im_filepath', None)
   target.apply_mo_overlay(
-    MO=mo_0,
-    MO_a=mo_a,
-    MO_b=mo_b,
-    title=title,
+    MO=parsed['MO'],
+    MO_a=parsed['MO_a'],
+    MO_b=parsed['MO_b'],
+    title=parsed['title'],
     root_label='InpOrb',
     filepath=filepath,
     format_id='inporb',
@@ -404,6 +423,11 @@ def patch_inporb(filepath, data, source_label=None, tmpdir=None):
 def can_write_inporb(data, context):
   if (data is None) or context.in_ao_view:
     return False
+  if isinstance(data, Orbitals):
+    if data.has_complex_mos():
+      return False
+    if (data.current_orbs is not None) and is_so_density_label(data.current_orbs[0]):
+      return False
   if ('inporb_patch_source' in data.source.extras):
     return True
   return isinstance(data, Orbitals) and bool(data.source.extras.get('molcas_basis'))

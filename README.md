@@ -29,7 +29,7 @@ The following formats can be opened:
   provided an HDF5 file for the same system was opened first.
 
 * [Molden](http://www.cmbi.ru.nl/molden/) files (including ORCA, PySCF, Psi4,
-  Molpro, and Turbomole dialects, up to `h` functions).
+  Molpro, and Turbomole dialects, up to h functions).
 
 * [TREXIO](https://trex-coe.github.io/trexio/) files (HDF5 backend natively or
   via `h5py`; text directory backend when the optional `trexio` package is
@@ -64,7 +64,7 @@ are computed on the fly from the basis set, and it is possible to change the
 sampling resolution and shape and size of the sampled volume. Luscus, grid,
 cube, XSF and VASP files contain precomputed volumetric data and only the
 existing data can be displayed; for periodic XSF (`CRYSTAL`, `SLAB`, `POLYMER`)
-and VASP grids, the unit cell can be replicated across `Na × Nb × Nc` cells
+and VASP grids, the unit cell can be replicated across Na × Nb × Nc cells
 using referenced VTK clones across the main viewer, mosaic window, and density
 analysis window.
 
@@ -99,6 +99,10 @@ are supported:
 
 * Transition, hole, particle and unrelaxed difference density.
 
+* Complex-valued orbitals from spin-orbit (SO) coupled states in OpenMolcas
+  `rassi.h5` and TREXIO files, or paired real/imaginary Molden, InpOrb and
+  volumetric grid files. Displayed as isosurfaces colored by phase.
+
 Densities (and the electronic contribution to the electrostatic potential,
 omitting nuclear charges) can be computed for reduced subsets of orbitals (for
 instance, only for the active orbitals), and the user can write arbitrary notes
@@ -116,33 +120,34 @@ localization fields and QTAIM topological elements on demand as they are
 enabled, with an accuracy/speed control:
 
 * Secondary scalar field isosurfaces (exportable to `.cube` format):
-  - Laplacian (`∇²ρ`) isosurfaces (computed analytically by default, via cubic
+  - Laplacian (∇²ρ) isosurfaces (computed analytically by default, via cubic
     B-spline interpolation for grid files, or numerically with Ctrl+Shift+L /
     `PEGAMOID_NUMERICAL_LAPLACIAN=1`).
-  - 1-RDM Electron Localization Function (`1-RDM ELF`), evaluated analytically
+  - 1-RDM Electron Localization Function (1-RDM ELF), evaluated analytically
     from 1-RDM natural/canonical orbitals and occupations via the Savin /
-    Kohout–Savin Pauli kinetic-energy formulation.
-  - Localized-Orbital Locator (`LOL`), evaluated analytically from the 1-RDM
+    Kohout–Savin Pauli kinetic-energy formulation (including Dobson's
+    gauge-invariant current correction for complex spin-orbit orbitals).
+  - Localized-Orbital Locator (LOL), evaluated analytically from the 1-RDM
     positive-definite kinetic energy density.
 
-* QTAIM critical points — nuclear/non-nuclear attractors `(3, -3)`, bond
-  `(3, -1)`, ring `(3, +1)`, and cage `(3, +3)` critical points, rendered as
-  ellipsoids shaped by their relative Hessian curvature magnitudes — together
-  with bond, ring, and cage critical paths, and a dockable critical-point
-  property table (with CSV export).
+* QTAIM critical points — nuclear/non-nuclear attractors (3,-3), bond (3,-1),
+  ring (3,+1), and cage (3,+3) critical points, rendered as ellipsoids shaped
+  by their relative Hessian curvature magnitudes — together with bond, ring,
+  and cage critical paths, and a dockable critical-point property table (with
+  CSV export).
 
-* Interatomic zero-flux basin boundaries (`∇ρ · n = 0`), while reporting the
+* Interatomic zero-flux basin boundaries (∇ρ·n = 0), while reporting the
   integrated electron count inside the displayed isosurface.
 
 * Electron density gradient stream lines.
 
-Topological elements are evaluated analytically from the basis set (seeded using
-geometry and the discretized density grid), or via cubic B-spline interpolation
-for precomputed grid files (using an exact $C^2$-periodic B-spline, folded
-critical paths and zero-flux basin sheets, and the periodic Morse invariant
-`Morse = 0` for periodic grids), and the currently displayed QTAIM graph
-(critical points, paths, and basin boundaries) can be transferred to the main
-window as its `QTAIM` molecule representation.
+Topological elements are evaluated analytically from the basis set (seeded
+using geometry and the discretized density grid), or via cubic B-spline
+interpolation for precomputed grid files (using an exact C²-periodic B-spline,
+folded critical paths and zero-flux basin sheets, and the periodic Morse
+invariant Morse = 0 for periodic grids), and the currently displayed QTAIM
+graph (critical points, paths, and basin boundaries) can be transferred to the
+main window as its `QTAIM` molecule representation.
 
 The value, opacity, colors and texture properties used to display isosurfaces,
 as well as scene lights and background colors, can be adjusted and the display
@@ -203,8 +208,9 @@ Then you just run:
     pegamoid [filename]
 
 (or `pegamoid.py [filename]`), where `[filename]` is an optional supported
-file to open. In the case of InpOrb files, you can supply two filenames (in any
-order): the InpOrb file and a corresponding HDF5 file.
+file to open. You can also supply two paired real/imaginary files (Molden or
+volumetric grids), or an HDF5 file together with one InpOrb file (or two paired
+real/imaginary InpOrb files), in any order.
 
 You can also install from a git clone, e.g.:
 

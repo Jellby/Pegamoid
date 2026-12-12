@@ -614,10 +614,10 @@
          <item>
           <widget class="ColorButton" name="negColorButton">
            <property name="toolTip">
-            <string>Color used for the negative parts of the isosurfaces</string>
+            <string>Color used for negative real parts (phase ±π)</string>
            </property>
            <property name="whatsThis">
-            <string>When an isosurface has (or can have) both negative and positive parts, the negative parts are drawn with this color.</string>
+            <string>When an isosurface has negative and positive parts (or phase coloring), negative real parts (phase ±π) are drawn with this color.</string>
            </property>
            <property name="text">
             <string>⊖</string>
@@ -640,13 +640,39 @@
          <item>
           <widget class="ColorButton" name="posColorButton">
            <property name="toolTip">
-            <string>Color used for the positive parts of the isosurfaces</string>
+            <string>Color used for positive real parts (phase 0)</string>
            </property>
            <property name="whatsThis">
-            <string>When an isosurface has (or can have) both negative and positive parts, the positive parts are drawn with this color.</string>
+            <string>When an isosurface has negative and positive parts (or phase coloring), positive real parts (phase 0) are drawn with this color.</string>
            </property>
            <property name="text">
             <string>⊕</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="ColorButton" name="negiColorButton">
+           <property name="toolTip">
+            <string>Color used for negative imaginary parts (phase −π/2)</string>
+           </property>
+           <property name="whatsThis">
+            <string>For complex-valued orbitals, negative imaginary phase (−i, −π/2) is drawn with this color.</string>
+           </property>
+           <property name="text">
+            <string>⊖i</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="ColorButton" name="posiColorButton">
+           <property name="toolTip">
+            <string>Color used for positive imaginary parts (phase +π/2)</string>
+           </property>
+           <property name="whatsThis">
+            <string>For complex-valued orbitals, positive imaginary phase (+i, +π/2) is drawn with this color.</string>
+           </property>
+           <property name="text">
+            <string>⊕i</string>
            </property>
           </widget>
          </item>
@@ -666,13 +692,26 @@
          <item>
           <widget class="QPushButton" name="invertButton">
            <property name="toolTip">
-            <string>Invert positive and negative colors</string>
+            <string>Invert positive and negative real colors (+ ↔ −)</string>
            </property>
            <property name="whatsThis">
-            <string>Exchange the colors used for the positive and negative parts</string>
+            <string>Exchange the colors used for the positive (+1) and negative (−1) real parts.</string>
            </property>
            <property name="text">
             <string>Invert</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="conjugateButton">
+           <property name="toolTip">
+            <string>Conjugate imaginary phase colors (+i ↔ −i)</string>
+           </property>
+           <property name="whatsThis">
+            <string>Exchange the colors used for the positive (+i) and negative (−i) imaginary phases.</string>
+           </property>
+           <property name="text">
+            <string>Conjugate</string>
            </property>
           </widget>
          </item>
