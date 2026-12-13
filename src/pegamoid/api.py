@@ -36,11 +36,11 @@ from pegamoid.orbitals import (
 from pegamoid.fileio import load_files, write_file, get_writer, VolumePayload, WriterContext, format_paired_display_path
 from pegamoid.gridspec import GridSpec, default_box, align_transform
 from pegamoid.compute import set_compute_options, normalize_backend_name, parse_threads, default_threads, compute_summary
-from pegamoid.render import Appearance, render_scene
+from pegamoid.render import Appearance, render_scene, parse_camera, format_camera
 
 __all__ = [
   'load', 'Session', 'Volume', 'GridSpec', 'OrbitalInfo', 'Appearance',
-  'set_compute', 'get_appearance', 'render_png', 'PegamoidError',
+  'set_compute', 'get_appearance', 'render_png', 'parse_camera', 'format_camera', 'PegamoidError',
 ]
 
 
@@ -929,20 +929,22 @@ class Volume(object):
 
 
 def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', size=(800, 600),
-               transparent=False, view='z', rotate=None, zoom=1.0, molecule=None, names=None,
+               transparent=False, view='z', rotate=None, zoom=1.0, camera=None, molecule=None, names=None,
                box=None, nodes=None, opacity=None, color_by=None, color_range=None,
                palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1), panel=False,
                appearance=None, use_settings=True):
   """Render an isosurface of a :class:`Volume` with the molecule to a PNG file (offscreen).
 
   - ``isovalue``: absolute contour value; ``sign``: 'both', '+' or '-' (signed
-    volumes; total densities, ELF and LOL show a single surface).
+    volumes; total and unpaired densities, ELF and LOL show a single surface).
   - ``component``: for complex volumes, 'auto' (constant-|ϕ| surface colored by
     phase, or flat-colored ± surfaces when a common phase factor exists),
     'abs', 're' or 'im'.
   - ``size``: image size (width, height) in pixels; ``transparent``: transparent background.
   - ``view``: viewing direction 'z', '-z', 'x', '-x', 'y', '-y';
     ``rotate``: (azimuth, elevation) in degrees applied afterwards; ``zoom``: zoom factor.
+  - ``camera``: full camera specification overriding ``view`` (string as copied by
+    "View > Copy camera", dict, or 9-12 numbers; see :func:`parse_camera`).
   - ``molecule``: 'balls', 'sticks', 'nuclei' or 'none'; ``names``: show atom
     names; ``box``: show grid outline; ``nodes``: show nodal surface; ``opacity``: 0-1.
   - ``color_by``: color the surface by another :class:`Volume` (e.g. the ESP) or
@@ -954,6 +956,12 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
   - ``appearance``: an :class:`Appearance` (colors, material, lights...);
     by default the GUI saved settings (``use_settings``) or the defaults.
   """
+  cam_parsed = None
+  if (camera is not None):
+    try:
+      cam_parsed = parse_camera(camera)
+    except ValueError as e:
+      raise PegamoidError(str(e))
   app = appearance if (appearance is not None) else get_appearance(use_settings)
   cb = None
   if (color_by is not None):
@@ -975,8 +983,9 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
   return render_scene(
     volume.values, volume.grid, volume.centers, str(filepath), isovalue=float(isovalue), sign=sign,
     signed=volume.signed, component=component, appearance=app, size=size, transparent=transparent,
-    view=view, rotate=rotate, zoom=zoom, molecule=molecule, names=names, box=box, nodes=nodes,
-    opacity=opacity, color_by=cb, color_range=color_range, palette=palette, invert_palette=invert_palette,
-    cells=cells, pbc=volume.pbc, lattice=volume.lattice, unique_shape=volume.unique_shape,
-    orb_type=volume.orb_type, panel=panel_txt, has_basis=volume.has_basis,
+    view=view, rotate=rotate, zoom=zoom, camera=cam_parsed, molecule=molecule, names=names,
+    box=box, nodes=nodes, opacity=opacity, color_by=cb, color_range=color_range, palette=palette,
+    invert_palette=invert_palette, cells=cells, pbc=volume.pbc, lattice=volume.lattice,
+    unique_shape=volume.unique_shape, orb_type=volume.orb_type, panel=panel_txt,
+    has_basis=volume.has_basis,
   )

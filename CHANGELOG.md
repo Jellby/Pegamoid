@@ -16,6 +16,7 @@ New features:
 * Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation
 * Click on atoms to toggle their label
 * Axis orientation widget (Shift+X to toggle)
+* Copy and paste camera views via clipboard, `--camera` CLI option, and `camera` argument in `render_png`
 * Specify image size when saving as PNG
 * Command-line export of cube files and PNG images without the GUI (`--cube`, `--png`, `--list`)
 * Qt-free Python API (`pegamoid.api`) for loading files, computing orbitals, densities, ESP, Laplacian, ELF, LOL and QTAIM data, and writing cube files and PNG images from scripts

@@ -159,6 +159,7 @@ class ScrollMessageBox(QDialog):
              <p><b>P</b>: Toggle orthographic projection</p>
              <p><b>R</b>: Fit the view to the scene</p>
              <p><b>Shift+R</b>: Reset camera to default position</p>
+             <p><b>Ctrl+Shift+C</b>/<b>Ctrl+Shift+V</b>: Copy/paste camera view (also accepted by <code>--camera</code>)</p>
              <p><b>Shift+I</b>: Configure scene lights</p>
              <p><b>Shift+M</b>: Toggle visibility of atoms without basis functions</p>
              <p><b>Shift+A</b>: Toggle antialiasing to reduce image pixelation</p>

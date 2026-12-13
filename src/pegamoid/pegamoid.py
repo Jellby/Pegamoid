@@ -29,7 +29,7 @@ from pegamoid.gridspec import default_box, box_grid_shape
 from pegamoid.render import (
   resolve_fonts, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
   fill_continuous_lut, build_molecule_actors, set_molecule_mappers, IsosurfacePipeline,
-  make_surface_actor, make_nodes_actor,
+  make_surface_actor, make_nodes_actor, format_camera, apply_camera_to_vtk,
 )
 from pegamoid.functions import (
   background_color, qt_to_py, qt_to_bool, wrap_list, parse_size,
@@ -542,6 +542,8 @@ class MainWindow(QMainWindow):
     self.orthographicAction.triggered.connect(self.orthographic)
     self.fitViewAction.triggered.connect(self.reset_camera)
     self.resetCameraAction.triggered.connect(partial(self.reset_camera, True))
+    self.copyCameraAction.triggered.connect(self.copy_camera)
+    self.pasteCameraAction.triggered.connect(self.paste_camera)
     self.LightsAction.triggered.connect(self.config_lights)
     self.hideMMAction.triggered.connect(self.toggleMM)
     self.BGColorAction.triggered.connect(self.config_bgcolor)
@@ -5790,6 +5792,42 @@ class MainWindow(QMainWindow):
     self.ren.ResetCamera()
     self.set_scale()
     self.vtk_update()
+
+  def copy_camera(self):
+    if (self.ren is None):
+      return None
+    cam_str = format_camera(self.ren.GetActiveCamera())
+    cb = QApplication.clipboard()
+    if (cb is not None):
+      cb.setText(cam_str)
+    self.setStatus('Camera view copied to clipboard.', force=True)
+    return cam_str
+
+  def paste_camera(self, text=None):
+    if (self.ren is None):
+      return False
+    if (not isinstance(text, str)):
+      cb = QApplication.clipboard()
+      text = cb.text() if (cb is not None) else ''
+    text = str(text or '').strip()
+    if (not text):
+      self.show_error('Clipboard does not contain a camera view.')
+      return False
+    try:
+      cam_dict = apply_camera_to_vtk(
+        self.ren.GetActiveCamera(), text,
+        default_orthographic=bool(self.orthographicAction.isChecked()),
+      )
+    except ValueError as e:
+      self.show_error('Invalid camera view in clipboard:\n{0}'.format(e))
+      return False
+    self.orthographicAction.blockSignals(True)
+    self.orthographicAction.setChecked(bool(cam_dict['orthographic']))
+    self.orthographicAction.blockSignals(False)
+    self.set_scale()
+    self.vtk_update()
+    self.setStatus('Camera view applied.', force=True)
+    return True
 
   def toggleMM(self, value):
     show_nb = not (value or (self.moleculeButton.currentIndex() in (2, 4)))

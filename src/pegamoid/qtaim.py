@@ -42,6 +42,7 @@ from pegamoid.vtk_tools import (
   get_input_type, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
   clone_translated_actors, set_actor_group_visibility, vtkPeriodicGradientNormalsFilter,
 )
+from pegamoid.render import format_camera, apply_camera_to_vtk
 from pegamoid.widgets import SimpleVTK, ScrollMessageBox
 from pegamoid.dialogs import TakeScreenshot
 
@@ -2882,6 +2883,8 @@ class QTAIMWindow(QMainWindow):
     self.orthographicAction.triggered.connect(self._toggle_orthographic)
     self.fitViewAction.triggered.connect(partial(self.reset_camera, False, False))
     self.resetCameraAction.triggered.connect(self._on_reset_camera_action)
+    self.copyCameraAction.triggered.connect(self.copy_camera)
+    self.pasteCameraAction.triggered.connect(self.paste_camera)
     self.antialiasAction.triggered.connect(self._toggle_antialias)
     self.axisWidgetAction.triggered.connect(self._toggle_axis_widget)
     self.helpAction.triggered.connect(self.show_help)
@@ -4246,6 +4249,41 @@ class QTAIMWindow(QMainWindow):
         cam.SetViewUp(0.0, 1.0, 0.0)
     self.ren.ResetCamera()
     self.vtk_update()
+
+  def copy_camera(self):
+    if (self.ren is None):
+      return None
+    cam_str = format_camera(self.ren.GetActiveCamera())
+    cb = QApplication.clipboard()
+    if (cb is not None):
+      cb.setText(cam_str)
+    self.setStatus('Camera view copied to clipboard.', force=True)
+    return cam_str
+
+  def paste_camera(self, text=None):
+    if (self.ren is None):
+      return False
+    if (not isinstance(text, str)):
+      cb = QApplication.clipboard()
+      text = cb.text() if (cb is not None) else ''
+    text = str(text or '').strip()
+    if (not text):
+      self.show_error('Clipboard does not contain a camera view.')
+      return False
+    try:
+      cam_dict = apply_camera_to_vtk(
+        self.ren.GetActiveCamera(), text,
+        default_orthographic=bool(self.orthographicAction.isChecked()),
+      )
+    except ValueError as e:
+      self.show_error('Invalid camera view in clipboard:\n{0}'.format(e))
+      return False
+    self.orthographicAction.blockSignals(True)
+    self.orthographicAction.setChecked(bool(cam_dict['orthographic']))
+    self.orthographicAction.blockSignals(False)
+    self.vtk_update()
+    self.setStatus('Camera view applied.', force=True)
+    return True
 
   def _toggle_antialias(self, checked):
     if (self.ren is None):
@@ -6453,6 +6491,8 @@ class QTAIMWindow(QMainWindow):
       &nbsp;&nbsp;• <b>Set in main view</b> (or <b>File → Set as main molecule</b>): Uses the currently displayed QTAIM critical points, paths, and basin boundaries as the <i>QTAIM</i> molecule representation in the main window.</p>
       <p><b>Gradient Lines</b>:<br>
       &nbsp;&nbsp;• <b>Gradient</b> (<b>Ctrl+G</b>): Displays ∇ρ stream lines (<i>Down</i> <b>Ctrl+Shift+D</b>, <i>Both</i> <b>Ctrl+Shift+B</b>, <i>Up</i> <b>Ctrl+Shift+U</b>), with seed density and RK45 integration parameters controlled by <b>Accuracy</b>.</p>
+      <p><b>Camera View</b>:<br>
+      &nbsp;&nbsp;• <b>Copy / Paste camera</b> (<b>Ctrl+Shift+C</b> / <b>Ctrl+Shift+V</b>): Copies or applies the exact camera view via the clipboard (interchangeable with the main window and the <code>--camera</code> CLI option).</p>
       '''
       self.helpDialog = ScrollMessageBox(self, title='Electron Density Analysis Help', html=html, min_size=(540, 420))
     self.helpDialog.show()

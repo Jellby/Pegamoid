@@ -5,7 +5,10 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+import json
+import math
 import os
+import re
 import numpy as np
 
 from pegamoid.functions import def_background_color, qt_to_py, qt_to_bool, common_phase, classify_common_phase
@@ -102,6 +105,259 @@ def light_pos(elevation, azimuth):
   e = np.deg2rad(elevation)
   a = np.deg2rad(azimuth)
   return [np.cos(e)*np.sin(a), np.sin(e), np.cos(e)*np.cos(a)]
+
+
+def _fmt_cam_float(val):
+  f = float(val)
+  if (abs(f) < 1e-14):
+    f = 0.0
+  return '{0:.8g}'.format(f)
+
+
+def camera_to_dict(cam):
+  """Extract camera parameters from a ``vtk.vtkCamera`` as a plain dictionary."""
+  return {
+    'position': tuple(float(v) for v in cam.GetPosition()),
+    'focal_point': tuple(float(v) for v in cam.GetFocalPoint()),
+    'view_up': tuple(float(v) for v in cam.GetViewUp()),
+    'parallel_scale': float(cam.GetParallelScale()),
+    'view_angle': float(cam.GetViewAngle()),
+    'orthographic': bool(cam.GetParallelProjection()),
+  }
+
+
+def parse_camera(spec):
+  """Parse a camera specification (string, dict, or ``vtk.vtkCamera``) into a normalized dict.
+
+  Accepted string forms:
+  - ``pos=px,py,pz:focal=fx,fy,fz:up=ux,uy,uz:scale=s:angle=a:proj=persp|ortho``
+    (separators ``:``, ``;`` or whitespace; omitted fields keep defaults)
+  - 9 to 12 comma/semicolon/whitespace-separated numbers:
+    ``px,py,pz, fx,fy,fz, ux,uy,uz[, scale[, angle[, ortho]]]``
+  - JSON object with ``position``/``pos``, ``focal_point``/``focal``, ``view_up``/``up``,
+    ``parallel_scale``/``scale``, ``view_angle``/``angle``, ``orthographic``/``proj``.
+  """
+  if (spec is None):
+    raise ValueError('Empty camera specification')
+  if hasattr(spec, 'GetPosition') and hasattr(spec, 'GetFocalPoint'):
+    raw = camera_to_dict(spec)
+  elif isinstance(spec, dict):
+    raw = dict(spec)
+  elif isinstance(spec, (list, tuple, np.ndarray)):
+    vals = [float(x) for x in np.asarray(spec, dtype=np.float64).reshape(-1)]
+    if (len(vals) not in (9, 10, 11, 12)):
+      raise ValueError('Camera sequence must have 9 to 12 numbers (got {0})'.format(len(vals)))
+    raw = {
+      'position': vals[0:3],
+      'focal_point': vals[3:6],
+      'view_up': vals[6:9],
+    }
+    if (len(vals) >= 10):
+      raw['parallel_scale'] = vals[9]
+    if (len(vals) >= 11):
+      raw['view_angle'] = vals[10]
+    if (len(vals) >= 12):
+      if (vals[11] not in (0.0, 1.0)):
+        raise ValueError('Positional orthographic flag must be 0 or 1 (got {0})'.format(vals[11]))
+      raw['orthographic'] = bool(int(vals[11]))
+  elif isinstance(spec, str):
+    txt = spec.strip()
+    if txt.startswith('--camera'):
+      txt = txt[len('--camera'):].lstrip()
+      if txt.startswith('='):
+        txt = txt[1:].lstrip()
+    if (len(txt) >= 2) and (txt[0] == txt[-1]) and (txt[0] in ("'", '"')):
+      txt = txt[1:-1].strip()
+    if (not txt):
+      raise ValueError('Empty camera specification')
+    if txt.startswith('{'):
+      try:
+        obj = json.loads(txt)
+      except Exception as e:
+        raise ValueError('Invalid camera JSON: {0}'.format(e))
+      if (not isinstance(obj, dict)):
+        raise ValueError('Camera JSON must be an object')
+      raw = obj
+    elif ('=' in txt):
+      raw = {}
+      for tok in re.split(r'[:;\s]+', txt):
+        if (not tok):
+          continue
+        if ('=' not in tok):
+          raise ValueError('Invalid camera token {0!r} (expected key=value)'.format(tok))
+        k, v = tok.split('=', 1)
+        raw[k.strip()] = v.strip()
+    else:
+      parts = [p for p in re.split(r'[,:;\s]+', txt) if p]
+      try:
+        vals = [float(p) for p in parts]
+      except ValueError:
+        raise ValueError('Invalid numeric camera specification: {0!r}'.format(spec))
+      return parse_camera(vals)
+  else:
+    raise ValueError('Unsupported camera specification type: {0}'.format(type(spec).__name__))
+
+  def _vec3(val, name):
+    if isinstance(val, str):
+      parts = [p for p in re.split(r'[,\s]+', val.strip()) if p]
+      if (len(parts) != 3):
+        raise ValueError('Camera {0} requires 3 numbers (got {1!r})'.format(name, val))
+      try:
+        arr = np.array([float(p) for p in parts], dtype=np.float64)
+      except ValueError:
+        raise ValueError('Invalid camera {0}: {1!r}'.format(name, val))
+    else:
+      try:
+        arr = np.asarray(val, dtype=np.float64).reshape(-1)
+      except Exception:
+        raise ValueError('Invalid camera {0}: {1!r}'.format(name, val))
+      if (arr.size != 3):
+        raise ValueError('Camera {0} requires 3 numbers (got {1})'.format(name, arr.size))
+    if (not np.all(np.isfinite(arr))):
+      raise ValueError('Camera {0} must be finite'.format(name))
+    return (float(arr[0]), float(arr[1]), float(arr[2]))
+
+  def _scalar(val, name):
+    try:
+      f = float(val)
+    except (TypeError, ValueError):
+      raise ValueError('Invalid camera {0}: {1!r}'.format(name, val))
+    if (not math.isfinite(f)):
+      raise ValueError('Camera {0} must be finite'.format(name))
+    return f
+
+  def _parse_ortho(val, is_proj_key=False):
+    if isinstance(val, (bool, np.bool_)):
+      return bool(val)
+    if isinstance(val, (int, float, np.integer, np.floating)) and (not is_proj_key):
+      if (float(val) in (0.0, 1.0)):
+        return bool(int(val))
+    s = str(val).strip().lower()
+    if is_proj_key:
+      if (s in ('ortho', 'orthographic', 'parallel')):
+        return True
+      if (s in ('persp', 'perspective')):
+        return False
+      raise ValueError("Camera projection must be 'persp' or 'ortho' (got {0!r})".format(val))
+    if (s in ('1', 'true', 'yes', 'on', 'ortho', 'orthographic', 'parallel')):
+      return True
+    if (s in ('0', 'false', 'no', 'off', 'persp', 'perspective')):
+      return False
+    raise ValueError('Invalid camera orthographic flag: {0!r}'.format(val))
+
+  pos = None
+  focal = (0.0, 0.0, 0.0)
+  up = None
+  pscale = None
+  vangle = 30.0
+  ortho = None
+
+  for k_raw, v in raw.items():
+    k = str(k_raw).strip().lower().replace('-', '_')
+    if (v is None):
+      continue
+    if (k in ('pos', 'position')):
+      pos = _vec3(v, 'position')
+    elif (k in ('focal', 'focal_point', 'focus')):
+      focal = _vec3(v, 'focal_point')
+    elif (k in ('up', 'view_up')):
+      up = _vec3(v, 'view_up')
+    elif (k in ('scale', 'parallel_scale')):
+      pscale = _scalar(v, 'parallel_scale')
+    elif (k in ('angle', 'view_angle', 'fov')):
+      vangle = _scalar(v, 'view_angle')
+    elif (k in ('proj', 'projection')):
+      ortho = _parse_ortho(v, is_proj_key=True)
+    elif (k in ('ortho', 'orthographic', 'parallel_projection')):
+      ortho = _parse_ortho(v, is_proj_key=False)
+    else:
+      raise ValueError('Unknown camera parameter {0!r}'.format(k_raw))
+
+  if (pos is None):
+    raise ValueError("Camera specification requires 'pos' (position)")
+
+  view_vec = np.asarray(pos, dtype=np.float64) - np.asarray(focal, dtype=np.float64)
+  dist = float(np.linalg.norm(view_vec))
+  if (dist <= 1e-12):
+    raise ValueError('Camera position and focal point cannot coincide')
+
+  if (up is None):
+    cand = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    if (float(np.linalg.norm(np.cross(view_vec, cand))) <= 1e-6 * dist):
+      cand = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    up = (float(cand[0]), float(cand[1]), float(cand[2]))
+  else:
+    up_arr = np.asarray(up, dtype=np.float64)
+    up_norm = float(np.linalg.norm(up_arr))
+    if (up_norm <= 1e-12) or (float(np.linalg.norm(np.cross(view_vec, up_arr))) <= 1e-10 * dist * up_norm):
+      raise ValueError('Camera up vector cannot be zero or parallel to the viewing direction')
+    up_unit = up_arr / up_norm
+    up = (float(up_unit[0]), float(up_unit[1]), float(up_unit[2]))
+
+  if (pscale is not None) and (pscale <= 0.0):
+    raise ValueError('Camera parallel scale must be positive (got {0})'.format(pscale))
+  if not (0.0 < vangle < 180.0):
+    raise ValueError('Camera view angle must be between 0 and 180 degrees (got {0})'.format(vangle))
+
+  return {
+    'position': pos,
+    'focal_point': focal,
+    'view_up': up,
+    'parallel_scale': pscale,
+    'view_angle': vangle,
+    'orthographic': ortho,
+  }
+
+
+def format_camera(cam):
+  """Serialize a ``vtk.vtkCamera`` or camera dict/string into a compact CLI-ready string."""
+  d = parse_camera(cam)
+  pos = d['position']
+  fp = d['focal_point']
+  up = d['view_up']
+  vang = d['view_angle'] if (d['view_angle'] is not None) else 30.0
+  pscale = d['parallel_scale']
+  if (pscale is None):
+    dist = float(np.linalg.norm(np.asarray(pos, dtype=np.float64) - np.asarray(fp, dtype=np.float64)))
+    pscale = dist * math.tan(math.radians(0.5 * float(vang)))
+  proj = 'ortho' if bool(d['orthographic']) else 'persp'
+  return 'pos={0}:focal={1}:up={2}:scale={3}:angle={4}:proj={5}'.format(
+    ','.join(_fmt_cam_float(v) for v in pos),
+    ','.join(_fmt_cam_float(v) for v in fp),
+    ','.join(_fmt_cam_float(v) for v in up),
+    _fmt_cam_float(pscale),
+    _fmt_cam_float(vang),
+    proj,
+  )
+
+
+def apply_camera_to_vtk(vtk_cam, cam_spec, default_orthographic=None):
+  """Apply a parsed or string camera specification to ``vtk_cam`` and return the resolved dict."""
+  d = parse_camera(cam_spec)
+  pos = d['position']
+  fp = d['focal_point']
+  up = d['view_up']
+  vang = float(d['view_angle'] if (d['view_angle'] is not None) else 30.0)
+  ortho = d['orthographic']
+  if (ortho is None):
+    ortho = bool(default_orthographic) if (default_orthographic is not None) else bool(vtk_cam.GetParallelProjection())
+  pscale = d['parallel_scale']
+  if (pscale is None):
+    dist = float(np.linalg.norm(np.asarray(pos, dtype=np.float64) - np.asarray(fp, dtype=np.float64)))
+    pscale = dist * math.tan(math.radians(0.5 * vang))
+
+  vtk_cam.SetFocalPoint(*fp)
+  vtk_cam.SetPosition(*pos)
+  vtk_cam.SetViewUp(*up)
+  vtk_cam.OrthogonalizeViewUp()
+  vtk_cam.SetViewAngle(vang)
+  vtk_cam.SetParallelScale(float(pscale))
+  if ortho:
+    vtk_cam.ParallelProjectionOn()
+  else:
+    vtk_cam.ParallelProjectionOff()
+  d = dict(d, orthographic=bool(ortho), parallel_scale=float(pscale), view_angle=vang)
+  return d
 
 
 DEFAULT_LIGHTS = (
@@ -676,7 +932,7 @@ def transparent_image(white_background, black_background):
 
 def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', signed=True, component='auto',
                  appearance=None, size=(800, 600), transparent=False, view='z', rotate=None, zoom=1.0,
-                 molecule=None, names=None, box=None, nodes=None, opacity=None, color_by=None,
+                 camera=None, molecule=None, names=None, box=None, nodes=None, opacity=None, color_by=None,
                  color_range=None, palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1),
                  pbc=(False, False, False), lattice=None, unique_shape=None, orb_type='?', panel=None,
                  has_basis=None):
@@ -853,21 +1109,30 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
 
   # Camera
   cam = ren.GetActiveCamera()
-  direction, up = _VIEWS.get(str(view), _VIEWS['z'])
-  cam.SetFocalPoint(0, 0, 0)
-  cam.SetPosition(*direction)
-  cam.SetViewUp(*up)
-  ren.ResetCamera()
-  if rotate:
-    cam.Azimuth(float(rotate[0]))
-    cam.Elevation(float(rotate[1]))
-    cam.OrthogonalizeViewUp()
+  if (camera is not None):
+    apply_camera_to_vtk(cam, camera, default_orthographic=app.orthographic)
+    if rotate:
+      cam.Azimuth(float(rotate[0]))
+      cam.Elevation(float(rotate[1]))
+      cam.OrthogonalizeViewUp()
+    if (zoom is not None) and (float(zoom) != 1.0):
+      cam.Zoom(float(zoom))
+  else:
+    direction, up = _VIEWS.get(str(view), _VIEWS['z'])
+    cam.SetFocalPoint(0, 0, 0)
+    cam.SetPosition(*direction)
+    cam.SetViewUp(*up)
     ren.ResetCamera()
-  if app.orthographic:
-    cam.ParallelProjectionOn()
-    ren.ResetCamera()
-  if (zoom is not None) and (float(zoom) != 1.0):
-    cam.Zoom(float(zoom))
+    if rotate:
+      cam.Azimuth(float(rotate[0]))
+      cam.Elevation(float(rotate[1]))
+      cam.OrthogonalizeViewUp()
+      ren.ResetCamera()
+    if app.orthographic:
+      cam.ParallelProjectionOn()
+      ren.ResetCamera()
+    if (zoom is not None) and (float(zoom) != 1.0):
+      cam.Zoom(float(zoom))
 
   rw = _offscreen_render_window()
   rw.SetOffScreenRendering(1)

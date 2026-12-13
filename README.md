@@ -175,6 +175,11 @@ of the following elements can be toggled:
 
 * Axis orientation widget.
 
+Camera views (position, focal point, orientation, scale and projection) can be
+copied and pasted between windows via the clipboard (`View > Copy camera` /
+`Paste camera`) or passed directly to the command-line `--camera` option and
+Python API.
+
 Finally, the type of orbital (inactive, active...) can be changed and the
 orbitals saved in the following formats usable in the (Open)Molcas programs:
 
@@ -262,6 +267,7 @@ command line (see `pegamoid --help` for all options):
     pegamoid --set "State (SO)" --root 1 --orbital 46 --png bio.png BiO.rassi.h5
     pegamoid --set Transition --root 1,2 --orbital conditional-particle --atoms 1,2 --cube cond_p.cube formaldehyde.rassi.h5
     pegamoid --orbital 1 --cell-shift -0.5,0,-0.2 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea
+    pegamoid --camera pos=12,-8,10:focal=0,0,0:up=0,0,1:scale=5:angle=30:proj=persp --png view.png uracil.rasscf.h5
 
 `--orbital` accepts orbital numbers, ranges and lists, `homo`/`lumo` (with
 offsets like `homo-1`), and `density`, `unpaired`, `spin`, `difference`,

@@ -145,8 +145,9 @@ or OSMesa support), with the same look as the GUI.
 | `size` | `(800, 600)` | Image size in pixels |
 | `transparent` | `False` | Transparent background |
 | `view` | `'z'` | Viewing direction: `'x'`, `'y'`, `'z'`, `'-x'`, `'-y'`, `'-z'` |
-| `rotate` | `None` | `(azimuth, elevation)` rotation in degrees after `view` |
+| `rotate` | `None` | `(azimuth, elevation)` rotation in degrees after `view` (or `camera`) |
 | `zoom` | `1.0` | Zoom factor |
+| `camera` | `None` | Full camera pose overriding `view` (string as copied by `View > Copy camera`, dict, or 9–12 numbers; parsed/formatted via `pg.parse_camera` and `pg.format_camera`) |
 | `molecule` | settings | `'balls'`, `'sticks'`, `'nuclei'` or `'none'` |
 | `names`, `box`, `nodes` | settings | Atom names, grid outline, nodal surface |
 | `opacity` | settings | Surface opacity |
@@ -168,6 +169,7 @@ u.orbital(1).render_png('urea.png', isovalue=0.1, cells=(2, 2, 1))
 s = pg.load('samples/uracil.rasscf.h5').select('State', 1)
 g = s.grid(points=60)
 s.density(g).render_png('esp.png', isovalue=0.002, color_by=s.esp(g), transparent=True)
+s.orbital('homo', g).render_png('cam.png', camera='pos=12,-8,10:focal=0,0,0:up=0,0,1:scale=5:angle=30:proj=persp')
 ```
 
 ### Appearance

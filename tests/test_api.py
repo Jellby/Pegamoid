@@ -664,3 +664,94 @@ def test_unpaired_density(tmp_path):
   phi_h = s_rhf.orbital(19, g_bs).values
   phi_l = s_rhf.orbital(20, g_bs).values
   assert np.allclose(v_bs.values, w_exact * (phi_h ** 2 + phi_l ** 2), atol=1e-12)
+
+
+def test_camera_parse_format_and_render(tmp_path, can_render):
+  from pegamoid.vtk_tools import vtk, numpy_support
+  from pegamoid.render import apply_camera_to_vtk
+
+  # 1) Parsing & formatting round-trip across supported formats
+  vc = vtk.vtkCamera()
+  vc.SetPosition(12.345, -6.789, 10.25)
+  vc.SetFocalPoint(0.25, -0.5, 1.0)
+  vc.SetViewUp(0.1, 0.95, 0.3)
+  vc.OrthogonalizeViewUp()
+  vc.SetParallelScale(4.875)
+  vc.SetViewAngle(27.5)
+  vc.ParallelProjectionOn()
+
+  s_canon = pg.format_camera(vc)
+  assert s_canon.startswith('pos=') and ':proj=ortho' in s_canon
+  d_rt = pg.parse_camera(s_canon)
+  assert d_rt['orthographic'] is True
+  assert np.allclose(d_rt['position'], vc.GetPosition(), rtol=1e-6)
+  assert np.allclose(d_rt['focal_point'], vc.GetFocalPoint(), rtol=1e-6)
+  assert np.allclose(d_rt['view_up'], vc.GetViewUp(), rtol=1e-6)
+  assert abs(d_rt['parallel_scale'] - 4.875) < 1e-6
+  assert abs(d_rt['view_angle'] - 27.5) < 1e-6
+
+  # Alternate input styles: --camera= prefix, semicolons, JSON, dict, positional 9 & 12 numbers
+  assert pg.parse_camera('--camera="' + s_canon + '"')['orthographic'] is True
+  assert pg.parse_camera('pos=0,0,15; focal=0,0,0; proj=persp')['orthographic'] is False
+  assert pg.parse_camera('{"pos": [0, 12, 0], "focal": [0, 0, 0], "ortho": true}')['orthographic'] is True
+  d_pos = pg.parse_camera('-10,0,5, 0,0,0, 0,1,0, 5.5, 32, 1')
+  assert d_pos['position'] == (-10.0, 0.0, 5.0) and d_pos['orthographic'] is True
+
+  vc2 = vtk.vtkCamera()
+  apply_camera_to_vtk(vc2, s_canon)
+  assert bool(vc2.GetParallelProjection()) is True
+  assert np.allclose(vc2.GetPosition(), vc.GetPosition(), rtol=1e-6)
+
+  # Validation errors
+  for bad in (
+    '',
+    'pos=1,2',
+    'pos=1,1,1:focal=1,1,1',
+    'pos=0,0,10:up=0,0,5',
+    'pos=0,0,10:scale=-2',
+    'pos=0,0,10:angle=185',
+    'pos=0,0,10:unknown=1',
+    '1,2,3,4,5',
+  ):
+    with pytest.raises(ValueError):
+      pg.parse_camera(bad)
+
+  # 2) Offscreen rendering: camera string reproduces non-default view and orthographic projection
+  s = pg.load(sample('formaldehyde.rassi.h5'), use_settings=False)
+  v = s.orbital(s.homo(), s.grid(points=16))
+  fn_z = tmp_path / 'z.png'
+  fn_cam_p = tmp_path / 'cam_p.png'
+  fn_cam_o = tmp_path / 'cam_o.png'
+
+  v.render_png(str(fn_z), size=(120, 90), use_settings=False)
+  v.render_png(
+    str(fn_cam_p), size=(120, 90), use_settings=False,
+    camera='pos=14.0,-9.5,11.0:focal=0,0,0:up=0.2,0.9,0.38729833:scale=4.8:angle=30:proj=persp',
+  )
+  v.render_png(
+    str(fn_cam_o), size=(120, 90), use_settings=False,
+    camera='pos=14.0,-9.5,11.0:focal=0,0,0:up=0.2,0.9,0.38729833:scale=4.8:angle=30:proj=ortho',
+  )
+
+  def _read_rgb(p):
+    rd = vtk.vtkPNGReader()
+    rd.SetFileName(str(p))
+    rd.Update()
+    return numpy_support.vtk_to_numpy(rd.GetOutput().GetPointData().GetScalars()).copy()
+
+  img_z = _read_rgb(fn_z)
+  img_p = _read_rgb(fn_cam_p)
+  img_o = _read_rgb(fn_cam_o)
+  assert not np.array_equal(img_z, img_p)
+  assert not np.array_equal(img_p, img_o)
+
+  # Round-tripping the same camera string yields an identical image
+  fn_cam_o2 = tmp_path / 'cam_o2.png'
+  v.render_png(
+    str(fn_cam_o2), size=(120, 90), use_settings=False,
+    camera=pg.format_camera('pos=14.0,-9.5,11.0:focal=0,0,0:up=0.2,0.9,0.38729833:scale=4.8:angle=30:proj=ortho'),
+  )
+  assert np.array_equal(img_o, _read_rgb(fn_cam_o2))
+
+  with pytest.raises(pg.PegamoidError):
+    v.render_png(str(fn_z), camera='pos=0,0,0:focal=0,0,0', use_settings=False)

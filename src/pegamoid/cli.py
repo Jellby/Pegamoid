@@ -92,6 +92,9 @@ def build_parser():
   ren.add_argument('--view', choices=('x', 'y', 'z', '-x', '-y', '-z'), default='z', help='viewing direction (default: z)')
   ren.add_argument('--rotate', metavar='AZ,EL', type=lambda t: _floats(t, 2, 'rotate'), help='rotate the view (degrees)')
   ren.add_argument('--zoom', type=float, default=1.0, metavar='F', help='zoom factor')
+  ren.add_argument('--camera', metavar='SPEC',
+                   help='camera pose overriding --view, e.g. as copied by "View > Copy camera" '
+                        '(pos=X,Y,Z:focal=X,Y,Z:up=X,Y,Z:scale=S:angle=A:proj=persp|ortho)')
   ren.add_argument('--molecule', choices=('balls', 'sticks', 'nuclei', 'none'), help='molecule representation')
   ren.add_argument('--names', action='store_true', default=None, help='show atom names')
   ren.add_argument('--box-outline', action='store_true', default=None, help='show the grid box')
@@ -205,7 +208,7 @@ def print_listing(session, out=None):
       o.index, '{0}{1}'.format(o.sym, '' if o.sym == 'z' else ''), o.energy, o.occupation, o.type, cplx, mark), file=out)
 
 
-_SIGNED_VALUE_OPTS = frozenset(('--cell-shift', '--color-range', '--rotate', '--view'))
+_SIGNED_VALUE_OPTS = frozenset(('--camera', '--cell-shift', '--color-range', '--rotate', '--view'))
 
 
 def _normalize_signed_argv(argv):
@@ -235,6 +238,7 @@ def run(argv=None):
   use_settings = not args.defaults
   log = (lambda *a: None) if args.quiet else (lambda *a: print(*a, file=sys.stderr))
   try:
+    cam_parsed = pg.parse_camera(args.camera) if (args.camera is not None) else None
     summary = pg.set_compute(backend=args.backend, threads=args.threads, use_settings=use_settings)
     pg._COMPUTE_SET = True
     log('Compute: {0}'.format(summary))
@@ -272,9 +276,9 @@ def run(argv=None):
         vol.render_png(
           fn, isovalue=args.isovalue, sign=args.sign, component=args.component, size=args.size,
           transparent=args.transparent, view=args.view, rotate=args.rotate, zoom=args.zoom,
-          molecule=args.molecule, names=args.names, box=args.box_outline, nodes=args.nodes,
-          opacity=args.opacity, color_by=color, color_range=args.color_range, palette=args.palette,
-          cells=args.cells, panel=args.panel, use_settings=use_settings,
+          camera=cam_parsed, molecule=args.molecule, names=args.names, box=args.box_outline,
+          nodes=args.nodes, opacity=args.opacity, color_by=color, color_range=args.color_range,
+          palette=args.palette, cells=args.cells, panel=args.panel, use_settings=use_settings,
         )
         log('Wrote {0}'.format(fn))
   except (pg.PegamoidError, ValueError, FileNotFoundError, KeyError, IndexError) as e:

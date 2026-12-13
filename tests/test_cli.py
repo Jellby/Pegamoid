@@ -120,6 +120,30 @@ def test_unpaired_density_cli(tmp_path, capsys):
   assert 'not available' in capsys.readouterr().err
 
 
+def test_camera_cli(tmp_path, capsys, can_render):
+  h5 = sample('formaldehyde.rassi.h5')
+  fn_def = str(tmp_path / 'def.png')
+  fn_kv = str(tmp_path / 'kv.png')
+  fn_neg = str(tmp_path / 'neg.png')
+
+  assert run(['--png', fn_def, '--size', '120x90', '--points', '14', '--defaults', '-q', h5]) == 0
+  assert run([
+    '--camera', 'pos=12,-8,10:focal=0,0,0:up=0,0,1:scale=4.5:angle=30:proj=ortho',
+    '--png', fn_kv, '--size', '120x90', '--points', '14', '--defaults', '-q', h5,
+  ]) == 0
+  # Leading negative number in --camera without '=' (tests _SIGNED_VALUE_OPTS)
+  assert run([
+    '--camera', '-12,8,10,0,0,0,0,0,1,4.5,30,1',
+    '--png', fn_neg, '--size', '120x90', '--points', '14', '--defaults', '-q', h5,
+  ]) == 0
+  assert os.path.getsize(fn_kv) > 0 and os.path.getsize(fn_neg) > 0
+  with open(fn_def, 'rb') as f1, open(fn_kv, 'rb') as f2:
+    assert f1.read() != f2.read()
+
+  assert run(['--camera', 'pos=0,0,0:focal=0,0,0', '--png', fn_kv, '--defaults', '-q', h5]) == 1
+  assert 'coincide' in capsys.readouterr().err
+
+
 def test_wayland_wslg_and_opengl_guard(tmp_path, monkeypatch):
   class _FakeRW:
     def __init__(self, cls_name, ctx=None, ok=0):

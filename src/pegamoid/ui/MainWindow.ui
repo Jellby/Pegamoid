@@ -79,6 +79,8 @@
     <addaction name="orthographicAction"/>
     <addaction name="fitViewAction"/>
     <addaction name="resetCameraAction"/>
+    <addaction name="copyCameraAction"/>
+    <addaction name="pasteCameraAction"/>
     <addaction name="LightsAction"/>
     <addaction name="hideMMAction"/>
     <addaction name="BGColorAction"/>
@@ -1987,6 +1989,28 @@
    </property>
    <property name="shortcut">
     <string>Shift+R</string>
+   </property>
+  </action>
+  <action name="copyCameraAction">
+   <property name="text">
+    <string>&amp;Copy camera</string>
+   </property>
+   <property name="toolTip">
+    <string>Copy the current camera view to the clipboard (for pasting or --camera)</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Shift+C</string>
+   </property>
+  </action>
+  <action name="pasteCameraAction">
+   <property name="text">
+    <string>&amp;Paste camera</string>
+   </property>
+   <property name="toolTip">
+    <string>Apply a camera view from the clipboard</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Shift+V</string>
    </property>
   </action>
   <action name="LightsAction">
