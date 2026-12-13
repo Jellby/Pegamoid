@@ -4,7 +4,7 @@
 * Improved compatibility with PyQt6, PySide6, PySide2, and NumPy 2
 
 New features:
-* Input parsers for Gaussian `.fchk`/`.fch`, TREXIO (`.trexio`/`.h5`), AIMPAC `.wfn` and AIMAll `.wfx`, ORCA `orca_2json` `.json` (plus broader Molden dialect and h-shell support), binary OpenMolcas `.grid`, unformatted Gaussian `.cube`, XCrySDen `.xsf`, and VASP (`CHGCAR`, `ELFCAR`, `LOCPOT`) files
+* Input parsers for Gaussian `.fchk`/`.fch`, PySCF `.chk` (`scf`, `mcscf`, `tddft`), TREXIO (`.trexio`/`.h5`), AIMPAC `.wfn` and AIMAll `.wfx`, ORCA `orca_2json` `.json` (plus broader Molden dialect and h-shell support), binary OpenMolcas `.grid`, unformatted Gaussian `.cube`, XCrySDen `.xsf`, and VASP (`CHGCAR`, `ELFCAR`, `LOCPOT`) files
 * Electron density analysis window (Shift+D) with QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, and LOL
 * Electrostatic potential and difference ESP (as 3D isosurfaces), and continuous surface coloring of electron density isosurfaces by ESP or external grid files (`.cube`, `.grid`, `.lus`, `.xsf`, VASP)
 * Periodic cell shifting along lattice vectors (a, b, c) and multi-cell visualization (Na × Nb × Nc) for periodic grids (VASP and periodic `CRYSTAL`/`SLAB`/`POLYMER` `.xsf`), including inter-cell covalent bonds, periodic Ewald+FFT electrostatic potential and surface coloring, and periodic QTAIM density analysis

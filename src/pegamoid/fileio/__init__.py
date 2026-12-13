@@ -13,6 +13,7 @@ from pegamoid.fileio.base import (
   BaseStateProvider, BaseVolumeProvider,
 )
 from pegamoid.fileio.trexio import TREXIO_READER
+from pegamoid.fileio.pyscf import PYSCF_READER
 from pegamoid.fileio.hdf5 import HDF5_READER, HDF5_WRITER
 from pegamoid.fileio.fchk import FCHK_READER
 from pegamoid.fileio.molden import MOLDEN_READER, apply_single_molden_re_im_pairing
@@ -307,7 +308,7 @@ def get_save_dialog_filter(format_id, all_files_first=True):
 
 
 for _r in (
-  TREXIO_READER, HDF5_READER, FCHK_READER, MOLDEN_READER,
+  TREXIO_READER, PYSCF_READER, HDF5_READER, FCHK_READER, MOLDEN_READER,
   ORCA_JSON_READER, WFX_READER, WFN_READER, INPORB_READER,
   LUSCUS_READER, MOLCAS_GRID_READER, XSF_READER, VASP_READER, CUBE_READER,
 ):

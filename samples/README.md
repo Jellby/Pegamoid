@@ -85,6 +85,12 @@ Some of the features to pay attention to:
 * ``NiCO4.scf.h5``:
   Symmetry, ghost atoms, mixed Cartesian, spherical harmonics and contaminant functions.
 
+* ``nitroethene.tddft.chk``:
+  PySCF HDF5 checkpoint file (PBE0/def2-SVP RKS + TDDFT) with canonical
+  Kohn–Sham orbitals, excited-state difference densities, natural transition
+  orbitals, and conditional electron–hole densities between the vinyl and nitro
+  groups.
+
 * ``NO.rasscf.h5``:
   SA-CASSCF spin densities, with symmetry.
 

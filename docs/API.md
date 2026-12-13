@@ -29,8 +29,8 @@ All lengths are in bohr and all values in atomic units.
 Accepts the same 1–3 file combinations as the GUI:
 
 - a single file in any supported format (OpenMolcas HDF5, InpOrb overlays need
-  a basis, Molden, Gaussian fchk, WFN/WFX, ORCA JSON, TREXIO, cube, grid,
-  Luscus, XSF, VASP);
+  a basis, Molden, PySCF `.chk`, Gaussian fchk, WFN/WFX, ORCA JSON, TREXIO,
+  cube, grid, Luscus, XSF, VASP);
 - a basis file plus an orbital overlay, e.g. `pg.load('x.rasscf.h5', 'x.RasOrb')`;
 - a real/imaginary pair, e.g. `pg.load('x.Re.molden', 'x.Im.molden')`;
 - a basis file plus a real/imaginary InpOrb pair.

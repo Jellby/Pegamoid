@@ -399,3 +399,120 @@ def test_render_png(uracil, tmp_path, can_render):
   r.SetFileName(str(fn2))
   r.Update()
   assert r.GetOutput().GetNumberOfScalarComponents() == 4
+
+
+def test_pyscf_chk(tmp_path):
+  import json
+  import h5py
+
+  s = pg.load(sample('nitroethene.tddft.chk'), use_settings=False)
+  assert s.data.source.format_id == 'pyscf'
+  assert len(s.centers) == 8
+  assert set(s.sets) == {'AO', u'Löwdin AO', 'State', 'Difference', 'Transition'}
+  assert len(s.roots('State')) == 6  # 0: SCF MOs, 1: SCF, 2..5: TD 1..4
+  assert [r[0] for r in s.roots('Transition')] == [(1, 2), (1, 3), (1, 4), (1, 5)]
+
+  # MO orthonormality under analytical AO overlap
+  S_int = s.data._compute_analytical_overlap()
+  C_mo = np.array([o['coeff'] for o in s.data.MO])
+  assert np.allclose(C_mo @ S_int @ C_mo.T, np.eye(C_mo.shape[0]), atol=1e-12)
+
+  g65 = s.grid(points=65)
+  rho0 = s.density(g65)
+  assert np.isclose(s.data.total_occup, 38.0)
+  assert abs(float(np.sum(rho0.values)) * abs(np.linalg.det(g65.axes)) - 38.0) < 1.5
+
+  g = s.grid(points=28)
+  dv = abs(np.linalg.det(g.axes))
+
+  # Difference density (SCF -> TD 4) & attachment/detachment decomposition
+  s.select('Difference', (1, 5))
+  diff = s.density(g, 'difference').values
+  att = s.density(g, 'attachment').values
+  det = s.density(g, 'detachment').values
+  assert abs(float(np.sum(diff)) * dv) < 0.05
+  assert np.allclose(att + det, diff, atol=1e-12)
+
+  # Transition NTOs & conditional density partition between vinyl (C1,C2,H6-H8) and nitro (N3,O4,O5)
+  s.select('Transition', (1, 5), spin='particle')
+  nto_w_sum = sum(o.occupation for o in s.orbitals)
+  assert abs(nto_w_sum - 1.0) < 0.05
+  p_tot = s.density(g, 'particle').values
+  cp_vinyl = s.density(g, 'conditional_particle', atoms='1-2, 6-8').values
+  cp_nitro = s.density(g, 'conditional_particle', atoms='3-5').values
+  assert np.allclose(cp_vinyl + cp_nitro, p_tot, atol=1e-13)
+
+  # Synthetic UHF, CASSCF (ncore/ncas/casdm1), complex MOs, Cartesian shells & ECP/Ghost centers
+  with h5py.File(sample('nitroethene.tddft.chk'), 'r') as src:
+    mol_raw = src['mol'][()]
+    mol_dict = json.loads(mol_raw.decode('utf-8') if isinstance(mol_raw, bytes) else mol_raw)
+    c_scf = np.asarray(src['scf/mo_coeff'][()])
+    e_scf = np.asarray(src['scf/mo_energy'][()])
+    occ_scf = np.asarray(src['scf/mo_occ'][()])
+    etot_scf = float(src['scf/e_tot'][()])
+
+  # 1) CASSCF + SCF + complex rotation check
+  cas_chk = tmp_path / 'cas_test.chk'
+  ncore, ncas = 17, 4
+  casdm1 = np.array([
+    [1.92, 0.08, 0.00, 0.00],
+    [0.08, 1.86, 0.00, 0.00],
+    [0.00, 0.00, 0.14, -0.05],
+    [0.00, 0.00, -0.05, 0.08],
+  ])
+  occ_cas = np.zeros_like(occ_scf)
+  occ_cas[:ncore] = 2.0
+  occ_cas[ncore:ncore + ncas] = np.diag(casdm1)
+  with h5py.File(str(cas_chk), 'w') as f:
+    f['mol'] = json.dumps(mol_dict)
+    gs = f.create_group('scf')
+    gs['e_tot'] = etot_scf
+    gs['mo_coeff'] = c_scf
+    gs['mo_energy'] = e_scf
+    gs['mo_occ'] = occ_scf
+    gm = f.create_group('mcscf')
+    gm['e_tot'] = etot_scf - 0.085
+    gm['mo_coeff'] = c_scf
+    gm['mo_occ'] = occ_cas
+    gm['ncore'] = ncore
+    gm['ncas'] = ncas
+    gm['casdm1'] = casdm1
+
+  s_cas = pg.load(str(cas_chk), use_settings=False)
+  types = [o.type for o in s_cas.orbitals]
+  assert types[:ncore] == ['I'] * ncore
+  assert types[ncore:ncore + ncas] == ['2'] * ncas
+  assert types[ncore + ncas:] == ['S'] * (len(types) - ncore - ncas)
+  assert 'Difference' in s_cas.sets
+
+  # 2) UHF + ECP + Ghost + complex MO check
+  uhf_chk = tmp_path / 'uhf_ecp_cplx.chk'
+  ecp_dict = dict(mol_dict)
+  atm_mod = [list(row) for row in mol_dict['_atm']]
+  atom_mod = [[a[0], list(a[1])] for a in mol_dict['_atom']]
+  atm_mod[0][0] = 4   # ECP effective nuclear charge on atom 1 (Z=6, charge=4)
+  atm_mod[-1][0] = 0  # Ghost atom on last center (Z=0, charge=0)
+  atom_mod[-1][0] = 'Ghost-H'
+  ecp_dict['_atm'] = atm_mod
+  ecp_dict['_atom'] = atom_mod
+  u_rot = np.array([[np.cos(0.3), np.sin(0.3) * np.exp(0.6j)], [-np.sin(0.3) * np.exp(-0.6j), np.cos(0.3)]])
+  ca_cx = c_scf.astype(np.complex128)
+  ca_cx[:, [17, 18]] = ca_cx[:, [17, 18]] @ u_rot
+  cb_cx = c_scf.astype(np.complex128)
+  occ_a = np.where(occ_scf > 0.5, 1.0, 0.0)
+  occ_b = occ_a.copy()
+  occ_b[18] = 0.0  # Open-shell doublet
+  with h5py.File(str(uhf_chk), 'w') as f:
+    f['mol'] = json.dumps(ecp_dict)
+    gu = f.create_group('scf')
+    gu['e_tot'] = etot_scf
+    gu['mo_coeff'] = np.stack([ca_cx, cb_cx], axis=0)
+    gu['mo_energy'] = np.stack([e_scf, e_scf], axis=0)
+    gu['mo_occ'] = np.stack([occ_a, occ_b], axis=0)
+
+  s_uhf = pg.load(str(uhf_chk), use_settings=False)
+  assert (s_uhf.centers[0]['Z'], s_uhf.centers[0]['charge']) == (6, 4.0)
+  assert (s_uhf.centers[-1]['Z'], s_uhf.centers[-1]['charge']) == (0, 0.0)
+  assert s_uhf.spins == ['alpha', 'beta']
+  assert 'Spin' in s_uhf.sets
+  assert s_uhf.orbital(19, g).is_complex
