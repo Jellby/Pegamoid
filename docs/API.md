@@ -97,7 +97,7 @@ All these methods return a `Volume`; `grid` defaults to `s.grid()`.
 | Method | Description |
 | :--- | :--- |
 | `s.orbital(index, grid=None)` | Orbital (or stored volume for grid files); complex for complex orbitals |
-| `s.density(grid=None, kind='total', atoms=None)` | Density of the current selection; `kind` from `s.density_kinds()`: `'total'`, `'spin'`, `'difference'`, `'attachment'`, `'detachment'`, `'transition'`, `'hole'`, `'particle'`, `'unrelaxed'`, `'conditional_hole'`, `'conditional_particle'` (`atoms` gives the reference fragment for conditional densities, e.g. `'1-4, 7'`, `'C1, O2'`, `'C'`, or `[1, 2]`) |
+| `s.density(grid=None, kind='total', atoms=None)` | Density of the current selection; `kind` from `s.density_kinds()`: `'total'`, `'unpaired'` (non-linear Head-Gordon unpaired-electron density), `'spin'`, `'difference'`, `'attachment'`, `'detachment'`, `'transition'`, `'hole'`, `'particle'`, `'unrelaxed'`, `'conditional_hole'`, `'conditional_particle'` (`atoms` gives the reference fragment for conditional densities, e.g. `'1-4, 7'`, `'C1, O2'`, `'C'`, or `[1, 2]`) |
 | `s.esp(grid=None, source=None)` | Electrostatic potential of the state density (nuclei included) or difference ESP; FFT/Ewald on grid files (`source` from `s.esp_sources()`) |
 | `s.laplacian(grid=None)` | Laplacian of a state-specific density (numerical for grid files) |
 | `s.elf(grid=None)`, `s.lol(grid=None)` | 1-RDM electron localization function and localized orbital locator (gauge-invariant current-corrected for complex wavefunctions) |
@@ -140,7 +140,7 @@ or OSMesa support), with the same look as the GUI.
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `isovalue` | `0.05` | Contour value |
-| `sign` | `'both'` | `'both'`, `'+'` or `'-'` surfaces for signed volumes (total densities, ELF and LOL show one surface) |
+| `sign` | `'both'` | `'both'`, `'+'` or `'-'` surfaces for signed volumes (total and unpaired densities, ELF and LOL show one surface) |
 | `component` | `'auto'` | Complex volumes: `'auto'` (constant-\|ϕ\| surface colored by phase, or flat-colored ± surfaces with a common phase factor), `'abs'`, `'re'`, `'im'` |
 | `size` | `(800, 600)` | Image size in pixels |
 | `transparent` | `False` | Transparent background |

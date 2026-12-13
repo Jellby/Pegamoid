@@ -109,7 +109,7 @@ _COMPUTE_SET = False
 
 # Orbital-list codes used by the GUI for density-like volumes
 _DENSITY_KINDS = (
-  'total', 'spin', 'difference', 'attachment', 'detachment',
+  'total', 'unpaired', 'spin', 'difference', 'attachment', 'detachment',
   'transition', 'hole', 'particle', 'unrelaxed',
   'conditional_hole', 'conditional_particle',
 )
@@ -566,13 +566,13 @@ class Session(object):
   def density(self, grid=None, kind='total', atoms=None):
     """Density volume for the current selection.
 
-    ``kind``: 'total' (state density), 'spin' (spin density; for 'Spin'
-    sets the selected spin density), 'difference', 'attachment',
-    'detachment' (difference sets), 'transition', 'hole', 'particle',
-    'unrelaxed', 'conditional_hole', 'conditional_particle' (transition and
-    WFA NTO sets). For conditional densities, ``atoms`` specifies the
-    1-based reference atom fragment (e.g. ``'1-4, 7'``, ``'C1, O2'``,
-    ``'C'``, or ``[1, 2, 3, 4]``).
+    ``kind``: 'total' (state density), 'unpaired' (non-linear Head-Gordon
+    unpaired-electron density), 'spin' (spin density; for 'Spin' sets the
+    selected spin density), 'difference', 'attachment', 'detachment'
+    (difference sets), 'transition', 'hole', 'particle', 'unrelaxed',
+    'conditional_hole', 'conditional_particle' (transition and WFA NTO sets).
+    For conditional densities, ``atoms`` specifies the 1-based reference atom
+    fragment (e.g. ``'1-4, 7'``, ``'C1, O2'``, ``'C'``, or ``[1, 2, 3, 4]``).
     """
     if self.is_grid:
       raise PegamoidError('Grid files contain precomputed volumes, use orbital(index)')
@@ -601,11 +601,14 @@ class Session(object):
     data = self.data
     if is_cond:
       vals = data.dens(x, y, z, cond_kind=kind, cond_atoms=atom_indices)
+    elif (kind == 'unpaired'):
+      vals = data.dens(x, y, z, unpaired=True)
     else:
       mask, spin, trans = self._density_mask(kind)
       vals = data.dens(x, y, z, mask=mask, spin=spin, trans=trans)
     labels = {
-      'total': 'Density', 'spin': 'Spin density', 'difference': 'Difference density',
+      'total': 'Density', 'unpaired': 'Unpaired density',
+      'spin': 'Spin density', 'difference': 'Difference density',
       'attachment': 'Attachment density', 'detachment': 'Detachment density',
       'transition': 'Transition density', 'hole': 'Hole density', 'particle': 'Particle density',
       'unrelaxed': 'Unrelaxed diff. density',
@@ -613,7 +616,7 @@ class Session(object):
       'conditional_particle': 'Conditional particle density',
     }
     lbl = labels[kind]
-    signed = (kind != 'total')
+    signed = (kind not in ('total', 'unpaired'))
     if is_cond:
       extra = '{0} [atoms: {1}] ({2:.4f} electrons)'.format(
         lbl, format_atom_selection(atom_indices), float(getattr(data, 'total_occup', 0.0)),
@@ -633,9 +636,11 @@ class Session(object):
     if not any((o['occup'] != 0.0) for o in mo):
       return out
     if (base == 'State'):
-      is_spin = (not is_so) and any((o['occup'] < -1e-4) for o in mo)
+      is_spin = (not is_so) and (not bool(data.MO_b)) and any((o['occup'] < -1e-4) for o in mo)
       if (not is_spin):
         out.append('total')
+        if data.has_unpaired_density():
+          out.append('unpaired')
       if (not is_so) and (is_spin or data.MO_b):
         out.append('spin')
     elif (base == 'Spin'):
@@ -646,6 +651,8 @@ class Session(object):
       out += ['unrelaxed', 'transition', 'hole', 'particle', 'conditional_hole', 'conditional_particle']
     elif (self._set == 'WFA') and ('_NO' in str(dict(self.roots()).get(self._root, ''))):
       out.append('total')
+      if data.has_unpaired_density():
+        out.append('unpaired')
     return out
 
   def esp(self, grid=None, source=None):

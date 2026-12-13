@@ -14,9 +14,9 @@ from pegamoid import __appname__, __version__
 _EXPORT_OPTIONS = ('--cube', '--png', '--list')
 
 _DENSITY_SPECS = {
-  'density': 'total', 'spin': 'spin', 'difference': 'difference', 'attachment': 'attachment',
-  'detachment': 'detachment', 'transition': 'transition', 'hole': 'hole', 'particle': 'particle',
-  'unrelaxed': 'unrelaxed',
+  'density': 'total', 'unpaired': 'unpaired', 'spin': 'spin', 'difference': 'difference',
+  'attachment': 'attachment', 'detachment': 'detachment', 'transition': 'transition',
+  'hole': 'hole', 'particle': 'particle', 'unrelaxed': 'unrelaxed',
   'conditional_hole': 'conditional_hole', 'conditional-hole': 'conditional_hole',
   'conditional_particle': 'conditional_particle', 'conditional-particle': 'conditional_particle',
 }
@@ -63,8 +63,8 @@ def build_parser():
   sel.add_argument('--spin', choices=('alpha', 'beta', 'hole', 'particle'), help='spin (or transition) orbital set')
   sel.add_argument('--orbital', metavar='SPEC', default=None,
                    help='what to compute: orbital index, range "10-15", list "3,7", homo, lumo, homo-1, lumo+2, '
-                        'or one of: density, spin, difference, attachment, detachment, transition, hole, particle, '
-                        'unrelaxed, conditional-hole, conditional-particle, esp, laplacian, elf, lol '
+                        'or one of: density, unpaired, spin, difference, attachment, detachment, transition, hole, '
+                        'particle, unrelaxed, conditional-hole, conditional-particle, esp, laplacian, elf, lol '
                         '(default: HOMO, or the first volume of grid files)')
   sel.add_argument('--atoms', metavar='ATOMS', default=None,
                    help='reference atoms for conditional-hole / conditional-particle densities, '

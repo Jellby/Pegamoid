@@ -166,7 +166,12 @@ class ComputeVolume(Worker):
       a_and_b = False
       trans = False
       cond_kind = None
-      list_pad(mask, len(self.parent().orbitals.MO_a), True)
+      unpaired = (self.dens_type == 'unpaired')
+      if unpaired:
+        n_pad = (len(parent.orbitals.MO_a) + len(parent.orbitals.MO_b)) if parent.orbitals.MO_b else len(parent.orbitals.MO)
+      else:
+        n_pad = len(parent.orbitals.MO_a)
+      list_pad(mask, n_pad, True)
       if (orb == -1):
         a_and_b = True
       elif (self.dens_type in ['transition', 'unrelaxed']):
@@ -188,6 +193,7 @@ class ComputeVolume(Worker):
           x, y, z, self.cache, precomp=precomp,
           mask=mask, spin=a_and_b, trans=trans,
           cond_kind=cond_kind, cond_atoms=self.cond_atoms,
+          unpaired=unpaired,
           callback=print_func, interrupt=self.parent().interrupt,
         )
       if self.want_surface_esp and (not parent.isGrid) and (not bool(parent.interrupt)):

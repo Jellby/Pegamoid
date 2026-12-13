@@ -3211,7 +3211,7 @@ def eval_mo_coeffs(orb, coeffs, x, y, z, cache=None, precomp=None, callback=None
 
 
 def _compute_dens_hash(MO_list, mask, spin, trans, lapl, esp=False, include_nuc=False, centers=None,
-                       cond_kind=None, cond_atoms=None):
+                       cond_kind=None, cond_atoms=None, unpaired=False):
   h = hashlib.blake2b(digest_size=16)
   h.update(struct.pack('<???', bool(spin), bool(trans), bool(lapl)))
   if esp:
@@ -3223,7 +3223,9 @@ def _compute_dens_hash(MO_list, mask, spin, trans, lapl, esp=False, include_nuc=
         if (q != 0.0):
           xyz = c['xyz']
           h.update(pack_4d(q, float(xyz[0]), float(xyz[1]), float(xyz[2])))
-  if (cond_kind is None):
+  if unpaired:
+    h.update(b'\x02')
+  elif (cond_kind is None):
     h.update(b'\x00')
   else:
     atoms_arr = np.array(sorted(set(int(a) for a in (cond_atoms or ()))), dtype='<i4')
@@ -3582,7 +3584,7 @@ def _eval_conditional_density_subspace(orb, x, y, z, cond_kind, cond_atoms, mask
 
 
 def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False,
-              cond_kind=None, cond_atoms=None, callback=None, interrupt=False):
+              cond_kind=None, cond_atoms=None, unpaired=False, callback=None, interrupt=False):
   from itertools import zip_longest
   dens = np.zeros_like(x)
   if orb.MO_b:
@@ -3592,7 +3594,10 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
 
   denshash = None
   if (precomp is not None):
-    denshash = _compute_dens_hash(MO_list, mask, spin, trans, lapl, cond_kind=cond_kind, cond_atoms=cond_atoms)
+    denshash = _compute_dens_hash(
+      MO_list, mask, spin, trans, lapl,
+      cond_kind=cond_kind, cond_atoms=cond_atoms, unpaired=unpaired,
+    )
     denslist = precomp[0]
     try:
       idx = [i[0] for i in denslist].index(denshash)
@@ -3606,7 +3611,11 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
       denslist.append(pos)
       return dens
 
-  if (cond_kind is not None):
+  if unpaired:
+    u_occups, u_coeffs, _ = orb.unpaired_density_mos(mask=mask)
+    occups = list(u_occups)
+    coeffs = list(u_coeffs)
+  elif (cond_kind is not None):
     fast_cond = _eval_conditional_density_subspace(
       orb, x, y, z, cond_kind, cond_atoms, mask, cache, precomp, denshash, callback, interrupt,
     )

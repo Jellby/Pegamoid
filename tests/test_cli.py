@@ -102,6 +102,24 @@ def test_conditional_densities_cli(tmp_path, capsys):
   assert 'conditional' in capsys.readouterr().err
 
 
+def test_unpaired_density_cli(tmp_path, capsys):
+  assert run(['--list', '--defaults', '-q', sample('NO.rasscf.h5')]) == 0
+  assert 'unpaired' in capsys.readouterr().out
+
+  assert run(['--list', '--defaults', '-q', sample('NiCO4.scf.h5')]) == 0
+  assert 'unpaired' not in capsys.readouterr().out
+
+  fn_u = str(tmp_path / 'no_unpaired.cube')
+  assert run(['--set', 'State', '--root', '1', '--orbital', 'unpaired',
+              '--points', '15', '--cube', fn_u, '--defaults', '-q', sample('NO.rasscf.h5')]) == 0
+  g_u = read_file(fn_u)
+  vals = np.asarray(g_u.mo(0))
+  assert float(np.min(vals)) >= -1e-6 and float(np.max(vals)) > 1e-2
+
+  assert run(['--orbital', 'unpaired', '--cube', fn_u, '--defaults', '-q', sample('NiCO4.scf.h5')]) == 1
+  assert 'not available' in capsys.readouterr().err
+
+
 def test_wayland_wslg_and_opengl_guard(tmp_path, monkeypatch):
   class _FakeRW:
     def __init__(self, cls_name, ctx=None, ok=0):

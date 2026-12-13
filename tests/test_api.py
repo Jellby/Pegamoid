@@ -516,3 +516,151 @@ def test_pyscf_chk(tmp_path):
   assert s_uhf.spins == ['alpha', 'beta']
   assert 'Spin' in s_uhf.sets
   assert s_uhf.orbital(19, g).is_complex
+
+
+def _reference_unpaired_density_full_ao(orb, x, y, z):
+  tot_bas = int(sum(orb.N_bas))
+  f_vec = orb.fact if (orb.fact is not None) else np.ones(tot_bas, dtype=np.float64)
+  _, S_desym = orb._get_overlap_matrices()
+  w_s, v_s = np.linalg.eigh(0.5 * (S_desym + S_desym.T))
+  thr = 1e-10 * float(np.max(w_s))
+  S_half = np.dot(v_s * np.where(w_s > thr, np.sqrt(np.maximum(w_s, 0.0)), 0.0)[np.newaxis, :], v_s.T)
+  S_mhalf = np.dot(v_s * np.where(w_s > thr, 1.0 / np.sqrt(np.maximum(w_s, thr)), 0.0)[np.newaxis, :], v_s.T)
+
+  mos = orb.MO if orb.MO else (orb.MO_a + orb.MO_b)
+  is_cplx = any(np.iscomplexobj(o['coeff']) for o in mos if (abs(float(o['occup'])) > orb.eps))
+  dt = np.complex128 if is_cplx else np.float64
+  G_low = np.zeros((tot_bas, tot_bas), dtype=dt)
+  for o in mos:
+    occ = float(o['occup'])
+    if (abs(occ) > orb.eps):
+      q = np.dot(S_half, np.asarray(o['coeff'], dtype=dt) / f_vec)
+      G_low += occ * np.outer(q, q.conj())
+
+  n_eigs, U = np.linalg.eigh(0.5 * (G_low + G_low.conj().T))
+  u_w = (n_eigs ** 2) * ((2.0 - n_eigs) ** 2)
+  keep = np.flatnonzero(u_w > 1e-12)
+  if (keep.size == 0):
+    return (0.0, np.zeros_like(x, dtype=np.float64))
+  C_no = (np.dot(S_mhalf, U[:, keep]).T * f_vec[np.newaxis, :])[:, orb.bf_sort]
+  phi = orb.mo_coeffs(C_no, x, y, z)
+  if (phi.ndim == 1):
+    phi = phi[np.newaxis, :]
+  dens = np.sum(u_w[keep][:, np.newaxis] * (np.abs(phi) ** 2), axis=0)
+  return (float(np.sum(u_w[keep])), dens)
+
+
+def test_unpaired_density(tmp_path):
+  import json
+  import h5py
+
+  # 1) Closed-shell single-determinant files do not expose 'unpaired'
+  for fn, exp_el in (('NiCO4.scf.h5', 84.0), ('nitroethene.tddft.chk', 38.0), ('biphenyl.scf.trexio', 82.0)):
+    s_cs = pg.load(sample(fn), use_settings=False)
+    assert abs(sum(o.occupation for o in s_cs.orbitals) - exp_el) < 1e-6
+    assert 'unpaired' not in s_cs.density_kinds()
+    with pytest.raises(pg.PegamoidError):
+      s_cs.density(s_cs.grid(points=10), kind='unpaired')
+
+  # Closed-shell CASSCF ground state (uracil S0, N_{u,nl} ~ 1.2e-5) suppresses dynamic-correlation noise
+  s_ura = pg.load(sample('uracil.rasscf.h5'), use_settings=False)
+  s_ura.select('State', 1)
+  assert 'unpaired' not in s_ura.density_kinds()
+
+  # 2) Open-shell / biradicaloid CASSCF/RASSCF, complex spin-orbit RASSI, and UHF match full AO-RDM reference
+  for fn, set_name, root in (
+    ('uracil.rasscf.h5', 'State', 2),
+    ('uracil.rasscf.h5', 'State', 4),
+    ('NO.rasscf.h5', 'State', 1),
+    ('BiO.rassi.h5', 'State (SO)', 1),
+    ('O2.scf.h5', 'State', 0),
+  ):
+    s = pg.load(sample(fn), use_settings=False)
+    s.select(set_name, root)
+    assert 'unpaired' in s.density_kinds()
+    g = s.grid(points=16)
+    v = s.density(g, kind='unpaired')
+    nu_got = float(s.data.total_occup)
+    assert (not v.signed) and (not v.is_complex)
+    assert float(np.min(v.values)) >= -1e-14
+    assert 'Unpaired density' in v.description
+    x, y, z = g.points()
+    nu_ref, d_ref = _reference_unpaired_density_full_ao(s.data, x, y, z)
+    assert abs(nu_got - nu_ref) < 1e-12
+    assert np.allclose(v.values, d_ref.reshape(g.shape, order='F'), atol=1e-12)
+
+  # WFA natural orbitals ('S1_NO') expose 'unpaired' and match full AO-RDM reference
+  f_s = pg.load(sample('formaldehyde.rassi.h5'), use_settings=False)
+  g_f = f_s.grid(points=16)
+  f_s.select('WFA', 'S1_NO')
+  assert 'unpaired' in f_s.density_kinds()
+  v_wfa = f_s.density(g_f, kind='unpaired')
+  xf, yf, zf = g_f.points()
+  nu_wfa_ref, d_wfa_ref = _reference_unpaired_density_full_ao(f_s.data, xf, yf, zf)
+  assert abs(float(f_s.data.total_occup) - nu_wfa_ref) < 1e-12
+  assert np.allclose(v_wfa.values, d_wfa_ref.reshape(g_f.shape, order='F'), atol=1e-13)
+
+  # 3) Non-orthogonal .wfn UHF matches spin-separated .fchk UHF, and .wfx post-HF matches full AO-RDM
+  s_fchk = pg.load(sample('4-cyano-tempo.fchk'), use_settings=False)
+  s_wfn = pg.load(sample('4-cyano-tempo.wfn'), use_settings=False)
+  s_wfx = pg.load(sample('4-cyano-tempo.wfx'), use_settings=False)
+  g_t = s_fchk.grid(points=14)
+  xt, yt, zt = g_t.points()
+
+  v_fc = s_fchk.density(g_t, kind='unpaired')
+  nu_fc = float(s_fchk.data.total_occup)
+  nu_fc_ref, d_fc_ref = _reference_unpaired_density_full_ao(s_fchk.data, xt, yt, zt)
+  assert abs(nu_fc - 1.0001) < 1e-2
+  assert abs(nu_fc - nu_fc_ref) < 1e-12
+  assert np.allclose(v_fc.values, d_fc_ref.reshape(g_t.shape, order='F'), atol=1e-12)
+
+  v_wfn = s_wfn.density(g_t, kind='unpaired')
+  nu_wfn = float(s_wfn.data.total_occup)
+  assert abs(nu_wfn - nu_fc) < 1e-5
+  assert np.allclose(v_wfn.values, v_fc.values, atol=1e-6)
+
+  v_wfx = s_wfx.density(g_t, kind='unpaired')
+  nu_wfx_ref, d_wfx_ref = _reference_unpaired_density_full_ao(s_wfx.data, xt, yt, zt)
+  assert abs(float(s_wfx.data.total_occup) - nu_wfx_ref) < 1e-12
+  assert np.allclose(v_wfx.values, d_wfx_ref.reshape(g_t.shape, order='F'), atol=1e-12)
+
+  # 4) Broken-symmetry singlet UHF (N_alpha == N_beta) analytical diradical check vs closed-shell UHF
+  with h5py.File(sample('nitroethene.tddft.chk'), 'r') as src:
+    mol_dict = json.loads(src['mol'][()].decode('utf-8') if isinstance(src['mol'][()], bytes) else src['mol'][()])
+    c_rhf = np.asarray(src['scf/mo_coeff'][()])
+    e_rhf = np.asarray(src['scf/mo_energy'][()])
+    occ_rhf = np.asarray(src['scf/mo_occ'][()])
+
+  occ_u = np.where(occ_rhf > 0.5, 1.0, 0.0)
+  cs_uhf_chk = tmp_path / 'cs_uhf.chk'
+  with h5py.File(str(cs_uhf_chk), 'w') as f:
+    f['mol'] = json.dumps(mol_dict)
+    gu = f.create_group('scf')
+    gu['mo_coeff'] = np.stack([c_rhf, c_rhf], axis=0)
+    gu['mo_energy'] = np.stack([e_rhf, e_rhf], axis=0)
+    gu['mo_occ'] = np.stack([occ_u, occ_u], axis=0)
+  assert 'unpaired' not in pg.load(str(cs_uhf_chk), use_settings=False).density_kinds()
+
+  theta = 0.52  # Mix HOMO (#19, idx 18) and LUMO (#20, idx 19) oppositely in alpha and beta
+  ca_bs = c_rhf.copy()
+  cb_bs = c_rhf.copy()
+  ca_bs[:, 18] = np.cos(theta) * c_rhf[:, 18] + np.sin(theta) * c_rhf[:, 19]
+  cb_bs[:, 18] = np.cos(theta) * c_rhf[:, 18] - np.sin(theta) * c_rhf[:, 19]
+  bs_uhf_chk = tmp_path / 'bs_singlet_uhf.chk'
+  with h5py.File(str(bs_uhf_chk), 'w') as f:
+    f['mol'] = json.dumps(mol_dict)
+    gu = f.create_group('scf')
+    gu['mo_coeff'] = np.stack([ca_bs, cb_bs], axis=0)
+    gu['mo_energy'] = np.stack([e_rhf, e_rhf], axis=0)
+    gu['mo_occ'] = np.stack([occ_u, occ_u], axis=0)
+
+  s_rhf = pg.load(sample('nitroethene.tddft.chk'), use_settings=False)
+  s_bs = pg.load(str(bs_uhf_chk), use_settings=False)
+  assert 'unpaired' in s_bs.density_kinds()
+  g_bs = s_bs.grid(points=16)
+  v_bs = s_bs.density(g_bs, kind='unpaired')
+  w_exact = np.sin(2.0 * theta) ** 4
+  assert abs(float(s_bs.data.total_occup) - 2.0 * w_exact) < 1e-12
+  phi_h = s_rhf.orbital(19, g_bs).values
+  phi_l = s_rhf.orbital(20, g_bs).values
+  assert np.allclose(v_bs.values, w_exact * (phi_h ** 2 + phi_l ** 2), atol=1e-12)

@@ -259,6 +259,7 @@ class Orbitals(object):
     self._cond_proj_cache = None
     self._cond_nto_grid_cache = OrderedDict()
     self._cond_nto_grid_bytes = 0
+    self._unpaired_cache = None
     if (centers is not None) and (bf_meta is not None):
       self.set_basis(centers, bf_meta, **basis_kwargs)
 
@@ -371,6 +372,7 @@ class Orbitals(object):
     self._cond_proj_cache = None
     self._cond_nto_grid_cache = OrderedDict()
     self._cond_nto_grid_bytes = 0
+    self._unpaired_cache = None
 
   # Populate wavefunction metadata, base MOs, and optional lazy state provider
   def set_wavefunction(self, base_MO=None, wf='SCF', title=None, energy=None,
@@ -424,6 +426,7 @@ class Orbitals(object):
     self._cond_proj_cache = None
     self._cond_nto_grid_cache = OrderedDict()
     self._cond_nto_grid_bytes = 0
+    self._unpaired_cache = None
     if select_initial:
       self.get_orbitals('State', 0, _ctx=_ctx)
 
@@ -467,6 +470,7 @@ class Orbitals(object):
     self._cond_proj_cache = None
     self._cond_nto_grid_cache = OrderedDict()
     self._cond_nto_grid_bytes = 0
+    self._unpaired_cache = None
     if (filepath is not None):
       self.source.filepath = filepath
     if (format_id is not None):
@@ -1150,6 +1154,156 @@ class Orbitals(object):
       coeffs_sorted[np.abs(coeffs_sorted) <= self.eps] = 0.0
     return (occups, np.ascontiguousarray(coeffs_sorted))
 
+  # Compute spin-traced charge natural orbitals weighted by Head-Gordon's non-linear
+  # unpaired-electron weight u_i = n_i^2 * (2 - n_i)^2 (Chem. Phys. Lett. 2003, 372, 508).
+  # Returns (u_weights, coeffs_sorted, n_u_nl) in Pegamoid's bf_sort AO order.
+  def unpaired_density_mos(self, mask=None, _ctx=None):
+    tot_bas = int(sum(self.N_bas))
+    if (tot_bas == 0):
+      return (np.zeros(0, dtype=np.float64), np.zeros((0, 0), dtype=np.float64), 0.0)
+
+    use_ab = bool(self.MO_b) and ((not self.MO) or self.has_masked_occupied_mos(mask))
+    MO_list = [j for i in zip_longest(self.MO_a, self.MO_b) for j in i] if use_ab else self.MO
+
+    w_list = []
+    c_list = []
+    mask_bits = []
+    has_false = False
+    j = 0
+    for mo_item in MO_list:
+      if (mo_item is None):
+        continue
+      on = (mask is None) or (j >= len(mask)) or bool(mask[j])
+      mask_bits.append(on)
+      if (not on):
+        has_false = True
+      else:
+        occ = float(mo_item['occup'])
+        if (abs(occ) > self.eps):
+          w_list.append(occ)
+          c_list.append(mo_item['coeff'])
+      j += 1
+
+    eff_mask = tuple(mask_bits) if has_false else None
+    cache_key = (
+      use_ab,
+      id(self.MO_a) if use_ab else id(self.MO),
+      id(self.MO_b) if use_ab else 0,
+      eff_mask,
+      tuple(id(c) for c in c_list),
+      tuple(w_list),
+    )
+    if (self._unpaired_cache is not None) and (self._unpaired_cache[0] == cache_key):
+      return self._unpaired_cache[1]
+
+    empty_res = (np.zeros(0, dtype=np.float64), np.zeros((0, tot_bas), dtype=np.float64), 0.0)
+    if (not w_list):
+      self._unpaired_cache = (cache_key, empty_res)
+      return empty_res
+
+    w_arr = np.asarray(w_list, dtype=np.float64)
+    is_cplx = any(np.iscomplexobj(c) for c in c_list)
+    dt = np.complex128 if is_cplx else np.float64
+    C_act = np.asarray(c_list, dtype=dt)
+
+    need_proj = (
+      use_ab
+      or bool(getattr(self.source, 'is_overlay', False))
+      or (self.type in ('wfn', 'molden', 'inporb', None))
+    )
+    if need_proj:
+      f_vec = self.fact if (self.fact is not None) else np.ones(tot_bas, dtype=np.float64)
+      S_half = self._get_desym_sqrt_overlap(_ctx=_ctx)
+      Q = np.dot(S_half, (C_act / f_vec[np.newaxis, :]).T)
+      O_raw = np.dot(Q.conj().T, Q)
+      O_mat = 0.5 * (O_raw + O_raw.conj().T)
+      if np.allclose(O_mat, np.eye(w_arr.size), atol=1e-5):
+        n_occ = w_arr
+        C_no = C_act
+      else:
+        sig, Uo = np.linalg.eigh(O_mat)
+        max_sig = float(np.max(sig)) if sig.size else 0.0
+        if (max_sig <= 0.0):
+          self._unpaired_cache = (cache_key, empty_res)
+          return empty_res
+        keep_s = sig > (1e-10 * max(1.0, max_sig))
+        sig_k = sig[keep_s]
+        Uo_k = Uo[:, keep_s]
+        Xo = Uo_k / np.sqrt(sig_k)[np.newaxis, :]
+        B = np.sqrt(sig_k)[:, np.newaxis] * Uo_k.conj().T
+        G_eta = np.dot(B, w_arr[:, np.newaxis] * B.conj().T)
+        n_occ, V = np.linalg.eigh(0.5 * (G_eta + G_eta.conj().T))
+        T = np.dot(Xo, V)
+        C_no = np.dot(T.T, C_act)
+    else:
+      n_occ = w_arr
+      C_no = C_act
+
+    u_all = (n_occ ** 2) * ((2.0 - n_occ) ** 2)
+    u_thr = max(self.eps, 1e-12)
+    keep_u = np.flatnonzero(u_all > u_thr)
+    if (keep_u.size == 0):
+      self._unpaired_cache = (cache_key, empty_res)
+      return empty_res
+
+    order_u = keep_u[np.argsort(u_all[keep_u])[::-1]]
+    u_keep = np.ascontiguousarray(u_all[order_u], dtype=np.float64)
+    C_sorted = C_no[order_u][:, self.bf_sort].copy()
+    if np.iscomplexobj(C_sorted):
+      cr = C_sorted.real
+      ci = C_sorted.imag
+      cr[np.abs(cr) <= self.eps] = 0.0
+      ci[np.abs(ci) <= self.eps] = 0.0
+      C_sorted = np.ascontiguousarray((cr + 1j * ci) if np.any(ci != 0.0) else cr)
+    else:
+      C_sorted[np.abs(C_sorted) <= self.eps] = 0.0
+      C_sorted = np.ascontiguousarray(C_sorted, dtype=np.float64)
+
+    res = (u_keep, C_sorted, float(np.sum(u_keep)))
+    self._unpaired_cache = (cache_key, res)
+    return res
+
+  # Fast check whether the current orbital set has non-zero unpaired-electron density (N_{u,nl} > tol)
+  def has_unpaired_density(self, tol=1e-4, _ctx=None):
+    tol = float(tol)
+    if (int(sum(self.N_bas)) == 0):
+      return False
+    if self.MO:
+      w_nz = [float(o['occup']) for o in self.MO if (abs(float(o['occup'])) > self.eps)]
+      if (not w_nz):
+        return False
+      if all(abs(w - 2.0) <= 1e-5 for w in w_nz):
+        return False
+      is_ovl_or_nonorth = (
+        bool(getattr(self.source, 'is_overlay', False))
+        or (self.type in ('wfn', 'molden', 'inporb', None))
+      )
+      if (not is_ovl_or_nonorth):
+        u_sum = sum((w * w) * ((2.0 - w) ** 2) for w in w_nz)
+        return bool(u_sum > tol)
+      if (self.type == 'wfn'):
+        tot_w = sum(w_nz)
+        if (abs(tot_w - 2.0 * round(0.5 * tot_w)) > max(tol, 1e-3)):
+          return True
+      return bool(self.unpaired_density_mos(_ctx=_ctx)[2] > tol)
+    if self.MO_a or self.MO_b:
+      sum_a = sum(float(o['occup']) for o in self.MO_a if (abs(float(o['occup'])) > self.eps))
+      sum_b = sum(float(o['occup']) for o in self.MO_b if (abs(float(o['occup'])) > self.eps))
+      if ((abs(sum_a) + abs(sum_b)) <= tol):
+        return False
+      if (abs(sum_a - sum_b) > tol):
+        return True
+      act_a = [o for o in self.MO_a if (abs(float(o['occup'])) > self.eps)]
+      act_b = [o for o in self.MO_b if (abs(float(o['occup'])) > self.eps)]
+      if (
+        (len(act_a) == len(act_b))
+        and all((abs(float(oa['occup']) - 1.0) <= 1e-5) and (abs(float(ob['occup']) - 1.0) <= 1e-5) for oa, ob in zip(act_a, act_b))
+        and all(np.allclose(oa['coeff'], ob['coeff'], atol=1e-5) for oa, ob in zip(act_a, act_b))
+      ):
+        return False
+      return bool(self.unpaired_density_mos(_ctx=_ctx)[2] > tol)
+    return False
+
   # Construct raw AO or Löwdin-orthonormalized AO orbital entries
   def _build_ao_orbitals(self, lowdin=False, sym_adapted=True, _ctx=None):
     has_sym = (len(self.N_bas) > 1)
@@ -1233,6 +1387,7 @@ class Orbitals(object):
     self._cond_proj_cache = None
     self._cond_nto_grid_cache.clear()
     self._cond_nto_grid_bytes = 0
+    self._unpaired_cache = None
     if (canon_density in ('AO', 'Löwdin AO')):
       if ((self.current_orbs is not None) and (self.current_orbs[0] not in ('AO', 'Löwdin AO'))):
         self._saved_non_ao = (self.current_orbs, self.MO, self.MO_a, self.MO_b)
@@ -1808,12 +1963,12 @@ class Orbitals(object):
     coeffs = MO['coeff'][self.bf_sort]
     return eval_mo_coeffs(self, coeffs, x, y, z, cache=cache, precomp=precomp, callback=callback, interrupt=interrupt, der=der)
 
-  # Compute electron/spin/transition/conditional density on a grid
+  # Compute electron/spin/transition/conditional/unpaired density on a grid
   def dens(self, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False,
-           cond_kind=None, cond_atoms=None, callback=None, interrupt=False):
+           cond_kind=None, cond_atoms=None, unpaired=False, callback=None, interrupt=False):
     return eval_dens(self, x, y, z, cache=cache, precomp=precomp, mask=mask,
                      spin=spin, trans=trans, lapl=lapl, cond_kind=cond_kind, cond_atoms=cond_atoms,
-                     callback=callback, interrupt=interrupt)
+                     unpaired=unpaired, callback=callback, interrupt=interrupt)
 
   def _threshold_sorted_coeff(self, coeff):
     c = np.asarray(coeff)[self.bf_sort].copy()

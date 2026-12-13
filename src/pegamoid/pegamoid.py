@@ -1488,6 +1488,11 @@ class MainWindow(QMainWindow):
       self.espSourceButton.blockSignals(False)
     self._update_color_source_tooltip()
 
+  def is_unsigned_density_orbital(self, orb_id=None):
+    if (orb_id is None):
+      orb_id = self.orbital
+    return (not self.isGrid) and (orb_id in (0, -9))
+
   def is_esp_colorable_density(self):
     if (self.orbitals is None) or (self.orbital is None):
       return False
@@ -1919,26 +1924,26 @@ class MainWindow(QMainWindow):
           m.SetScalarModeToUsePointFieldData()
           m.SelectColorArray('Phase')
           m.InterpolateScalarsBeforeMappingOff()
-          m.SetScalarVisibility(self.orbital != 0)
+          m.SetScalarVisibility(not self.is_unsigned_density_orbital())
         elif is_cplx and (comp == 'rot'):
           self._update_rot_lut()
           m.SetLookupTable(self.rot_lut)
           m.UseLookupTableScalarRangeOn()
           m.SetScalarModeToDefault()
           m.InterpolateScalarsBeforeMappingOff()
-          m.SetScalarVisibility(self.orbital != 0)
+          m.SetScalarVisibility(not self.is_unsigned_density_orbital())
         elif is_cplx and (comp == 'im'):
           m.SetLookupTable(self.imag_lut)
           m.UseLookupTableScalarRangeOn()
           m.SetScalarModeToDefault()
           m.InterpolateScalarsBeforeMappingOff()
-          m.SetScalarVisibility(self.orbital != 0)
+          m.SetScalarVisibility(not self.is_unsigned_density_orbital())
         else:
           m.SetLookupTable(self.lut)
           m.UseLookupTableScalarRangeOn()
           m.SetScalarModeToDefault()
           m.InterpolateScalarsBeforeMappingOff()
-          m.SetScalarVisibility(self.orbital != 0)
+          m.SetScalarVisibility(not self.is_unsigned_density_orbital())
       self.surface.GetProperty().SetColor(self.textureDock.zerocolor)
       self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
     self._update_esp_bar_visibility()
@@ -2337,7 +2342,7 @@ class MainWindow(QMainWindow):
     if (new == old):
       if ((new is not None) and (not self._tainted)):
         return
-    self.signButton.setEnabled(new != 0)
+    self.signButton.setEnabled(not self.is_unsigned_density_orbital(new))
     self.build_surface()
 
   @property
@@ -2407,7 +2412,7 @@ class MainWindow(QMainWindow):
     else:
       self.opacityGroup.setEnabled(enabled)
     self.surfaceBox.setEnabled(enabled)
-    self.signButton.setEnabled(enabled and (self.orbital != 0))
+    self.signButton.setEnabled(enabled and (not self.is_unsigned_density_orbital()))
     self.espMapGroup.setEnabled(enabled)
     self.condGroup.setEnabled(self.orbitals is not None)
     if (not enabled):
@@ -2805,7 +2810,7 @@ class MainWindow(QMainWindow):
       fix_box(self.isovalueBox, '{0:.4g}'.format(new))
     if (self.surface is not None):
       contour = get_input_type(self.surface.GetMapper(), IMAGE_CONTOUR_TYPES)
-      if (self.orbital == 0):
+      if self.is_unsigned_density_orbital():
         val = (True, False)
       else:
         _, pos_on, neg_on = self.get_effective_sign_spec()
@@ -3508,11 +3513,13 @@ class MainWindow(QMainWindow):
       if all_irrep:
         if ((not self.isGrid) and any((o['occup'] != 0.0) for o in self.MO)):
           base_dens, is_so = parse_density_label(self.dens)
-          is_it_spin = (base_dens == 'State') and (not is_so) and any((o['occup'] < -1e-4) for o in self.MO)
+          is_it_spin = (base_dens == 'State') and (not is_so) and (not bool(self.orbitals.MO_b)) and any((o['occup'] < -1e-4) for o in self.MO)
           if (base_dens == 'State'):
             if (not is_it_spin):
               orblist[0] = 'Density'
               orblist[_ESP_ORB_BASE] = 'Electrostatic potential'
+              if self.orbitals.has_unpaired_density():
+                orblist[-9] = 'Unpaired density'
             if ((not is_so) and (is_it_spin or ('beta' in self.spinlist))):
               orblist[-1] = 'Spin density'
           elif (base_dens == 'Spin'):
@@ -3534,6 +3541,8 @@ class MainWindow(QMainWindow):
           elif ((self.dens == 'WFA') and ('_NO' in self.rootButton.currentText())):
             orblist[0] = 'Density'
             orblist[_ESP_ORB_BASE] = 'Electrostatic potential'
+            if self.orbitals.has_unpaired_density():
+              orblist[-9] = 'Unpaired density'
       if is_sorted:
         for k in orblist.keys():
           if (k not in orbidx):
@@ -4098,6 +4107,8 @@ class MainWindow(QMainWindow):
       dens_type = 'attachment'
     elif (dt == 'Detachment density'):
       dens_type = 'detachment'
+    elif (dt == 'Unpaired density'):
+      dens_type = 'unpaired'
     want_surf_esp = (
       self.is_esp_colorable_density()
       and (self._color_source_mode() == 'esp')
@@ -4228,7 +4239,7 @@ class MainWindow(QMainWindow):
       if isinstance(raw_data, str):
         self.show_error(raw_data)
       flat_raw = 1e-6*(np.random.rand(points.GetNumberOfPoints())-0.5)
-    if (self.orbital == 0) and (not is_cplx) and (self.orbitals is not None) and hasattr(self.orbitals, 'has_complex_mos') and self.orbitals.has_complex_mos():
+    if self.is_unsigned_density_orbital() and (not is_cplx) and (self.orbitals is not None) and hasattr(self.orbitals, 'has_complex_mos') and self.orbitals.has_complex_mos():
       self._set_sign_combo_mode(True)
     else:
       self._set_sign_combo_mode(is_cplx)

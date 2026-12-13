@@ -87,6 +87,8 @@ are supported:
 
 * Electron density.
 
+* Non-linear unpaired-electron ("radicalloid") density.
+
 * Natural average or state-specific spin orbitals.
 
 * Spin density.
@@ -262,8 +264,8 @@ command line (see `pegamoid --help` for all options):
     pegamoid --orbital 1 --cell-shift -0.5,0,-0.2 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea
 
 `--orbital` accepts orbital numbers, ranges and lists, `homo`/`lumo` (with
-offsets like `homo-1`), and `density`, `spin`, `difference`, `attachment`,
-`detachment`, `transition`, `hole`, `particle`, `unrelaxed`,
+offsets like `homo-1`), and `density`, `unpaired`, `spin`, `difference`,
+`attachment`, `detachment`, `transition`, `hole`, `particle`, `unrelaxed`,
 `conditional-hole`, `conditional-particle` (with `--atoms`), `esp`,
 `laplacian`, `elf` or `lol`. Images are rendered offscreen (no display server
 is needed when VTK supports EGL or OSMesa) and use the colors, materials and

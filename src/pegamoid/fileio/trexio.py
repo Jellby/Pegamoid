@@ -626,6 +626,15 @@ def read_trexio(filepath, target=None):
   occ_vec = np.zeros(mo_num, dtype=np.float64)
   if (mo_occ is not None):
     occ_vec[:] = mo_occ[:mo_num]
+    # Some exporters (e.g. VeloxChem) write per-spin 1.0 occupations for closed-shell RHF
+    if (
+      (not is_uhf)
+      and (up_num == dn_num)
+      and (up_num > 0)
+      and np.all(occ_vec <= 1.0 + 1e-6)
+      and np.isclose(np.sum(occ_vec), float(up_num), atol=1e-3)
+    ):
+      occ_vec *= 2.0
   elif is_uhf:
     ca = 0
     cb = 0

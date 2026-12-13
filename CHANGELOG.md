@@ -10,6 +10,7 @@ New features:
 * Periodic cell shifting along lattice vectors (a, b, c) and multi-cell visualization (Na × Nb × Nc) for periodic grids (VASP and periodic `CRYSTAL`/`SLAB`/`POLYMER` `.xsf`), including inter-cell covalent bonds, periodic Ewald+FFT electrostatic potential and surface coloring, and periodic QTAIM density analysis
 * Complex-valued orbitals and spin-orbit wavefunctions: constant-magnitude (|ϕ|) isosurfaces colored continuously by phase, paired real/imaginary file loading (Molden, InpOrb on `.h5`, Cube/Grid), complex TREXIO, spin-orbit state/difference/transition natural orbitals from OpenMolcas `rassi.h5`, and gauge-invariant Current-ELF
 * Conditional hole and particle densities (Löwdin partitioning) for transition and WFA NTO sets, with interactive 3D atom selection/highlighting
+* Non-linear Head-Gordon unpaired-electron ("radicalloid") density for open-shell, diradicaloid, multireference, and spin-orbit state densities
 * View basis functions (AO) and Löwdin-orthonormalized basis functions (Löwdin AO), both symmetry-adapted and atom-centered
 * Orbital mosaic window for quick overview
 * Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation
