@@ -12,7 +12,7 @@ import numpy as np
 
 from pegamoid.importqt import Qt, QtCore, QThread, QApplication
 from pegamoid.vtk_tools import numpy_support
-from pegamoid.functions import list_pad
+from pegamoid.functions import list_pad, _ESP_ORB_BASE
 from pegamoid.fileio import FormatError, read_files
 
 _Signal = getattr(QtCore, 'Signal', None) or getattr(QtCore, 'pyqtSignal')
@@ -82,6 +82,7 @@ class ComputeVolume(Worker):
   def __init__(self, *args, **kwargs):
     self.cache = kwargs.pop('cache', None)
     self.dens_type = kwargs.pop('dens_type', '')
+    self.cond_atoms = tuple(sorted(kwargs.pop('cond_atoms', ()) or ()))
     self.want_surface_esp = bool(kwargs.pop('want_surface_esp', False))
     self.grid_esp_info = kwargs.pop('grid_esp_info', None)
     self.esp_only = bool(kwargs.pop('esp_only', False))
@@ -105,7 +106,20 @@ class ComputeVolume(Worker):
       return
     print_func = self._emit_status
     orb = parent.orbital
-    x, y, z = numpy_support.vtk_to_numpy(xyz_flt.GetOutput().GetPoints().GetData()).T
+    pts_vtk = xyz_flt.GetOutput().GetPoints()
+    pts_key = (id(pts_vtk), int(pts_vtk.GetMTime()), int(pts_vtk.GetNumberOfPoints()))
+    xyz_cached = getattr(parent, '_xyz_flat_cache', None)
+    if (xyz_cached is not None) and (xyz_cached[0] == pts_key):
+      _, x, y, z = xyz_cached
+    else:
+      pts_np = numpy_support.vtk_to_numpy(pts_vtk.GetData())
+      x = np.ascontiguousarray(pts_np[:, 0], dtype=np.float64)
+      y = np.ascontiguousarray(pts_np[:, 1], dtype=np.float64)
+      z = np.ascontiguousarray(pts_np[:, 2], dtype=np.float64)
+      x.setflags(write=False)
+      y.setflags(write=False)
+      z.setflags(write=False)
+      parent._xyz_flat_cache = (pts_key, x, y, z)
     if (self.parent().MO is self.parent().orbitals.MO_b):
       spin = 'b'
     elif (self.parent().MO is self.parent().orbitals.MO_a):
@@ -134,7 +148,7 @@ class ComputeVolume(Worker):
         l += 1
     if (orb is None):
       pass
-    elif (orb <= -7):
+    elif (orb <= _ESP_ORB_BASE):
       if parent.isGrid:
         if (self.grid_esp_info is not None):
           src_idx, inc_nuc = self.grid_esp_info
@@ -151,6 +165,7 @@ class ComputeVolume(Worker):
     elif ((orb in [0, -1]) or (orb <= -3)):
       a_and_b = False
       trans = False
+      cond_kind = None
       list_pad(mask, len(self.parent().orbitals.MO_a), True)
       if (orb == -1):
         a_and_b = True
@@ -165,9 +180,16 @@ class ComputeVolume(Worker):
       elif (self.dens_type == 'particle'):
         mask = [i for j in [[k, False] for k in mask] for i in j]
         a_and_b = True
+      elif (self.dens_type in ('conditional_hole', 'conditional_particle')):
+        mask = [i for j in zip(mask, mask) for i in j]
+        cond_kind = self.dens_type
       if (not self.esp_only):
-        self.data = self.parent().orbitals.dens(x, y, z, self.cache, precomp=precomp,
-                                                mask=mask, spin=a_and_b, trans=trans, callback=print_func, interrupt=self.parent().interrupt)
+        self.data = self.parent().orbitals.dens(
+          x, y, z, self.cache, precomp=precomp,
+          mask=mask, spin=a_and_b, trans=trans,
+          cond_kind=cond_kind, cond_atoms=self.cond_atoms,
+          callback=print_func, interrupt=self.parent().interrupt,
+        )
       if self.want_surface_esp and (not parent.isGrid) and (not bool(parent.interrupt)):
         n_mask = (len(parent.orbitals.MO_a) + len(parent.orbitals.MO_b)) if parent.orbitals.MO_b else len(parent.orbitals.MO)
         list_pad(mask, n_mask, True)

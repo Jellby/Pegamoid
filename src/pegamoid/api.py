@@ -31,6 +31,7 @@ from pegamoid import __appname__
 from pegamoid.functions import common_phase, classify_common_phase, isEmpty
 from pegamoid.orbitals import (
   Grid, available_densities, parse_density_label, normalize_density_label, is_complex_orbital,
+  parse_atom_selection, format_atom_selection,
 )
 from pegamoid.fileio import load_files, write_file, get_writer, VolumePayload, WriterContext, format_paired_display_path
 from pegamoid.gridspec import GridSpec, default_box, align_transform
@@ -73,12 +74,14 @@ def set_compute(backend=None, threads=None, use_settings=True):
   and number of threads. Unspecified values are taken from the environment
   (``PEGAMOID_BACKEND``, ``PEGAMOID_THREADS``), then from the GUI settings
   (if ``use_settings``), then defaults. Returns a summary string."""
+  global _COMPUTE_SET
   app = get_appearance(use_settings) if use_settings else Appearance()
   if (backend is None):
     backend = os.environ.get('PEGAMOID_BACKEND') or app.backend or 'auto'
   if (threads is None):
     threads = parse_threads(os.environ.get('PEGAMOID_THREADS')) or parse_threads(app.threads) or default_threads()
   set_compute_options(normalize_backend_name(backend), threads)
+  _COMPUTE_SET = True
   return compute_summary()
 
 
@@ -105,7 +108,11 @@ def load(*paths, pair='auto', use_settings=True):
 _COMPUTE_SET = False
 
 # Orbital-list codes used by the GUI for density-like volumes
-_DENSITY_KINDS = ('total', 'spin', 'difference', 'attachment', 'detachment', 'transition', 'hole', 'particle', 'unrelaxed')
+_DENSITY_KINDS = (
+  'total', 'spin', 'difference', 'attachment', 'detachment',
+  'transition', 'hole', 'particle', 'unrelaxed',
+  'conditional_hole', 'conditional_particle',
+)
 
 
 class Session(object):
@@ -267,6 +274,10 @@ class Session(object):
     if (root is None):
       root = self._root if ((self._set == density) and (self._root in keys)) else (keys[0] if keys else 0)
     else:
+      if isinstance(root, str) and (root not in keys):
+        by_lbl = [k for k, lbl in choices if (str(lbl).strip().lower() == root.strip().lower())]
+        if (len(by_lbl) == 1):
+          root = by_lbl[0]
       root = self._match_root(root, keys, density)
     try:
       self.data.get_orbitals(density, root)
@@ -552,39 +563,64 @@ class Session(object):
       return (None, True, False)
     return (None, False, False)
 
-  def density(self, grid=None, kind='total'):
+  def density(self, grid=None, kind='total', atoms=None):
     """Density volume for the current selection.
 
     ``kind``: 'total' (state density), 'spin' (spin density; for 'Spin'
     sets the selected spin density), 'difference', 'attachment',
     'detachment' (difference sets), 'transition', 'hole', 'particle',
-    'unrelaxed' (transition sets). The available kinds are those
-    offered by the GUI orbital selector for the current orbital set.
+    'unrelaxed', 'conditional_hole', 'conditional_particle' (transition and
+    WFA NTO sets). For conditional densities, ``atoms`` specifies the
+    1-based reference atom fragment (e.g. ``'1-4, 7'``, ``'C1, O2'``,
+    ``'C'``, or ``[1, 2, 3, 4]``).
     """
     if self.is_grid:
       raise PegamoidError('Grid files contain precomputed volumes, use orbital(index)')
-    kind = str(kind).lower()
+    kind = str(kind).strip().lower().replace('-', '_')
     if (kind not in _DENSITY_KINDS):
       raise PegamoidError('Unknown density kind {0!r} (choose from {1})'.format(kind, ', '.join(_DENSITY_KINDS)))
     allowed = self.density_kinds()
     if (kind not in allowed):
       raise PegamoidError('Density kind {0!r} not available for {1} (choose from {2})'.format(
         kind, self._set, ', '.join(allowed) or 'none'))
+    is_cond = (kind in ('conditional_hole', 'conditional_particle'))
+    if (atoms is not None) and (not is_cond):
+      raise PegamoidError("The 'atoms' argument is only valid for 'conditional_hole' and 'conditional_particle' densities")
+    atom_indices = None
+    if is_cond:
+      if (atoms is None):
+        raise PegamoidError("Conditional density {0!r} requires an 'atoms' selection (e.g. atoms='1-4' or atoms=[1, 2])".format(kind))
+      try:
+        atom_indices = parse_atom_selection(self.data.centers, atoms)
+      except ValueError as e:
+        raise PegamoidError(str(e))
+      if (not atom_indices):
+        raise PegamoidError('No atoms matched selection {0!r}'.format(atoms))
     grid = self._check_grid(grid)
     x, y, z = grid.points()
-    mask, spin, trans = self._density_mask(kind)
     data = self.data
-    vals = data.dens(x, y, z, mask=mask, spin=spin, trans=trans)
+    if is_cond:
+      vals = data.dens(x, y, z, cond_kind=kind, cond_atoms=atom_indices)
+    else:
+      mask, spin, trans = self._density_mask(kind)
+      vals = data.dens(x, y, z, mask=mask, spin=spin, trans=trans)
     labels = {
       'total': 'Density', 'spin': 'Spin density', 'difference': 'Difference density',
       'attachment': 'Attachment density', 'detachment': 'Detachment density',
       'transition': 'Transition density', 'hole': 'Hole density', 'particle': 'Particle density',
       'unrelaxed': 'Unrelaxed diff. density',
+      'conditional_hole': 'Conditional hole density',
+      'conditional_particle': 'Conditional particle density',
     }
     lbl = labels[kind]
     signed = (kind != 'total')
-    return self._volume(vals, grid, lbl, kind, signed=signed, orb_type='2',
-                        extra='{0} ({1:.4f} electrons)'.format(lbl, float(getattr(data, 'total_occup', 0.0))))
+    if is_cond:
+      extra = '{0} [atoms: {1}] ({2:.4f} electrons)'.format(
+        lbl, format_atom_selection(atom_indices), float(getattr(data, 'total_occup', 0.0)),
+      )
+    else:
+      extra = '{0} ({1:.4f} electrons)'.format(lbl, float(getattr(data, 'total_occup', 0.0)))
+    return self._volume(vals, grid, lbl, kind, signed=signed, orb_type='2', extra=extra)
 
   def density_kinds(self):
     """Density kinds available for the current orbital set."""
@@ -606,8 +642,8 @@ class Session(object):
       out.append('spin')
     elif (base == 'Difference') or ((self._set == 'WFA') and ('_NDO' in str(dict(self.roots()).get(self._root, '')))):
       out += ['difference', 'attachment', 'detachment']
-    elif base.startswith('Transition'):
-      out += ['unrelaxed', 'transition', 'hole' if (self._spin == 'hole') else 'particle']
+    elif ('hole' in self.spins):
+      out += ['unrelaxed', 'transition', 'hole', 'particle', 'conditional_hole', 'conditional_particle']
     elif (self._set == 'WFA') and ('_NO' in str(dict(self.roots()).get(self._root, ''))):
       out.append('total')
     return out

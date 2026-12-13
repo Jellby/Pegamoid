@@ -532,7 +532,7 @@
        </property>
        <layout class="QVBoxLayout">
         <item>
-         <layout class="QHBoxLayout" stretch="0,0,1,0,0">
+         <layout class="QHBoxLayout" stretch="0,0,0,1,0,0">
           <item>
            <widget class="QFrame" name="typeContainer">
             <layout class="QHBoxLayout">
@@ -1025,6 +1025,88 @@
             </property>
             <property name="checked">
              <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QFrame" name="condGroup">
+         <layout class="QHBoxLayout">
+          <property name="spacing">
+           <number>6</number>
+          </property>
+          <property name="leftMargin">
+           <number>0</number>
+          </property>
+          <property name="topMargin">
+           <number>0</number>
+          </property>
+          <property name="rightMargin">
+           <number>0</number>
+          </property>
+          <property name="bottomMargin">
+           <number>0</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="condAtomsLabel">
+            <property name="text">
+             <string>Atoms:</string>
+            </property>
+            <property name="buddy">
+             <cstring>condAtomsBox</cstring>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="condAtomsBox">
+            <property name="minimumSize">
+             <size>
+              <width>140</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>220</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="toolTip">
+             <string>Reference atoms for conditional hole/particle density (e.g. 1-4, 7 or C1, O2 or C)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Specify the reference fragment of atoms for conditional hole or particle density (1-based indices/ranges such as 1-4, 7, atom labels such as C1, O2, or element symbols such as C). While a conditional density is active, clicking atoms in the 3D view also toggles them in this selection.</string>
+            </property>
+            <property name="placeholderText">
+             <string>Click atoms or e.g. 1-4, C</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QPushButton" name="condInvertButton">
+            <property name="toolTip">
+             <string>Invert atom selection (atoms with basis functions)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Invert the selected reference fragment across all atoms carrying basis functions.</string>
+            </property>
+            <property name="text">
+             <string>Invert</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QPushButton" name="condClearButton">
+            <property name="toolTip">
+             <string>Clear selected atoms</string>
+            </property>
+            <property name="whatsThis">
+             <string>Clear all atoms from the conditional density reference fragment.</string>
+            </property>
+            <property name="text">
+             <string>Clear</string>
             </property>
            </widget>
           </item>

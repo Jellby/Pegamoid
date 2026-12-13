@@ -17,6 +17,8 @@ _DENSITY_SPECS = {
   'density': 'total', 'spin': 'spin', 'difference': 'difference', 'attachment': 'attachment',
   'detachment': 'detachment', 'transition': 'transition', 'hole': 'hole', 'particle': 'particle',
   'unrelaxed': 'unrelaxed',
+  'conditional_hole': 'conditional_hole', 'conditional-hole': 'conditional_hole',
+  'conditional_particle': 'conditional_particle', 'conditional-particle': 'conditional_particle',
 }
 _FIELD_SPECS = ('esp', 'laplacian', 'elf', 'lol')
 
@@ -62,7 +64,11 @@ def build_parser():
   sel.add_argument('--orbital', metavar='SPEC', default=None,
                    help='what to compute: orbital index, range "10-15", list "3,7", homo, lumo, homo-1, lumo+2, '
                         'or one of: density, spin, difference, attachment, detachment, transition, hole, particle, '
-                        'unrelaxed, esp, laplacian, elf, lol (default: HOMO, or the first volume of grid files)')
+                        'unrelaxed, conditional-hole, conditional-particle, esp, laplacian, elf, lol '
+                        '(default: HOMO, or the first volume of grid files)')
+  sel.add_argument('--atoms', metavar='ATOMS', default=None,
+                   help='reference atoms for conditional-hole / conditional-particle densities, '
+                        'e.g. "1-4,7", "C1,O2" or "C"')
   sel.add_argument('--component', choices=('auto', 'abs', 're', 'im'), default='auto',
                    help='part of complex volumes to write/draw (default: auto)')
   sel.add_argument('--pair', choices=('auto', 'never'), default='auto',
@@ -132,11 +138,16 @@ def expand_spec(session, spec):
   return items
 
 
-def _compute(session, item, grid):
+def _compute(session, item, grid, atoms=None):
   kind, what = item
   if (kind == 'orbital'):
     return session.orbital(what, grid)
   if (kind == 'density'):
+    if (what in ('conditional_hole', 'conditional_particle')):
+      if (atoms is None) or (not str(atoms).strip()):
+        import pegamoid.api as pg
+        raise pg.PegamoidError('--atoms is required for {0}'.format(what.replace('_', '-')))
+      return session.density(grid, kind=what, atoms=atoms)
     return session.density(grid, kind=what)
   return getattr(session, what)(grid)
 
@@ -240,6 +251,8 @@ def run(argv=None):
     if (grid is not None):
       log('Grid: {0} points'.format('x'.join(str(n) for n in grid.shape)))
     items = expand_spec(session, args.orbital)
+    if (args.atoms is not None) and (not any((k == 'density') and (w in ('conditional_hole', 'conditional_particle')) for k, w in items)):
+      raise pg.PegamoidError('--atoms can only be used with --orbital conditional-hole or conditional-particle')
     multi = (len(items) > 1)
     color = None
     if args.color_by and (args.color_by.lower() == 'esp'):
@@ -249,7 +262,7 @@ def run(argv=None):
       color = args.color_by
     for item in items:
       log('Computing {0} {1}...'.format(*item))
-      vol = _compute(session, item, grid)
+      vol = _compute(session, item, grid, atoms=args.atoms)
       if args.cube:
         fn = _fmt_name(args.cube, session, item, vol, multi)
         vol.write_cube(fn, component=args.component)

@@ -164,6 +164,20 @@ def _matrix_inv_sqrt(S, rcond=1e-10):
   return 0.5 * (X + X.T)
 
 
+def _matrix_sqrt(S, rcond=1e-10):
+  S_sym = 0.5 * (S + S.T)
+  if (S_sym.shape[0] == 0):
+    return np.zeros((0, 0), dtype=np.float64)
+  w, v = np.linalg.eigh(S_sym)
+  max_w = float(np.max(w))
+  if (max_w <= 0.0):
+    return np.zeros_like(S_sym)
+  thr = rcond * max_w
+  sqrt_w = np.where(w > thr, np.sqrt(np.maximum(w, 0.0)), 0.0)
+  X = np.dot(v * sqrt_w[np.newaxis, :], v.T)
+  return 0.5 * (X + X.T)
+
+
 def _expand_r2_power(p):
   if (p <= 0):
     return [(1.0, 0, 0, 0)]
@@ -236,9 +250,15 @@ class Orbitals(object):
     self.current_orbs = None
     self.state_provider = None
     self._overlap_cache = None
+    self._desym_eigs_cache = None
+    self._s_half_cache = None
+    self._sym_lowdin_cache = None
     self._ao_sets_cache = {}
     self._saved_non_ao = None
     self._esp_hermite_cache = OrderedDict()
+    self._cond_proj_cache = None
+    self._cond_nto_grid_cache = OrderedDict()
+    self._cond_nto_grid_bytes = 0
     if (centers is not None) and (bf_meta is not None):
       self.set_basis(centers, bf_meta, **basis_kwargs)
 
@@ -328,6 +348,9 @@ class Orbitals(object):
       self.geomcenter = np.zeros(3, dtype=np.float64)
 
     self._overlap_cache = None
+    self._desym_eigs_cache = None
+    self._s_half_cache = None
+    self._sym_lowdin_cache = None
     self._ao_sets_cache = {}
     if hasattr(self, '_desym_col_norm2_cache'):
       delattr(self, '_desym_col_norm2_cache')
@@ -345,6 +368,9 @@ class Orbitals(object):
     self.state_provider = None
     self._saved_non_ao = None
     self._esp_hermite_cache = OrderedDict()
+    self._cond_proj_cache = None
+    self._cond_nto_grid_cache = OrderedDict()
+    self._cond_nto_grid_bytes = 0
 
   # Populate wavefunction metadata, base MOs, and optional lazy state provider
   def set_wavefunction(self, base_MO=None, wf='SCF', title=None, energy=None,
@@ -395,6 +421,9 @@ class Orbitals(object):
     self.current_orbs = None
     self._saved_non_ao = None
     self._esp_hermite_cache = OrderedDict()
+    self._cond_proj_cache = None
+    self._cond_nto_grid_cache = OrderedDict()
+    self._cond_nto_grid_bytes = 0
     if select_initial:
       self.get_orbitals('State', 0, _ctx=_ctx)
 
@@ -435,6 +464,9 @@ class Orbitals(object):
     self.current_orbs = ('State', 0)
     self._saved_non_ao = None
     self._esp_hermite_cache = OrderedDict()
+    self._cond_proj_cache = None
+    self._cond_nto_grid_cache = OrderedDict()
+    self._cond_nto_grid_bytes = 0
     if (filepath is not None):
       self.source.filepath = filepath
     if (format_id is not None):
@@ -468,10 +500,13 @@ class Orbitals(object):
     if (nbas == 0):
       return np.zeros((0, 0), dtype=np.float64)
     S_sorted = np.zeros((nbas, nbas), dtype=np.float64)
-    groups = []
+    atom_groups = []
     f = 0
     for c in self.centers:
       c_xyz = np.asarray(c['xyz'], dtype=np.float64)
+      subs = []
+      atom_exp_list = []
+      atom_exp_map = {}
       for l, ll in enumerate(c['basis']):
         nshells = len(ll)
         if (nshells == 0):
@@ -528,6 +563,9 @@ class Orbitals(object):
               if (ef not in exp_map):
                 exp_map[ef] = len(exp_list)
                 exp_list.append(ef)
+              if (ef not in atom_exp_map):
+                atom_exp_map[ef] = len(atom_exp_list)
+                atom_exp_list.append(ef)
         if (not exp_list):
           continue
         e_arr = np.array(exp_list, dtype=np.float64)
@@ -557,42 +595,99 @@ class Orbitals(object):
             T_bf[b_loc, base + m_idx] += val
         mono_arr = np.array(mono_list, dtype=np.intp).reshape(nmono, 3)
         max_deg = max(l + 2 * int(sh[0]) for sh in ll)
-        groups.append({
-          'xyz': c_xyz, 'e': e_arr, 'C': C_rad,
+        e_idx = np.array([atom_exp_map[ef] for ef in exp_list], dtype=np.intp)
+        subs.append({
+          'e': e_arr, 'e_idx': e_idx, 'C': C_rad,
           'f0': f0, 'f1': f1, 'ns': nshells, 'nmono': nmono,
           'mx': mono_arr[:, 0], 'my': mono_arr[:, 1], 'mz': mono_arr[:, 2],
           'T_bf': T_bf, 'deg': max_deg,
         })
+      if subs and atom_exp_list:
+        n_ae = len(atom_exp_list)
+        for g in subs:
+          a2l = np.full(n_ae, -1, dtype=np.intp)
+          a2l[g['e_idx']] = np.arange(g['e'].size, dtype=np.intp)
+          g['atom_to_loc'] = a2l
+          g['e_sorted'] = bool(np.all(g['e_idx'][1:] > g['e_idx'][:-1]))
+          g['full_exp'] = (g['e'].size == n_ae) and g['e_sorted']
+        atom_groups.append({
+          'xyz': c_xyz,
+          'e': np.array(atom_exp_list, dtype=np.float64),
+          'max_deg': max(g['deg'] for g in subs),
+          'subs': subs,
+        })
 
-    for ia, gA in enumerate(groups):
-      eA = gA['e']
-      A = gA['xyz']
-      degA = gA['deg']
-      nsA = gA['ns']
-      nmonoA = gA['nmono']
-      f0A, f1A = gA['f0'], gA['f1']
-      T_bf_A = gA['T_bf']
-      ax_c = gA['mx'][:, np.newaxis]
-      ay_c = gA['my'][:, np.newaxis]
-      az_c = gA['mz'][:, np.newaxis]
-      CA = gA['C']
-      for ib in range(ia, len(groups)):
-        gB = groups[ib]
-        eB = gB['e']
-        B = gB['xyz']
+    for ia_at, atA in enumerate(atom_groups):
+      A = atA['xyz']
+      eA = atA['e']
+      nEA = eA.size
+      degA = atA['max_deg']
+      subsA = atA['subs']
+      for ib_at in range(ia_at, len(atom_groups)):
+        atB = atom_groups[ib_at]
+        B = atB['xyz']
+        eB = atB['e']
+        nEB = eB.size
+        degB = atB['max_deg']
+        subsB = atB['subs']
+        same_atom_entry = (ia_at == ib_at)
         AB = A - B
-        AB2 = float(AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2])
-        alpha_2d = eA[:, np.newaxis]
-        beta_2d = eB[np.newaxis, :]
-        zeta_all = (alpha_2d + beta_2d).ravel()
-        if (AB2 > 0.0):
-          mu_ab2 = ((alpha_2d * beta_2d).ravel() / zeta_all) * AB2
+        AB2 = 0.0 if same_atom_entry else float(AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2])
+        zeta_2d = eA[:, np.newaxis] + eB[np.newaxis, :]
+
+        if (AB2 == 0.0):
+          # Same center: PA == PB == 0, build shared 1D overlap table once for all subshell pairs on this center
+          inv_2z = 0.5 / zeta_2d
+          I1 = np.zeros((nEA, nEB, degA + 1, degB + 1), dtype=np.float64)
+          I1[:, :, 0, 0] = np.sqrt(np.pi / zeta_2d)
+          for a in range(2, degA + 1, 2):
+            I1[:, :, a, 0] = (float(a - 1) * inv_2z) * I1[:, :, a - 2, 0]
+          for b in range(1, degB + 1):
+            for a in range((b & 1), degA + 1, 2):
+              val = 0.0
+              if (a > 0):
+                val = (float(a) * inv_2z) * I1[:, :, a - 1, b - 1]
+              if (b > 1):
+                val = val + (float(b - 1) * inv_2z) * I1[:, :, a, b - 2]
+              I1[:, :, a, b] = val
+
+          for idx_sa, gA in enumerate(subsA):
+            nsA = gA['ns']
+            nmonoA = gA['nmono']
+            f0A, f1A = gA['f0'], gA['f1']
+            ax_c = gA['mx'][:, np.newaxis]
+            ay_c = gA['my'][:, np.newaxis]
+            az_c = gA['mz'][:, np.newaxis]
+            CA = gA['C']
+            I1_a = I1 if gA['full_exp'] else I1[gA['e_idx']]
+            b_start = idx_sa if same_atom_entry else 0
+            for idx_sb in range(b_start, len(subsB)):
+              gB = subsB[idx_sb]
+              nsB = gB['ns']
+              nmonoB = gB['nmono']
+              I1_ab = I1_a if gB['full_exp'] else I1_a[:, gB['e_idx']]
+              I_mono = (
+                I1_ab[:, :, ax_c, gB['mx'][np.newaxis, :]]
+                * I1_ab[:, :, ay_c, gB['my'][np.newaxis, :]]
+                * I1_ab[:, :, az_c, gB['mz'][np.newaxis, :]]
+              ).reshape(CA.shape[1], gB['C'].shape[1], nmonoA * nmonoB)
+              T1 = np.tensordot(CA, I_mono, axes=([1], [0]))
+              T2 = np.tensordot(T1, gB['C'], axes=([1], [1])).reshape(nsA, nmonoA, nmonoB, nsB)
+              G_2d = np.ascontiguousarray(np.transpose(T2, (0, 1, 3, 2))).reshape(nsA * nmonoA, nsB * nmonoB)
+              S_blk = np.dot(np.dot(gA['T_bf'], G_2d), gB['T_bf'].T)
+              f0B, f1B = gB['f0'], gB['f1']
+              S_sorted[f0A:f1A, f0B:f1B] = S_blk
+              if (not same_atom_entry) or (idx_sa < idx_sb):
+                S_sorted[f0B:f1B, f0A:f1A] = S_blk.T
+        else:
+          # Distinct centers: screen primitive pairs and build 1D Obara-Saika table once for the atom pair
+          zeta_all = zeta_2d.ravel()
+          mu_ab2 = ((eA[:, np.newaxis] * eB[np.newaxis, :]).ravel() / zeta_all) * AB2
           keep = np.flatnonzero(mu_ab2 < 56.0)
           if (keep.size == 0):
             continue
-          nB = eB.size
-          ka = keep // nB
-          kb = keep - ka * nB
+          ka = keep // nEB
+          kb = keep - ka * nEB
           zeta = zeta_all[keep]
           pref_exp = np.exp(-mu_ab2[keep])
           a_k = eA[ka]
@@ -602,34 +697,9 @@ class Orbitals(object):
           Pz = (a_k * A[2] + b_k * B[2]) / zeta
           PA = np.stack([Px - A[0], Py - A[1], Pz - A[2]], axis=0)
           PB = np.stack([Px - B[0], Py - B[1], Pz - B[2]], axis=0)
-          W_sh = (CA[:, ka][:, np.newaxis, :] * gB['C'][:, kb][np.newaxis, :, :]) * pref_exp[np.newaxis, np.newaxis, :]
-        else:
-          zeta = zeta_all
-          W_sh = (CA[:, np.newaxis, :, np.newaxis] * gB['C'][np.newaxis, :, np.newaxis, :]).reshape(nsA, gB['ns'], zeta.size)
 
-        P = zeta.size
-        degB = gB['deg']
-        nsB = gB['ns']
-        nmonoB = gB['nmono']
-        inv_2z = 0.5 / zeta
-
-        if (AB2 == 0.0):
-          # Same center: PA == PB == 0, so all 3 Cartesian 1D overlap tables are identical
-          I1 = np.zeros((P, degA + 1, degB + 1), dtype=np.float64)
-          I1[:, 0, 0] = np.sqrt(np.pi / zeta)
-          for a in range(2, degA + 1, 2):
-            I1[:, a, 0] = (float(a - 1) * inv_2z) * I1[:, a - 2, 0]
-          for b in range(1, degB + 1):
-            for a in range(degA + 1):
-              if (((a + b) & 1) == 0):
-                val = 0.0
-                if (a > 0):
-                  val = (float(a) * inv_2z) * I1[:, a - 1, b - 1]
-                if (b > 1):
-                  val = val + (float(b - 1) * inv_2z) * I1[:, a, b - 2]
-                I1[:, a, b] = val
-          I_mono = I1[:, ax_c, gB['mx'][np.newaxis, :]] * I1[:, ay_c, gB['my'][np.newaxis, :]] * I1[:, az_c, gB['mz'][np.newaxis, :]]
-        else:
+          P = zeta.size
+          inv_2z = 0.5 / zeta
           I1d = np.zeros((3, P, degA + 1, degB + 1), dtype=np.float64)
           I1d[:, :, 0, 0] = np.sqrt(np.pi / zeta)[np.newaxis, :]
           for a in range(1, degA + 1):
@@ -637,27 +707,74 @@ class Orbitals(object):
             if (a > 1):
               val = val + (float(a - 1) * inv_2z[np.newaxis, :]) * I1d[:, :, a - 2, 0]
             I1d[:, :, a, 0] = val
-          for b in range(1, degB + 1):
-            for a in range(degA + 1):
-              val = PB * I1d[:, :, a, b - 1]
-              if (a > 0):
-                val = val + (float(a) * inv_2z[np.newaxis, :]) * I1d[:, :, a - 1, b - 1]
+          if (degB > 0):
+            a_factors = (
+              np.arange(1, degA + 1, dtype=np.float64)[np.newaxis, np.newaxis, :]
+              * inv_2z[np.newaxis, :, np.newaxis]
+            ) if (degA > 0) else None
+            for b in range(1, degB + 1):
+              I1d[:, :, :, b] = PB[:, :, np.newaxis] * I1d[:, :, :, b - 1]
+              if (degA > 0):
+                I1d[:, :, 1:, b] += a_factors * I1d[:, :, :-1, b - 1]
               if (b > 1):
-                val = val + (float(b - 1) * inv_2z[np.newaxis, :]) * I1d[:, :, a, b - 2]
-              I1d[:, :, a, b] = val
-          I_mono = (
-            I1d[0][:, ax_c, gB['mx'][np.newaxis, :]]
-            * I1d[1][:, ay_c, gB['my'][np.newaxis, :]]
-            * I1d[2][:, az_c, gB['mz'][np.newaxis, :]]
-          )
+                I1d[:, :, :, b] += (float(b - 1) * inv_2z[np.newaxis, :, np.newaxis]) * I1d[:, :, :, b - 2]
 
-        G_sm = np.dot(W_sh.reshape(nsA * nsB, P), I_mono.reshape(P, nmonoA * nmonoB)).reshape(nsA, nsB, nmonoA, nmonoB)
-        G_2d = np.ascontiguousarray(np.swapaxes(G_sm, 1, 2)).reshape(nsA * nmonoA, nsB * nmonoB)
-        S_blk = np.dot(np.dot(T_bf_A, G_2d), gB['T_bf'].T)
-        f0B, f1B = gB['f0'], gB['f1']
-        S_sorted[f0A:f1A, f0B:f1B] = S_blk
-        if (ia < ib):
-          S_sorted[f0B:f1B, f0A:f1A] = S_blk.T
+          all_full_pair = (keep.size == nEA * nEB)
+          for gA in subsA:
+            nsA = gA['ns']
+            nmonoA = gA['nmono']
+            f0A, f1A = gA['f0'], gA['f1']
+            ax_c = gA['mx'][:, np.newaxis]
+            ay_c = gA['my'][:, np.newaxis]
+            az_c = gA['mz'][:, np.newaxis]
+            CA = gA['C']
+            loc_a_all = ka if gA['full_exp'] else gA['atom_to_loc'][ka]
+            for gB in subsB:
+              nsB = gB['ns']
+              nmonoB = gB['nmono']
+              CB = gB['C']
+              loc_b_all = kb if gB['full_exp'] else gB['atom_to_loc'][kb]
+              if gA['full_exp'] and gB['full_exp']:
+                I1x, I1y, I1z = I1d[0], I1d[1], I1d[2]
+                la, lb, p_sub = ka, kb, pref_exp
+                dense_grid = all_full_pair
+              else:
+                sub_k = np.flatnonzero((loc_a_all >= 0) & (loc_b_all >= 0))
+                if (sub_k.size == 0):
+                  continue
+                I1x, I1y, I1z = I1d[0, sub_k], I1d[1, sub_k], I1d[2, sub_k]
+                la = loc_a_all[sub_k]
+                lb = loc_b_all[sub_k]
+                p_sub = pref_exp[sub_k]
+                dense_grid = (sub_k.size == CA.shape[1] * CB.shape[1]) and gA['e_sorted'] and gB['e_sorted']
+
+              P_sub = p_sub.size
+              nmonoAB = nmonoA * nmonoB
+              I_mono = (
+                I1x[:, ax_c, gB['mx'][np.newaxis, :]]
+                * I1y[:, ay_c, gB['my'][np.newaxis, :]]
+                * I1z[:, az_c, gB['mz'][np.newaxis, :]]
+              ).reshape(P_sub, nmonoAB) * p_sub[:, np.newaxis]
+
+              n_exp_grid = CA.shape[1] * CB.shape[1]
+              if (nsA * nsB > 4) and (P_sub >= max(8, n_exp_grid // 3)):
+                if dense_grid:
+                  J_3d = I_mono.reshape(CA.shape[1], CB.shape[1], nmonoAB)
+                else:
+                  J_3d = np.zeros((CA.shape[1], CB.shape[1], nmonoAB), dtype=np.float64)
+                  J_3d[la, lb] = I_mono
+                T1 = np.tensordot(CA, J_3d, axes=([1], [0]))
+                T2 = np.tensordot(T1, CB, axes=([1], [1])).reshape(nsA, nmonoA, nmonoB, nsB)
+                G_2d = np.ascontiguousarray(np.transpose(T2, (0, 1, 3, 2))).reshape(nsA * nmonoA, nsB * nmonoB)
+              else:
+                W_sh = (CA[:, la][:, np.newaxis, :] * CB[:, lb][np.newaxis, :, :]).reshape(nsA * nsB, P_sub)
+                G_sm = np.dot(W_sh, I_mono).reshape(nsA, nsB, nmonoA, nmonoB)
+                G_2d = np.ascontiguousarray(np.swapaxes(G_sm, 1, 2)).reshape(nsA * nmonoA, nsB * nmonoB)
+
+              S_blk = np.dot(np.dot(gA['T_bf'], G_2d), gB['T_bf'].T)
+              f0B, f1B = gB['f0'], gB['f1']
+              S_sorted[f0A:f1A, f0B:f1B] = S_blk
+              S_sorted[f0B:f1B, f0A:f1A] = S_blk.T
 
     S_int = np.empty((nbas, nbas), dtype=np.float64)
     S_int[np.ix_(self.bf_sort, self.bf_sort)] = S_sorted
@@ -741,6 +858,298 @@ class Orbitals(object):
     self._overlap_cache = (S_sym_blocks, S_desym)
     return self._overlap_cache
 
+  # Shared spectral decomposition of S_desym for S_desym^(1/2) and S_desym^(-1/2)
+  def _get_desym_overlap_eigs(self, _ctx=None):
+    if (self._desym_eigs_cache is not None):
+      return self._desym_eigs_cache
+    S_sym_blocks, S_desym = self._get_overlap_matrices(_ctx=_ctx)
+    has_sym = (len(self.N_bas) > 1) and (self.mat is not None)
+    col_d = self._get_desym_col_norm2() if has_sym else None
+    if (col_d is not None) and (S_sym_blocks is not None):
+      inv_sd = 1.0 / np.sqrt(col_d)
+      uv_blocks = []
+      max_w = 0.0
+      p0 = 0
+      for blk in S_sym_blocks:
+        nb_i = blk.shape[0]
+        if (nb_i > 0):
+          sc = inv_sd[p0:p0 + nb_i]
+          s_tilde = (sc[:, np.newaxis] * blk) * sc[np.newaxis, :]
+          w_b, v_b = np.linalg.eigh(0.5 * (s_tilde + s_tilde.T))
+          mw = float(np.max(w_b))
+          if (mw > max_w):
+            max_w = mw
+          U_blk = self.mat[:, p0:p0 + nb_i] * sc[np.newaxis, :]
+          uv_blocks.append((w_b, np.dot(U_blk, v_b)))
+        p0 += nb_i
+      self._desym_eigs_cache = ('blocks', uv_blocks, max_w)
+    else:
+      S_sym = 0.5 * (S_desym + S_desym.T)
+      if (S_sym.shape[0] == 0):
+        self._desym_eigs_cache = ('full', np.zeros(0, dtype=np.float64), np.zeros((0, 0), dtype=np.float64), 0.0)
+      else:
+        w, v = np.linalg.eigh(S_sym)
+        self._desym_eigs_cache = ('full', w, v, float(np.max(w)))
+    return self._desym_eigs_cache
+
+  # Obtain symmetric square root S_desym^(1/2) of the desymmetrized AO overlap matrix
+  def _get_desym_sqrt_overlap(self, _ctx=None):
+    if (self._s_half_cache is not None):
+      return self._s_half_cache
+    tot = int(sum(self.N_bas))
+    if (tot == 0):
+      return np.zeros((0, 0), dtype=np.float64)
+    mode, d1, d2 = self._get_desym_overlap_eigs(_ctx=_ctx)[:3]
+    if (mode == 'blocks'):
+      uv_blocks, max_w = d1, d2
+      S_half = np.zeros((tot, tot), dtype=np.float64)
+      if (max_w > 0.0):
+        thr = 1e-10 * max_w
+        for w_b, UV in uv_blocks:
+          sw = np.where(w_b > thr, np.sqrt(np.maximum(w_b, 0.0)), 0.0)
+          S_half += np.dot(UV * sw[np.newaxis, :], UV.T)
+      S_half = 0.5 * (S_half + S_half.T)
+    else:
+      w, v, max_w = self._desym_eigs_cache[1:]
+      if (max_w <= 0.0):
+        S_half = np.zeros((tot, tot), dtype=np.float64)
+      else:
+        thr = 1e-10 * max_w
+        sw = np.where(w > thr, np.sqrt(np.maximum(w, 0.0)), 0.0)
+        X = np.dot(v * sw[np.newaxis, :], v.T)
+        S_half = 0.5 * (X + X.T)
+    self._s_half_cache = S_half
+    return S_half
+
+  # Obtain cached symmetry-block Löwdin factors (sqrtS_blocks, X_blocks, X_ao) for AO-basis DMs
+  def _get_sym_lowdin_factors(self, _ctx=None):
+    if (self._sym_lowdin_cache is not None):
+      return self._sym_lowdin_cache
+    S_blocks, _ = self._get_overlap_matrices(_ctx=_ctx)
+    tot = int(sum(self.N_bas))
+    blk_eigs = []
+    max_s = 0.0
+    for blk in S_blocks:
+      nb_i = blk.shape[0]
+      if (nb_i > 0):
+        w_b, v_b = np.linalg.eigh(0.5 * (blk + blk.T))
+        mw = float(np.max(w_b))
+        if (mw > max_s):
+          max_s = mw
+        blk_eigs.append((nb_i, w_b, v_b))
+      else:
+        blk_eigs.append((0, None, None))
+    thr = 1e-10 * max_s if (max_s > 0.0) else 0.0
+    sqrtS_blocks = []
+    X_blocks = []
+    X_ao = np.zeros((tot, tot), dtype=np.float64)
+    has_sym_mat = (len(self.N_bas) > 1) and (self.mat is not None)
+    scale_fact = (not has_sym_mat) and (self.fact is not None) and (not np.all(self.fact == 1.0))
+    p0 = 0
+    for nb_i, w_b, v_b in blk_eigs:
+      if (nb_i > 0):
+        if (max_s > 0.0):
+          sw = np.where(w_b > thr, np.sqrt(np.maximum(w_b, 0.0)), 0.0)
+          inv_sw = np.where(w_b > thr, 1.0 / np.sqrt(np.maximum(w_b, thr)), 0.0)
+        else:
+          sw = np.zeros_like(w_b)
+          inv_sw = np.zeros_like(w_b)
+        sq_b = np.dot(v_b * sw[np.newaxis, :], v_b.T)
+        sq_b = 0.5 * (sq_b + sq_b.T)
+        xb = np.dot(v_b * inv_sw[np.newaxis, :], v_b.T)
+        xb = 0.5 * (xb + xb.T)
+        sqrtS_blocks.append(sq_b)
+        X_blocks.append(xb)
+        if has_sym_mat:
+          X_ao[p0:p0 + nb_i, :] = np.dot(xb.T, self.mat[:, p0:p0 + nb_i].T)
+        elif scale_fact:
+          X_ao[p0:p0 + nb_i, :] = xb.T * self.fact[np.newaxis, :]
+        else:
+          X_ao[p0:p0 + nb_i, :] = xb.T
+        p0 += nb_i
+      else:
+        sqrtS_blocks.append(np.zeros((0, 0), dtype=np.float64))
+        X_blocks.append(np.zeros((0, 0), dtype=np.float64))
+    self._sym_lowdin_cache = (sqrtS_blocks, X_blocks, np.ascontiguousarray(X_ao, dtype=np.float64))
+    return self._sym_lowdin_cache
+
+  # Prepare and cache active NTO pairs, pre-sorted response MOs, and per-atom Löwdin Gram blocks
+  def _get_cond_proj_data(self, mask=None, _ctx=None):
+    n_pairs = min(len(self.MO_a), len(self.MO_b))
+    interleaved_mask = (mask is not None) and (len(mask) == 2 * n_pairs)
+    if (mask is None):
+      pair_mask = None
+    elif interleaved_mask:
+      pair_mask = tuple(bool(mask[2 * ii]) and bool(mask[2 * ii + 1]) for ii in range(n_pairs))
+    else:
+      pair_mask = tuple(((ii >= len(mask)) or bool(mask[ii])) for ii in range(n_pairs))
+
+    cache_key = (
+      id(self.MO_a), id(self.MO_b),
+      tuple(id(self.MO_a[ii]['coeff']) for ii in range(n_pairs)),
+      tuple(id(self.MO_b[ii]['coeff']) for ii in range(n_pairs)),
+      pair_mask,
+    )
+    if (self._cond_proj_cache is not None) and (self._cond_proj_cache['key'] == cache_key):
+      return self._cond_proj_cache
+
+    self._cond_nto_grid_cache.clear()
+    self._cond_nto_grid_bytes = 0
+
+    active_pairs = []
+    w_list = []
+    for ii in range(n_pairs):
+      if (pair_mask is not None) and (not pair_mask[ii]):
+        continue
+      w_val = float(self.MO_a[ii]['occup'])
+      if (w_val > self.eps):
+        active_pairs.append(ii)
+        w_list.append(w_val)
+
+    tot_bas = int(sum(self.N_bas))
+    if (not active_pairs) or (tot_bas == 0):
+      data = {'key': cache_key, 'M': 0}
+      self._cond_proj_cache = data
+      return data
+
+    w_vals = np.asarray(w_list, dtype=np.float64)
+    hole_mos = [self.MO_b[ii]['coeff'] for ii in active_pairs]
+    part_mos = [self.MO_a[ii]['coeff'] for ii in active_pairs]
+    is_cplx = any(np.iscomplexobj(c) for c in hole_mos) or any(np.iscomplexobj(c) for c in part_mos)
+    dt = np.complex128 if is_cplx else np.float64
+
+    C_hole = np.asarray(hole_mos, dtype=dt)
+    C_part = np.asarray(part_mos, dtype=dt)
+
+    def _thresh(arr):
+      if np.iscomplexobj(arr):
+        cr = arr.real.copy()
+        ci = arr.imag.copy()
+        cr[np.abs(cr) <= self.eps] = 0.0
+        ci[np.abs(ci) <= self.eps] = 0.0
+        return np.ascontiguousarray((cr + 1j * ci) if np.any(ci != 0.0) else cr)
+      out = arr.copy()
+      out[np.abs(out) <= self.eps] = 0.0
+      return np.ascontiguousarray(out, dtype=np.float64)
+
+    qm_atoms = [i for i, c in enumerate(self.centers) if c.get('bf_ids')]
+    qm_set = frozenset(qm_atoms)
+    qm_slot = {a_idx: slot for slot, a_idx in enumerate(qm_atoms)}
+
+    data = {
+      'key': cache_key,
+      'M': int(w_vals.size),
+      'w_vals': w_vals,
+      's_vals': np.sqrt(w_vals),
+      'dt': dt,
+      'C_hole': C_hole,
+      'C_part': C_part,
+      'C_hole_sorted': _thresh(C_hole[:, self.bf_sort]),
+      'C_part_sorted': _thresh(C_part[:, self.bf_sort]),
+      'qm_atoms': qm_atoms,
+      'qm_set': qm_set,
+      'qm_slot': qm_slot,
+      'Q_hole': None,
+      'Q_part': None,
+      'G_hole': None,
+      'G_part': None,
+    }
+    self._cond_proj_cache = data
+    return data
+
+  # Compute Löwdin-projected conditional subspace (occups, W_keep, C_resp_sorted).
+  # W_keep is None when all basis-bearing atoms are selected (identity rotation on C_resp_sorted).
+  def conditional_transition_subspace(self, kind, atoms, mask=None, _ctx=None):
+    if (kind not in ('conditional_hole', 'conditional_particle')):
+      raise ValueError('Unknown conditional density kind: {0!r}'.format(kind))
+    if (not self.MO_a) or (not self.MO_b):
+      raise ValueError('Conditional electron-hole densities require paired hole/particle transition orbitals')
+
+    tot_bas = int(sum(self.N_bas))
+    empty_c = np.zeros((0, tot_bas), dtype=np.float64)
+    if (tot_bas == 0) or (not atoms):
+      return (np.zeros(0, dtype=np.float64), np.zeros((0, 0), dtype=np.float64), empty_c)
+
+    pdata = self._get_cond_proj_data(mask=mask, _ctx=_ctx)
+    M = pdata['M']
+    if (M == 0):
+      return (np.zeros(0, dtype=np.float64), np.zeros((0, 0), dtype=np.float64), empty_c)
+
+    qm_set = pdata['qm_set']
+    sel_qm = [a for a in set(int(x) for x in atoms) if (a in qm_set)]
+    if (not sel_qm):
+      return (np.zeros(0, dtype=np.float64), np.zeros((M, 0), dtype=pdata['dt']), empty_c)
+
+    is_cp = (kind == 'conditional_particle')
+    sign = 1.0 if is_cp else -1.0
+    C_resp_sorted = pdata['C_part_sorted'] if is_cp else pdata['C_hole_sorted']
+
+    if (len(sel_qm) == len(qm_set)):
+      return (np.ascontiguousarray(sign * pdata['w_vals'], dtype=np.float64), None, C_resp_sorted)
+
+    q_key = 'Q_hole' if is_cp else 'Q_part'
+    g_key = 'G_hole' if is_cp else 'G_part'
+    Q_scaled = pdata[q_key]
+    if (Q_scaled is None):
+      C_probe = pdata['C_hole'] if is_cp else pdata['C_part']
+      f_vec = self.fact if (self.fact is not None) else np.ones(tot_bas, dtype=np.float64)
+      S_half = self._get_desym_sqrt_overlap(_ctx=_ctx)
+      Q_scaled = np.dot(S_half, (C_probe / f_vec[np.newaxis, :]).T) * pdata['s_vals'][np.newaxis, :]
+      pdata[q_key] = Q_scaled
+      qm_atoms = pdata['qm_atoms']
+      if (len(qm_atoms) * M * M * np.dtype(pdata['dt']).itemsize <= 32 * (2 ** 20)):
+        G_arr = np.empty((len(qm_atoms), M, M), dtype=pdata['dt'])
+        for slot, a_idx in enumerate(qm_atoms):
+          Qa = Q_scaled[self.centers[a_idx]['bf_ids'], :]
+          G_arr[slot] = np.dot(Qa.T, Qa.conj())
+        pdata[g_key] = G_arr
+
+    G_arr = pdata[g_key]
+    if (G_arr is not None):
+      qm_slot = pdata['qm_slot']
+      slots = [qm_slot[a] for a in sel_qm]
+      n_qm = len(pdata['qm_atoms'])
+      if (len(slots) == 1):
+        M_mat = G_arr[slots[0]]
+      elif (len(slots) * 2 <= n_qm):
+        M_mat = np.sum(G_arr[slots], axis=0)
+      else:
+        comp_slots = [s for s in range(n_qm) if (s not in set(slots))]
+        M_mat = np.diag(pdata['w_vals']).astype(pdata['dt']) - np.sum(G_arr[comp_slots], axis=0)
+    else:
+      bf_ids = [b for a in sel_qm for b in self.centers[a]['bf_ids']]
+      QA = Q_scaled[bf_ids, :]
+      M_mat = np.dot(QA.T, QA.conj())
+
+    lam, W = np.linalg.eigh(0.5 * (M_mat + M_mat.conj().T))
+    keep = np.flatnonzero(lam > self.eps)[::-1]
+    if (keep.size == 0):
+      return (np.zeros(0, dtype=np.float64), np.zeros((M, 0), dtype=pdata['dt']), C_resp_sorted)
+    occups = np.ascontiguousarray(sign * lam[keep], dtype=np.float64)
+    W_keep = np.ascontiguousarray(W[:, keep])
+    return (occups, W_keep, C_resp_sorted)
+
+  # Compute Löwdin-projected conditional hole or conditional particle orbitals
+  # (Plasser, ChemPhotoChem 2019, 3, 702-706; TheoDORE Om_formula == 2).
+  # Returns (occups, coeffs_sorted) in Pegamoid's bf_sort AO order.
+  def conditional_transition_mos(self, kind, atoms, mask=None, _ctx=None):
+    occups, W_keep, C_resp_sorted = self.conditional_transition_subspace(kind, atoms, mask=mask, _ctx=_ctx)
+    tot_bas = int(sum(self.N_bas))
+    if (occups.size == 0):
+      return (np.zeros(0, dtype=np.float64), np.zeros((0, tot_bas), dtype=np.float64))
+    if (W_keep is None):
+      return (occups, C_resp_sorted.copy())
+    coeffs_sorted = np.dot(W_keep.conj().T, C_resp_sorted)
+    if np.iscomplexobj(coeffs_sorted):
+      cr = coeffs_sorted.real.copy()
+      ci = coeffs_sorted.imag.copy()
+      cr[np.abs(cr) <= self.eps] = 0.0
+      ci[np.abs(ci) <= self.eps] = 0.0
+      coeffs_sorted = (cr + 1j * ci) if np.any(ci != 0.0) else cr
+    else:
+      coeffs_sorted[np.abs(coeffs_sorted) <= self.eps] = 0.0
+    return (occups, np.ascontiguousarray(coeffs_sorted))
+
   # Construct raw AO or Löwdin-orthonormalized AO orbital entries
   def _build_ao_orbitals(self, lowdin=False, sym_adapted=True, _ctx=None):
     has_sym = (len(self.N_bas) > 1)
@@ -756,15 +1165,7 @@ class Orbitals(object):
     if use_sym:
       uniq_names = self._disambiguated_center_labels(self.unique_center_names)
       if lowdin:
-        S_sym_blocks, _ = self._get_overlap_matrices(_ctx=_ctx)
-        C_eval = np.zeros((tot, tot), dtype=np.float64)
-        p0 = 0
-        for blk in S_sym_blocks:
-          nb_i = blk.shape[0]
-          if (nb_i > 0):
-            X_blk = _matrix_inv_sqrt(blk)
-            C_eval[p0:p0 + nb_i, :] = np.dot(X_blk.T, self.mat[:, p0:p0 + nb_i].T)
-          p0 += nb_i
+        _, _, C_eval = self._get_sym_lowdin_factors(_ctx=_ctx)
       else:
         C_eval = np.ascontiguousarray(self.mat.T, dtype=np.float64)
       for idx_0, meta in enumerate(self.sbf_meta):
@@ -781,36 +1182,25 @@ class Orbitals(object):
       atom_names = self._disambiguated_center_labels([c['name'] for c in self.centers])
       order = np.argsort([m[0] for m in self.bf_meta], kind='mergesort')
       if lowdin:
-        S_sym_blocks, S_desym = self._get_overlap_matrices(_ctx=_ctx)
-        col_d = self._get_desym_col_norm2() if has_sym else None
-        if (col_d is not None) and (S_sym_blocks is not None):
-          # Orthonormal symmetry basis U = M @ diag(col_d^{-1/2}) block-diagonalizes S_desym
-          inv_sd = 1.0 / np.sqrt(col_d)
-          eigs_blocks = []
-          max_w = 0.0
-          p0 = 0
-          for blk in S_sym_blocks:
-            nb_i = blk.shape[0]
-            if (nb_i > 0):
-              sc = inv_sd[p0:p0 + nb_i]
-              s_tilde = (sc[:, np.newaxis] * blk) * sc[np.newaxis, :]
-              w_b, v_b = np.linalg.eigh(0.5 * (s_tilde + s_tilde.T))
-              mw = float(np.max(w_b))
-              if (mw > max_w):
-                max_w = mw
-              eigs_blocks.append((p0, nb_i, w_b, v_b))
-            p0 += nb_i
+        mode = self._get_desym_overlap_eigs(_ctx=_ctx)[0]
+        if (mode == 'blocks'):
+          _, uv_blocks, max_w = self._desym_eigs_cache
           X_desym = np.zeros((tot, tot), dtype=np.float64)
           if (max_w > 0.0):
             thr = 1e-10 * max_w
-            for p0, nb_i, w_b, v_b in eigs_blocks:
+            for w_b, UV in uv_blocks:
               inv_sw = np.where(w_b > thr, 1.0 / np.sqrt(np.maximum(w_b, thr)), 0.0)
-              U_blk = self.mat[:, p0:p0 + nb_i] * inv_sd[np.newaxis, p0:p0 + nb_i]
-              UV = np.dot(U_blk, v_b)
               X_desym += np.dot(UV * inv_sw[np.newaxis, :], UV.T)
           X_desym = 0.5 * (X_desym + X_desym.T)
         else:
-          X_desym = _matrix_inv_sqrt(S_desym)
+          _, w, v, max_w = self._desym_eigs_cache
+          if (max_w <= 0.0):
+            X_desym = np.zeros((tot, tot), dtype=np.float64)
+          else:
+            thr = 1e-10 * max_w
+            inv_sw = np.where(w > thr, 1.0 / np.sqrt(np.maximum(w, thr)), 0.0)
+            X_tmp = np.dot(v * inv_sw[np.newaxis, :], v.T)
+            X_desym = 0.5 * (X_tmp + X_tmp.T)
         C_rows = np.ascontiguousarray((X_desym[:, order] * f_vec[:, np.newaxis]).T, dtype=np.float64)
       else:
         C_rows = None
@@ -840,6 +1230,9 @@ class Orbitals(object):
     canon_density = '{0} (SO)'.format(base_density) if is_so else base_density
     if ((canon_density, root) == self.current_orbs):
       return
+    self._cond_proj_cache = None
+    self._cond_nto_grid_cache.clear()
+    self._cond_nto_grid_bytes = 0
     if (canon_density in ('AO', 'Löwdin AO')):
       if ((self.current_orbs is not None) and (self.current_orbs[0] not in ('AO', 'Löwdin AO'))):
         self._saved_non_ao = (self.current_orbs, self.MO, self.MO_a, self.MO_b)
@@ -930,58 +1323,41 @@ class Orbitals(object):
         sdm = False
 
     # When density matrices are given in (symmetrized) AO basis (e.g. RASSI, TREXIO),
-    # transform them to Löwdin-orthogonalized symmetrized AOs
+    # transform them to Löwdin-orthogonalized symmetrized AOs using cached block factors
     if AO:
-      S_blocks, _ = self._get_overlap_matrices(_ctx=_ctx)
+      sqrtS_blocks, _, X_ao = self._get_sym_lowdin_factors(_ctx=_ctx)
       tot = int(sum(self.N_bas))
-      full_S = np.zeros((tot, tot), dtype=np.float64)
-      for s1, n1 in enumerate(self.N_bas):
-        j1 = int(np.sum(self.N_bas[:s1]))
-        full_S[j1:j1 + n1, j1:j1 + n1] = S_blocks[s1]
-      dm_dtype = np.complex128 if np.iscomplexobj(dm) else np.float64
-      if (dm.ndim == 2) and (dm.shape == (tot, tot)):
-        full_D = np.asarray(dm, dtype=dm_dtype)
-      else:
-        full_D = np.zeros((tot, tot), dtype=dm_dtype)
+      offsets = [int(np.sum(self.N_bas[:s_i])) for s_i in range(len(self.N_bas))]
+
+      def _unpack_and_lowdin_dm(raw_dm):
+        dm_dtype = np.complex128 if np.iscomplexobj(raw_dm) else np.float64
+        if (raw_dm.ndim == 2) and (raw_dm.shape == (tot, tot)):
+          out_D = np.array(raw_dm, dtype=dm_dtype, copy=True)
+          for s_i, n_i in enumerate(self.N_bas):
+            if (n_i > 0):
+              j_i = offsets[s_i]
+              out_D[j_i:j_i + n_i, :] = np.dot(sqrtS_blocks[s_i], out_D[j_i:j_i + n_i, :])
+          for s_i, n_i in enumerate(self.N_bas):
+            if (n_i > 0):
+              j_i = offsets[s_i]
+              out_D[:, j_i:j_i + n_i] = np.dot(out_D[:, j_i:j_i + n_i], sqrtS_blocks[s_i])
+          return out_D
+        out_D = np.zeros((tot, tot), dtype=dm_dtype)
         k = 0
         for s1, n1 in enumerate(self.N_bas):
-          j1 = int(np.sum(self.N_bas[:s1]))
-          s2 = np.flatnonzero(symmult[s1, :] == sym)[0]
+          j1 = offsets[s1]
+          s2 = int(np.flatnonzero(symmult[s1, :] == sym)[0])
           n2 = self.N_bas[s2]
-          j2 = int(np.sum(self.N_bas[:s2]))
-          full_D[j2:j2 + n2, j1:j1 + n1] = np.reshape(dm[k:k + n1 * n2], (n2, n1))
+          j2 = offsets[s2]
+          if (n1 > 0) and (n2 > 0):
+            blk = np.reshape(np.asarray(raw_dm[k:k + n1 * n2], dtype=dm_dtype), (n2, n1))
+            out_D[j2:j2 + n2, j1:j1 + n1] = np.dot(sqrtS_blocks[s2], np.dot(blk, sqrtS_blocks[s1]))
           k += n1 * n2
+        return out_D
+
+      dm = _unpack_and_lowdin_dm(dm)
       if (sdm is not False):
-        sdm_dtype = np.complex128 if np.iscomplexobj(sdm) else np.float64
-        if (sdm.ndim == 2) and (sdm.shape == (tot, tot)):
-          full_sD = np.asarray(sdm, dtype=sdm_dtype)
-        else:
-          full_sD = np.zeros((tot, tot), dtype=sdm_dtype)
-          k = 0
-          for s1, n1 in enumerate(self.N_bas):
-            j1 = int(np.sum(self.N_bas[:s1]))
-            s2 = np.flatnonzero(symmult[s1, :] == sym)[0]
-            n2 = self.N_bas[s2]
-            j2 = int(np.sum(self.N_bas[:s2]))
-            full_sD[j2:j2 + n2, j1:j1 + n1] = np.reshape(sdm[k:k + n1 * n2], (n2, n1))
-            k += n1 * n2
-      dm = full_D
-      if (sdm is not False):
-        sdm = full_sD
-      s, V = np.linalg.eigh(full_S)
-      max_s = float(np.max(s)) if (s.size > 0) else 0.0
-      if (max_s > 0.0):
-        thr = 1e-10 * max_s
-        sqrt_s = np.where(s > thr, np.sqrt(np.maximum(s, 0.0)), 0.0)
-        inv_sqrt_s = np.where(s > thr, 1.0 / np.sqrt(np.maximum(s, thr)), 0.0)
-      else:
-        sqrt_s = np.zeros_like(s)
-        inv_sqrt_s = np.zeros_like(s)
-      sqrtS = np.dot(V * sqrt_s, V.T)
-      dm = np.dot(sqrtS, np.dot(dm, sqrtS))
-      if (sdm is not False):
-        sdm = np.dot(sqrtS, np.dot(sdm, sqrtS))
-      X = np.dot(V * inv_sqrt_s, V.T)
+        sdm = _unpack_and_lowdin_dm(sdm)
 
     # Obtain MOs from the density matrix
     mix_threshold = 1.0 - 1e-4
@@ -1017,7 +1393,7 @@ class Orbitals(object):
           for s, nbas in enumerate(self.N_bas):
             new_MO.extend([{'sym': self.irrep[s], 'type': '?', 'ene': 0.0} for _ in range(nbas)])
           for i, o in enumerate(new_MO):
-            o['coeff'] = X[:, i]
+            o['coeff'] = X_ao[i]
           act = new_MO
         else:
           new_MO = [dict(o, coeff=o['coeff'].copy()) for o in self.base_MO[0]]
@@ -1107,13 +1483,9 @@ class Orbitals(object):
             else:
               out_syms.append(symact[i]['sym'])
           # Since gamma_{mu,nu} = sum_k n_k C_{k,mu}^* C_{k,nu} and eigh gives gamma = V diag(n) V^H, C = V^H @ base
-          base_coeffs = np.array([o['coeff'] for o in symact])
+          base_coeffs = X_ao[symidx] if AO else np.array([o['coeff'] for o in symact])
           new_coeff = np.dot(vec.conj().T, base_coeffs)
           if AO:
-            if (len(self.N_bas) > 1):
-              new_coeff = np.dot(new_coeff, self.mat.T)
-            elif (self.fact is not None) and (not np.all(self.fact == 1.0)):
-              new_coeff = new_coeff * self.fact[np.newaxis, :]
             occ[np.abs(occ) < 10 * self.eps] = 0.0
           for o, n, c, t, s_out in zip(symact, occ, new_coeff, mix, out_syms):
             o['hide'] = False
@@ -1141,8 +1513,8 @@ class Orbitals(object):
           new_MO_l.extend([{'sym': self.irrep[s], 'type': '?', 'ene': 0.0} for _ in range(nbas)])
           new_MO_r.extend([{'sym': self.irrep[s], 'type': '?', 'ene': 0.0} for _ in range(nbas)])
         for i, (o_l, o_r) in enumerate(zip(new_MO_l, new_MO_r)):
-          o_l['coeff'] = X[:, i]
-          o_r['coeff'] = X[:, i]
+          o_l['coeff'] = X_ao[i]
+          o_r['coeff'] = X_ao[i]
         act_l = new_MO_l
         act_r = new_MO_r
       else:
@@ -1223,8 +1595,8 @@ class Orbitals(object):
             syms_r.append(_assign_irrep_from_vec(vec_r[:, i], symact_r) if use_full_svd else symact_r[i]['sym'])
           # Since gamma_{mu,nu} = sum_k sigma_k C_hole_{k,mu}^* C_part_{k,nu} = (U Sigma V^H)_{mu,nu}:
           # C_hole = U^H @ base_l, C_part = V^H @ base_r
-          base_l = np.array([o['coeff'] for o in symact_l])
-          base_r = np.array([o['coeff'] for o in symact_r])
+          base_l = X_ao[symidx1] if AO else np.array([o['coeff'] for o in symact_l])
+          base_r = X_ao[symidx2] if AO else np.array([o['coeff'] for o in symact_r])
           new_coeff_l = np.dot(vec_l.conj().T, base_l)
           new_coeff_r = np.dot(vec_r_h, base_r)
           for i, j in zip(symidx1, symidx2):
@@ -1232,12 +1604,6 @@ class Orbitals(object):
         else:
           continue
         if AO:
-          if (len(self.N_bas) > 1):
-            new_coeff_l = np.dot(new_coeff_l, self.mat.T)
-            new_coeff_r = np.dot(new_coeff_r, self.mat.T)
-          elif (self.fact is not None) and (not np.all(self.fact == 1.0)):
-            new_coeff_l = new_coeff_l * self.fact[np.newaxis, :]
-            new_coeff_r = new_coeff_r * self.fact[np.newaxis, :]
           occ[np.abs(occ) < 10 * self.eps] = 0.0
         for o_l, o_r, n, cl, cr, tl, tr, sl, sr in zip(symact_l, symact_r, occ, new_coeff_l, new_coeff_r, mix_l, mix_r, syms_l, syms_r):
           o_l['hide'] = False
@@ -1442,10 +1808,12 @@ class Orbitals(object):
     coeffs = MO['coeff'][self.bf_sort]
     return eval_mo_coeffs(self, coeffs, x, y, z, cache=cache, precomp=precomp, callback=callback, interrupt=interrupt, der=der)
 
-  # Compute electron/spin/transition density on a grid
-  def dens(self, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False, callback=None, interrupt=False):
+  # Compute electron/spin/transition/conditional density on a grid
+  def dens(self, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False,
+           cond_kind=None, cond_atoms=None, callback=None, interrupt=False):
     return eval_dens(self, x, y, z, cache=cache, precomp=precomp, mask=mask,
-                     spin=spin, trans=trans, lapl=lapl, callback=callback, interrupt=interrupt)
+                     spin=spin, trans=trans, lapl=lapl, cond_kind=cond_kind, cond_atoms=cond_atoms,
+                     callback=callback, interrupt=interrupt)
 
   def _threshold_sorted_coeff(self, coeff):
     c = np.asarray(coeff)[self.bf_sort].copy()
@@ -1941,20 +2309,19 @@ class Grid(object):
     if (new_steps == (0, 0, 0)):
       for dst, src in zip(self.centers, self._base_centers):
         dst['xyz'] = src['xyz'].copy()
-    else:
-      for dst, src in zip(self.centers, self._base_centers):
-        xyz = src['xyz'].copy()
-        if (self._inv_step is not None) and (self.lattice is not None):
-          u = np.dot(self._inv_step, xyz - self.origin)
-          for d in range(3):
-            if self.pbc[d]:
-              fd = float(u[d]) / float(self.unique_shape[d])
-              if (abs(fd - round(fd)) < 1.0e-12):
-                fd = float(round(fd))
-              nd = int(math.floor(fd))
-              if (nd != 0):
-                xyz = xyz - float(nd) * self.lattice[:, d]
-        dst['xyz'] = xyz
+    elif self._base_centers:
+      base_xyz = np.array([src['xyz'] for src in self._base_centers], dtype=np.float64)
+      if (self._inv_step is not None) and (self.lattice is not None):
+        u_all = np.dot(base_xyz - self.origin[np.newaxis, :], self._inv_step.T)
+        for d in range(3):
+          if self.pbc[d]:
+            fd = u_all[:, d] / float(self.unique_shape[d])
+            near_int = np.abs(fd - np.rint(fd)) < 1.0e-12
+            fd = np.where(near_int, np.rint(fd), fd)
+            nd = np.floor(fd)
+            base_xyz -= nd[:, np.newaxis] * self.lattice[:, d][np.newaxis, :]
+      for idx_c, dst in enumerate(self.centers):
+        dst['xyz'] = base_xyz[idx_c].copy()
     return changed
 
   def _store_raw_vol_cache(self, idx, vol):
@@ -1983,14 +2350,33 @@ class Grid(object):
   def _shift_and_wrap_volume(self, vol_3d):
     if (not self.is_periodic) or (self._cell_shift_steps == (0, 0, 0)):
       return self.wrap_volume_for_display(vol_3d)
-    vol_u = self.unique_volume(vol_3d)
-    if (vol_u.ndim != 3):
-      return vol_u
-    axes = tuple(d for d in range(3) if (self.pbc[d] and (self._cell_shift_steps[d] != 0)))
-    if axes:
-      shifts = tuple(-int(self._cell_shift_steps[d]) for d in axes)
-      vol_u = np.roll(vol_u, shifts, axis=axes)
-    return self.wrap_volume_for_display(vol_u)
+    raw_arr = np.asarray(vol_3d)
+    vdtype = np.complex128 if np.iscomplexobj(raw_arr) else np.float64
+    arr = np.asarray(raw_arr, dtype=vdtype)
+    if (arr.ndim != 3):
+      return arr
+    ux, uy, uz = self.unique_shape
+    vol_u = arr[:ux, :uy, :uz]
+    out = np.empty(self.closed_shape, dtype=vdtype)
+    sx = (int(self._cell_shift_steps[0]) % ux) if self.pbc[0] else 0
+    sy = (int(self._cell_shift_steps[1]) % uy) if self.pbc[1] else 0
+    sz = (int(self._cell_shift_steps[2]) % uz) if self.pbc[2] else 0
+
+    # Cyclic shift via at most 8 contiguous block slices into a single pre-sized buffer
+    xs = ((0, ux - sx, sx, ux), (ux - sx, ux, 0, sx)) if (sx != 0) else ((0, ux, 0, ux),)
+    ys = ((0, uy - sy, sy, uy), (uy - sy, uy, 0, sy)) if (sy != 0) else ((0, uy, 0, uy),)
+    zs = ((0, uz - sz, sz, uz), (uz - sz, uz, 0, sz)) if (sz != 0) else ((0, uz, 0, uz),)
+    for dx0, dx1, rx0, rx1 in xs:
+      for dy0, dy1, ry0, ry1 in ys:
+        for dz0, dz1, rz0, rz1 in zs:
+          out[dx0:dx1, dy0:dy1, dz0:dz1] = vol_u[rx0:rx1, ry0:ry1, rz0:rz1]
+    if self.pbc[0]:
+      out[ux, :uy, :uz] = out[0, :uy, :uz]
+    if self.pbc[1]:
+      out[:, uy, :uz] = out[:, 0, :uz]
+    if self.pbc[2]:
+      out[:, :, uz] = out[:, :, 0]
+    return out
 
   def wrap_volume_for_display(self, vol_3d):
     raw_arr = np.asarray(vol_3d)
@@ -1998,12 +2384,17 @@ class Grid(object):
     arr = np.asarray(raw_arr, dtype=vdtype)
     if (arr.ndim != 3) or (tuple(arr.shape) == self.closed_shape):
       return arr
-    if (tuple(arr.shape) == self.unique_shape) and any(self.pbc):
-      pad_w = tuple((0, 1 if self.pbc[d] else 0) for d in range(3))
-      return np.ascontiguousarray(np.pad(arr, pad_w, mode='wrap'), dtype=vdtype)
-    if any(self._wrap_axes) and (list(arr.shape) == self.raw_ngrid):
-      pad_w = tuple((0, 1 if self._wrap_axes[d] else 0) for d in range(3))
-      return np.ascontiguousarray(np.pad(arr, pad_w, mode='wrap'), dtype=vdtype)
+    if ((tuple(arr.shape) == self.unique_shape) and any(self.pbc)) or (any(self._wrap_axes) and (list(arr.shape) == self.raw_ngrid)):
+      ux, uy, uz = self.unique_shape
+      out = np.empty(self.closed_shape, dtype=vdtype)
+      out[:ux, :uy, :uz] = arr[:ux, :uy, :uz]
+      if self.pbc[0]:
+        out[ux, :uy, :uz] = out[0, :uy, :uz]
+      if self.pbc[1]:
+        out[:, uy, :uz] = out[:, 0, :uz]
+      if self.pbc[2]:
+        out[:, :, uz] = out[:, :, 0]
+      return out
     return arr
 
   def unique_volume(self, vol_3d):
@@ -2189,3 +2580,179 @@ def name_to_Z(name):
   if not ('A' <= s[1] <= 'Z'):
     s = s[0]
   return _SYMBOL_TO_Z.get(s, 0)
+
+
+_Z_TO_SYMBOL = {z: sym for sym, z in _SYMBOL_TO_Z.items() if (z > 0)}
+_PREFIX_NUM_RE = re.compile(r'^([A-Za-z]+)(\d+)$')
+
+
+# Format a collection of 0-based atom indices into compact 1-based ranges (e.g. '1-4, 7')
+def format_atom_selection(indices_0based):
+  if (indices_0based is None):
+    return ''
+  idxs = sorted(set(int(i) for i in indices_0based if (int(i) >= 0)))
+  if (not idxs):
+    return ''
+  parts = []
+  start = idxs[0]
+  prev = idxs[0]
+  for cur in idxs[1:]:
+    if (cur == prev + 1):
+      prev = cur
+    else:
+      parts.append(str(start + 1) if (start == prev) else '{0}-{1}'.format(start + 1, prev + 1))
+      start = cur
+      prev = cur
+  parts.append(str(start + 1) if (start == prev) else '{0}-{1}'.format(start + 1, prev + 1))
+  return ', '.join(parts)
+
+
+# Parse a 1-based atom selection string or iterable into a sorted tuple of 0-based atom indices.
+# Supports 1-based integers ('1', '4'), ranges ('1-4'), center labels ('C1', 'C1:E', 'C(1)'),
+# label ranges ('C1-C6', 'C(1)-C(4)'), and element symbols ('C', 'Fe', 'Bi').
+def parse_atom_selection(centers, spec):
+  n_atoms = len(centers)
+  if (spec is None):
+    return ()
+  if (n_atoms == 0):
+    if isinstance(spec, (str, bytes)):
+      txt_chk = (spec.decode('utf-8', errors='replace') if isinstance(spec, bytes) else spec).strip()
+      if (not txt_chk):
+        return ()
+    elif hasattr(spec, '__iter__') and (not list(spec)):
+      return ()
+    raise ValueError('No atoms are present in the loaded structure')
+
+  cleaned = [clean_center_label(c.get('name', '')) for c in centers]
+  counts = {}
+  for nm in cleaned:
+    counts[nm] = counts.get(nm, 0) + 1
+  disambig = [
+    ('{0}({1})'.format(nm, i + 1) if (counts[nm] > 1) else nm)
+    for i, nm in enumerate(cleaned)
+  ]
+  base_sym = [nm.split(':', 1)[0].strip() for nm in cleaned]
+  z_list = [int(c.get('Z', 0)) for c in centers]
+  elem_idx = [
+    '{0}{1}'.format(_Z_TO_SYMBOL.get(z_list[i], ''), i + 1) if (z_list[i] in _Z_TO_SYMBOL) else ''
+    for i in range(n_atoms)
+  ]
+
+  cleaned_up = [s.upper() for s in cleaned]
+  disambig_up = [s.upper() for s in disambig]
+  base_sym_up = [s.upper() for s in base_sym]
+  elem_idx_up = [s.upper() for s in elem_idx]
+
+  def _resolve_single(tok, allow_missing=False):
+    t = tok.strip()
+    if (not t):
+      return []
+    if re.match(r'^[+-]?\d+$', t):
+      idx1 = int(t)
+      if (1 <= idx1 <= n_atoms):
+        return [idx1 - 1]
+      raise ValueError('Atom index {0} is out of range (1..{1})'.format(idx1, n_atoms))
+
+    tu = t.upper()
+    is_elem_sym = (tu in _SYMBOL_TO_Z) and (_SYMBOL_TO_Z[tu] > 0)
+
+    # Exact disambiguated or full center name (unless token is purely an element symbol shared across atoms)
+    exact_dis = [i for i, s in enumerate(disambig_up) if (s == tu)]
+    if exact_dis and (not is_elem_sym):
+      return exact_dis
+    exact_cln = [i for i, s in enumerate(cleaned_up) if (s == tu)]
+    if exact_cln and (not is_elem_sym):
+      return exact_cln
+    exact_base = [i for i, s in enumerate(base_sym_up) if (s == tu)]
+    if exact_base and (not is_elem_sym):
+      return exact_base
+    exact_eidx = [i for i, s in enumerate(elem_idx_up) if (s and (s == tu))]
+    if exact_eidx and (not is_elem_sym):
+      return exact_eidx
+
+    if is_elem_sym:
+      z_target = _SYMBOL_TO_Z[tu]
+      by_z = [i for i, zv in enumerate(z_list) if (zv == z_target)]
+      if by_z:
+        return by_z
+      if exact_cln:
+        return exact_cln
+      if exact_base:
+        return exact_base
+      if allow_missing:
+        return []
+      raise ValueError("No '{0}' atoms found in molecule".format(t))
+
+    if allow_missing:
+      return []
+    raise ValueError("Unrecognized atom specification: '{0}'".format(t))
+
+  def _parse_text_piece(piece):
+    norm = re.sub(r'\s*:\s*', ':', str(piece).strip())
+    norm = re.sub(r'(?<=\S)\s*-\s*(?=\S)', '-', norm)
+    tokens = [tk for tk in re.split(r'[\s,;]+', norm) if tk]
+    out = []
+    for tk in tokens:
+      if ('-' in tk) and (not tk.startswith('-')):
+        lhs, rhs = tk.split('-', 1)
+        if re.match(r'^\d+$', lhs) and re.match(r'^\d+$', rhs):
+          a = int(lhs)
+          b = int(rhs)
+          if (a < 1) or (b < 1) or (a > n_atoms) or (b > n_atoms) or (a > b):
+            raise ValueError("Invalid atom range '{0}' (valid indices: 1..{1})".format(tk, n_atoms))
+          out.extend(range(a - 1, b))
+          continue
+        m1 = _PREFIX_NUM_RE.match(lhs)
+        m2 = _PREFIX_NUM_RE.match(rhs)
+        if (m1 is not None) and (m2 is not None) and (m1.group(1).upper() == m2.group(1).upper()):
+          n1 = int(m1.group(2))
+          n2 = int(m2.group(2))
+          if (n1 <= n2):
+            r1 = _resolve_single(lhs, allow_missing=True)
+            r2 = _resolve_single(rhs, allow_missing=True)
+            if r1 and r2:
+              pref = m1.group(1)
+              for k in range(n1, n2 + 1):
+                out.extend(_resolve_single('{0}{1}'.format(pref, k), allow_missing=True))
+              continue
+        r_lhs = _resolve_single(lhs)
+        r_rhs = _resolve_single(rhs)
+        i0 = min(r_lhs)
+        i1 = max(r_rhs)
+        if (i0 > i1):
+          raise ValueError("Invalid atom range '{0}'".format(tk))
+        out.extend(range(i0, i1 + 1))
+      else:
+        out.extend(_resolve_single(tk))
+    return out
+
+  selected = set()
+  if isinstance(spec, (bytes, bytearray)):
+    spec = spec.decode('utf-8', errors='replace')
+  if isinstance(spec, str):
+    selected.update(_parse_text_piece(spec))
+  elif isinstance(spec, (int, np.integer)) and (not isinstance(spec, bool)):
+    idx1 = int(spec)
+    if (1 <= idx1 <= n_atoms):
+      selected.add(idx1 - 1)
+    else:
+      raise ValueError('Atom index {0} is out of range (1..{1})'.format(idx1, n_atoms))
+  else:
+    try:
+      items = list(spec)
+    except TypeError:
+      raise ValueError('Invalid atom specification: {0!r}'.format(spec))
+    for item in items:
+      if isinstance(item, (int, np.integer)) and (not isinstance(item, bool)):
+        idx1 = int(item)
+        if (1 <= idx1 <= n_atoms):
+          selected.add(idx1 - 1)
+        else:
+          raise ValueError('Atom index {0} is out of range (1..{1})'.format(idx1, n_atoms))
+      elif isinstance(item, (str, bytes, bytearray)):
+        s_item = item.decode('utf-8', errors='replace') if isinstance(item, (bytes, bytearray)) else item
+        selected.update(_parse_text_piece(s_item))
+      else:
+        raise ValueError('Invalid atom specification item: {0!r}'.format(item))
+
+  return tuple(sorted(selected))

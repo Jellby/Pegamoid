@@ -20,6 +20,17 @@ def test_no_qt_import():
   assert not any(m.split('.')[0] in ('PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'qtpy') for m in sys.modules)
 
 
+def test_set_compute_persists_across_load():
+  try:
+    summary = pg.set_compute(backend='numpy', threads=2, use_settings=False)
+    assert 'numpy' in summary.lower()
+    pg.load(sample('formaldehyde.rassi.h5'), use_settings=False)
+    from pegamoid.compute import compute_summary
+    assert 'numpy' in compute_summary().lower()
+  finally:
+    pg.set_compute(backend='auto', use_settings=False)
+
+
 @pytest.fixture(scope='module')
 def uracil():
   return pg.load(sample('uracil.rasscf.h5'), use_settings=False)
@@ -107,8 +118,154 @@ def test_difference_and_transition():
   s.select('Transition', (1, 2))
   assert s.spin == 'hole'
   assert 'transition' in s.density_kinds()
+  assert 'conditional_hole' in s.density_kinds()
+  assert 'conditional_particle' in s.density_kinds()
   s.select(spin='particle')
   assert s.spin == 'particle'
+
+
+def test_atom_selection_parser(uracil):
+  from pegamoid.orbitals import parse_atom_selection, format_atom_selection
+
+  assert format_atom_selection([0, 1, 2, 5, 7, 8]) == '1-3, 6, 8-9'
+  assert format_atom_selection(()) == ''
+  # Uracil centers: 1:C1, 2:C2, 3:N3, 4:C4, 5:N5, 6:C6, 7:O7, 8:O8, 9:H9..12:H12
+  assert parse_atom_selection(uracil.centers, '1-3, 6') == (0, 1, 2, 5)
+  assert parse_atom_selection(uracil.centers, [2, 'O7-O8']) == (1, 6, 7)
+  assert parse_atom_selection(uracil.centers, 'C1-C6') == (0, 1, 3, 5)
+  assert parse_atom_selection(uracil.centers, 'N, O') == (2, 4, 6, 7)
+
+  f = pg.load(sample('formaldehyde.rassi.h5'), use_settings=False)
+  assert parse_atom_selection(f.centers, 'C1, O2') == (0, 1)
+  assert parse_atom_selection(f.centers, 'H3') == (2, 3)
+  assert parse_atom_selection(f.centers, 'H3:xy') == (3,)
+
+  az = pg.load(sample('azulene.lus'), use_settings=False)
+  assert parse_atom_selection(az.centers, 'C(1)-C(3)') == (0, 1, 2)
+
+  for bad in ('0', '99', '5-2', 'Xe', 'not_an_atom'):
+    with pytest.raises(ValueError):
+      parse_atom_selection(uracil.centers, bad)
+
+
+def _theodore_reference_conditional_density(orb, x, y, z, kind, atom_indices):
+  """Reference full N_bas x N_bas TheoDORE Löwdin projection (Om_formula == 2)."""
+  from pegamoid.orbitals import _matrix_inv_sqrt
+
+  _, S_desym = orb._get_overlap_matrices()
+  S_half = orb._get_desym_sqrt_overlap()
+  S_mhalf = _matrix_inv_sqrt(S_desym)
+  tot_bas = int(sum(orb.N_bas))
+  f_vec = orb.fact if (orb.fact is not None) else np.ones(tot_bas, dtype=np.float64)
+
+  pairs = [ii for ii in range(min(len(orb.MO_a), len(orb.MO_b))) if (orb.MO_a[ii]['occup'] > orb.eps)]
+  s_vals = np.sqrt([float(orb.MO_a[ii]['occup']) for ii in pairs])
+  Ch = np.asarray([orb.MO_b[ii]['coeff'] for ii in pairs]) / f_vec[np.newaxis, :]
+  Cp = np.asarray([orb.MO_a[ii]['coeff'] for ii in pairs]) / f_vec[np.newaxis, :]
+
+  # D_AO_{mu,nu} = sum_k s_k Ch_{k,mu}^* Cp_{k,nu}; Lowdin D_tilde = S^{1/2} D_AO S^{1/2}
+  D_ao = np.dot(Ch.conj().T * s_vals[np.newaxis, :], Cp)
+  D_lowdin = np.dot(S_half, np.dot(D_ao, S_half))
+  bf_mask = np.array([(m[0] - 1) in set(atom_indices) for m in orb.bf_meta], dtype=bool)
+
+  if (kind == 'conditional_particle'):
+    sign = 1.0
+    D_proj = np.zeros_like(D_lowdin)
+    D_proj[bf_mask, :] = D_lowdin[bf_mask, :]
+    P_ao = np.dot(S_mhalf, np.dot(np.dot(D_proj.conj().T, D_proj), S_mhalf))
+  else:
+    sign = -1.0
+    D_proj = np.zeros_like(D_lowdin)
+    D_proj[:, bf_mask] = D_lowdin[:, bf_mask]
+    P_ao = np.dot(S_mhalf, np.dot(np.dot(D_proj, D_proj.conj().T), S_mhalf))
+
+  # Evaluate sum_{mu,nu} P_ao_{mu,nu} chi_mu^*(r) chi_nu(r) in Pegamoid's scaled internal basis
+  P_scaled = (P_ao / f_vec[:, np.newaxis]) / f_vec[np.newaxis, :]
+  lam, V = np.linalg.eigh(0.5 * (P_scaled + P_scaled.conj().T))
+  keep = np.flatnonzero(lam > orb.eps)
+  if (keep.size == 0):
+    return np.zeros_like(x, dtype=np.float64)
+  # Note chi_mu^* P_{mu,nu} chi_nu with real AOs chi equals sum_m lam_m |sum_mu V_{mu,m} chi_mu|^2
+  c_sorted = V[:, keep].T[:, orb.bf_sort]
+  mo_vals = orb.mo_coeffs(c_sorted, x, y, z)
+  if (mo_vals.ndim == 1):
+    mo_vals = mo_vals[np.newaxis, :]
+  return sign * np.sum(lam[keep][:, np.newaxis] * (np.abs(mo_vals) ** 2), axis=0)
+
+
+def test_conditional_densities():
+  cases = [
+    ('formaldehyde.rassi.h5', 'Transition', (1, 2), '1, 2', '3, 4'),
+    ('uracil.rasscf.h5', 'Transition', (1, 2), '1-4, 7', '5-6, 8-12'),
+    ('NO.rasscf.h5', 'Transition (alpha)', (1, 2), 'N1', 'O2'),
+    ('naphthalene.rassi.h5', 'Transition', (1, 2), 'C1-C2', 'C3, H'),
+    ('BiO.rassi.h5', 'Transition (SO)', (1, 2), 'Bi', 'O'),
+  ]
+  for fn, set_name, root, frag_a, frag_b in cases:
+    s = pg.load(sample(fn), use_settings=False)
+    s.select(set_name, root)
+    _, S_desym = s.data._get_overlap_matrices()
+    S_half = s.data._get_desym_sqrt_overlap()
+    assert np.allclose(np.dot(S_half, S_half), S_desym, atol=1e-13)
+
+    g = s.grid(points=16)
+    p_tot = s.density(g, kind='particle')
+    h_tot = s.density(g, kind='hole')
+
+    cp_a = s.density(g, kind='conditional_particle', atoms=frag_a)
+    occ_pa = float(s.data.total_occup)
+    cp_b = s.density(g, kind='conditional_particle', atoms=frag_b)
+    occ_pb = float(s.data.total_occup)
+
+    ch_a = s.density(g, kind='conditional_hole', atoms=frag_a)
+    occ_ha = float(s.data.total_occup)
+    ch_b = s.density(g, kind='conditional_hole', atoms=frag_b)
+    occ_hb = float(s.data.total_occup)
+
+    # Signs, weights, and exact partition of unity across disjoint fragments
+    assert np.min(cp_a.values) >= -1e-14 and occ_pa >= 0.0
+    assert np.max(ch_a.values) <= 1e-14 and occ_ha <= 0.0
+    assert np.allclose(cp_a.values + cp_b.values, p_tot.values, atol=1e-13)
+    assert np.allclose(ch_a.values + ch_b.values, h_tot.values, atol=1e-13)
+
+    omega = sum(float(o['occup']) for o in s.data.MO_a)
+    assert abs((occ_pa + occ_pb) - omega) < 1e-12
+    assert abs((occ_ha + occ_hb) + omega) < 1e-12
+
+    # Full-molecule selection reproduces full particle and hole densities
+    all_spec = '1-{0}'.format(len(s.centers))
+    assert np.allclose(s.density(g, kind='conditional_particle', atoms=all_spec).values, p_tot.values, atol=1e-13)
+    assert np.allclose(s.density(g, kind='conditional_hole', atoms=all_spec).values, h_tot.values, atol=1e-13)
+
+    # Exact agreement with full N_bas x N_bas TheoDORE Löwdin matrix formula
+    from pegamoid.orbitals import parse_atom_selection
+    x, y, z = g.points()
+    idx_a = parse_atom_selection(s.centers, frag_a)
+    ref_p = _theodore_reference_conditional_density(s.data, x, y, z, 'conditional_particle', idx_a).reshape(g.shape, order='F')
+    ref_h = _theodore_reference_conditional_density(s.data, x, y, z, 'conditional_hole', idx_a).reshape(g.shape, order='F')
+    assert np.allclose(cp_a.values, ref_p, atol=1e-13)
+    assert np.allclose(ch_a.values, ref_h, atol=1e-13)
+
+  # Verify WFA NTO equivalence and API error checks on formaldehyde.rassi.h5
+  f = pg.load(sample('formaldehyde.rassi.h5'), use_settings=False)
+  g_f = f.grid(points=16)
+  f.select('Transition', (1, 2))
+  tr_cp = f.density(g_f, kind='conditional_particle', atoms='C1, O2')
+  tr_ch = f.density(g_f, kind='conditional_hole', atoms='C1, O2')
+  f.select('WFA', 'S0-S1_NTO')
+  assert 'conditional_particle' in f.density_kinds()
+  wfa_cp = f.density(g_f, kind='conditional-particle', atoms='C1, O2')
+  wfa_ch = f.density(g_f, kind='conditional-hole', atoms='C1, O2')
+  assert np.allclose(tr_cp.values, wfa_cp.values, atol=1e-13)
+  assert np.allclose(tr_ch.values, wfa_ch.values, atol=1e-13)
+  assert '[atoms: 1-2]' in wfa_cp.description
+
+  with pytest.raises(pg.PegamoidError):
+    f.density(g_f, kind='conditional_particle')
+  with pytest.raises(pg.PegamoidError):
+    f.density(g_f, kind='particle', atoms='1, 2')
+  with pytest.raises(pg.PegamoidError):
+    f.density(g_f, kind='conditional_particle', atoms='99')
 
 
 def test_complex_spin_orbit():

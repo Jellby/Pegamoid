@@ -16,6 +16,7 @@ import tempfile
 import threading
 import contextlib
 import importlib.util
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fractions import Fraction
 import numpy as np
@@ -3209,7 +3210,8 @@ def eval_mo_coeffs(orb, coeffs, x, y, z, cache=None, precomp=None, callback=None
   return out_all[0].reshape(out_shape) if single else out_all
 
 
-def _compute_dens_hash(MO_list, mask, spin, trans, lapl, esp=False, include_nuc=False, centers=None):
+def _compute_dens_hash(MO_list, mask, spin, trans, lapl, esp=False, include_nuc=False, centers=None,
+                       cond_kind=None, cond_atoms=None):
   h = hashlib.blake2b(digest_size=16)
   h.update(struct.pack('<???', bool(spin), bool(trans), bool(lapl)))
   if esp:
@@ -3221,6 +3223,13 @@ def _compute_dens_hash(MO_list, mask, spin, trans, lapl, esp=False, include_nuc=
         if (q != 0.0):
           xyz = c['xyz']
           h.update(pack_4d(q, float(xyz[0]), float(xyz[1]), float(xyz[2])))
+  if (cond_kind is None):
+    h.update(b'\x00')
+  else:
+    atoms_arr = np.array(sorted(set(int(a) for a in (cond_atoms or ()))), dtype='<i4')
+    h.update(b'\x01' + str(cond_kind).encode('utf-8') + b'\x00')
+    h.update(struct.pack('<I', atoms_arr.size))
+    h.update(atoms_arr.tobytes())
   if (mask is None):
     h.update(b'\x00')
   else:
@@ -3238,7 +3247,342 @@ def _compute_dens_hash(MO_list, mask, spin, trans, lapl, esp=False, include_nuc=
   return h.digest()
 
 
-def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False, callback=None, interrupt=False):
+def _store_dens_precomp(precomp, denshash, total_occup, dens):
+  if (precomp is not None):
+    denslist = precomp[0]
+    denscache = precomp[1]
+    if (denscache.shape[0] > 0):
+      pos = denslist.pop(0)
+      denscache[pos[1], 0] = total_occup
+      denscache[pos[1], 1:] = dens
+      denslist.append((denshash, pos[1]))
+
+
+_IMMUTABLE_GRID_HASH_CACHE = OrderedDict()
+
+
+def _as_flat_f64(arr):
+  if isinstance(arr, np.ndarray) and (arr.dtype == np.float64) and (arr.ndim == 1) and arr.flags['C_CONTIGUOUS']:
+    return arr
+  return np.ascontiguousarray(np.asarray(arr).ravel(), dtype=np.float64)
+
+
+def _compute_grid_coords_hash(x_flat, y_flat, z_flat):
+  imm = (
+    (x_flat.size <= 2000000)
+    and (not x_flat.flags['WRITEABLE'])
+    and (not y_flat.flags['WRITEABLE'])
+    and (not z_flat.flags['WRITEABLE'])
+  )
+  if imm:
+    ikey = (id(x_flat), id(y_flat), id(z_flat), x_flat.size)
+    cached = _IMMUTABLE_GRID_HASH_CACHE.get(ikey)
+    if (
+      (cached is not None)
+      and (cached[0] is x_flat)
+      and (cached[1] is y_flat)
+      and (cached[2] is z_flat)
+    ):
+      _IMMUTABLE_GRID_HASH_CACHE.move_to_end(ikey)
+      return cached[3]
+  h = hashlib.blake2b(digest_size=16)
+  h.update(struct.pack('<Q', int(x_flat.size)))
+  h.update(x_flat.data)
+  h.update(y_flat.data)
+  h.update(z_flat.data)
+  digest = h.digest()
+  if imm:
+    _IMMUTABLE_GRID_HASH_CACHE[ikey] = (x_flat, y_flat, z_flat, digest)
+    while (len(_IMMUTABLE_GRID_HASH_CACHE) > 4):
+      _IMMUTABLE_GRID_HASH_CACHE.popitem(last=False)
+  return digest
+
+
+_MAX_COND_NTO_CACHE_BYTES = 128 * (2 ** 20)
+
+
+def _eval_conditional_density_subspace(orb, x, y, z, cond_kind, cond_atoms, mask, cache, precomp, denshash, callback, interrupt):
+  dens = np.zeros_like(x)
+  occups_c, W_keep, C_resp_sorted = orb.conditional_transition_subspace(cond_kind, cond_atoms or (), mask=mask)
+  orb.total_occup = float(np.sum(occups_c))
+  if (occups_c.size == 0):
+    _store_dens_precomp(precomp, denshash, orb.total_occup, dens)
+    return dens
+
+  npoints = x.size
+  M = C_resp_sorted.shape[0]
+  phi_is_cplx = np.iscomplexobj(C_resp_sorted)
+  is_cplx = phi_is_cplx or ((W_keep is not None) and np.iscomplexobj(W_keep))
+  nto_rows = (2 * M) if phi_is_cplx else M
+  nto_bytes = int(nto_rows) * int(npoints) * 8
+  if (nto_bytes > _MAX_COND_NTO_CACHE_BYTES):
+    return None
+
+  x_flat = _as_flat_f64(x)
+  y_flat = _as_flat_f64(y)
+  z_flat = _as_flat_f64(z)
+  gdigest = _compute_grid_coords_hash(x_flat, y_flat, z_flat)
+
+  backend, did_compile = ensure_backend_ready(orb, callback=callback)
+  threads = _config['threads']
+  if did_compile:
+    _notify_status(callback, 'Computing (GPU) ...' if (backend in ('cupy', 'torch')) else 'Computing ...', force=True)
+  has_numba = _probe_numba()['available']
+  gpu_min_pts = 8192 if has_numba else 2048
+  use_gpu = (backend in ('cupy', 'torch')) and (npoints >= gpu_min_pts)
+
+  nto_cache = getattr(orb, '_cond_nto_grid_cache', None)
+  gkey = ('gpu', backend, gdigest, id(C_resp_sorted)) if use_gpu else ('cpu', gdigest, id(C_resp_sorted))
+  phi_entry = nto_cache.get(gkey) if (nto_cache is not None) else None
+
+  if use_gpu:
+    gpu = _GPUAdapter(backend)
+    if (phi_entry is not None):
+      nto_cache.move_to_end(gkey)
+      phi_g = phi_entry[0]
+    else:
+      c_eval = np.vstack((C_resp_sorted.real, C_resp_sorted.imag)) if phi_is_cplx else C_resp_sorted
+      active_bf = np.any(c_eval != 0.0, axis=0)
+      nz_idx = np.flatnonzero(active_bf).astype(np.int32)
+      if (nz_idx.size == 0):
+        _store_dens_precomp(precomp, denshash, orb.total_occup, dens)
+        return dens
+      cb = get_compiled_basis(orb)
+      nbas = sum(orb.N_bas)
+      c_nz_g = gpu.asarray(np.ascontiguousarray(c_eval[:, nz_idx], dtype=np.float64), 'float64')
+      eff_rows = max(1, int(nz_idx.size)) if (backend == 'cupy') else max(1, nbas)
+      chunk_pts = max(8192, min(npoints, (192 * 2**20) // max(1, (eff_rows + nto_rows) * 8)))
+      starts = list(range(0, npoints, chunk_pts))
+      if (len(starts) == 1):
+        if (callback is not None):
+          callback('Computing (GPU) ...')
+        xs_g = gpu.asarray(x_flat, 'float64')
+        ys_g = gpu.asarray(y_flat, 'float64')
+        zs_g = gpu.asarray(z_flat, 'float64')
+        ao0_g = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, nz_idx, 0)[0]
+        phi_g = gpu.matmul(c_nz_g, ao0_g)
+      else:
+        phi_g = gpu.zeros((nto_rows, npoints), 'float64')
+        for ci, p0 in enumerate(starts):
+          if interrupt:
+            return dens
+          p1 = min(p0 + chunk_pts, npoints)
+          if (callback is not None):
+            callback('Computing (GPU): chunk {0}/{1} ...'.format(ci + 1, len(starts)))
+          xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
+          ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
+          zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
+          ao0_g = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, nz_idx, 0)[0]
+          phi_g[:, p0:p1] = gpu.matmul(c_nz_g, ao0_g)
+      if interrupt:
+        return dens
+      if (nto_cache is not None):
+        nto_cache[gkey] = (phi_g, nto_bytes)
+        orb._cond_nto_grid_bytes = getattr(orb, '_cond_nto_grid_bytes', 0) + nto_bytes
+        while (len(nto_cache) > 1) and (orb._cond_nto_grid_bytes > _MAX_COND_NTO_CACHE_BYTES):
+          _, (_, ev_bytes) = nto_cache.popitem(last=False)
+          orb._cond_nto_grid_bytes = max(0, orb._cond_nto_grid_bytes - ev_bytes)
+
+    if (W_keep is None):
+      occ_g = gpu.asarray(occups_c, 'float64')[:, None]
+      if phi_is_cplx:
+        pr_g, pi_g = phi_g[:M], phi_g[M:]
+        d_g = (occ_g * (pr_g * pr_g + pi_g * pi_g)).sum(axis=0)
+      else:
+        d_g = (occ_g * (phi_g * phi_g)).sum(axis=0)
+    else:
+      sign = -1.0 if (cond_kind == 'conditional_hole') else 1.0
+      L_H = np.sqrt(np.abs(occups_c))[:, np.newaxis] * W_keep.conj().T
+      if is_cplx:
+        L_c = np.asarray(L_H, dtype=np.complex128)
+        Lr_g = gpu.asarray(np.ascontiguousarray(L_c.real, dtype=np.float64), 'float64')
+        Li_g = gpu.asarray(np.ascontiguousarray(L_c.imag, dtype=np.float64), 'float64')
+        if phi_is_cplx:
+          pr_g, pi_g = phi_g[:M], phi_g[M:]
+          yr_g = gpu.matmul(Lr_g, pr_g) - gpu.matmul(Li_g, pi_g)
+          yi_g = gpu.matmul(Lr_g, pi_g) + gpu.matmul(Li_g, pr_g)
+        else:
+          yr_g = gpu.matmul(Lr_g, phi_g)
+          yi_g = gpu.matmul(Li_g, phi_g)
+        d_g = (yr_g * yr_g + yi_g * yi_g).sum(axis=0)
+      else:
+        Lr_g = gpu.asarray(np.ascontiguousarray(L_H.real, dtype=np.float64), 'float64')
+        psi_g = gpu.matmul(Lr_g, phi_g)
+        d_g = (psi_g * psi_g).sum(axis=0)
+      if (sign < 0.0):
+        d_g = -d_g
+
+    dens.ravel()[:] = gpu.to_numpy(d_g)
+    if (not interrupt):
+      _store_dens_precomp(precomp, denshash, orb.total_occup, dens)
+    return dens
+
+  if (phi_entry is not None):
+    nto_cache.move_to_end(gkey)
+    phi_r_T, phi_i_T = phi_entry[0]
+  else:
+    c_eval = np.vstack((C_resp_sorted.real, C_resp_sorted.imag)) if phi_is_cplx else C_resp_sorted
+    active_bf = np.any(c_eval != 0.0, axis=0)
+    nz_idx = np.flatnonzero(active_bf).astype(np.int32)
+    if (nz_idx.size == 0):
+      _store_dens_precomp(precomp, denshash, orb.total_occup, dens)
+      return dens
+    if (cache is None) and ((backend == 'numba') or ((backend in ('cupy', 'torch')) and has_numba)):
+      cb = get_compiled_basis(orb)
+      if (not _compiled_ready.get('numba', False)):
+        _get_numba_kernels()
+        _compiled_ready['numba'] = True
+      fn = _get_numba_kernels()['eval_ao_slice']
+      center_active, cl_active, _, _, compact_bf_map = _get_ao_active_meta(cb, active_bf)
+      nnz = int(nz_idx.size)
+      cr_nz_T = np.ascontiguousarray(C_resp_sorted.real[:, nz_idx].T, dtype=np.float64) if phi_is_cplx else np.ascontiguousarray(C_resp_sorted[:, nz_idx].T, dtype=np.float64)
+      ci_nz_T = np.ascontiguousarray(C_resp_sorted.imag[:, nz_idx].T, dtype=np.float64) if phi_is_cplx else None
+      phi_r_T = np.empty((npoints, M), dtype=np.float64)
+      phi_i_T = np.empty((npoints, M), dtype=np.float64) if phi_is_cplx else None
+      w_blk = max(256, min(8192, 393216 // max(1, nnz + nto_rows)))
+      step_pts = max(w_blk * max(1, 2 * threads), 65536)
+      starts = list(range(0, npoints, step_pts))
+      for ci, p0 in enumerate(starts):
+        if interrupt:
+          return dens
+        p1 = min(p0 + step_pts, npoints)
+        if (callback is not None):
+          if (len(starts) > 1):
+            callback('Computing: chunk {0}/{1} ...'.format(ci + 1, len(starts)))
+          else:
+            callback('Computing ...')
+        def _nb_nto_worker(s0, s1, _p0=p0):
+          g0 = _p0 + s0
+          g1 = _p0 + s1
+          slen = s1 - s0
+          loc_ao = np.empty((1, nnz, slen), dtype=np.float64)
+          fn(
+            x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], 0, slen, 0,
+            center_active, cl_active, compact_bf_map,
+            cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+            cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+            cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+            cb.nb_prim_exp, cb.nb_prim_rcut2,
+            cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1, cb.nb_sh_c2,
+            cb.nb_ang_cart, cb.nb_ang_t_start, cb.nb_ang_t_end,
+            cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+            cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), loc_ao
+          )
+          ao_T = loc_ao[0].T
+          phi_r_T[g0:g1] = np.dot(ao_T, cr_nz_T)
+          if (ci_nz_T is not None):
+            phi_i_T[g0:g1] = np.dot(ao_T, ci_nz_T)
+        if (not _run_numpy_slices(p1 - p0, threads, _nb_nto_worker, interrupt=interrupt, blk=w_blk)):
+          return dens
+    elif (cache is None):
+      cb = get_compiled_basis(orb)
+      nbas = sum(orb.N_bas)
+      cr_nz_T = np.ascontiguousarray(C_resp_sorted.real[:, nz_idx].T, dtype=np.float64) if phi_is_cplx else np.ascontiguousarray(C_resp_sorted[:, nz_idx].T, dtype=np.float64)
+      ci_nz_T = np.ascontiguousarray(C_resp_sorted.imag[:, nz_idx].T, dtype=np.float64) if phi_is_cplx else None
+      phi_r_T = np.empty((npoints, M), dtype=np.float64)
+      phi_i_T = np.empty((npoints, M), dtype=np.float64) if phi_is_cplx else None
+      w_blk = min(32768, max(4096, (1024 * (2 ** 20)) // max(1, max(1, threads) * (nbas + nto_rows) * 8)))
+      step_pts = max(w_blk * max(1, 2 * threads), 65536)
+      starts = list(range(0, npoints, step_pts))
+      for ci, p0 in enumerate(starts):
+        if interrupt:
+          return dens
+        p1 = min(p0 + step_pts, npoints)
+        if (callback is not None):
+          if (len(starts) > 1):
+            callback('Computing: chunk {0}/{1} ...'.format(ci + 1, len(starts)))
+          else:
+            callback('Computing ...')
+        def _np_nto_worker(s0, s1, _p0=p0):
+          g0 = _p0 + s0
+          g1 = _p0 + s1
+          slen = s1 - s0
+          loc_ao = np.empty((1, nbas, slen), dtype=np.float64)
+          _numpy_eval_ao_slice(cb, x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], active_bf, 0, loc_ao, 0, slen)
+          ao_T = _extract_ao_sub(loc_ao[0], nz_idx, 0, slen).T
+          phi_r_T[g0:g1] = np.dot(ao_T, cr_nz_T)
+          if (ci_nz_T is not None):
+            phi_i_T[g0:g1] = np.dot(ao_T, ci_nz_T)
+        if (not _run_numpy_slices(p1 - p0, threads, _np_nto_worker, interrupt=interrupt, blk=w_blk)):
+          return dens
+    else:
+      phi_stack = _eval_mo_coeffs_raw(
+        orb, c_eval, x_flat, y_flat, z_flat,
+        cache=cache, callback=callback, interrupt=interrupt, der=0,
+      )
+      if interrupt:
+        return dens
+      if (phi_stack.ndim == 1):
+        phi_stack = phi_stack.reshape(1, npoints)
+      if phi_is_cplx:
+        phi_r_T = np.ascontiguousarray(phi_stack[:M].T, dtype=np.float64)
+        phi_i_T = np.ascontiguousarray(phi_stack[M:].T, dtype=np.float64)
+      else:
+        phi_r_T = np.ascontiguousarray(phi_stack.T, dtype=np.float64)
+        phi_i_T = None
+    if interrupt:
+      return dens
+    if (nto_cache is not None):
+      eb = int(phi_r_T.nbytes) + (0 if (phi_i_T is None) else int(phi_i_T.nbytes))
+      nto_cache[gkey] = ((phi_r_T, phi_i_T), eb)
+      orb._cond_nto_grid_bytes = getattr(orb, '_cond_nto_grid_bytes', 0) + eb
+      while (len(nto_cache) > 1) and (orb._cond_nto_grid_bytes > _MAX_COND_NTO_CACHE_BYTES):
+        _, (_, ev_bytes) = nto_cache.popitem(last=False)
+        orb._cond_nto_grid_bytes = max(0, orb._cond_nto_grid_bytes - ev_bytes)
+
+  dens_flat = dens.ravel()
+  blk = 8192
+
+  if (W_keep is None):
+    w_signed = np.ascontiguousarray(occups_c, dtype=np.float64)
+    if phi_is_cplx:
+      def _full_c_worker(s0, s1):
+        pr = phi_r_T[s0:s1]
+        pi = phi_i_T[s0:s1]
+        dens_flat[s0:s1] = np.dot(pr * pr + pi * pi, w_signed)
+      _run_numpy_slices(npoints, threads, _full_c_worker, interrupt=interrupt, blk=blk)
+    else:
+      def _full_r_worker(s0, s1):
+        pr = phi_r_T[s0:s1]
+        dens_flat[s0:s1] = np.dot(pr * pr, w_signed)
+      _run_numpy_slices(npoints, threads, _full_r_worker, interrupt=interrupt, blk=blk)
+  else:
+    sign = -1.0 if (cond_kind == 'conditional_hole') else 1.0
+    sqrt_lam = np.sqrt(np.abs(occups_c))[:, np.newaxis]
+    L_H = sqrt_lam * W_keep.conj().T
+    if is_cplx:
+      L_c = np.asarray(L_H, dtype=np.complex128)
+      Lr_T = np.ascontiguousarray(L_c.real.T, dtype=np.float64)
+      Li_T = np.ascontiguousarray(L_c.imag.T, dtype=np.float64)
+      if phi_is_cplx:
+        def _rot_cc_worker(s0, s1):
+          pr = phi_r_T[s0:s1]
+          pi = phi_i_T[s0:s1]
+          yr = np.dot(pr, Lr_T) - np.dot(pi, Li_T)
+          yi = np.dot(pr, Li_T) + np.dot(pi, Lr_T)
+          dens_flat[s0:s1] = sign * (np.einsum('pm,pm->p', yr, yr) + np.einsum('pm,pm->p', yi, yi))
+        _run_numpy_slices(npoints, threads, _rot_cc_worker, interrupt=interrupt, blk=blk)
+      else:
+        def _rot_cr_worker(s0, s1):
+          pr = phi_r_T[s0:s1]
+          yr = np.dot(pr, Lr_T)
+          yi = np.dot(pr, Li_T)
+          dens_flat[s0:s1] = sign * (np.einsum('pm,pm->p', yr, yr) + np.einsum('pm,pm->p', yi, yi))
+        _run_numpy_slices(npoints, threads, _rot_cr_worker, interrupt=interrupt, blk=blk)
+    else:
+      Lr_T = np.ascontiguousarray(L_H.real.T, dtype=np.float64)
+      def _rot_rr_worker(s0, s1):
+        psi = np.dot(phi_r_T[s0:s1], Lr_T)
+        dens_flat[s0:s1] = sign * np.einsum('pm,pm->p', psi, psi)
+      _run_numpy_slices(npoints, threads, _rot_rr_worker, interrupt=interrupt, blk=blk)
+
+  if (not interrupt):
+    _store_dens_precomp(precomp, denshash, orb.total_occup, dens)
+  return dens
+
+
+def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, trans=False, lapl=False,
+              cond_kind=None, cond_atoms=None, callback=None, interrupt=False):
   from itertools import zip_longest
   dens = np.zeros_like(x)
   if orb.MO_b:
@@ -3246,8 +3590,9 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
   else:
     MO_list = orb.MO
 
+  denshash = None
   if (precomp is not None):
-    denshash = _compute_dens_hash(MO_list, mask, spin, trans, lapl)
+    denshash = _compute_dens_hash(MO_list, mask, spin, trans, lapl, cond_kind=cond_kind, cond_atoms=cond_atoms)
     denslist = precomp[0]
     try:
       idx = [i[0] for i in denslist].index(denshash)
@@ -3261,65 +3606,75 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
       denslist.append(pos)
       return dens
 
-  occups = []
-  coeffs = []
-  if trans:
-    coeffs_b = []
-  j = 0
-  for i, mo_item in enumerate(MO_list):
-    if (mo_item is None):
-      continue
-    f = 1.0
-    if (MO_list is orb.MO):
-      ii = i
-      s = 'n'
-    else:
-      ii = i // 2
-      if (i % 2 == 0):
-        s = 'a'
+  if (cond_kind is not None):
+    fast_cond = _eval_conditional_density_subspace(
+      orb, x, y, z, cond_kind, cond_atoms, mask, cache, precomp, denshash, callback, interrupt,
+    )
+    if (fast_cond is not None):
+      return fast_cond
+    occups_c, coeffs_c = orb.conditional_transition_mos(cond_kind, cond_atoms or (), mask=mask)
+    occups = list(occups_c)
+    coeffs = list(coeffs_c)
+  else:
+    occups = []
+    coeffs = []
+    if trans:
+      coeffs_b = []
+    j = 0
+    for i, mo_item in enumerate(MO_list):
+      if (mo_item is None):
+        continue
+      f = 1.0
+      if (MO_list is orb.MO):
+        ii = i
+        s = 'n'
       else:
-        s = 'b'
-        if spin:
-          f = -1.0
-    if (trans and (s == 'b')):
-      continue
-    if ((mask is None) or (len(mask) < j + 1) or mask[j]):
-      occup = f * mo_item['occup']
-      if (abs(occup) > orb.eps):
-        occups.append(occup)
-        if trans:
-          ca = np.asarray(orb.MO_a[ii]['coeff'])[orb.bf_sort].copy()
-          cb_vec = np.asarray(orb.MO_b[ii]['coeff'])[orb.bf_sort].copy()
-          if np.iscomplexobj(ca):
-            ca_r = ca.real.copy()
-            ca_i = ca.imag.copy()
-            ca_r[np.abs(ca_r) <= orb.eps] = 0.0
-            ca_i[np.abs(ca_i) <= orb.eps] = 0.0
-            ca = ca_r + 1j * ca_i if np.any(ca_i != 0.0) else ca_r
-          else:
-            ca[np.abs(ca) <= orb.eps] = 0.0
-          if np.iscomplexobj(cb_vec):
-            cb_r = cb_vec.real.copy()
-            cb_i = cb_vec.imag.copy()
-            cb_r[np.abs(cb_r) <= orb.eps] = 0.0
-            cb_i[np.abs(cb_i) <= orb.eps] = 0.0
-            cb_vec = cb_r + 1j * cb_i if np.any(cb_i != 0.0) else cb_r
-          else:
-            cb_vec[np.abs(cb_vec) <= orb.eps] = 0.0
-          coeffs.append(ca)
-          coeffs_b.append(cb_vec)
+        ii = i // 2
+        if (i % 2 == 0):
+          s = 'a'
         else:
-          c = np.asarray(mo_item['coeff'])[orb.bf_sort].copy()
-          if np.iscomplexobj(c):
-            c_r = c.real.copy()
-            c_i = c.imag.copy()
-            c_r[np.abs(c_r) <= orb.eps] = 0.0
-            c_i[np.abs(c_i) <= orb.eps] = 0.0
-            c = c_r + 1j * c_i if np.any(c_i != 0.0) else c_r
+          s = 'b'
+          if spin:
+            f = -1.0
+      if (trans and (s == 'b')):
+        continue
+      if ((mask is None) or (len(mask) < j + 1) or mask[j]):
+        occup = f * mo_item['occup']
+        if (abs(occup) > orb.eps):
+          occups.append(occup)
+          if trans:
+            ca = np.asarray(orb.MO_a[ii]['coeff'])[orb.bf_sort].copy()
+            cb_vec = np.asarray(orb.MO_b[ii]['coeff'])[orb.bf_sort].copy()
+            if np.iscomplexobj(ca):
+              ca_r = ca.real.copy()
+              ca_i = ca.imag.copy()
+              ca_r[np.abs(ca_r) <= orb.eps] = 0.0
+              ca_i[np.abs(ca_i) <= orb.eps] = 0.0
+              ca = ca_r + 1j * ca_i if np.any(ca_i != 0.0) else ca_r
+            else:
+              ca[np.abs(ca) <= orb.eps] = 0.0
+            if np.iscomplexobj(cb_vec):
+              cb_r = cb_vec.real.copy()
+              cb_i = cb_vec.imag.copy()
+              cb_r[np.abs(cb_r) <= orb.eps] = 0.0
+              cb_i[np.abs(cb_i) <= orb.eps] = 0.0
+              cb_vec = cb_r + 1j * cb_i if np.any(cb_i != 0.0) else cb_r
+            else:
+              cb_vec[np.abs(cb_vec) <= orb.eps] = 0.0
+            coeffs.append(ca)
+            coeffs_b.append(cb_vec)
           else:
-            c[np.abs(c) <= orb.eps] = 0.0
-          coeffs.append(c)
-    j += 1
+            c = np.asarray(mo_item['coeff'])[orb.bf_sort].copy()
+            if np.iscomplexobj(c):
+              c_r = c.real.copy()
+              c_i = c.imag.copy()
+              c_r[np.abs(c_r) <= orb.eps] = 0.0
+              c_i[np.abs(c_i) <= orb.eps] = 0.0
+              c = c_r + 1j * c_i if np.any(c_i != 0.0) else c_r
+            else:
+              c[np.abs(c) <= orb.eps] = 0.0
+            coeffs.append(c)
+      j += 1
 
   orb.total_occup = float(sum(occups))
   if (len(occups) == 0):
@@ -3341,44 +3696,148 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
       cb_c = np.asarray(coeffs_b, dtype=np.complex128)
       m_tr = ca_c.shape[0]
       c_stack = np.vstack((ca_c.real, ca_c.imag, cb_c.real, cb_c.imag))
+      active_bf = np.any(c_stack != 0.0, axis=0)
+      active_idx = np.flatnonzero(active_bf).astype(np.int32)
+      nbas = sum(orb.N_bas)
+      c_stack_nz = np.ascontiguousarray(c_stack[:, active_idx], dtype=np.float64)
       npoints = x.size
       x_flat = np.ascontiguousarray(x.ravel(), dtype=np.float64)
       y_flat = np.ascontiguousarray(y.ravel(), dtype=np.float64)
       z_flat = np.ascontiguousarray(z.ravel(), dtype=np.float64)
       dens_c = np.zeros(npoints, dtype=np.complex128)
-      use_full_cache = (
-        (cache is not None)
-        and ((cache.shape[2] if (cache.ndim == 3) else cache.shape[1]) >= npoints)
-      )
-      if use_full_cache:
-        m_vals = _eval_mo_coeffs_raw(
-          orb, c_stack, x_flat, y_flat, z_flat,
-          cache=cache, callback=callback, interrupt=interrupt, der=0
-        )
-        if (not interrupt):
-          ar, ai = m_vals[0:m_tr], m_vals[m_tr:2 * m_tr]
-          br, bi = m_vals[2 * m_tr:3 * m_tr], m_vals[3 * m_tr:4 * m_tr]
-          dens_c.real = np.dot(occups, br * ar + bi * ai)
-          dens_c.imag = np.dot(occups, br * ai - bi * ar)
+
+      backend, did_compile = ensure_backend_ready(orb, callback=callback)
+      threads = _config['threads']
+      if did_compile:
+        _notify_status(callback, 'Computing (GPU) ...' if (backend in ('cupy', 'torch')) else 'Computing ...', force=True)
+      has_numba = _probe_numba()['available']
+      gpu_min_pts = 8192 if has_numba else 2048
+
+      if ((backend in ('cupy', 'torch')) and (npoints >= gpu_min_pts)):
+        cb = get_compiled_basis(orb)
+        gpu = _GPUAdapter(backend)
+        c_g = gpu.asarray(c_stack_nz, 'float64')
+        occ_g = gpu.asarray(occups, 'float64')[:, None]
+        eff_rows = max(1, int(active_idx.size)) if (backend == 'cupy') else max(1, nbas)
+        chunk_pts = max(8192, min(npoints, (192 * 2**20) // max(1, (eff_rows + c_stack_nz.shape[0]) * 8)))
+        starts = list(range(0, npoints, chunk_pts))
+        for ci, p0 in enumerate(starts):
+          if interrupt:
+            break
+          p1 = min(p0 + chunk_pts, npoints)
+          if (callback is not None):
+            if (len(starts) > 1):
+              callback('Computing (GPU): chunk {0}/{1} ...'.format(ci + 1, len(starts)))
+            else:
+              callback('Computing (GPU) ...')
+          xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
+          ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
+          zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
+          ao0_g = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, 0)[0]
+          m_g = gpu.matmul(c_g, ao0_g)
+          ar_g, ai_g = m_g[0:m_tr], m_g[m_tr:2 * m_tr]
+          br_g, bi_g = m_g[2 * m_tr:3 * m_tr], m_g[3 * m_tr:4 * m_tr]
+          dre_g = (occ_g * (br_g * ar_g + bi_g * ai_g)).sum(axis=0)
+          dim_g = (occ_g * (br_g * ai_g - bi_g * ar_g)).sum(axis=0)
+          dens_c.real[p0:p1] = gpu.to_numpy(dre_g)
+          dens_c.imag[p0:p1] = gpu.to_numpy(dim_g)
+      elif ((cache is None) and ((backend == 'numba') or ((backend in ('cupy', 'torch')) and has_numba))):
+        cb = get_compiled_basis(orb)
+        if (not _compiled_ready.get('numba', False)):
+          _get_numba_kernels()
+          _compiled_ready['numba'] = True
+        fn = _get_numba_kernels()['eval_ao_slice']
+        center_active, cl_active, _, _, compact_bf_map = _get_ao_active_meta(cb, active_bf)
+        nnz = int(active_idx.size)
+        w_blk = max(256, min(8192, 393216 // max(1, nnz + 4 * m_tr)))
+        step_pts = max(w_blk * max(1, 2 * threads), 65536)
+        starts = list(range(0, npoints, step_pts))
+        for ci, p0 in enumerate(starts):
+          if interrupt:
+            break
+          p1 = min(p0 + step_pts, npoints)
+          if (callback is not None):
+            if (len(starts) > 1):
+              callback('Computing: chunk {0}/{1} ...'.format(ci + 1, len(starts)))
+            else:
+              callback('Computing ...')
+          def _fused_nb_cplx_tr_worker(s0, s1, _p0=p0):
+            g0 = _p0 + s0
+            g1 = _p0 + s1
+            slen = s1 - s0
+            loc_ao = np.empty((1, nnz, slen), dtype=np.float64)
+            fn(
+              x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], 0, slen, 0,
+              center_active, cl_active, compact_bf_map,
+              cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+              cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+              cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+              cb.nb_prim_exp, cb.nb_prim_rcut2,
+              cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1, cb.nb_sh_c2,
+              cb.nb_ang_cart, cb.nb_ang_t_start, cb.nb_ang_t_end,
+              cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+              cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), loc_ao
+            )
+            m_loc = np.dot(c_stack_nz, loc_ao[0])
+            ar, ai = m_loc[0:m_tr], m_loc[m_tr:2 * m_tr]
+            br, bi = m_loc[2 * m_tr:3 * m_tr], m_loc[3 * m_tr:4 * m_tr]
+            dens_c.real[g0:g1] = np.dot(occups, br * ar + bi * ai)
+            dens_c.imag[g0:g1] = np.dot(occups, br * ai - bi * ar)
+          if (not _run_numpy_slices(p1 - p0, threads, _fused_nb_cplx_tr_worker, interrupt=interrupt, blk=w_blk)):
+            break
       else:
-        tr_blk = max(8192, min(npoints, (64 * (2 ** 20)) // max(1, 4 * m_tr * 8)))
-        for p0 in range(0, npoints, tr_blk):
-          if interrupt:
-            break
-          p1 = min(p0 + tr_blk, npoints)
-          m_vals = _eval_mo_coeffs_raw(
-            orb, c_stack, x_flat[p0:p1], y_flat[p0:p1], z_flat[p0:p1],
-            cache=None, callback=callback, interrupt=interrupt, der=0
-          )
-          if interrupt:
-            break
-          ar, ai = m_vals[0:m_tr], m_vals[m_tr:2 * m_tr]
-          br, bi = m_vals[2 * m_tr:3 * m_tr], m_vals[3 * m_tr:4 * m_tr]
-          dens_c.real[p0:p1] = np.dot(occups, br * ar + bi * ai)
-          dens_c.imag[p0:p1] = np.dot(occups, br * ai - bi * ar)
+        use_full_cache = (
+          (cache is not None)
+          and ((cache.shape[2] if (cache.ndim == 3) else cache.shape[1]) >= npoints)
+        )
+        if use_full_cache:
+          c_view = cache[np.newaxis, :, :] if (cache.ndim == 2) else cache
+          ao = eval_ao(orb, x_flat, y_flat, z_flat, active_bf, cache=c_view, offset=0, callback=callback, interrupt=interrupt, der=0)
+          if (ao is not None) and (not interrupt):
+            c_blk = min(16384, max(1024, (npoints + max(1, threads) - 1) // max(1, threads)))
+            def _cached_cplx_tr_worker(p0, p1, _ao0=ao[0]):
+              sub = _extract_ao_sub(_ao0, active_idx, p0, p1)
+              m_loc = np.dot(c_stack_nz, sub)
+              ar, ai = m_loc[0:m_tr], m_loc[m_tr:2 * m_tr]
+              br, bi = m_loc[2 * m_tr:3 * m_tr], m_loc[3 * m_tr:4 * m_tr]
+              dens_c.real[p0:p1] = np.dot(occups, br * ar + bi * ai)
+              dens_c.imag[p0:p1] = np.dot(occups, br * ai - bi * ar)
+            _run_numpy_slices(npoints, threads, _cached_cplx_tr_worker, interrupt=interrupt, blk=c_blk)
+        else:
+          cb = get_compiled_basis(orb)
+          w_blk = min(32768, max(4096, (1024 * (2 ** 20)) // max(1, max(1, threads) * (nbas + 4 * m_tr) * 8)))
+          step_pts = max(w_blk * max(1, 2 * threads), 65536)
+          starts = list(range(0, npoints, step_pts))
+          for ci, p0 in enumerate(starts):
+            if interrupt:
+              break
+            p1 = min(p0 + step_pts, npoints)
+            if (callback is not None):
+              if (len(starts) > 1):
+                callback('Computing: chunk {0}/{1} ...'.format(ci + 1, len(starts)))
+              else:
+                callback('Computing ...')
+            def _fused_np_cplx_tr_worker(s0, s1, _p0=p0):
+              g0 = _p0 + s0
+              g1 = _p0 + s1
+              slen = s1 - s0
+              loc_ao = np.empty((1, nbas, slen), dtype=np.float64)
+              _numpy_eval_ao_slice(cb, x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], active_bf, 0, loc_ao, 0, slen)
+              sub = _extract_ao_sub(loc_ao[0], active_idx, 0, slen)
+              m_loc = np.dot(c_stack_nz, sub)
+              ar, ai = m_loc[0:m_tr], m_loc[m_tr:2 * m_tr]
+              br, bi = m_loc[2 * m_tr:3 * m_tr], m_loc[3 * m_tr:4 * m_tr]
+              dens_c.real[g0:g1] = np.dot(occups, br * ar + bi * ai)
+              dens_c.imag[g0:g1] = np.dot(occups, br * ai - bi * ar)
+            if (not _run_numpy_slices(p1 - p0, threads, _fused_np_cplx_tr_worker, interrupt=interrupt, blk=w_blk)):
+              break
+
       dens_out = dens_c.reshape(x.shape)
       if (not is_complex_array(dens_out, orb.eps)):
-        return np.ascontiguousarray(dens_out.real, dtype=x.dtype)
+        real_out = np.ascontiguousarray(dens_out.real, dtype=x.dtype)
+        if (not interrupt):
+          _store_dens_precomp(precomp, denshash, orb.total_occup, real_out.ravel())
+        return real_out
       return dens_out
 
     coeffs = np.asarray(coeffs, dtype=np.float64)

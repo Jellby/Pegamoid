@@ -98,7 +98,8 @@ are supported:
 
 * Natural transition orbitals.
 
-* Transition, hole, particle and unrelaxed difference density.
+* Transition, hole, particle and unrelaxed difference density, as well as
+  Löwdin-partitioned conditional hole and conditional particle densities.
 
 * Complex-valued orbitals from spin-orbit (SO) coupled states in OpenMolcas
   `rassi.h5` and TREXIO files, or paired real/imaginary Molden, InpOrb and
@@ -254,11 +255,13 @@ command line (see `pegamoid --help` for all options):
     pegamoid --set State --root 1 --orbital 25-30 --points 60 --png 'mo_{orbital}.png' uracil.rasscf.h5
     pegamoid --orbital density --color-by esp --isovalue 0.002 --png esp.png --transparent uracil.rasscf.h5
     pegamoid --set "State (SO)" --root 1 --orbital 46 --png bio.png BiO.rassi.h5
+    pegamoid --set Transition --root 1,2 --orbital conditional-particle --atoms 1,2 --cube cond_p.cube formaldehyde.rassi.h5
     pegamoid --orbital 1 --cell-shift -0.5,0,-0.2 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea
 
 `--orbital` accepts orbital numbers, ranges and lists, `homo`/`lumo` (with
 offsets like `homo-1`), and `density`, `spin`, `difference`, `attachment`,
-`detachment`, `transition`, `hole`, `particle`, `unrelaxed`, `esp`,
+`detachment`, `transition`, `hole`, `particle`, `unrelaxed`,
+`conditional-hole`, `conditional-particle` (with `--atoms`), `esp`,
 `laplacian`, `elf` or `lol`. Images are rendered offscreen (no display server
 is needed when VTK supports EGL or OSMesa) and use the colors, materials and
 lights saved in the GUI settings, unless `--defaults` is given; these settings

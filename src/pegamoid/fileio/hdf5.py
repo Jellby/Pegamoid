@@ -44,13 +44,17 @@ class Hdf5StateProvider(BaseStateProvider):
 
   # Maximum size of SFS_TRANSITION_DENSITIES kept in memory for spin-orbit densities
   so_tdm_cache_bytes = 512 * 1024 ** 2
+  # Maximum size of individual state/transition density datasets cached in memory
+  dataset_cache_bytes = 128 * 1024 ** 2
 
-  def __init__(self, filepath, N_bas, so_info=None):
+  def __init__(self, filepath, N_bas, so_info=None, preloaded_ds=None, state_irreps=None):
     self.filepath = filepath
     self.N_bas = [int(n) for n in N_bas]
     self._ao_overlap_blocks = None
     self._so_info = so_info
-    self._so_tdm_cache = None
+    self._ds_cache = dict(preloaded_ds) if preloaded_ds else {}
+    self._so_tdm_cache = self._ds_cache.get('SFS_TRANSITION_DENSITIES')
+    self._state_irreps = None if (state_irreps is None) else np.asarray(state_irreps, dtype=np.int64)
 
   def _open(self, _ctx=None):
     if (_ctx is not None):
@@ -124,19 +128,55 @@ class Hdf5StateProvider(BaseStateProvider):
     return W
 
   def _get_so_tdm_rows(self, tdm_ds, ks, ls):
-    if (self._so_tdm_cache is None) and (tdm_ds.size * tdm_ds.dtype.itemsize <= self.so_tdm_cache_bytes):
-      self._so_tdm_cache = np.asarray(tdm_ds[()], dtype=np.float64)
+    if (self._so_tdm_cache is None):
+      cached_sfs = self._ds_cache.get('SFS_TRANSITION_DENSITIES')
+      if (cached_sfs is not None):
+        self._so_tdm_cache = cached_sfs
+      elif (tdm_ds.size * tdm_ds.dtype.itemsize <= self.so_tdm_cache_bytes):
+        self._so_tdm_cache = np.asarray(tdm_ds[()], dtype=np.float64)
     if (self._so_tdm_cache is not None):
       return self._so_tdm_cache[ks, ls, :]
     return np.array([tdm_ds[k, l, :] for k, l in zip(ks, ls)], dtype=np.float64)
+
+  def _load_ds_if_small(self, name, f):
+    arr = self._ds_cache.get(name)
+    if (arr is not None):
+      return arr
+    ds = f[name]
+    if (ds.size * ds.dtype.itemsize <= self.dataset_cache_bytes):
+      arr = np.asarray(ds[()], dtype=np.float64)
+      self._ds_cache[name] = arr
+      if (name == 'SFS_TRANSITION_DENSITIES') and (self._so_tdm_cache is None):
+        self._so_tdm_cache = arr
+      return arr
+    return None
+
+  def _get_ds_slice(self, name, key, _ctx=None):
+    arr = self._ds_cache.get(name)
+    if (arr is not None):
+      return np.asarray(arr[key], dtype=np.float64).copy()
+    with self._open(_ctx) as f:
+      arr = self._load_ds_if_small(name, f)
+      if (arr is not None):
+        return np.asarray(arr[key], dtype=np.float64).copy()
+      return np.asarray(f[name][key], dtype=np.float64)
+
+  def _get_state_irreps(self, _ctx=None):
+    if (self._state_irreps is not None):
+      return self._state_irreps
+    with self._open(_ctx) as f:
+      self._state_irreps = np.asarray(f.attrs['STATE_IRREPS'], dtype=np.int64)
+    return self._state_irreps
 
   def _get_so_state_matrices(self, base_density, root, _ctx=None):
     if (base_density not in ('State', 'Difference', 'Transition')):
       return {'algo': 'non'}
     tot = int(sum(self.N_bas))
     gamma = np.zeros((tot, tot), dtype=np.complex128)
-    with self._open(_ctx) as f:
-      info = self._get_so_info(f)
+    if (self._so_tdm_cache is None):
+      self._so_tdm_cache = self._ds_cache.get('SFS_TRANSITION_DENSITIES')
+    if (self._so_info is not None) and (self._so_tdm_cache is not None):
+      info = self._so_info
       st_sym = info['st_sym']
       nz_sfs = info.get('nz_sfs_tdm')
       n_sfs = len(info['mult'])
@@ -149,13 +189,35 @@ class Hdf5StateProvider(BaseStateProvider):
         keep &= nz_sfs[ks, ls]
       ks, ls, w_a, w_b = ks[keep], ls[keep], w_a[keep], w_b[keep]
       if (len(ks) > 0):
-        rows = self._get_so_tdm_rows(f['SFS_TRANSITION_DENSITIES'], ks, ls)
+        rows = self._so_tdm_cache[ks, ls, :]
         syms = np.where(ks == ls, 0, symmult[st_sym[ks] - 1, st_sym[ls] - 1])
         for sym in np.unique(syms):
           sel = (syms == sym)
           gamma += self._unpack_sfs_tdm(np.dot(w_a[sel], rows[sel]), int(sym))
           if np.any(w_b[sel] != 0.0):
             gamma += self._unpack_sfs_tdm(np.dot(w_b[sel], rows[sel]), int(sym)).T
+    else:
+      with self._open(_ctx) as f:
+        info = self._get_so_info(f)
+        st_sym = info['st_sym']
+        nz_sfs = info.get('nz_sfs_tdm')
+        n_sfs = len(info['mult'])
+        W = self._so_sfs_weights(info, base_density, root)
+        ks, ls = np.triu_indices(n_sfs)
+        w_a = W[ks, ls]
+        w_b = np.where(ks == ls, 0.0, W[ls, ks])
+        keep = (np.maximum(np.abs(w_a), np.abs(w_b)) > 1e-14)
+        if (nz_sfs is not None):
+          keep &= nz_sfs[ks, ls]
+        ks, ls, w_a, w_b = ks[keep], ls[keep], w_a[keep], w_b[keep]
+        if (len(ks) > 0):
+          rows = self._get_so_tdm_rows(f['SFS_TRANSITION_DENSITIES'], ks, ls)
+          syms = np.where(ks == ls, 0, symmult[st_sym[ks] - 1, st_sym[ls] - 1])
+          for sym in np.unique(syms):
+            sel = (syms == sym)
+            gamma += self._unpack_sfs_tdm(np.dot(w_a[sel], rows[sel]), int(sym))
+            if np.any(w_b[sel] != 0.0):
+              gamma += self._unpack_sfs_tdm(np.dot(w_b[sel], rows[sel]), int(sym)).T
     if (base_density == 'Transition'):
       algo = 'svd'
     else:
@@ -216,82 +278,124 @@ class Hdf5StateProvider(BaseStateProvider):
         if (wf == 'SI'):
           algo = 'eigsort'
           n = len(roots) - 1
-          with self._open(_ctx) as f:
-            tdm = f['SFS_TRANSITION_DENSITIES']
-            step = _get_step(tdm, 'TDMs')
-            dm = np.zeros(tdm.shape[2])
-            diag_idx = np.arange(n)
-            for k_start in range(0, tdm.shape[2], step):
-              k_end = min(k_start + step, tdm.shape[2])
-              sub_block = tdm[:, :, k_start:k_end]
-              dm[k_start:k_end] += np.sum(sub_block[diag_idx, diag_idx, :], axis=0)
+          diag_idx = np.arange(n)
+          tdm_c = self._ds_cache.get('SFS_TRANSITION_DENSITIES')
+          tsdm_c = self._ds_cache.get('SFS_TRANSITION_SPIN_DENSITIES') if sdm_available else None
+          if (tdm_c is not None) and ((not sdm_available) or (tsdm_c is not None)):
+            dm = np.mean(tdm_c[diag_idx, diag_idx, :], axis=0)
             if sdm_available:
-              tsdm = f['SFS_TRANSITION_SPIN_DENSITIES']
-              step = _get_step(tsdm, 'TSDMs')
-              sdm = np.zeros(tsdm.shape[2])
-              for k_start in range(0, tsdm.shape[2], step):
-                k_end = min(k_start + step, tdm.shape[2])
-                sub_block = tsdm[:, :, k_start:k_end]
-                sdm[k_start:k_end] += np.sum(sub_block[diag_idx, diag_idx, :], axis=0)
-          dm /= n
-          if sdm_available:
-            sdm /= n
+              sdm = np.mean(tsdm_c[diag_idx, diag_idx, :], axis=0)
+          else:
+            with self._open(_ctx) as f:
+              tdm_c = self._load_ds_if_small('SFS_TRANSITION_DENSITIES', f)
+              if (tdm_c is not None):
+                dm = np.mean(tdm_c[diag_idx, diag_idx, :], axis=0)
+              else:
+                tdm = f['SFS_TRANSITION_DENSITIES']
+                step = _get_step(tdm, 'TDMs')
+                dm = np.zeros(tdm.shape[2])
+                for k_start in range(0, tdm.shape[2], step):
+                  k_end = min(k_start + step, tdm.shape[2])
+                  sub_block = tdm[:, :, k_start:k_end]
+                  dm[k_start:k_end] += np.sum(sub_block[diag_idx, diag_idx, :], axis=0)
+                dm /= n
+              if sdm_available:
+                tsdm_c = self._load_ds_if_small('SFS_TRANSITION_SPIN_DENSITIES', f)
+                if (tsdm_c is not None):
+                  sdm = np.mean(tsdm_c[diag_idx, diag_idx, :], axis=0)
+                else:
+                  tsdm = f['SFS_TRANSITION_SPIN_DENSITIES']
+                  step = _get_step(tsdm, 'TSDMs')
+                  sdm = np.zeros(tsdm.shape[2])
+                  for k_start in range(0, tsdm.shape[2], step):
+                    k_end = min(k_start + step, tsdm.shape[2])
+                    sub_block = tsdm[:, :, k_start:k_end]
+                    sdm[k_start:k_end] += np.sum(sub_block[diag_idx, diag_idx, :], axis=0)
+                  sdm /= n
         else:
           if sdm_available:
             algo = 'eig'
             dm = np.diag([o['occup'] for o in base_MO[0] if (o['type'] in tp_act)])
-            with self._open(_ctx) as f:
-              sdm = np.mean(f['SPINDENSITY_MATRIX'], axis=0)
+            sdm_c = self._ds_cache.get('SPINDENSITY_MATRIX')
+            if (sdm_c is not None):
+              sdm = np.mean(sdm_c, axis=0)
+            else:
+              with self._open(_ctx) as f:
+                sdm_c = self._load_ds_if_small('SPINDENSITY_MATRIX', f)
+                sdm = np.mean(sdm_c if (sdm_c is not None) else f['SPINDENSITY_MATRIX'], axis=0)
           else:
             return {'algo': 'non'}
       else:
         algo = 'eig'
-        with self._open(_ctx) as f:
-          if (wf == 'SI'):
-            algo += 'sort'
-            dm = f['SFS_TRANSITION_DENSITIES'][root - 1, root - 1, :]
-            if sdm_available:
-              sdm = f['SFS_TRANSITION_SPIN_DENSITIES'][root - 1, root - 1, :]
-          else:
-            dm = f['DENSITY_MATRIX'][root - 1, :]
-            if sdm_available:
-              sdm = f['SPINDENSITY_MATRIX'][root - 1, :]
+        if (wf == 'SI'):
+          algo += 'sort'
+          dm = self._get_ds_slice('SFS_TRANSITION_DENSITIES', (root - 1, root - 1, slice(None)), _ctx=_ctx)
+          if sdm_available:
+            sdm = self._get_ds_slice('SFS_TRANSITION_SPIN_DENSITIES', (root - 1, root - 1, slice(None)), _ctx=_ctx)
+        else:
+          dm = self._get_ds_slice('DENSITY_MATRIX', (root - 1, slice(None)), _ctx=_ctx)
+          if sdm_available:
+            sdm = self._get_ds_slice('SPINDENSITY_MATRIX', (root - 1, slice(None)), _ctx=_ctx)
     elif (density == 'Spin'):
       algo = 'eig'
       if (root == 0):
         if (wf == 'SI'):
           algo += 'sort'
           n = len(roots) - 1
-          with self._open(_ctx) as f:
-            dm = f['SFS_TRANSITION_SPIN_DENSITIES'][0, 0, :]
-            for i in range(1, n):
-              dm += f['SFS_TRANSITION_SPIN_DENSITIES'][i, i, :]
-          dm /= n
-        else:
-          with self._open(_ctx) as f:
-            dm = np.mean(f['SPINDENSITY_MATRIX'], axis=0)
-      else:
-        with self._open(_ctx) as f:
-          if (wf == 'SI'):
-            algo += 'sort'
-            dm = f['SFS_TRANSITION_SPIN_DENSITIES'][root - 1, root - 1, :]
+          diag_idx = np.arange(n)
+          tsdm_c = self._ds_cache.get('SFS_TRANSITION_SPIN_DENSITIES')
+          if (tsdm_c is not None):
+            dm = np.mean(tsdm_c[diag_idx, diag_idx, :], axis=0)
           else:
-            dm = f['SPINDENSITY_MATRIX'][root - 1, :]
+            with self._open(_ctx) as f:
+              tsdm_c = self._load_ds_if_small('SFS_TRANSITION_SPIN_DENSITIES', f)
+              if (tsdm_c is not None):
+                dm = np.mean(tsdm_c[diag_idx, diag_idx, :], axis=0)
+              else:
+                dm = np.asarray(f['SFS_TRANSITION_SPIN_DENSITIES'][0, 0, :], dtype=np.float64).copy()
+                for i in range(1, n):
+                  dm += f['SFS_TRANSITION_SPIN_DENSITIES'][i, i, :]
+                dm /= n
+        else:
+          sdm_c = self._ds_cache.get('SPINDENSITY_MATRIX')
+          if (sdm_c is not None):
+            dm = np.mean(sdm_c, axis=0)
+          else:
+            with self._open(_ctx) as f:
+              sdm_c = self._load_ds_if_small('SPINDENSITY_MATRIX', f)
+              dm = np.mean(sdm_c if (sdm_c is not None) else f['SPINDENSITY_MATRIX'], axis=0)
+      else:
+        if (wf == 'SI'):
+          algo += 'sort'
+          dm = self._get_ds_slice('SFS_TRANSITION_SPIN_DENSITIES', (root - 1, root - 1, slice(None)), _ctx=_ctx)
+        else:
+          dm = self._get_ds_slice('SPINDENSITY_MATRIX', (root - 1, slice(None)), _ctx=_ctx)
     elif (density.split()[0] in ['Difference', 'Transition']):
       r1 = root[0] - 1
       r2 = root[1] - 1
       if (density == 'Difference'):
         algo = 'eig'
-        with self._open(_ctx) as f:
-          if (wf == 'SI'):
-            algo += 'sort'
-            dm = f['SFS_TRANSITION_DENSITIES'][r2, r2, :] - f['SFS_TRANSITION_DENSITIES'][r1, r1, :]
-            if sdm_available:
-              sdm = f['SFS_TRANSITION_SPIN_DENSITIES'][r2, r2, :] - f['SFS_TRANSITION_SPIN_DENSITIES'][r1, r1, :]
-          else:
-            dm = f['DENSITY_MATRIX'][r2, :] - f['DENSITY_MATRIX'][r1, :]
-            if sdm_available:
-              sdm = f['SPINDENSITY_MATRIX'][r2, :] - f['SPINDENSITY_MATRIX'][r1, :]
+        if (wf == 'SI'):
+          algo += 'sort'
+          dm = (
+            self._get_ds_slice('SFS_TRANSITION_DENSITIES', (r2, r2, slice(None)), _ctx=_ctx)
+            - self._get_ds_slice('SFS_TRANSITION_DENSITIES', (r1, r1, slice(None)), _ctx=_ctx)
+          )
+          if sdm_available:
+            sdm = (
+              self._get_ds_slice('SFS_TRANSITION_SPIN_DENSITIES', (r2, r2, slice(None)), _ctx=_ctx)
+              - self._get_ds_slice('SFS_TRANSITION_SPIN_DENSITIES', (r1, r1, slice(None)), _ctx=_ctx)
+            )
+        else:
+          dm = (
+            self._get_ds_slice('DENSITY_MATRIX', (r2, slice(None)), _ctx=_ctx)
+            - self._get_ds_slice('DENSITY_MATRIX', (r1, slice(None)), _ctx=_ctx)
+          )
+          if sdm_available:
+            sdm = (
+              self._get_ds_slice('SPINDENSITY_MATRIX', (r2, slice(None)), _ctx=_ctx)
+              - self._get_ds_slice('SPINDENSITY_MATRIX', (r1, slice(None)), _ctx=_ctx)
+            )
       elif density.startswith('Transition'):
         if (r1 > r2):
           r1, r2 = (r2, r1)
@@ -302,18 +406,17 @@ class Hdf5StateProvider(BaseStateProvider):
           fact = 1
         elif ('(beta)' in density):
           fact = -1
-        with self._open(_ctx) as f:
-          if (wf == 'SI'):
-            st_sym = f.attrs['STATE_IRREPS']
-            sym = int(symmult[st_sym[r1] - 1, st_sym[r2] - 1])
-            dm = f['SFS_TRANSITION_DENSITIES'][r1, r2, :]
-            if (fact != 0):
-              dm = (dm + fact * f['SFS_TRANSITION_SPIN_DENSITIES'][r1, r2, :]) / np.sqrt(2)
-          else:
-            n = r2 * (r2 - 1) // 2 + r1
-            dm = f['TRANSITION_DENSITY_MATRIX'][n, :]
-            if (fact != 0):
-              dm = (dm + fact * f['TRANSITION_SPIN_DENSITY_MATRIX'][n, :]) / np.sqrt(2)
+        if (wf == 'SI'):
+          st_sym = self._get_state_irreps(_ctx=_ctx)
+          sym = int(symmult[st_sym[r1] - 1, st_sym[r2] - 1])
+          dm = self._get_ds_slice('SFS_TRANSITION_DENSITIES', (r1, r2, slice(None)), _ctx=_ctx)
+          if (fact != 0):
+            dm = (dm + fact * self._get_ds_slice('SFS_TRANSITION_SPIN_DENSITIES', (r1, r2, slice(None)), _ctx=_ctx)) / np.sqrt(2)
+        else:
+          n = r2 * (r2 - 1) // 2 + r1
+          dm = self._get_ds_slice('TRANSITION_DENSITY_MATRIX', (n, slice(None)), _ctx=_ctx)
+          if (fact != 0):
+            dm = (dm + fact * self._get_ds_slice('TRANSITION_SPIN_DENSITY_MATRIX', (n, slice(None)), _ctx=_ctx)) / np.sqrt(2)
     else:
       return {'algo': 'non'}
 
@@ -533,6 +636,9 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
   so_tdm = False
   have_so_tdm = None
   so_info = None
+  preloaded_ds = {}
+  state_irreps = None
+  max_cache_b = Hdf5StateProvider.dataset_cache_bytes
   energy = None
   if ('ENERGY' in f):
     try:
@@ -560,7 +666,8 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
     wf = 'SI'
     roots = [(0, 'Average')]
     mult = f.attrs['STATE_SPINMULT']
-    st_sym = f.attrs['STATE_IRREPS']
+    st_sym = np.asarray(f.attrs['STATE_IRREPS'], dtype=np.int64)
+    state_irreps = st_sym
     ene = f['SFS_ENERGIES'][:]
     sup = [u'⁰', u'¹', u'²', u'³', u'⁴', u'⁵', u'⁶', u'⁷', u'⁸', u'⁹']
     rootlist = []
@@ -583,23 +690,35 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
     nz_sfs_tdm = np.zeros((len(ene), len(ene)), dtype=bool)
     if ('SFS_TRANSITION_DENSITIES' in f):
       ds = f['SFS_TRANSITION_DENSITIES']
-      step = _get_step(ds, 'TDMs')
-      for k_start in range(0, ds.shape[2], step):
-        if np.all(nz_sfs_tdm):
-          break
-        k_end = min(k_start + step, ds.shape[2])
-        nz = np.any(np.abs(ds[:, :, k_start:k_end]) > 1e-8, axis=2)
+      if (ds.size * ds.dtype.itemsize <= max_cache_b):
+        arr = np.asarray(ds[()], dtype=np.float64)
+        preloaded_ds['SFS_TRANSITION_DENSITIES'] = arr
+        nz = np.any(np.abs(arr) > 1e-8, axis=2)
         nz_sfs_tdm |= (nz | nz.T)
+      else:
+        step = _get_step(ds, 'TDMs')
+        for k_start in range(0, ds.shape[2], step):
+          if np.all(nz_sfs_tdm):
+            break
+          k_end = min(k_start + step, ds.shape[2])
+          nz = np.any(np.abs(ds[:, :, k_start:k_end]) > 1e-8, axis=2)
+          nz_sfs_tdm |= (nz | nz.T)
     have_tdm |= nz_sfs_tdm
     if ('SFS_TRANSITION_SPIN_DENSITIES' in f):
       ds = f['SFS_TRANSITION_SPIN_DENSITIES']
-      step = _get_step(ds, 'TSDMs')
-      for k_start in range(0, ds.shape[2], step):
-        if np.all(have_tdm | np.eye(len(ene), dtype=bool)):
-          break
-        k_end = min(k_start + step, ds.shape[2])
-        nz = np.any(np.abs(ds[:, :, k_start:k_end]) > 1e-8, axis=2)
+      if (ds.size * ds.dtype.itemsize <= max_cache_b):
+        arr = np.asarray(ds[()], dtype=np.float64)
+        preloaded_ds['SFS_TRANSITION_SPIN_DENSITIES'] = arr
+        nz = np.any(np.abs(arr) > 1e-8, axis=2)
         have_tdm |= (nz | nz.T)
+      else:
+        step = _get_step(ds, 'TSDMs')
+        for k_start in range(0, ds.shape[2], step):
+          if np.all(have_tdm | np.eye(len(ene), dtype=bool)):
+            break
+          k_end = min(k_start + step, ds.shape[2])
+          nz = np.any(np.abs(ds[:, :, k_start:k_end]) > 1e-8, axis=2)
+          have_tdm |= (nz | nz.T)
     np.fill_diagonal(have_tdm, False)
     if (not np.any(have_tdm)):
       tdm = False
@@ -652,30 +771,60 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
     if ('DENSITY_MATRIX' in f):
       rootids = [i + 1 for i in range(f.attrs['NROOTS'])]
       roots.extend([(i + 1, '{0}: {1:.6f}'.format(r, e)) for i, (r, e) in enumerate(zip(rootids, f['ROOT_ENERGIES']))])
+      dm_ds = f['DENSITY_MATRIX']
+      if (dm_ds.size * dm_ds.dtype.itemsize <= max_cache_b):
+        preloaded_ds['DENSITY_MATRIX'] = np.asarray(dm_ds[()], dtype=np.float64)
     if ('SPINDENSITY_MATRIX' in f):
-      if (not np.allclose(f['SPINDENSITY_MATRIX'], 0)):
+      sdm_ds = f['SPINDENSITY_MATRIX']
+      if (sdm_ds.size * sdm_ds.dtype.itemsize <= max_cache_b):
+        sdm_arr = np.asarray(sdm_ds[()], dtype=np.float64)
+        preloaded_ds['SPINDENSITY_MATRIX'] = sdm_arr
+        if np.any(np.abs(sdm_arr) > 1e-8):
+          sdm = True
+      elif (not np.allclose(sdm_ds, 0)):
         sdm = True
     if ('TRANSITION_DENSITY_MATRIX' in f):
       tdm_ds = f['TRANSITION_DENSITY_MATRIX']
-      if (not np.allclose(tdm_ds, 0)):
+      if (tdm_ds.size * tdm_ds.dtype.itemsize <= max_cache_b):
+        tdm_src = np.asarray(tdm_ds[()], dtype=np.float64)
+        preloaded_ds['TRANSITION_DENSITY_MATRIX'] = tdm_src
+      else:
+        tdm_src = tdm_ds
+      if (not np.allclose(tdm_src, 0)):
         tdm = True
       if ('TRANSITION_SPIN_DENSITY_MATRIX' in f):
         tsdm_ds = f['TRANSITION_SPIN_DENSITY_MATRIX']
-        if (not np.allclose(tsdm_ds, 0)):
+        if (tsdm_ds.size * tsdm_ds.dtype.itemsize <= max_cache_b):
+          tsdm_src = np.asarray(tsdm_ds[()], dtype=np.float64)
+          preloaded_ds['TRANSITION_SPIN_DENSITY_MATRIX'] = tsdm_src
+        else:
+          tsdm_src = tsdm_ds
+        if (not np.allclose(tsdm_src, 0)):
           tsdm = True
           tdm = True
       else:
-        tsdm_ds = None
+        tsdm_src = None
       n = int(np.sqrt(1 + 8 * tdm_ds.shape[0]) + 1) // 2
       have_tdm = np.zeros((n, n), dtype=bool)
-      if (tsdm_ds is None):
-        tsdm_ds = np.zeros(n * (n - 1) // 2)
-      for i in range(n):
-        for j_idx in range(i):
-          m = i * (i - 1) // 2 + j_idx
-          if ((not np.allclose(tdm_ds[m], 0)) or (not np.allclose(tsdm_ds[m], 0))):
-            have_tdm[i, j_idx] = True
-            have_tdm[j_idx, i] = True
+      if isinstance(tdm_src, np.ndarray) and ((tsdm_src is None) or isinstance(tsdm_src, np.ndarray)):
+        nz_m = np.any(np.abs(tdm_src) > 1e-8, axis=tuple(range(1, tdm_src.ndim)))
+        if (tsdm_src is not None):
+          nz_m |= np.any(np.abs(tsdm_src) > 1e-8, axis=tuple(range(1, tsdm_src.ndim)))
+        for i in range(n):
+          base_m = i * (i - 1) // 2
+          for j_idx in range(i):
+            if nz_m[base_m + j_idx]:
+              have_tdm[i, j_idx] = True
+              have_tdm[j_idx, i] = True
+      else:
+        if (tsdm_src is None):
+          tsdm_src = np.zeros(n * (n - 1) // 2)
+        for i in range(n):
+          for j_idx in range(i):
+            m = i * (i - 1) // 2 + j_idx
+            if ((not np.allclose(tdm_src[m], 0)) or (not np.allclose(tsdm_src[m], 0))):
+              have_tdm[i, j_idx] = True
+              have_tdm[j_idx, i] = True
       if (not np.any(have_tdm)):
         tdm = False
 
@@ -705,6 +854,8 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
     'so_tdm': so_tdm,
     'have_so_tdm': have_so_tdm,
     'so_info': so_info,
+    'preloaded_ds': preloaded_ds,
+    'state_irreps': state_irreps,
     'wfa_orbs': wfa_orbs,
     'notes': notes,
   }
@@ -714,7 +865,12 @@ def read_hdf5(filepath, target=None):
   with h5py.File(filepath, 'r') as h5f:
     binfo = _parse_h5_basis(h5f)
     winfo = _parse_h5_wavefunction(h5f, binfo['N_bas'], binfo['irrep'], binfo['mat'])
-    provider = Hdf5StateProvider(filepath, binfo['N_bas'], so_info=winfo['so_info'])
+    provider = Hdf5StateProvider(
+      filepath, binfo['N_bas'], so_info=winfo['so_info'],
+      preloaded_ds=winfo['preloaded_ds'], state_irreps=winfo['state_irreps'],
+    )
+    if ('AO_OVERLAP_MATRIX' in h5f):
+      provider.get_ao_overlap_blocks(_ctx=h5f)
     src = SourceInfo(
       filepath=filepath,
       format_id='hdf5',

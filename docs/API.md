@@ -97,7 +97,7 @@ All these methods return a `Volume`; `grid` defaults to `s.grid()`.
 | Method | Description |
 | :--- | :--- |
 | `s.orbital(index, grid=None)` | Orbital (or stored volume for grid files); complex for complex orbitals |
-| `s.density(grid=None, kind='total')` | Density of the current selection; `kind` from `s.density_kinds()`: `'total'`, `'spin'`, `'difference'`, `'attachment'`, `'detachment'`, `'transition'`, `'hole'`, `'particle'`, `'unrelaxed'` |
+| `s.density(grid=None, kind='total', atoms=None)` | Density of the current selection; `kind` from `s.density_kinds()`: `'total'`, `'spin'`, `'difference'`, `'attachment'`, `'detachment'`, `'transition'`, `'hole'`, `'particle'`, `'unrelaxed'`, `'conditional_hole'`, `'conditional_particle'` (`atoms` gives the reference fragment for conditional densities, e.g. `'1-4, 7'`, `'C1, O2'`, `'C'`, or `[1, 2]`) |
 | `s.esp(grid=None, source=None)` | Electrostatic potential of the state density (nuclei included) or difference ESP; FFT/Ewald on grid files (`source` from `s.esp_sources()`) |
 | `s.laplacian(grid=None)` | Laplacian of a state-specific density (numerical for grid files) |
 | `s.elf(grid=None)`, `s.lol(grid=None)` | 1-RDM electron localization function and localized orbital locator (gauge-invariant current-corrected for complex wavefunctions) |
@@ -125,6 +125,10 @@ g = s.grid(points=60)
 rho = s.density(g)
 print('electrons:', rho.values.sum() * abs(np.linalg.det(g.axes)))
 s.elf(g).write_cube('elf.cube')
+
+# Conditional electron-hole density: particle distribution when the hole is on C1, O2
+f = pg.load('samples/formaldehyde.rassi.h5').select('Transition', (1, 2))
+f.density(kind='conditional_particle', atoms='C1, O2').write_cube('cond_particle_CO.cube')
 ```
 
 ## Rendering images

@@ -9,6 +9,8 @@ import os
 import subprocess
 import sys
 
+import numpy as np
+
 from conftest import sample
 
 from pegamoid.cli import run, is_headless
@@ -63,6 +65,41 @@ def test_periodic_cell_shift_cli(tmp_path):
   g1 = read_file(fn1)
   assert list(g0.raw_ngrid) == list(g1.raw_ngrid)
   assert not (g0.origin == g1.origin).all()
+
+
+def test_conditional_densities_cli(tmp_path, capsys):
+  h5 = sample('formaldehyde.rassi.h5')
+  fn_tot = str(tmp_path / 'p_tot.cube')
+  fn_a = str(tmp_path / 'p_a.cube')
+  fn_b = str(tmp_path / 'p_b.cube')
+  fn_h = str(tmp_path / 'h_a.cube')
+
+  assert run(['--set', 'Transition', '--root', '1,2', '--orbital', 'particle',
+              '--points', '15', '--cube', fn_tot, '--defaults', '-q', h5]) == 0
+  assert run(['--set', 'Transition', '--root', '1,2', '--orbital', 'conditional-particle',
+              '--atoms', '1,2', '--points', '15', '--cube', fn_a, '--defaults', '-q', h5]) == 0
+  assert run(['--set', 'Transition', '--root', '1,2', '--orbital', 'conditional-particle',
+              '--atoms', 'H', '--points', '15', '--cube', fn_b, '--defaults', '-q', h5]) == 0
+  assert run(['--set', 'WFA', '--root', 'S0-S1_NTO', '--orbital', 'conditional-hole',
+              '--atoms', 'C1,O2', '--points', '15', '--cube', fn_h, '--defaults', '-q', h5]) == 0
+
+  v_tot = np.asarray(read_file(fn_tot).mo(0))
+  v_a = np.asarray(read_file(fn_a).mo(0))
+  v_b = np.asarray(read_file(fn_b).mo(0))
+  v_h = np.asarray(read_file(fn_h).mo(0))
+  assert np.max(np.abs((v_a + v_b) - v_tot)) < 1e-5
+  assert np.max(v_h) <= 1e-6 and np.min(v_h) < -1e-3
+
+  # Missing --atoms, invalid --atoms, and --atoms with non-conditional orbital fail cleanly
+  assert run(['--set', 'Transition', '--root', '1,2', '--orbital', 'conditional-particle',
+              '--cube', fn_a, '--defaults', '-q', h5]) == 1
+  assert '--atoms' in capsys.readouterr().err
+  assert run(['--set', 'Transition', '--root', '1,2', '--orbital', 'conditional-particle',
+              '--atoms', '99', '--cube', fn_a, '--defaults', '-q', h5]) == 1
+  assert 'out of range' in capsys.readouterr().err
+  assert run(['--set', 'Transition', '--root', '1,2', '--orbital', 'particle',
+              '--atoms', '1,2', '--cube', fn_a, '--defaults', '-q', h5]) == 1
+  assert 'conditional' in capsys.readouterr().err
 
 
 def test_wayland_wslg_and_opengl_guard(tmp_path, monkeypatch):

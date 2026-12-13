@@ -9,6 +9,10 @@ import math
 import re
 import numpy as np
 
+# Base negative orbital-dropdown ID reserved for Electrostatic Potential items
+# (multi-source grid files assign _ESP_ORB_BASE, _ESP_ORB_BASE - 1, ...)
+_ESP_ORB_BASE = -20
+
 # For CIELab <-> RGB conversion: http://colorizer.org/
 def_background_color = {
   'F': (0.449, 0.448, 0.646), # CIELab(50,12,-27)

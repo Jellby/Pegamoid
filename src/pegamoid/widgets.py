@@ -152,7 +152,7 @@ class ScrollMessageBox(QDialog):
     if html is None:
       html = '''
              <p>In the render window:<br>
-             &nbsp;&nbsp;<b>Left button</b>: Rotate (click on an atom to toggle its name)<br>
+             &nbsp;&nbsp;<b>Left button</b>: Rotate (click on an atom to toggle its name, or to select atoms for conditional densities)<br>
              &nbsp;&nbsp;<b>Right button</b>, <b>Ctrl+Shift+Left button</b>, <b>Wheel</b>: Zoom<br>
              &nbsp;&nbsp;<b>Middle button</b>, <b>Shift+Left button</b>: Translate<br>
              &nbsp;&nbsp;<b>Ctrl+Left button</b>: Rotate in the screen plane</p>

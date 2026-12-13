@@ -77,6 +77,7 @@ class GridSpec(object):
     self.shape = tuple(int(n) for n in shape)
     if (len(self.shape) != 3) or any(n < 1 for n in self.shape):
       raise ValueError('Invalid grid shape {0}'.format(shape))
+    self._points_cache = None
 
   def __repr__(self):
     return 'GridSpec(origin={0}, shape={1})'.format(np.round(self.origin, 6).tolist(), self.shape)
@@ -107,11 +108,25 @@ class GridSpec(object):
 
   # Flat (x, y, z) coordinate arrays, first index running fastest
   def points(self):
-    idx = [np.arange(n, dtype=np.float64) for n in self.shape]
-    I, J, K = np.meshgrid(*idx, indexing='ij')
-    ijk = np.stack([I.ravel(order='F'), J.ravel(order='F'), K.ravel(order='F')])
-    xyz = self.origin[:, np.newaxis] + np.dot(self.axes, ijk)
-    return (xyz[0], xyz[1], xyz[2])
+    if (self._points_cache is not None):
+      return self._points_cache
+    n0, n1, n2 = self.shape
+    i0 = np.arange(n0, dtype=np.float64)
+    i1 = np.arange(n1, dtype=np.float64)
+    i2 = np.arange(n2, dtype=np.float64)
+    out = []
+    for d in range(3):
+      v0 = self.origin[d] + self.axes[d, 0] * i0
+      v01 = v0[:, np.newaxis] + (self.axes[d, 1] * i1)[np.newaxis, :]
+      v3d = v01[:, :, np.newaxis] + (self.axes[d, 2] * i2)[np.newaxis, np.newaxis, :]
+      arr = np.ascontiguousarray(v3d.ravel(order='F'), dtype=np.float64)
+      out.append(arr)
+    pts = (out[0], out[1], out[2])
+    if (self.npoints <= 2000000):
+      for arr in pts:
+        arr.setflags(write=False)
+      self._points_cache = pts
+    return pts
 
   # Image-data description for VTK: (origin, spacing, 4x4 matrix) such that the
   # transformed image reproduces this grid
