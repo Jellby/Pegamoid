@@ -33,15 +33,18 @@ from pegamoid.functions import common_phase, classify_common_phase, isEmpty, sna
 from pegamoid.orbitals import (
   Grid, available_densities, parse_density_label, normalize_density_label, is_complex_orbital,
   parse_atom_selection, format_atom_selection, format_dipole_summary, normalize_dipole_mode,
+  write_omega_csv, format_ct_summary,
 )
 from pegamoid.fileio import load_files, write_file, get_writer, VolumePayload, WriterContext, format_paired_display_path
 from pegamoid.gridspec import GridSpec, default_box, align_transform
 from pegamoid.compute import set_compute_options, normalize_backend_name, parse_threads, default_threads, compute_summary
-from pegamoid.render import Appearance, render_scene, render_mosaic_scene, parse_camera, format_camera
+from pegamoid.render import Appearance, render_scene, render_mosaic_scene, render_omega_scene, parse_camera, format_camera
 
 __all__ = [
-  'load', 'Session', 'Volume', 'QTAIMResult', 'GridSpec', 'OrbitalInfo', 'OrbitalComposition', 'DipoleInfo',
-  'Appearance', 'set_compute', 'get_appearance', 'render_png', 'render_mosaic', 'render_qtaim',
+  'load', 'Session', 'Volume', 'QTAIMResult', 'OmegaResult', 'GridSpec',
+  'OrbitalInfo', 'OrbitalComposition', 'DipoleInfo',
+  'Appearance', 'set_compute', 'get_appearance',
+  'render_png', 'render_mosaic', 'render_qtaim', 'render_omega',
   'parse_camera', 'format_camera', 'PegamoidError',
 ]
 
@@ -1135,6 +1138,46 @@ class Session(object):
     return q.render_png(filepath, cps=cps, paths=paths, basins=need_b, merge_basins=merge_basins, **kwargs)
 
   # ----------------------------------------------------------------------------
+  # Charge-transfer matrix (Omega_{AB})
+
+  def has_charge_transfer(self):
+    """Whether the current selection has paired hole/particle transition NTOs for ``Omega_{AB}``."""
+    return bool(
+      (not self.is_grid)
+      and (self._set not in ('AO', u'Löwdin AO'))
+      and self.data.has_charge_transfer_matrix()
+    )
+
+  def charge_transfer(self, fragments=None):
+    """Compute the Löwdin ``Omega_{AB}`` electron-hole correlation matrix and CT descriptors.
+
+    Requires a ``Transition*`` or ``WFA *_NTO`` orbital set on a basis-set file.
+    ``fragments`` selects the row/column grouping: ``None``/``'atoms'`` (one entry per
+    basis-bearing atom), ``'heavy'`` (each heavy atom grouped with covalently bonded H
+    atoms), ``'elements'`` (grouped by chemical element), or a custom fragment definition
+    (semicolon-separated string like ``'Vinyl = C1,C2,H6-H8; NO2 = N3,O4,O5'``, dict, or
+    sequence of ``(label, atoms)`` / ``atoms`` specs; unassigned basis-bearing atoms are
+    grouped into ``'Rest'``). Returns an :class:`OmegaResult`.
+    """
+    if self.is_grid or (not self.has_charge_transfer()):
+      raise PegamoidError(
+        'Charge-transfer matrix requires a Transition or WFA *_NTO orbital set on a basis-set file'
+      )
+    try:
+      ct = self.data.compute_charge_transfer_matrix(fragments=fragments)
+    except ValueError as e:
+      raise PegamoidError(str(e))
+    root_lbl = dict(self.roots()).get(self._root, str(self._root))
+    src_base = os.path.basename(self.source) if self.source else ''
+    tr_lbl = '{0} ({1})'.format(self._set, root_lbl) if root_lbl else str(self._set or '')
+    title = u'{0} — {1}'.format(src_base, tr_lbl) if (src_base and tr_lbl) else (tr_lbl or src_base)
+    return OmegaResult._from_raw(ct, title=title)
+
+  def render_omega(self, filepath, fragments=None, **kwargs):
+    """Compute the ``Omega_{AB}`` charge-transfer matrix and render a 2D heatmap PNG."""
+    return self.charge_transfer(fragments=fragments).render_png(filepath, **kwargs)
+
+  # ----------------------------------------------------------------------------
   # Mosaic
 
   def _is_transition_paired(self, paired=None):
@@ -1906,6 +1949,61 @@ def render_qtaim(target, filepath, **kwargs):
   if isinstance(target, Session):
     return target.render_qtaim(filepath, **kwargs)
   raise PegamoidError('render_qtaim expects a QTAIMResult or Session')
+
+
+class OmegaResult(dict):
+  """Result of :meth:`Session.charge_transfer` (``dict`` subclass with attribute access, CSV and PNG export).
+
+  Rows correspond to **hole** atoms/fragments (*A*) and columns to **particle**
+  atoms/fragments (*B*). Keys / attributes include ``omega``, ``n_pairs``,
+  ``nto_weights``, ``grouping``, ``labels``, ``fragments``, ``matrix``,
+  ``normalized``, ``hole_populations``, ``particle_populations``,
+  ``hole_fractions``, ``particle_fractions``, ``ct``, ``ct_atomic``, ``ct_net``,
+  ``pr_nto``, ``pr_hole``, ``pr_particle``, ``pr``, ``coh``, ``pos_hole``,
+  ``pos_particle``, ``pos``, ``hole_centroid_bohr``, ``particle_centroid_bohr``,
+  ``d_he_bohr``, ``d_he_angstrom``, ``d_exc_bohr``, ``d_exc_angstrom``,
+  ``sigma_hole_bohr``, ``sigma_hole_angstrom``, ``sigma_particle_bohr``,
+  ``sigma_particle_angstrom``, ``title``, and ``summary``.
+  """
+
+  @classmethod
+  def _from_raw(cls, ct, title=''):
+    payload = dict(ct)
+    payload['title'] = str(title or '')
+    payload['summary'] = format_ct_summary(ct)
+    return cls(payload)
+
+  def __getattr__(self, name):
+    try:
+      return self[name]
+    except KeyError:
+      raise AttributeError("'OmegaResult' object has no attribute {0!r}".format(name))
+
+  def write_csv(self, filepath, normalized=False):
+    """Write the ``Omega_{AB}`` matrix and marginal hole/particle populations to CSV."""
+    return write_omega_csv(filepath, self, normalized=bool(normalized))
+
+  def render_png(self, filepath, normalized=True, palette='Blue', show_values=True,
+                 title=None, subtitle=True, size=(920, 820), transparent=False):
+    """Render the 2D ``Omega_{AB}`` heatmap, marginal bars, and descriptors to a PNG file (Qt-free)."""
+    eff_title = self.get('title', '') if (title is None) else title
+    try:
+      return render_omega_scene(
+        self, str(filepath), normalized=bool(normalized), palette=palette,
+        show_values=bool(show_values), title=eff_title, subtitle=subtitle,
+        size=size, transparent=bool(transparent),
+      )
+    except ValueError as e:
+      raise PegamoidError(str(e))
+
+
+def render_omega(target, filepath, fragments=None, **kwargs):
+  """Render an :class:`OmegaResult` or :class:`Session` ``Omega_{AB}`` heatmap to a PNG file."""
+  if isinstance(target, OmegaResult):
+    return target.render_png(filepath, **kwargs)
+  if isinstance(target, Session):
+    return target.render_omega(filepath, fragments=fragments, **kwargs)
+  raise PegamoidError('render_omega expects an OmegaResult or Session')
 
 
 def render_mosaic(target, filepath, orbitals=None, grid=None, columns=None, tile_size=None,

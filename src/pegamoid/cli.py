@@ -11,7 +11,7 @@ import sys
 
 from pegamoid import __appname__, __version__
 
-_EXPORT_OPTIONS = ('--cube', '--png', '--mosaic', '--qtaim-csv', '--list')
+_EXPORT_OPTIONS = ('--cube', '--png', '--mosaic', '--qtaim-csv', '--omega', '--omega-csv', '--omega-png', '--list')
 
 _DENSITY_SPECS = {
   'density': 'total', 'unpaired': 'unpaired', 'spin': 'spin', 'difference': 'difference',
@@ -54,9 +54,9 @@ def _floats(txt, n, name):
 def build_parser():
   p = argparse.ArgumentParser(
     prog='pegamoid',
-    description='{0} {1}: orbital viewer. Without --cube, --png, --mosaic, --qtaim-csv or --list, the graphical '
-                'interface is opened with the given files. With any of these options, data and images are '
-                'computed and saved without the GUI.'.format(__appname__, __version__),
+    description='{0} {1}: orbital viewer. Without --cube, --png, --mosaic, --qtaim-csv, --omega, --omega-csv, '
+                '--omega-png or --list, the graphical interface is opened with the given files. With any of these '
+                'options, data and images are computed and saved without the GUI.'.format(__appname__, __version__),
     epilog='Output file names can contain the placeholders {orbital}, {set}, {root}, {spin} and {sym}, '
            'e.g. --orbital 20-25 --png "mo_{orbital}.png".',
   )
@@ -69,6 +69,8 @@ def build_parser():
   out.add_argument('--png', metavar='OUT', help='render an isosurface (or QTAIM scene) to a PNG file')
   out.add_argument('--mosaic', metavar='OUT', help='render a multi-orbital mosaic to a PNG file (or combine --mosaic with --png OUT)')
   out.add_argument('--qtaim-csv', metavar='OUT', help='write QTAIM critical points and basin populations to a CSV file')
+  out.add_argument('--omega-csv', metavar='OUT', help='write Löwdin Ω_AB charge-transfer matrix and marginal populations to a CSV file')
+  out.add_argument('--omega-png', metavar='OUT', help='render 2D Löwdin Ω_AB charge-transfer heatmap and descriptors to a PNG file')
 
   sel = p.add_argument_group('selection')
   sel.add_argument('--set', metavar='SET', help='orbital set as in the GUI "Set" selector, e.g. "State", "Difference (SO)" (default: State)')
@@ -167,6 +169,19 @@ def build_parser():
   qtm.add_argument('--gradient', nargs='?', const='both', default=None,
                    choices=('down', 'both', 'up', 'none'), metavar='DIR',
                    help='draw electron-density gradient stream lines in QTAIM rendering (down, both, up)')
+
+  ctm = p.add_argument_group('charge transfer')
+  ctm.add_argument('--omega', action='store_true',
+                   help='compute and print the Löwdin Ω_AB electron-hole correlation matrix and exciton descriptors')
+  ctm.add_argument('--fragments', metavar='SPEC', default=None,
+                   help='atom grouping for Ω_AB analysis: atoms (default), heavy (non-H + bonded H), elements, '
+                        'or semicolon-separated fragment specs such as "Vinyl = C1,C2,H6-H8; NO2 = N3,O4,O5"')
+  ctm.add_argument('--omega-raw', action='store_true',
+                   help='use unnormalized Ω_AB weights instead of percentages of Ω in --omega, --omega-csv, and --omega-png')
+  ctm.add_argument('--omega-palette', choices=('Blue', 'Viridis', 'Heat', 'Gray'), default='Blue',
+                   help='color palette for --omega-png (default: Blue)')
+  ctm.add_argument('--no-omega-values', action='store_true',
+                   help='hide numerical values inside matrix cells in --omega-png')
 
   misc = p.add_argument_group('miscellaneous')
   misc.add_argument('--backend', choices=('auto', 'numpy', 'numba', 'cupy', 'torch', 'cpu', 'gpu'), help='computation backend')
@@ -349,6 +364,42 @@ def print_qtaim_listing(qtaim_res, out=None):
         float(cp['rho']), float(cp['laplacian']), el_s, ne_s), file=out)
 
 
+def print_omega_listing(om_res, raw=False, out=None):
+  out = sys.stdout if (out is None) else out
+  print(u'Charge-transfer analysis ({0}, grouping={1}):'.format(
+    om_res.get('title') or 'Transition', om_res['grouping']), file=out)
+  print('  ' + om_res['summary'], file=out)
+  labels = list(om_res['labels'])
+  frags = list(om_res['fragments'])
+  n = len(labels)
+  if (n == 0):
+    return
+  mat = (om_res['matrix'] if raw else (100.0 * om_res['normalized']))
+  row_tot = (om_res['hole_populations'] if raw else (100.0 * om_res['hole_fractions']))
+  col_tot = (om_res['particle_populations'] if raw else (100.0 * om_res['particle_fractions']))
+  grand_tot = (om_res['omega'] if raw else (100.0 if (om_res['omega'] > 0.0) else 0.0))
+  unit_note = u'raw Ω_AB' if raw else u'% of Ω'
+  col_w = max(7, min(14, max(len(lbl) for lbl in labels) + 1))
+  row_w = max(10, min(18, max(len(lbl) for lbl in labels)))
+  print(u'  Ω_AB matrix ({0}; rows = Hole A, cols = Particle B):'.format(unit_note), file=out)
+  hdr = '  {0:<{rw}}  {1}  {2:>{cw}}'.format(
+    'Hole \\ Part',
+    ' '.join('{0:>{cw}}'.format(lbl[:col_w], cw=col_w) for lbl in labels),
+    'q_h', rw=row_w, cw=col_w,
+  )
+  print(hdr, file=out)
+  v_fmt = '{0:{cw}.4f}' if raw else '{0:{cw}.1f}'
+  for r in range(n):
+    vals_s = ' '.join(v_fmt.format(float(mat[r, c]), cw=col_w) for c in range(n))
+    print('  {0:<{rw}}  {1}  {2}'.format(
+      labels[r][:row_w], vals_s, v_fmt.format(float(row_tot[r]), cw=col_w), rw=row_w), file=out)
+  tot_s = ' '.join(v_fmt.format(float(col_tot[c]), cw=col_w) for c in range(n))
+  print('  {0:<{rw}}  {1}  {2}'.format(
+    'q_p', tot_s, v_fmt.format(float(grand_tot), cw=col_w), rw=row_w), file=out)
+  if (om_res['grouping'] != 'atoms'):
+    print('  Fragments: ' + '; '.join('{0} = [{1}]'.format(fd['label'], fd['spec']) for fd in frags), file=out)
+
+
 def _normalize_signed_argv(argv):
   args = list(sys.argv[1:] if (argv is None) else argv)
   has_png_opt = any((x == '--png') or x.startswith('--png=') for x in args)
@@ -410,8 +461,11 @@ def run(argv=None):
   import pegamoid.api as pg
   parser = build_parser()
   args = parser.parse_args(_normalize_signed_argv(argv))
-  if not (args.list or args.cube or args.png or args.mosaic or args.qtaim_csv):
-    parser.error('one of --list, --cube, --png, --mosaic or --qtaim-csv is required for headless operation')
+  if not (args.list or args.cube or args.png or args.mosaic or args.qtaim_csv or args.omega or args.omega_csv or args.omega_png):
+    parser.error(
+      'one of --list, --cube, --png, --mosaic, --qtaim-csv, --omega, --omega-csv or --omega-png '
+      'is required for headless operation'
+    )
   mosaic_via_png = (args.mosaic == _MOSAIC_USE_PNG)
   if mosaic_via_png and (not args.png):
     parser.error('--mosaic without an output filename requires --png OUT')
@@ -436,7 +490,34 @@ def run(argv=None):
     want_qtaim_flag = bool(
       args.qtaim or args.qtaim_csv or args.qtaim_basins or (args.qtaim_highlight is not None)
     )
-    grid = None if session.is_grid else session.grid(points=args.points, box=args.box, clearance=args.clearance, align=args.align)
+    want_omega_flag = bool(
+      args.omega or args.omega_csv or args.omega_png or (args.list and (args.fragments is not None))
+    )
+    if (args.fragments is not None) and (not want_omega_flag):
+      raise pg.PegamoidError('--fragments requires --omega, --omega-csv, --omega-png or --list')
+    need_3d_grid = bool(args.cube or indiv_png or mosaic_out or want_qtaim_flag or (str(args.orbital or '').strip().lower() == 'qtaim'))
+    grid = (
+      None if (session.is_grid or (not need_3d_grid))
+      else session.grid(points=args.points, box=args.box, clearance=args.clearance, align=args.align)
+    )
+
+    omega_res = None
+    def _get_omega():
+      nonlocal omega_res
+      if (omega_res is None):
+        omega_res = session.charge_transfer(fragments=args.fragments)
+      return omega_res
+
+    def _fmt_session_name(template):
+      fields = {
+        'set': str(session.set or '').replace(' ', '_').replace('(', '').replace(')', '').replace(',', ''),
+        'root': '-'.join(str(r) for r in session.root) if isinstance(session.root, tuple) else str(session.root),
+        'spin': str(session.spin or ''),
+      }
+      out_s = template
+      for k, v in fields.items():
+        out_s = out_s.replace('{' + k + '}', v)
+      return out_s
 
     qtaim_res = None
     def _get_qtaim(for_render=False):
@@ -456,8 +537,29 @@ def run(argv=None):
       print_listing(session, filter_spec=args.filter, dipole_mode=args.dipole)
       if want_qtaim_flag or (str(args.orbital or '').strip().lower() == 'qtaim'):
         print_qtaim_listing(_get_qtaim(for_render=False))
-      if not (args.cube or indiv_png or mosaic_out or args.qtaim_csv):
+      if args.omega or (args.fragments is not None):
+        print_omega_listing(_get_omega(), raw=args.omega_raw)
+      if not (args.cube or indiv_png or mosaic_out or args.qtaim_csv or args.omega_csv or args.omega_png):
         return 0
+    elif args.omega:
+      print_omega_listing(_get_omega(), raw=args.omega_raw)
+      if not (args.cube or indiv_png or mosaic_out or args.qtaim_csv or args.omega_csv or args.omega_png):
+        return 0
+
+    if args.omega_csv:
+      fn_csv = _fmt_session_name(args.omega_csv)
+      _get_omega().write_csv(fn_csv, normalized=(not args.omega_raw))
+      log('Wrote {0}'.format(fn_csv))
+    if args.omega_png:
+      fn_png = _fmt_session_name(args.omega_png)
+      om_sz = tuple(args.size) if (args.size is not None) else (920, 820)
+      _get_omega().render_png(
+        fn_png, normalized=(not args.omega_raw), palette=args.omega_palette,
+        show_values=(not args.no_omega_values), size=om_sz, transparent=args.transparent,
+      )
+      log('Wrote {0}'.format(fn_png))
+    if (args.omega_csv or args.omega_png) and not (args.cube or indiv_png or mosaic_out or args.qtaim_csv):
+      return 0
 
     if args.qtaim_csv:
       q = _get_qtaim(for_render=False)

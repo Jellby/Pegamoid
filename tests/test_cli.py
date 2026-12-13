@@ -457,3 +457,47 @@ def test_mosaic_and_qtaim_cli(tmp_path, can_render, capsys):
   # 4) Validation error when combining --orbital qtaim with --cube
   assert run(['--orbital', 'qtaim', '--cube', str(tmp_path / 'bad.cube'), '--defaults', '-q', o2]) == 1
   assert 'cannot be saved with --cube' in capsys.readouterr().err
+
+
+def test_omega_cli(tmp_path, can_render, capsys):
+  import csv
+  from pegamoid.cli import is_headless
+
+  assert is_headless(['--omega', 'a.h5'])
+  assert is_headless(['--omega-csv', 'om.csv', 'a.h5'])
+  assert is_headless(['--omega-png', 'om.png', 'a.h5'])
+
+  ne = sample('nitroethene.tddft.chk')
+
+  # 1) --omega standalone summary & table, plus --omega-raw
+  assert run(['--set', 'Transition', '--root', '1,2', '--fragments', 'heavy',
+              '--omega', '--defaults', '-q', ne]) == 0
+  out_pct = capsys.readouterr().out
+  assert 'Charge-transfer analysis' in out_pct and 'C1H2' in out_pct and '% of Ω' in out_pct
+
+  assert run(['--set', 'Transition', '--root', '1,2', '--fragments', 'Vinyl=C1,C2,H6-H8; NO2=N3,O4,O5',
+              '--omega', '--omega-raw', '--defaults', '-q', ne]) == 0
+  out_raw = capsys.readouterr().out
+  assert 'Vinyl' in out_raw and 'NO2' in out_raw and 'raw Ω_AB' in out_raw
+
+  # 2) --omega-csv and --omega-png with {set} / {root} placeholders
+  csv_tmpl = str(tmp_path / 'om_{set}_{root}.csv')
+  png_tmpl = str(tmp_path / 'om_{root}.png')
+  assert run([
+    '--set', 'Transition', '--root', '1,2', '--fragments', 'elements',
+    '--omega-csv', csv_tmpl, '--omega-png', png_tmpl, '--omega-palette', 'Heat',
+    '--size', '460x420', '--transparent', '--defaults', '-q', ne,
+  ]) == 0
+  exp_csv = tmp_path / 'om_Transition_1-2.csv'
+  exp_png = tmp_path / 'om_1-2.png'
+  assert exp_csv.is_file() and exp_png.is_file()
+  rows = list(csv.reader(open(str(exp_csv), 'r', newline='')))
+  assert rows[0] == ['Hole \\ Particle', 'Atoms', 'C', 'N', 'O', 'H', 'Hole_total']
+  assert abs(float(rows[-1][-1]) - 1.0) < 1e-6
+  assert exp_png.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+
+  # 3) Error handling on non-transition selection and stray --fragments
+  assert run(['--set', 'State', '--omega', '--defaults', '-q', ne]) == 1
+  assert 'requires a Transition' in capsys.readouterr().err
+  assert run(['--fragments', 'heavy', '--png', str(tmp_path / 'x.png'), '--defaults', '-q', ne]) == 1
+  assert '--fragments requires' in capsys.readouterr().err

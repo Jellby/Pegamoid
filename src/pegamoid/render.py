@@ -16,7 +16,7 @@ import sys
 import numpy as np
 
 from pegamoid.functions import def_background_color, qt_to_py, qt_to_bool, common_phase, classify_common_phase
-from pegamoid.orbitals import angstrom
+from pegamoid.orbitals import angstrom, OMEGA_PALETTES, omega_palette_rgb, format_ct_summary
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
   vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter, build_cyclic_phase_lut, build_phase_sign_lut,
@@ -2041,6 +2041,268 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
           _alpha_blit_rgba(canvas, lbl_buf, x0 + pad_x, y0 + pad_y, max_w=(tile_w - 2 * pad_x))
   finally:
     rw.Finalize()
+
+  out_vtk = vtk.vtkImageData()
+  out_vtk.SetDimensions(img_w, img_h, 1)
+  if transparent:
+    flat_out = np.ascontiguousarray(canvas.reshape(-1, 4))
+  else:
+    flat_out = np.ascontiguousarray(canvas[:, :, :3].reshape(-1, 3))
+  sc = numpy_support.numpy_to_vtk(flat_out, deep=1, array_type=vtk.VTK_UNSIGNED_CHAR)
+  out_vtk.GetPointData().SetScalars(sc)
+  writer = vtk.vtkPNGWriter()
+  writer.SetFileName(str(filename))
+  writer.SetCompressionLevel(9)
+  writer.SetInputData(out_vtk)
+  writer.Write()
+  return filename
+
+
+def render_omega_scene(ct_data, filename, normalized=True, palette='Blue', show_values=True,
+                       title=None, subtitle=True, size=(920, 820), transparent=False):
+  """Render a 2D Omega_{AB} electron-hole correlation matrix PNG offscreen (Qt-free)."""
+  if (ct_data is None) or (not ct_data.get('labels')):
+    raise ValueError('Empty charge-transfer matrix data')
+  img_w = max(320, int(size[0]))
+  img_h = max(320, int(size[1]))
+  fonts = resolve_fonts()
+  font_reg = fonts[0]
+  font_bold = fonts[1] or fonts[0]
+
+  p_key = 'Blue'
+  p_low = str(palette or 'Blue').strip().lower()
+  valid_pals = [k for k in OMEGA_PALETTES if (k.lower() == p_low)]
+  if valid_pals:
+    p_key = valid_pals[0]
+  elif palette is not None:
+    raise ValueError('Unknown Omega palette {0!r} (choose from {1})'.format(
+      palette, ', '.join(OMEGA_PALETTES.keys())))
+
+  canvas = np.zeros((img_h, img_w, 4), dtype=np.uint8)
+  if (not transparent):
+    canvas[:, :, 0] = 250
+    canvas[:, :, 1] = 250
+    canvas[:, :, 2] = 252
+    canvas[:, :, 3] = 255
+
+  def _fill_top(x, y_top, w, h, rgba):
+    ix0 = max(0, int(round(x)))
+    ix1 = min(img_w, int(round(x + w)))
+    iy_t0 = max(0, int(round(y_top)))
+    iy_t1 = min(img_h, int(round(y_top + h)))
+    if (ix1 > ix0) and (iy_t1 > iy_t0):
+      canvas[(img_h - iy_t1):(img_h - iy_t0), ix0:ix1] = rgba
+
+  def _stroke_top(x, y_top, w, h, rgba, lw=1):
+    lw = max(1, int(lw))
+    _fill_top(x, y_top, w, lw, rgba)
+    _fill_top(x, y_top + h - lw, w, lw, rgba)
+    _fill_top(x, y_top, lw, h, rgba)
+    _fill_top(x + w - lw, y_top, lw, h, rgba)
+
+  def _blit_top(src, x, y_top, max_w=None):
+    if (src is None) or (src.size == 0):
+      return
+    y0_bot = img_h - int(round(y_top)) - src.shape[0]
+    _alpha_blit_rgba(canvas, src, int(round(x)), y0_bot, max_w=max_w)
+
+  def _rot90_ccw(src):
+    if (src is None) or (src.size == 0):
+      return src
+    return np.ascontiguousarray(src[::-1, :, :].transpose(1, 0, 2))
+
+  scale = min(img_w, img_h) / 820.0
+  top_extra = 0.0
+  if title:
+    t_buf = _rasterize_vtk_string_rgba(str(title), font_bold, max(10, int(round(16.0 * scale))), rgb_u8=(25, 28, 36), bold=True)
+    if (t_buf.size > 0):
+      _blit_top(t_buf, max(8.0, 0.5 * (img_w - t_buf.shape[1])), 10.0 * scale, max_w=(img_w - 16))
+      top_extra += t_buf.shape[0] + 8.0 * scale
+  sub_txt = format_ct_summary(ct_data) if (subtitle is True) else (str(subtitle) if subtitle else '')
+  if sub_txt:
+    sub_fsz = max(8, int(round(11.0 * scale)))
+    s_buf = _rasterize_vtk_string_rgba(sub_txt, font_reg, sub_fsz, rgb_u8=(70, 76, 88), bold=False)
+    if (s_buf.shape[1] > img_w - 24) and ('   |   ' in sub_txt):
+      parts = sub_txt.split('   |   ')
+      mid = max(1, (len(parts) + 1) // 2)
+      sub_lines = ['   |   '.join(parts[:mid]), '   |   '.join(parts[mid:])]
+    else:
+      sub_lines = [sub_txt]
+    for sl_txt in sub_lines:
+      sl_buf = s_buf if (len(sub_lines) == 1) else _rasterize_vtk_string_rgba(sl_txt, font_reg, sub_fsz, rgb_u8=(70, 76, 88), bold=False)
+      if (sl_buf.size > 0):
+        _blit_top(sl_buf, max(8.0, 0.5 * (img_w - sl_buf.shape[1])), 10.0 * scale + top_extra, max_w=(img_w - 16))
+        top_extra += sl_buf.shape[0] + 5.0 * scale
+    top_extra += 5.0 * scale
+
+  labels = list(ct_data['labels'])
+  n = len(labels)
+  lbl_fsz = max(8, min(14, int(round((14.0 - (n // 10)) * scale))))
+  lbl_imgs = [_rasterize_vtk_string_rgba(lbl, font_reg, lbl_fsz, rgb_u8=(32, 36, 44), bold=False) for lbl in labels]
+  max_lbl_w = float(max((im.shape[1] for im in lbl_imgs if im.size), default=24))
+  max_lbl_h = float(max((im.shape[0] for im in lbl_imgs if im.size), default=14))
+  vertical_top = (n > 6) or (max_lbl_w > 54.0 * scale)
+
+  left_lbl_w = min(140.0 * scale, max(38.0 * scale, max_lbl_w + 10.0 * scale))
+  top_lbl_h = min(120.0 * scale, max(30.0 * scale, (max_lbl_w + 10.0 * scale) if vertical_top else (max_lbl_h + 10.0 * scale)))
+  ax_title_fsz = max(9, int(round(13.0 * scale)))
+  part_title_buf = _rasterize_vtk_string_rgba('Particle (B)', font_bold, ax_title_fsz, rgb_u8=(40, 46, 58), bold=True)
+  hole_title_buf = _rot90_ccw(_rasterize_vtk_string_rgba('Hole (A)', font_bold, ax_title_fsz, rgb_u8=(40, 46, 58), bold=True))
+
+  axis_title_w = float(hole_title_buf.shape[1] if hole_title_buf.size else 18) + 10.0 * scale
+  axis_title_h = float(part_title_buf.shape[0] if part_title_buf.size else 18) + 8.0 * scale
+  bar_thick = 46.0 * scale
+  bar_gap = 10.0 * scale
+  cbar_gap = 28.0 * scale
+  cbar_w = max(12.0, 16.0 * scale)
+  cbar_lbl_w = 62.0 * scale
+  pad = 14.0 * scale
+
+  left_m = pad + axis_title_w + left_lbl_w
+  top_m = pad + top_extra + axis_title_h + top_lbl_h
+  right_m = pad + bar_gap + bar_thick + cbar_gap + cbar_w + cbar_lbl_w
+  bot_m = pad + bar_gap + bar_thick + 8.0 * scale
+
+  avail_w = max(60.0, float(img_w) - left_m - right_m)
+  avail_h = max(60.0, float(img_h) - top_m - bot_m)
+  side = max(40.0, min(avail_w, avail_h))
+  cell = side / float(n)
+  x0 = left_m + max(0.0, 0.5 * (float(img_w) - (left_m + side + right_m)))
+  y0 = top_m + max(0.0, 0.5 * (float(img_h) - (top_m + side + bot_m)))
+
+  if normalized:
+    disp_mat = 100.0 * np.asarray(ct_data['normalized'], dtype=np.float64)
+    row_vals = 100.0 * np.asarray(ct_data['hole_fractions'], dtype=np.float64)
+    col_vals = 100.0 * np.asarray(ct_data['particle_fractions'], dtype=np.float64)
+    unit_title = u'% of Ω'
+  else:
+    disp_mat = np.asarray(ct_data['matrix'], dtype=np.float64)
+    row_vals = np.asarray(ct_data['hole_populations'], dtype=np.float64)
+    col_vals = np.asarray(ct_data['particle_populations'], dtype=np.float64)
+    unit_title = u'Ω_AB'
+
+  vmax = float(np.max(disp_mat)) if (disp_mat.size > 0) else 0.0
+  scale_max = vmax if (vmax > 1e-12) else (100.0 if normalized else 1.0)
+  norm_t = np.clip(disp_mat / scale_max, 0.0, 1.0)
+  rgb_cells = omega_palette_rgb(norm_t, p_key)
+
+  show_nums = bool(show_values) and (cell >= 24.0 * scale) and (n <= 24)
+  val_fsz = max(7, min(12, int(round(cell * 0.25))))
+  txt_cache = {}
+  grid_rgba = np.array([210, 214, 222, 255], dtype=np.uint8)
+
+  for r in range(n):
+    ry = y0 + r * cell
+    for c in range(n):
+      cx = x0 + c * cell
+      rc, gc, bc = rgb_cells[r, c]
+      c_rgba = np.array([int(round(rc * 255.0)), int(round(gc * 255.0)), int(round(bc * 255.0)), 255], dtype=np.uint8)
+      _fill_top(cx, ry, cell, cell, c_rgba)
+      _stroke_top(cx, ry, cell, cell, grid_rgba, lw=1)
+      if show_nums:
+        val = float(disp_mat[r, c])
+        thr_txt = 0.1 if normalized else 0.001
+        if (val >= thr_txt):
+          if normalized:
+            v_str = '{0:.0f}'.format(val) if (((val >= 9.95) and (cell < 54.0 * scale)) or (cell < 34.0 * scale)) else '{0:.1f}'.format(val)
+          else:
+            v_str = '{0:.2f}'.format(val) if (cell < 44.0 * scale) else '{0:.3f}'.format(val)
+          lum = 0.299 * rc + 0.587 * gc + 0.114 * bc
+          fg = (248, 249, 252) if (lum < 0.52) else (22, 25, 32)
+          ck = (v_str, fg)
+          if (ck not in txt_cache):
+            txt_cache[ck] = _rasterize_vtk_string_rgba(v_str, font_reg, val_fsz, rgb_u8=fg, bold=False)
+          vb = txt_cache[ck]
+          if vb.size:
+            _blit_top(vb, cx + 0.5 * (cell - vb.shape[1]), ry + 0.5 * (cell - vb.shape[0]))
+
+  _stroke_top(x0, y0, side, side, np.array([70, 76, 88, 255], dtype=np.uint8), lw=max(1, int(round(1.4 * scale))))
+
+  # Row & column labels + axis titles
+  step_lbl = 1 if (cell >= 12.0) else max(1, int(math.ceil(12.0 / max(cell, 1.0))))
+  for r in range(0, n, step_lbl):
+    im = lbl_imgs[r]
+    if im.size:
+      ry = y0 + r * cell
+      _blit_top(im, x0 - 6.0 * scale - min(im.shape[1], left_lbl_w), ry + 0.5 * (cell - im.shape[0]), max_w=left_lbl_w)
+
+  for c in range(0, n, step_lbl):
+    im = lbl_imgs[c]
+    if im.size:
+      cx = x0 + c * cell
+      if vertical_top:
+        im_v = _rot90_ccw(im)
+        _blit_top(im_v, cx + 0.5 * (cell - im_v.shape[1]), y0 - 6.0 * scale - im_v.shape[0])
+      else:
+        _blit_top(im, cx + 0.5 * (cell - im.shape[1]), y0 - 6.0 * scale - im.shape[0])
+
+  if part_title_buf.size:
+    _blit_top(part_title_buf, x0 + 0.5 * (side - part_title_buf.shape[1]), y0 - top_lbl_h - part_title_buf.shape[0] - 8.0 * scale)
+  if hole_title_buf.size:
+    _blit_top(hole_title_buf, x0 - left_lbl_w - hole_title_buf.shape[1] - 12.0 * scale, y0 + 0.5 * (side - hole_title_buf.shape[0]))
+
+  # Marginal population bars (right: Hole q_h, bottom: Particle q_p)
+  max_marg = max(float(np.max(row_vals)) if row_vals.size else 0.0,
+                 float(np.max(col_vals)) if col_vals.size else 0.0, 1e-12)
+  bx0 = x0 + side + bar_gap
+  _fill_top(bx0, y0, bar_thick, side, np.array([238, 240, 245, 255], dtype=np.uint8))
+  _stroke_top(bx0, y0, bar_thick, side, np.array([195, 200, 210, 255], dtype=np.uint8), lw=1)
+  hole_bar_rgba = np.array([217, 108, 67, 255], dtype=np.uint8)
+  for r in range(n):
+    fr = min(1.0, max(0.0, float(row_vals[r]) / max_marg))
+    if (fr > 0.0):
+      _fill_top(bx0, y0 + r * cell + 1.0, bar_thick * fr, max(1.0, cell - 2.0), hole_bar_rgba)
+  qh_buf = _rasterize_vtk_string_rgba('q_h', font_bold, max(8, int(round(10.0 * scale))), rgb_u8=(135, 58, 28), bold=True)
+  if qh_buf.size:
+    _blit_top(qh_buf, bx0 + 0.5 * (bar_thick - qh_buf.shape[1]), y0 - qh_buf.shape[0] - 5.0 * scale)
+
+  py0 = y0 + side + bar_gap
+  _fill_top(x0, py0, side, bar_thick, np.array([238, 240, 245, 255], dtype=np.uint8))
+  _stroke_top(x0, py0, side, bar_thick, np.array([195, 200, 210, 255], dtype=np.uint8), lw=1)
+  part_bar_rgba = np.array([46, 125, 184, 255], dtype=np.uint8)
+  for c in range(n):
+    fc = min(1.0, max(0.0, float(col_vals[c]) / max_marg))
+    if (fc > 0.0):
+      _fill_top(x0 + c * cell + 1.0, py0, max(1.0, cell - 2.0), bar_thick * fc, part_bar_rgba)
+  qp_buf = _rasterize_vtk_string_rgba('q_p', font_bold, max(8, int(round(10.0 * scale))), rgb_u8=(28, 86, 136), bold=True)
+  if qp_buf.size:
+    _blit_top(qp_buf, bx0 + 2.0 * scale, py0 + 2.0 * scale)
+
+  # Colorbar on far right
+  cb_x = bx0 + bar_thick + cbar_gap
+  cb_ix0 = max(0, int(round(cb_x)))
+  cb_ix1 = min(img_w, int(round(cb_x + cbar_w)))
+  cb_iy0 = max(0, int(round(y0)))
+  cb_iy1 = min(img_h, int(round(y0 + side)))
+  if (cb_ix1 > cb_ix0) and (cb_iy1 > cb_iy0):
+    cb_h = cb_iy1 - cb_iy0
+    ts_bar = np.linspace(0.0, 1.0, cb_h)
+    rgb_bar = np.clip(np.rint(omega_palette_rgb(ts_bar, p_key) * 255.0), 0, 255).astype(np.uint8)
+    rgba_bar = np.empty((cb_h, 4), dtype=np.uint8)
+    rgba_bar[:, :3] = rgb_bar
+    rgba_bar[:, 3] = 255
+    canvas[(img_h - cb_iy1):(img_h - cb_iy0), cb_ix0:cb_ix1] = rgba_bar[:, np.newaxis, :]
+  _stroke_top(cb_x, y0, cbar_w, side, np.array([80, 86, 98, 255], dtype=np.uint8), lw=1)
+
+  ut_buf = _rasterize_vtk_string_rgba(unit_title, font_bold, max(8, int(round(11.0 * scale))), rgb_u8=(40, 46, 58), bold=True)
+  if ut_buf.size:
+    _blit_top(ut_buf, cb_x - 2.0 * scale, y0 - ut_buf.shape[0] - 5.0 * scale)
+
+  tick_fsz = max(8, int(round(10.5 * scale)))
+  tick_rgba = np.array([80, 86, 98, 255], dtype=np.uint8)
+  for k_t in range(5):
+    frac_t = float(k_t) / 4.0
+    ty = y0 + side * (1.0 - frac_t)
+    tval = frac_t * scale_max
+    _fill_top(cb_x + cbar_w, ty, 4.0 * scale, 1.0, tick_rgba)
+    if normalized:
+      t_str = '{0:.0f}%'.format(tval) if (scale_max >= 40.0) else '{0:.1f}%'.format(tval)
+    else:
+      t_str = '{0:.3g}'.format(tval)
+    t_str = t_str.replace('-', u'−')
+    tk_buf = _rasterize_vtk_string_rgba(t_str, font_reg, tick_fsz, rgb_u8=(40, 46, 58), bold=False)
+    if tk_buf.size:
+      _blit_top(tk_buf, cb_x + cbar_w + 6.0 * scale, ty - 0.5 * tk_buf.shape[0])
 
   out_vtk = vtk.vtkImageData()
   out_vtk.SetDimensions(img_w, img_h, 1)

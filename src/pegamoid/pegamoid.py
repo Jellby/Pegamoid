@@ -22,7 +22,7 @@ from pegamoid import __appname__, __author__, __copyright__, __version__
 from pegamoid.importqt import (
   Qt, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap, QColor, QPalette,
   QApplication, QMainWindow, QDialog, QDockWidget, QAction, QShortcut, QWhatsThis,
-  QLabel, QPushButton, QCheckBox, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QStyle,
+  QLabel, QPushButton, QCheckBox, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QSizePolicy, QStyle,
   QtVersion, uic, exec_qt, qt_to_qsize, ensure_c_numeric_locale,
 )
 from pegamoid.gridspec import default_box, box_grid_shape
@@ -43,7 +43,7 @@ from pegamoid.vtk_tools import (
   vtkPeriodicProbeCoordsFilter, vtkRestoreProbedGeometryFilter, build_phase_sign_lut,
 )
 from pegamoid.orbitals import (
-  Orbitals, Grid, available_densities,
+  Orbitals, Grid, available_densities, list_transition_choices,
   parse_density_label, normalize_density_label, is_so_density_label,
   parse_atom_selection, format_atom_selection,
   format_dipole_summary, format_dipole_tooltip,
@@ -158,7 +158,7 @@ class MainWindow(QMainWindow):
           thr.wait(10000)
         setattr(self, thr_attr, None)
     self.save_settings()
-    for child_win in (self.qtaimWindow, self.mosaicWindow, getattr(self, 'message', None)):
+    for child_win in (self.omegaWindow, self.qtaimWindow, self.mosaicWindow, getattr(self, 'message', None)):
       if (child_win is not None):
         try:
           child_win.close()
@@ -193,6 +193,11 @@ class MainWindow(QMainWindow):
     qtaim_action.setChecked((self.qtaimWindow is not None) and self.qtaimWindow.isVisible())
     qtaim_action.setEnabled(self.qtaimButton.isEnabled())
     qtaim_action.triggered.connect(self.toggle_qtaim_from_menu)
+    omega_action = QAction(u'Ω matrix', menu)
+    omega_action.setCheckable(True)
+    omega_action.setChecked((self.omegaWindow is not None) and self.omegaWindow.isVisible())
+    omega_action.setEnabled(self.omegaButton.isEnabled())
+    omega_action.triggered.connect(self.toggle_omega_from_menu)
     actions = menu.actions()
     inserted = False
     for idx, act in enumerate(actions):
@@ -200,15 +205,22 @@ class MainWindow(QMainWindow):
         if (idx + 1 < len(actions)):
           menu.insertAction(actions[idx + 1], mosaic_action)
           menu.insertAction(actions[idx + 1], qtaim_action)
+          menu.insertAction(actions[idx + 1], omega_action)
         else:
+          menu.addAction(omega_action)
           menu.addAction(qtaim_action)
           menu.addAction(mosaic_action)
         inserted = True
         break
     if (not inserted):
+      menu.addAction(omega_action)
       menu.addAction(qtaim_action)
       menu.addAction(mosaic_action)
     exec_qt(menu, event.globalPos())
+
+  def toggle_omega_from_menu(self, checked):
+    self.omegaButton.setChecked(checked)
+    self.show_omega()
 
   def toggle_mosaic_from_menu(self, checked):
     self.mosaicButton.setChecked(checked)
@@ -297,6 +309,7 @@ class MainWindow(QMainWindow):
     self._dens_list = None
     self._timestamp = time.time()
     self._syncing = False
+    self._syncing_omega = False
     self._mosaic_sync_pending = False
     self._restored_size = None
     self._saved_window_size = None
@@ -486,6 +499,7 @@ class MainWindow(QMainWindow):
     self.keymess = None
     self.mosaicWindow = None
     self.qtaimWindow = None
+    self.omegaWindow = None
 
     self.cancelButton = QPushButton('Cancel')
     self.cancelButton.setEnabled(False)
@@ -493,8 +507,12 @@ class MainWindow(QMainWindow):
     self.cancelButton.setToolTip('Interrupt current calculation')
     self.cancelButton.setWhatsThis('Interrupt the current calculation as soon as possible, the display window will show the partial result in pink.<br>Key: <b>Esc</b>')
     self.cancelButton.setShortcut('Esc')
+    self.filenameLabel.setMinimumWidth(0)
+    self.filenameLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
     self.statusLabel = QLabel()
-    self.statusBar().addWidget(self.statusLabel)
+    self.statusLabel.setMinimumWidth(0)
+    self.statusLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    self.statusBar().addWidget(self.statusLabel, 1)
     self.statusBar().addPermanentWidget(self.cancelButton)
     self.statusBar().setStyleSheet('QStatusBar::item{border:0};')
     self.statusLabel.setText('Ready.')
@@ -591,6 +609,7 @@ class MainWindow(QMainWindow):
     self.listButton.clicked.connect(self.show_list)
     self.mosaicButton.clicked.connect(self.show_mosaic)
     self.qtaimButton.clicked.connect(self.show_qtaim)
+    self.omegaButton.clicked.connect(self.show_omega)
     self.typeButtonGroup.buttonClicked.connect(self.typeButtonGroup_changed)
     self.resetButton.clicked.connect(self.reset_type)
     self.espSourceButton.currentIndexChanged.connect(self.on_esp_source_changed)
@@ -1356,6 +1375,99 @@ class MainWindow(QMainWindow):
 
   def on_cond_atoms_clear(self):
     self._apply_cond_atoms_change(())
+
+  def select_transition_from_omega(self, dens_label, root_key):
+    if self.isGrid or (self.orbitals is None) or (not dens_label):
+      return
+    was_sync = bool(getattr(self, '_syncing_omega', False))
+    self._syncing_omega = True
+    try:
+      if (self.dens != dens_label):
+        idx_d = self.densityTypeButton.findText(str(dens_label))
+        if (idx_d >= 0):
+          if (root_key is not None):
+            self._root = root_key
+          self.densityTypeButton.setCurrentIndex(idx_d)
+      if (root_key is not None) and (self.root != root_key):
+        for idx_r in range(self.rootButton.count()):
+          d_r = self.rootButton.itemData(idx_r)
+          try:
+            d_r = d_r.toPyObject()
+          except AttributeError:
+            pass
+          if (d_r == root_key):
+            self.rootButton.setCurrentIndex(idx_r)
+            break
+    finally:
+      self._syncing_omega = was_sync
+
+  def preview_conditional_density(self, kind, atoms, dens=None, root=None):
+    if self.isGrid or (self.orbitals is None):
+      return
+    if (kind not in ('conditional_particle', 'conditional_hole')):
+      return
+    is_cp = (kind == 'conditional_particle')
+    target_spin = 'particle' if is_cp else 'hole'
+    target_orb = -4 if is_cp else -6
+
+    new_set = set(int(i) for i in atoms if (0 <= int(i) < len(self.orbitals.centers)))
+    atoms_changed = (new_set != self._cond_atoms)
+    self._cond_atoms = new_set
+    self._sync_cond_atoms_box()
+
+    need_repop = False
+    if self._comp_filter_text:
+      self._reset_comp_filter_silent()
+      self.listDock.apply_filter()
+      if (self.mosaicWindow is not None):
+        self.mosaicWindow.apply_main_composition_filter()
+      need_repop = True
+    if (self.irrep != 'All'):
+      self.irrepButton.blockSignals(True)
+      self.irrepButton.setCurrentIndex(0)
+      self.irrepButton.blockSignals(False)
+      self._irrep = 'All'
+      need_repop = True
+
+    if (dens is not None) and ((self.dens != dens) or ((root is not None) and (self.root != root))):
+      self._prev_spin = target_spin
+      self._orbital = target_orb
+      self._tainted = True
+      self.select_transition_from_omega(dens, root)
+      if ('hole' not in (self.spinlist or ())):
+        return
+      if (self.spin == target_spin) and (self.orbital == target_orb):
+        self._update_esp_ui_visibility()
+        return
+
+    if ('hole' not in (self.spinlist or ())):
+      return
+
+    if (self.spin != target_spin):
+      self._orbital = target_orb
+      self._tainted = True
+      idx_s = self.spinButton.findText(target_spin)
+      if (idx_s >= 0):
+        self.spinButton.setCurrentIndex(idx_s)
+      return
+
+    if need_repop:
+      self._orbital = target_orb
+      self._tainted = True
+      self.populate_orbitals()
+      return
+
+    if (self.orbital != target_orb):
+      idx_o = self.orbitalButton.findData(target_orb)
+      if (idx_o >= 0):
+        self.orbitalButton.setCurrentIndex(idx_o)
+      return
+
+    self._update_esp_ui_visibility()
+    if atoms_changed:
+      self.build_surface()
+    else:
+      self.vtk_update()
 
   def _set_sign_combo_mode(self, is_complex):
     if (not hasattr(self, 'signButton')):
@@ -2282,6 +2394,7 @@ class MainWindow(QMainWindow):
       self.set_typeButtonGroup()
       self.update_mosaic_button()
       self.update_qtaim_button()
+      self.update_omega_button()
       if (self.mosaicWindow is not None):
         self.mosaicWindow.clear_cache()
         if (self.mosaicWindow.isVisible()):
@@ -2644,6 +2757,16 @@ class MainWindow(QMainWindow):
     index = self.rootButton.findText(old_root)
     if (index < 0) and isinstance(prev_root_data, int) and (base_dens in ('State', 'Spin')):
       index = self.rootButton.findData(prev_root_data)
+    if (index < 0) and (prev_root_data is not None):
+      for idx_cb in range(self.rootButton.count()):
+        d_cb = self.rootButton.itemData(idx_cb)
+        try:
+          d_cb = d_cb.toPyObject()
+        except AttributeError:
+          pass
+        if (d_cb == prev_root_data):
+          index = idx_cb
+          break
     if (index >= 0):
       self.rootButton.setCurrentIndex(index)
     self.rootButton.blockSignals(False)
@@ -2937,6 +3060,8 @@ class MainWindow(QMainWindow):
       self.qtaimWindow.save_window_settings()
     if (self.mosaicWindow is not None):
       self.mosaicWindow.save_window_settings()
+    if (self.omegaWindow is not None):
+      self.omegaWindow.save_window_settings()
     self.settings.setValue('collapsed_options', self.collapseButton.isChecked())
     self.settings.setValue('auto_align', self.autoAlignAction.isChecked())
     self.settings.setValue('orthographic', self.orthographicAction.isChecked())
@@ -3651,11 +3776,14 @@ class MainWindow(QMainWindow):
       self.orbitalButton.blockSignals(False)
     self.update_mosaic_button()
     self.update_qtaim_button()
+    self.update_omega_button()
     self.orbitalButton.currentIndexChanged.emit(new)
     if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
       self.mosaicWindow.sync()
     if ((self.qtaimWindow is not None) and self.qtaimWindow.isVisible()):
       self.qtaimWindow.sync()
+    if ((not getattr(self, '_syncing_omega', False)) and (self.omegaWindow is not None) and self.omegaWindow.isVisible()):
+      self.omegaWindow.sync()
 
   def build_notes(self):
     notes = []
@@ -4642,6 +4770,28 @@ class MainWindow(QMainWindow):
           self.update_names()
       if (self.qtaimWindow is not None) and self.qtaimWindow.isVisible():
         self.qtaimWindow.hide()
+
+  def show_omega(self):
+    if (self.omegaButton.isChecked()):
+      if (self.omegaWindow is None):
+        from pegamoid.omega import OmegaWindow
+        self.omegaWindow = OmegaWindow(self)
+      self.omegaWindow.set_pos()
+      self.omegaWindow.show()
+      self.omegaWindow.activateWindow()
+      self.omegaWindow.sync()
+    elif (self.omegaWindow is not None):
+      self.omegaWindow.hide()
+
+  def update_omega_button(self):
+    has_ct = (
+      (not self.isGrid)
+      and (self.orbitals is not None)
+      and bool(list_transition_choices(self.orbitals))
+    )
+    self.omegaButton.setEnabled(has_ct)
+    if (not has_ct) and (self.omegaWindow is not None) and self.omegaWindow.isVisible():
+      self.omegaWindow.hide()
 
   def show_texture(self):
     if (self.textureButton.isChecked()):

@@ -1479,3 +1479,158 @@ def test_mosaic_and_qtaim_render_api(tmp_path, can_render):
   v_homo.render_png(p_mol_balls, size=(140, 100), molecule='balls', use_settings=False)
   v_homo.render_png(p_mol_q, size=(140, 100), molecule=q_o2, use_settings=False)
   assert p_mol_balls.read_bytes() != p_mol_q.read_bytes()
+
+
+def test_charge_transfer_matrix_and_rendering(tmp_path, can_render):
+  import csv
+
+  # 1) Exact agreement with conditional_transition_mos across real, WFA NTO, TDDFT, and complex SO sets
+  cases = [
+    ('formaldehyde.rassi.h5', 'Transition', (1, 2)),
+    ('formaldehyde.rassi.h5', 'WFA', 'S0-S1_NTO'),
+    ('naphthalene.rassi.h5', 'Transition', (1, 2)),
+    ('nitroethene.tddft.chk', 'Transition', (1, 2)),
+    ('BiO.rassi.h5', 'Transition (SO)', (1, 6)),
+  ]
+  fa_ct_ref = None
+  for fn, dset, rt in cases:
+    s = pg.load(sample(fn), use_settings=False).select(dset, rt)
+    assert s.has_charge_transfer()
+    om = s.charge_transfer('atoms')
+    assert isinstance(om, dict) and isinstance(om, pg.OmegaResult)
+    assert om.grouping == 'atoms'
+    assert om.omega > 0.0
+    assert abs(float(np.sum(om.matrix)) - om.omega) < 1e-13
+    assert abs(float(np.sum(om.normalized)) - 1.0) < 1e-13
+    assert np.allclose(om.hole_populations, np.sum(om.matrix, axis=1), atol=1e-14)
+    assert np.allclose(om.particle_populations, np.sum(om.matrix, axis=0), atol=1e-14)
+    assert 0.0 <= om.ct_net <= om.ct + 1e-12 <= 1.0 + 1e-12
+    assert om.pr_nto >= 1.0 - 1e-12
+    assert om.d_exc_bohr >= om.d_he_bohr - 1e-12 >= -1e-12
+    assert bool(om.summary) and bool(om.title)
+
+    # Every entry Omega_{AB} equals the Lowdin population on B of conditional_particle(hole=A)
+    # and on A of conditional_hole(particle=B)
+    orb = s.data
+    S_half = orb._get_desym_sqrt_overlap()
+    tot_bas = sum(orb.N_bas)
+    f_vec = orb.fact if (orb.fact is not None) else np.ones(tot_bas)
+    inv_sort = np.argsort(orb.bf_sort)
+    for slot_a, a_idx in enumerate(om.qm_atoms):
+      occ_cp, c_cp_s = orb.conditional_transition_mos('conditional_particle', [a_idx])
+      assert abs(float(np.sum(occ_cp)) - float(om.hole_populations[slot_a])) < 1e-12
+      if occ_cp.size:
+        u_cp = S_half @ (c_cp_s[:, inv_sort] / f_vec[np.newaxis, :]).T
+        pop_bf = np.sum((np.abs(u_cp) ** 2) * occ_cp[np.newaxis, :], axis=1)
+        for slot_b, b_idx in enumerate(om.qm_atoms):
+          assert abs(float(np.sum(pop_bf[orb.centers[b_idx]['bf_ids']])) - float(om.matrix[slot_a, slot_b])) < 1e-12
+    for slot_b, b_idx in enumerate(om.qm_atoms):
+      occ_ch, c_ch_s = orb.conditional_transition_mos('conditional_hole', [b_idx])
+      assert abs(-float(np.sum(occ_ch)) - float(om.particle_populations[slot_b])) < 1e-12
+      if occ_ch.size:
+        u_ch = S_half @ (c_ch_s[:, inv_sort] / f_vec[np.newaxis, :]).T
+        pop_bf = np.sum((np.abs(u_ch) ** 2) * (-occ_ch)[np.newaxis, :], axis=1)
+        for slot_a, a_idx in enumerate(om.qm_atoms):
+          assert abs(float(np.sum(pop_bf[orb.centers[a_idx]['bf_ids']])) - float(om.matrix[slot_a, slot_b])) < 1e-12
+
+    # Direct full-AO |T_Lowdin|^2 check agrees with fast Gram-block GEMM to 1e-14
+    pdata = orb._get_cond_proj_data()
+    U_p = S_half @ (pdata['C_part'] / f_vec[np.newaxis, :]).T
+    T_full = pdata['Q_hole'] @ U_p.conj().T
+    T2 = np.abs(T_full) ** 2
+    ref_mat = np.array([
+      [float(np.sum(T2[np.ix_(orb.centers[a]['bf_ids'], orb.centers[b]['bf_ids'])])) for b in om.qm_atoms]
+      for a in om.qm_atoms
+    ])
+    assert np.allclose(om.matrix, ref_mat, atol=1e-14)
+
+    if (fn == 'formaldehyde.rassi.h5'):
+      if (fa_ct_ref is None):
+        fa_ct_ref = om
+      else:
+        assert np.allclose(om.matrix, fa_ct_ref.matrix, atol=1e-6)
+        assert abs(om.ct - fa_ct_ref.ct) < 1e-6
+    if (fn == 'naphthalene.rassi.h5'):
+      assert om.d_he_angstrom < 1e-12 and om.d_exc_angstrom > 1.5
+
+  # 2) Fragment groupings ('heavy', 'elements', custom string/dict/list, 'Rest' bucket, 1-fragment CT=0)
+  s_na = pg.load(sample('naphthalene.rassi.h5'), use_settings=False).select('Transition', (1, 2))
+  om_na_h = s_na.charge_transfer('heavy')
+  assert om_na_h.labels[:4] == ('C1H:E', 'C1H:x', 'C1H:y', 'C1H:xy')
+  assert om_na_h.labels[-2:] == ('C3:E', 'C3:y')
+  assert abs(float(np.sum(om_na_h.matrix)) - om_na_h.omega) < 1e-13
+
+  s_ne = pg.load(sample('nitroethene.tddft.chk'), use_settings=False).select('Transition', (1, 2))
+  om_ne_h = s_ne.charge_transfer('heavy')
+  assert om_ne_h.labels == ('C1H2', 'C2H', 'N3', 'O4', 'O5')
+  om_ne_el = s_ne.charge_transfer('elements')
+  assert om_ne_el.labels == ('C', 'N', 'O', 'H')
+  om_ne_c1 = s_ne.charge_transfer('Vinyl = C1, C2, H6-H8; NO2 = N3, O4, O5')
+  om_ne_c2 = s_ne.charge_transfer({'Vinyl': 'C1, C2, H6-H8', 'NO2': [3, 4, 5]})
+  om_ne_c3 = s_ne.charge_transfer([('Vinyl', '1,2,6-8'), ('NO2', 'N3, O4, O5')])
+  assert om_ne_c1.labels == ('Vinyl', 'NO2')
+  assert np.allclose(om_ne_c1.matrix, om_ne_c2.matrix, atol=1e-15)
+  assert np.allclose(om_ne_c1.matrix, om_ne_c3.matrix, atol=1e-15)
+
+  # Partial fragment specification groups remaining QM atoms into 'Rest'; 1-fragment grouping has CT == 0
+  om_rest = s_ne.charge_transfer('NO2 = N3, O4, O5')
+  assert om_rest.labels == ('NO2', 'Rest')
+  assert abs(float(np.sum(om_rest.matrix)) - om_ne_c1.omega) < 1e-13
+  om_one = s_ne.charge_transfer(['1-8'])
+  assert len(om_one.labels) == 1 and om_one.ct == pytest.approx(0.0, abs=1e-15)
+
+  # Empty string falls back to 'atoms'; overlapping, non-existent, or malformed fragments raise PegamoidError
+  assert s_ne.charge_transfer('').grouping == 'atoms'
+  for bad_frag in ('A = C1, C2; B = C2, N3', 'Xe', '; ;', 'A = '):
+    with pytest.raises(pg.PegamoidError):
+      s_ne.charge_transfer(bad_frag)
+  s_ne.select('State', 0)
+  assert not s_ne.has_charge_transfer()
+  with pytest.raises(pg.PegamoidError):
+    s_ne.charge_transfer()
+  s_uhf = pg.load(sample('4-cyano-tempo.fchk'), use_settings=False)
+  assert not s_uhf.has_charge_transfer()
+  with pytest.raises(pg.PegamoidError):
+    s_uhf.charge_transfer()
+  s_grid = pg.load(sample('CHGCAR.urea'), use_settings=False)
+  assert not s_grid.has_charge_transfer()
+  with pytest.raises(pg.PegamoidError):
+    s_grid.charge_transfer()
+
+  # 3) CSV export (raw vs normalized) and Qt-free 2D PNG rendering
+  csv_raw = tmp_path / 'om_raw.csv'
+  csv_norm = tmp_path / 'om_norm.csv'
+  om_ne_c1.write_csv(csv_raw, normalized=False)
+  om_ne_c1.write_csv(csv_norm, normalized=True)
+  rows_raw = list(csv.reader(open(str(csv_raw), 'r', newline='')))
+  rows_norm = list(csv.reader(open(str(csv_norm), 'r', newline='')))
+  assert rows_raw[0] == ['Hole \\ Particle', 'Atoms', 'Vinyl', 'NO2', 'Hole_total']
+  assert float(rows_raw[-1][-1]) == pytest.approx(om_ne_c1.omega, abs=1e-6)
+  assert float(rows_norm[-1][-1]) == pytest.approx(1.0, abs=1e-6)
+
+  png_blue = tmp_path / 'om_blue.png'
+  png_vir = tmp_path / 'om_vir_rgba.png'
+  om_ne_h.render_png(png_blue, size=(480, 440), palette='Blue')
+  pg.render_omega(om_ne_h, png_vir, size=(480, 440), palette='Viridis', normalized=False,
+                  show_values=False, transparent=True)
+  assert _read_png_dims_and_channels(png_blue)[:3] == (480, 440, 3)
+  assert _read_png_dims_and_channels(png_vir)[:3] == (480, 440, 4)
+  assert png_blue.read_bytes() != png_vir.read_bytes()
+  with pytest.raises(pg.PegamoidError):
+    om_ne_h.render_png(png_blue, palette='NonExistentPalette')
+
+  # 4) list_transition_choices and state-preserving compute_charge_transfer_for_selection
+  from pegamoid.orbitals import list_transition_choices
+  s_ur = pg.load(sample('uracil.rasscf.h5'), use_settings=False)
+  assert s_ur.data.current_orbs[0] == 'State'
+  tc_ur = list_transition_choices(s_ur.data)
+  assert len(tc_ur) == 1 and tc_ur[0][0] == 'Transition'
+  assert [rk for rk, _ in tc_ur[0][1]] == [(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)]
+  orig_orbs_ur = s_ur.data.current_orbs
+  orig_mo_len_ur = len(s_ur.data.MO)
+  ct_sel_13 = s_ur.data.compute_charge_transfer_for_selection('Transition', (1, 3), fragments='heavy')
+  assert s_ur.data.current_orbs == orig_orbs_ur and len(s_ur.data.MO) == orig_mo_len_ur
+  om_ref_13 = s_ur.select('Transition', (1, 3)).charge_transfer('heavy')
+  assert np.allclose(ct_sel_13['matrix'], om_ref_13.matrix, atol=1e-15)
+  assert list_transition_choices(s_uhf.data) == []
+  assert list_transition_choices(s_grid.data) == []

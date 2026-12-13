@@ -351,6 +351,8 @@ class ListDock(QDockWidget):
       self.parent().build_surface()
     if ((getattr(self.parent(), 'qtaimWindow', None) is not None) and self.parent().qtaimWindow.isVisible()):
       self.parent().qtaimWindow.sync()
+    if ((getattr(self.parent(), 'omegaWindow', None) is not None) and self.parent().omegaWindow.isVisible()):
+      self.parent().omegaWindow.sync()
     self.modified = False
 
   def showEvent(self, *args):

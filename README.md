@@ -105,8 +105,9 @@ are supported:
 
 * Natural transition orbitals.
 
-* Transition, hole, particle and unrelaxed difference density, as well as
-  Löwdin-partitioned conditional hole and conditional particle densities.
+* Transition, hole, particle and unrelaxed difference density.
+
+* Löwdin-partitioned conditional hole and particle densities.
 
 * Electric permanent, difference, and transition dipole moments (including 3D
   polarization ellipses for circularly/elliptically polarized complex spin-orbit
@@ -120,6 +121,10 @@ Densities (and the electronic contribution to the electrostatic potential,
 omitting nuclear charges) can be computed for reduced subsets of orbitals (for
 instance, only for the active orbitals), and the user can write arbitrary notes
 for each orbital.
+
+An interactive 2D electron–hole correlation (ΩAB) charge-transfer
+matrix window (Shift+C) for analyzing transitions with atom/fragment grouping,
+exciton descriptors, and click-to-preview 3D conditional densities.
 
 An orbital mosaic window (Shift+L) provides a side-by-side overview of multiple
 orbitals, precomputed grids, or hole/particle natural transition orbital pairs,
@@ -142,12 +147,9 @@ enabled, with an accuracy/speed control:
     gauge-invariant current correction for complex spin-orbit orbitals).
   - Localized-Orbital Locator (LOL), evaluated analytically from the 1-RDM
     positive-definite kinetic energy density.
-  - Non-Covalent Interactions / Reduced Density Gradient (`NCI (RDG)`, default
-    isovalue 0.5 and configurable high-density covalent cutoff `ρ max = 0.05`
-    a.u.) and Interaction Region Indicator (`IRI`, default isovalue 1.0),
-    evaluated analytically from the basis set or via cubic B-spline
-    interpolation on volumetric grid files and colored continuously by
-    `sign(λ₂)ρ` on a Blue–Green–Red scale (or uniformly with a flat color).
+  - Non-Covalent Interactions / Reduced Density Gradient (NCI (RDG)) and
+    Interaction Region Indicator (IRI), evaluated analytically from the basis
+    set or via cubic B-spline interpolation on volumetric grid file.
 
 * QTAIM critical points — nuclear/non-nuclear attractors (3,-3), bond (3,-1),
   ring (3,+1), and cage (3,+3) critical points, rendered as ellipsoids shaped
@@ -166,7 +168,7 @@ interpolation for precomputed grid files (using an exact C²-periodic B-spline,
 folded critical paths and zero-flux basin sheets, and the periodic Morse
 invariant Morse = 0 for periodic grids), and the currently displayed QTAIM
 graph (critical points, paths, and basin boundaries) can be transferred to the
-main window as its `QTAIM` molecule representation.
+main window as its QTAIM molecule representation.
 
 The value, opacity, colors and texture properties used to display isosurfaces,
 as well as scene lights and background colors, can be adjusted and the display
@@ -183,16 +185,16 @@ of the following elements can be toggled:
 
 * Atom labels (all at once, or individually by clicking on atoms).
 
-* Dipole or transition dipole vector (`Ctrl+D`), read from the input file when
-  available or optionally computed analytically (or numerically on density grids).
+* Dipole or transition dipole vector, read from the input file when available or
+  optionally computed analytically (or numerically on density grids).
 
 * Volume box.
 
 * Axis orientation widget.
 
 Camera views (position, focal point, orientation, scale and projection) can be
-copied and pasted between windows via the clipboard (`View > Copy camera` /
-`Paste camera`) or passed directly to the command-line `--camera` option and
+copied and pasted between windows via the clipboard (View > Copy camera /
+Paste camera) or passed directly to the command-line `--camera` option and
 Python API.
 
 Finally, the type of orbital (inactive, active...) can be changed and the
@@ -271,9 +273,10 @@ for a Qt binding if none is installed):
 Command-line export
 -------------------
 
-Volumes, orbital mosaics, and QTAIM topology scenes/tables can be computed and
-saved without opening the graphical interface, by adding `--cube`, `--png`,
-`--mosaic`, `--qtaim-csv` or `--list` to the command line (see
+Volumes, orbital mosaics, QTAIM topology scenes/tables, and ΩAB
+charge-transfer matrices/heatmaps can be computed and saved without opening the
+graphical interface, by adding `--cube`, `--png`, `--mosaic`, `--qtaim-csv`,
+`--omega`, `--omega-csv`, `--omega-png` or `--list` to the command line (see
 `pegamoid --help` for all options):
 
     pegamoid --list uracil.rasscf.h5
@@ -288,6 +291,7 @@ saved without opening the graphical interface, by adding `--cube`, `--png`,
     pegamoid --orbital iri --cells 2,2,1 --png urea_iri.png CHGCAR.urea
     pegamoid --set "State (SO)" --root 1 --orbital 46 --png bio.png BiO.rassi.h5
     pegamoid --set Transition --root 1,5 --orbital transition --dipole --panel --png naph_tdm.png naphthalene.rassi.h5
+    pegamoid --set Transition --root 1,2 --fragments heavy --omega --omega-csv omega.csv --omega-png omega.png nitroethene.tddft.chk
     pegamoid --set Transition --root 1,2 --orbital conditional-particle --atoms 1,2 --cube cond_p.cube formaldehyde.rassi.h5
     pegamoid --filter "Ni d >= 30%" --png 'mo_{orbital}.png' NiCO4.scf.h5
     pegamoid --orbital 1 --cell-shift -0.5,0,-0.2 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea
@@ -300,7 +304,7 @@ offsets like `homo-1`), subset keywords `all`, `active`, `occupied` or
 `conditional-hole`, `conditional-particle` (with `--atoms`), `esp`,
 `laplacian`, `elf`, `lol`, `nci` (or `rdg`, with optional `--nci-cutoff`),
 `iri`, `sign-lambda2-rho` or `qtaim`; `--filter` restricts `--list`,
-`--mosaic` or batch orbital exports by Löwdin atomic/*l*-shell weight (e.g.
+`--mosaic` or batch orbital exports by Löwdin atomic/l-shell weight (e.g.
 `"Ni d >= 30%"`, `"C1-C4 p"`, `"O"`), and `--molecule qtaim` draws the QTAIM
 molecular graph in place of balls and sticks. Images are rendered offscreen
 (no display server is needed when VTK supports EGL or OSMesa) and use the

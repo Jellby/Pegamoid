@@ -5,6 +5,7 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+import csv
 import re
 import math
 import hashlib
@@ -445,6 +446,7 @@ class Orbitals(object):
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
     self._comp_cache = OrderedDict()
+    self._omega_sel_cache = OrderedDict()
     if (centers is not None) and (bf_meta is not None):
       self.set_basis(centers, bf_meta, **basis_kwargs)
 
@@ -562,6 +564,7 @@ class Orbitals(object):
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
     self._comp_cache = OrderedDict()
+    self._omega_sel_cache = OrderedDict()
 
   # Populate wavefunction metadata, base MOs, and optional lazy state provider
   def set_wavefunction(self, base_MO=None, wf='SCF', title=None, energy=None,
@@ -621,6 +624,7 @@ class Orbitals(object):
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
     self._comp_cache = OrderedDict()
+    self._omega_sel_cache = OrderedDict()
     self._dipole_cache = {}
     if select_initial:
       self.get_orbitals('State', 0, _ctx=_ctx)
@@ -668,6 +672,7 @@ class Orbitals(object):
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
     self._comp_cache = OrderedDict()
+    self._omega_sel_cache = OrderedDict()
     self._dipole_cache = {}
     if (filepath is not None):
       self.source.filepath = filepath
@@ -1642,9 +1647,290 @@ class Orbitals(object):
       'Q_part': None,
       'G_hole': None,
       'G_part': None,
+      'omega_atom': None,
     }
     self._cond_proj_cache = data
     return data
+
+  def is_transition_nto_mode(self):
+    if (not self.MO_a) or (not self.MO_b):
+      return False
+    if (self.current_orbs is not None):
+      base_d = normalize_density_label(self.current_orbs[0])
+      return base_d.startswith('Transition') or (base_d == 'WFA')
+    return False
+
+  def has_charge_transfer_matrix(self, mask=None):
+    if (not self.is_transition_nto_mode()) or (int(sum(self.N_bas)) == 0):
+      return False
+    if not any(c.get('bf_ids') for c in self.centers):
+      return False
+    n_pairs = min(len(self.MO_a), len(self.MO_b))
+    if (n_pairs == 0):
+      return False
+    interleaved_mask = (mask is not None) and (len(mask) == 2 * n_pairs)
+    for ii in range(n_pairs):
+      if (mask is not None):
+        if interleaved_mask:
+          if not (bool(mask[2 * ii]) and bool(mask[2 * ii + 1])):
+            continue
+        elif (ii < len(mask)) and (not bool(mask[ii])):
+          continue
+      if (float(self.MO_a[ii]['occup']) > self.eps):
+        return True
+    return False
+
+  def _clean_atom_and_element_labels(self):
+    n_atoms = len(self.centers)
+    raw_atom_labels = self._disambiguated_center_labels([c.get('name', '') for c in self.centers])
+    base_names = [nm.split(':', 1)[0].strip() for nm in raw_atom_labels]
+    base_counts = {}
+    for bn in base_names:
+      base_counts[bn] = base_counts.get(bn, 0) + 1
+    atom_labels = [
+      (base_names[i] if (raw_atom_labels[i].endswith(':E') and (base_counts[base_names[i]] == 1)) else raw_atom_labels[i])
+      for i in range(n_atoms)
+    ]
+    elem_labels = []
+    for i, c in enumerate(self.centers):
+      zv = int(c.get('Z', 0))
+      sym = _Z_TO_SYMBOL.get(zv, '').capitalize()
+      if (not sym):
+        raw_s = re.sub(r'[^A-Za-z]+', '', clean_center_label(c.get('name', '')).split(':', 1)[0])
+        sym = raw_s.capitalize() if raw_s else atom_labels[i]
+      elem_labels.append(sym)
+    return (atom_labels, elem_labels)
+
+  def _ensure_pdata_omega_atom(self, pdata, _ctx=None):
+    qm_atoms = list(pdata.get('qm_atoms') or [i for i, c in enumerate(self.centers) if c.get('bf_ids')])
+    if (not qm_atoms):
+      raise ValueError('No basis-bearing atoms are present in the structure')
+    n_qm = len(qm_atoms)
+    M = int(pdata['M'])
+    if (M == 0):
+      return (qm_atoms, np.zeros((n_qm, n_qm), dtype=np.float64), np.zeros(0, dtype=np.float64))
+    w_vals = pdata['w_vals']
+    omega_atom = pdata.get('omega_atom')
+    if (omega_atom is None):
+      tot_bas = int(sum(self.N_bas))
+      f_vec = self.fact if (self.fact is not None) else np.ones(tot_bas, dtype=np.float64)
+      S_half = self._get_desym_sqrt_overlap(_ctx=_ctx)
+      s_vals = pdata['s_vals']
+      Q_hole = pdata['Q_hole']
+      if (Q_hole is None):
+        Q_hole = np.dot(S_half, (pdata['C_hole'] / f_vec[np.newaxis, :]).T) * s_vals[np.newaxis, :]
+        pdata['Q_hole'] = Q_hole
+      U_part = np.dot(S_half, (pdata['C_part'] / f_vec[np.newaxis, :]).T)
+      if (pdata['Q_part'] is None):
+        pdata['Q_part'] = U_part * s_vals[np.newaxis, :]
+
+      dt_item = np.dtype(pdata['dt']).itemsize
+      can_cache_g = (n_qm * M * M * dt_item <= 32 * (2 ** 20))
+      if (M <= tot_bas) and can_cache_g:
+        G_hole = pdata['G_hole']
+        if (G_hole is None):
+          G_hole = np.empty((n_qm, M, M), dtype=pdata['dt'])
+          for slot, a_idx in enumerate(qm_atoms):
+            Qa = Q_hole[self.centers[a_idx]['bf_ids'], :]
+            G_hole[slot] = np.dot(Qa.T, Qa.conj())
+          pdata['G_hole'] = G_hole
+        P_part = np.empty((n_qm, M, M), dtype=pdata['dt'])
+        for slot, b_idx in enumerate(qm_atoms):
+          Ub = U_part[self.centers[b_idx]['bf_ids'], :]
+          P_part[slot] = np.dot(Ub.T, Ub.conj())
+        if (pdata['G_part'] is None):
+          pdata['G_part'] = P_part * (s_vals[:, np.newaxis] * s_vals[np.newaxis, :])
+        Fh = G_hole.reshape((n_qm, M * M))
+        Fp = P_part.reshape((n_qm, M * M))
+        omega_atom = np.ascontiguousarray(np.real(np.dot(Fh, Fp.conj().T)), dtype=np.float64)
+      else:
+        T_lowdin = np.dot(Q_hole, U_part.conj().T)
+        if np.iscomplexobj(T_lowdin):
+          T2 = T_lowdin.real * T_lowdin.real + T_lowdin.imag * T_lowdin.imag
+        else:
+          T2 = T_lowdin * T_lowdin
+        row_agg = np.empty((n_qm, tot_bas), dtype=np.float64)
+        for slot, a_idx in enumerate(qm_atoms):
+          row_agg[slot] = np.sum(T2[self.centers[a_idx]['bf_ids'], :], axis=0)
+        omega_atom = np.empty((n_qm, n_qm), dtype=np.float64)
+        for slot_b, b_idx in enumerate(qm_atoms):
+          omega_atom[:, slot_b] = np.sum(row_agg[:, self.centers[b_idx]['bf_ids']], axis=1)
+      np.maximum(omega_atom, 0.0, out=omega_atom)
+      pdata['omega_atom'] = omega_atom
+    return (qm_atoms, omega_atom, w_vals)
+
+  def _aggregate_ct_from_pdata(self, pdata, fragments=None, _ctx=None):
+    qm_atoms, omega_atom, w_vals = self._ensure_pdata_omega_atom(pdata, _ctx=_ctx)
+    atom_labels, elem_labels = self._clean_atom_and_element_labels()
+    grouping, frag_defs = resolve_ct_fragments(self.centers, qm_atoms, atom_labels, elem_labels, fragments=fragments)
+    n_qm = len(qm_atoms)
+    n_frag = len(frag_defs)
+    M = int(pdata['M'])
+
+    qm_slot = pdata.get('qm_slot') or {a_idx: slot for slot, a_idx in enumerate(qm_atoms)}
+    frag_slots = [[qm_slot[a] for a in fd['atoms'] if (a in qm_slot)] for fd in frag_defs]
+    if (grouping == 'atoms') and (n_frag == n_qm) and all((len(sl) == 1) and (sl[0] == idx) for idx, sl in enumerate(frag_slots)):
+      om_mat = omega_atom.copy()
+    else:
+      P_frag = np.zeros((n_frag, n_qm), dtype=np.float64)
+      for f_i, slots in enumerate(frag_slots):
+        if slots:
+          P_frag[f_i, slots] = 1.0
+      om_mat = np.ascontiguousarray(np.dot(P_frag, np.dot(omega_atom, P_frag.T)), dtype=np.float64)
+      np.maximum(om_mat, 0.0, out=om_mat)
+
+    omega_tot = float(np.sum(w_vals)) if (w_vals.size > 0) else 0.0
+    inv_om = (1.0 / omega_tot) if (omega_tot > self.eps) else 0.0
+    norm_mat = np.ascontiguousarray(om_mat * inv_om, dtype=np.float64)
+
+    q_h = np.ascontiguousarray(np.sum(om_mat, axis=1), dtype=np.float64)
+    q_p = np.ascontiguousarray(np.sum(om_mat, axis=0), dtype=np.float64)
+    f_h = np.ascontiguousarray(q_h * inv_om, dtype=np.float64)
+    f_p = np.ascontiguousarray(q_p * inv_om, dtype=np.float64)
+
+    q_h_atom = np.sum(omega_atom, axis=1)
+    q_p_atom = np.sum(omega_atom, axis=0)
+
+    if (omega_tot > self.eps):
+      om2 = omega_tot * omega_tot
+      ct_val = float(max(0.0, min(1.0, (omega_tot - float(np.trace(om_mat))) * inv_om)))
+      ct_atom = float(max(0.0, min(1.0, (omega_tot - float(np.trace(omega_atom))) * inv_om)))
+      ct_net = float(max(0.0, min(1.0, 0.5 * float(np.sum(np.abs(q_p - q_h))) * inv_om)))
+      sum_w2 = float(np.dot(w_vals, w_vals))
+      pr_nto = (om2 / sum_w2) if (sum_w2 > 0.0) else 0.0
+      sum_qh2 = float(np.dot(q_h, q_h))
+      sum_qp2 = float(np.dot(q_p, q_p))
+      pr_h = (om2 / sum_qh2) if (sum_qh2 > 0.0) else 0.0
+      pr_p = (om2 / sum_qp2) if (sum_qp2 > 0.0) else 0.0
+      pr_avg = 0.5 * (pr_h + pr_p)
+      sum_om2 = float(np.sum(om_mat * om_mat))
+      coh_val = (om2 / (pr_avg * sum_om2)) if ((pr_avg > 0.0) and (sum_om2 > 0.0)) else 0.0
+      idx_1based = np.arange(1, n_frag + 1, dtype=np.float64)
+      pos_h = float(np.dot(idx_1based, f_h))
+      pos_p = float(np.dot(idx_1based, f_p))
+      pos_avg = 0.5 * (pos_h + pos_p)
+
+      R_qm = np.array([self.centers[a_idx]['xyz'] for a_idx in qm_atoms], dtype=np.float64)
+      fh_atom = q_h_atom * inv_om
+      fp_atom = q_p_atom * inv_om
+      r_h = np.dot(fh_atom, R_qm)
+      r_p = np.dot(fp_atom, R_qm)
+      d_he_bohr = float(np.linalg.norm(r_p - r_h))
+      diff_R = R_qm[:, np.newaxis, :] - R_qm[np.newaxis, :, :]
+      dist2_mat = np.sum(diff_R * diff_R, axis=2)
+      d_exc_bohr = math.sqrt(max(0.0, float(np.sum(omega_atom * dist2_mat)) * inv_om))
+      sig_h_bohr = math.sqrt(max(0.0, float(np.dot(fh_atom, np.sum((R_qm - r_h[np.newaxis, :]) ** 2, axis=1)))))
+      sig_p_bohr = math.sqrt(max(0.0, float(np.dot(fp_atom, np.sum((R_qm - r_p[np.newaxis, :]) ** 2, axis=1)))))
+    else:
+      ct_val = 0.0
+      ct_atom = 0.0
+      ct_net = 0.0
+      pr_nto = 0.0
+      pr_h = 0.0
+      pr_p = 0.0
+      pr_avg = 0.0
+      coh_val = 0.0
+      pos_h = 0.0
+      pos_p = 0.0
+      pos_avg = 0.0
+      r_h = np.zeros(3, dtype=np.float64)
+      r_p = np.zeros(3, dtype=np.float64)
+      d_he_bohr = 0.0
+      d_exc_bohr = 0.0
+      sig_h_bohr = 0.0
+      sig_p_bohr = 0.0
+
+    inv_ang = 1.0 / angstrom
+    return {
+      'omega': omega_tot,
+      'n_pairs': M,
+      'nto_weights': w_vals.copy(),
+      'grouping': grouping,
+      'labels': tuple(fd['label'] for fd in frag_defs),
+      'fragments': tuple(frag_defs),
+      'qm_atoms': tuple(qm_atoms),
+      'atom_labels': tuple(atom_labels[a_idx] for a_idx in qm_atoms),
+      'atom_matrix': omega_atom.copy(),
+      'matrix': om_mat,
+      'normalized': norm_mat,
+      'hole_populations': q_h,
+      'particle_populations': q_p,
+      'hole_fractions': f_h,
+      'particle_fractions': f_p,
+      'ct': ct_val,
+      'ct_atomic': ct_atom,
+      'ct_net': ct_net,
+      'pr_nto': pr_nto,
+      'pr_hole': pr_h,
+      'pr_particle': pr_p,
+      'pr': pr_avg,
+      'coh': coh_val,
+      'pos_hole': pos_h,
+      'pos_particle': pos_p,
+      'pos': pos_avg,
+      'hole_centroid_bohr': np.ascontiguousarray(r_h, dtype=np.float64),
+      'particle_centroid_bohr': np.ascontiguousarray(r_p, dtype=np.float64),
+      'd_he_bohr': d_he_bohr,
+      'd_he_angstrom': d_he_bohr * inv_ang,
+      'd_exc_bohr': d_exc_bohr,
+      'd_exc_angstrom': d_exc_bohr * inv_ang,
+      'sigma_hole_bohr': sig_h_bohr,
+      'sigma_hole_angstrom': sig_h_bohr * inv_ang,
+      'sigma_particle_bohr': sig_p_bohr,
+      'sigma_particle_angstrom': sig_p_bohr * inv_ang,
+    }
+
+  # Compute Löwdin electron-hole correlation matrix Omega_{AB} (Om_formula == 2;
+  # Plasser & Lischka, J. Chem. Theory Comput. 2012, 8, 2777; Plasser, J. Chem. Phys.
+  # 2020, 152, 084108) and charge-transfer / exciton descriptors across atoms or fragments.
+  def compute_charge_transfer_matrix(self, fragments=None, mask=None, _ctx=None):
+    if (not self.is_transition_nto_mode()):
+      raise ValueError('Charge-transfer matrix requires paired hole/particle transition orbitals (Transition or WFA *_NTO)')
+    if (int(sum(self.N_bas)) == 0):
+      raise ValueError('Charge-transfer matrix requires an analytical basis set')
+    pdata = self._get_cond_proj_data(mask=mask, _ctx=_ctx)
+    return self._aggregate_ct_from_pdata(pdata, fragments=fragments, _ctx=_ctx)
+
+  # Evaluate Omega_{AB} for an explicit (density, root) transition selection without
+  # mutating the active self.MO / self.current_orbs state when it differs.
+  def compute_charge_transfer_for_selection(self, density=None, root=None, fragments=None, mask=None, _ctx=None):
+    if (density is None):
+      return self.compute_charge_transfer_matrix(fragments=fragments, mask=mask, _ctx=_ctx)
+    base_density, is_so = parse_density_label(density)
+    canon_density = '{0} (SO)'.format(base_density) if is_so else base_density
+    if ((canon_density, root) == self.current_orbs):
+      return self.compute_charge_transfer_matrix(fragments=fragments, mask=mask, _ctx=_ctx)
+    if (int(sum(self.N_bas)) == 0):
+      raise ValueError('Charge-transfer matrix requires an analytical basis set')
+
+    mask_key = tuple(bool(x) for x in mask) if (mask is not None) else None
+    sel_key = (canon_density, root, mask_key)
+    pdata = self._omega_sel_cache.get(sel_key)
+    if (pdata is not None):
+      self._omega_sel_cache.move_to_end(sel_key)
+      return self._aggregate_ct_from_pdata(pdata, fragments=fragments, _ctx=_ctx)
+
+    saved_state = (
+      self.current_orbs, self.MO, self.MO_a, self.MO_b, self._saved_non_ao,
+      self._cond_proj_cache, OrderedDict(self._cond_nto_grid_cache), self._cond_nto_grid_bytes,
+      self._unpaired_cache, OrderedDict(self._comp_cache), dict(self._dipole_cache),
+    )
+    try:
+      self.get_orbitals(density, root, _ctx=_ctx)
+      if (not self.is_transition_nto_mode()):
+        raise ValueError('Charge-transfer matrix requires paired hole/particle transition orbitals (Transition or WFA *_NTO)')
+      pdata = self._get_cond_proj_data(mask=mask, _ctx=_ctx)
+      self._ensure_pdata_omega_atom(pdata, _ctx=_ctx)
+      self._omega_sel_cache[sel_key] = pdata
+      while (len(self._omega_sel_cache) > 8):
+        self._omega_sel_cache.popitem(last=False)
+      return self._aggregate_ct_from_pdata(pdata, fragments=fragments, _ctx=_ctx)
+    finally:
+      (
+        self.current_orbs, self.MO, self.MO_a, self.MO_b, self._saved_non_ao,
+        self._cond_proj_cache, self._cond_nto_grid_cache, self._cond_nto_grid_bytes,
+        self._unpaired_cache, self._comp_cache, self._dipole_cache,
+      ) = saved_state
 
   # Compute Löwdin-projected conditional subspace (occups, W_keep, C_resp_sorted).
   # W_keep is None when all basis-bearing atoms are selected (identity rotation on C_resp_sorted).
@@ -3111,6 +3397,34 @@ def available_densities(data):
   return densities
 
 
+def list_transition_choices(data):
+  """Return available transition / WFA NTO sets and root choices: ``[(set_label, [(root_key, root_label), ...]), ...]``."""
+  if (not isinstance(data, Orbitals)) or (int(sum(data.N_bas)) == 0):
+    return []
+  if not any(c.get('bf_ids') for c in data.centers):
+    return []
+  out = []
+  for d in available_densities(data):
+    base_d, is_so = parse_density_label(d)
+    if base_d.startswith('Transition'):
+      roots = (data.so_roots if is_so else data.roots) or ()
+      have_tdm_mat = getattr(data, 'have_so_tdm' if is_so else 'have_tdm', None)
+      rootids = [r[0] for r in roots if (r[1].find(':') > 0)]
+      items = []
+      for i, r1 in enumerate(rootids):
+        for r2 in rootids[i + 1:]:
+          if (have_tdm_mat is not None) and (not have_tdm_mat[r1 - 1, r2 - 1]):
+            continue
+          items.append(((r1, r2), u'{0} → {1}'.format(r1, r2)))
+      if items:
+        out.append((d, items))
+    elif (base_d == 'WFA'):
+      items = [(idx, str(lbl)) for idx, lbl in enumerate(data.wfa_orbs or ()) if ('_NTO' in str(lbl))]
+      if items:
+        out.append(('WFA', items))
+  return out
+
+
 class Grid(object):
 
   def __init__(self, centers, ngrid, origin, step_matrix, volumes,
@@ -3614,6 +3928,12 @@ class Grid(object):
     self._esp_grid_cache[key] = (vol, nelec)
     return vol
 
+  def is_transition_nto_mode(self):
+    return False
+
+  def has_charge_transfer_matrix(self, mask=None):
+    return False
+
 
 #===============================================================================
 
@@ -4002,3 +4322,335 @@ def parse_composition_filter(centers, n_l, spec, default_min=0.20):
     clauses.append((mask_2d[:, :n_l] if (n_l > 0) else np.zeros((n_atoms, 0), dtype=bool), op_str, thr))
 
   return clauses
+
+
+# Pyykko & Atsumi single-bond covalent radii in Angstrom (Chem. Eur. J. 2009, 15, 186), Z = 1..118
+_COVALENT_RADII_ANG = (
+  0.00,
+  0.32, 0.46, 1.33, 1.02, 0.85, 0.75, 0.71, 0.63, 0.64, 0.67,
+  1.55, 1.39, 1.26, 1.16, 1.11, 1.03, 0.99, 0.96, 1.96, 1.71,
+  1.48, 1.36, 1.34, 1.22, 1.19, 1.16, 1.11, 1.10, 1.12, 1.18,
+  1.24, 1.21, 1.21, 1.16, 1.14, 1.17, 2.10, 1.85, 1.63, 1.54,
+  1.47, 1.38, 1.28, 1.25, 1.25, 1.20, 1.28, 1.36, 1.42, 1.40,
+  1.40, 1.36, 1.33, 1.31, 2.32, 1.96, 1.80, 1.63, 1.76, 1.74,
+  1.73, 1.72, 1.68, 1.69, 1.68, 1.67, 1.66, 1.65, 1.64, 1.70,
+  1.62, 1.52, 1.46, 1.37, 1.31, 1.29, 1.22, 1.23, 1.24, 1.33,
+  1.44, 1.44, 1.51, 1.45, 1.47, 1.42, 2.23, 2.01, 1.86, 1.75,
+  1.69, 1.70, 1.71, 1.72, 1.66, 1.66, 1.68, 1.68, 1.65, 1.67,
+  1.73, 1.76, 1.61, 1.57, 1.49, 1.43, 1.41, 1.34, 1.29, 1.28,
+  1.21, 1.22, 1.36, 1.43, 1.62, 1.75, 1.65, 1.57,
+)
+
+
+def _covalent_radius_ang(z):
+  zi = int(z)
+  if (1 <= zi < len(_COVALENT_RADII_ANG)):
+    return _COVALENT_RADII_ANG[zi]
+  return 1.60
+
+
+def _unique_frag_label(base_lbl, used_set):
+  lbl = str(base_lbl or 'Frag').strip() or 'Frag'
+  if (lbl not in used_set):
+    used_set.add(lbl)
+    return lbl
+  k = 2
+  while True:
+    cand = '{0} ({1})'.format(lbl, k)
+    if (cand not in used_set):
+      used_set.add(cand)
+      return cand
+    k += 1
+
+
+def _default_custom_frag_label(atoms_tuple, frag_num, qm_atoms, atom_labels, elem_labels):
+  if (len(atoms_tuple) == 1):
+    return atom_labels[atoms_tuple[0]]
+  elems = {elem_labels[a] for a in atoms_tuple}
+  if (len(elems) == 1):
+    esym = elem_labels[atoms_tuple[0]]
+    all_of_elem = tuple(a for a in qm_atoms if (elem_labels[a] == esym))
+    if (atoms_tuple == all_of_elem):
+      return esym
+  if (len(atoms_tuple) <= 3):
+    return '+'.join(atom_labels[a] for a in atoms_tuple)
+  return 'F{0} ({1})'.format(frag_num, format_atom_selection(atoms_tuple))
+
+
+# Resolve a fragment grouping specification for Omega_{AB} charge-transfer analysis.
+# Returns (grouping_name, list_of_fragment_dicts), where each dict has keys
+# {'label': str, 'atoms': tuple_of_0based_qm_indices, 'spec': str_1based}.
+def resolve_ct_fragments(centers, qm_atoms, atom_labels, elem_labels, fragments=None):
+  qm_atoms = [int(a) for a in qm_atoms]
+  qm_set = frozenset(qm_atoms)
+  if (not qm_atoms):
+    raise ValueError('No basis-bearing atoms are present in the structure')
+
+  mode = None
+  if (fragments is None):
+    mode = 'atoms'
+  elif isinstance(fragments, str):
+    s_low = fragments.strip().lower().replace('-', '_')
+    if (s_low in ('', 'atoms', 'atom')):
+      mode = 'atoms'
+    elif (s_low in ('heavy', 'heavy_atoms', 'groups', 'auto_heavy')):
+      mode = 'heavy'
+    elif (s_low in ('elements', 'element')):
+      mode = 'elements'
+
+  used_labels = set()
+  if (mode == 'atoms'):
+    out = []
+    for a_idx in qm_atoms:
+      lbl = _unique_frag_label(atom_labels[a_idx], used_labels)
+      out.append({'label': lbl, 'atoms': (a_idx,), 'spec': format_atom_selection((a_idx,))})
+    return ('atoms', out)
+
+  if (mode == 'elements'):
+    elem_order = []
+    elem_map = {}
+    for a_idx in qm_atoms:
+      esym = elem_labels[a_idx]
+      if (esym not in elem_map):
+        elem_order.append(esym)
+        elem_map[esym] = []
+      elem_map[esym].append(a_idx)
+    out = []
+    for esym in elem_order:
+      at_tup = tuple(elem_map[esym])
+      lbl = _unique_frag_label(esym, used_labels)
+      out.append({'label': lbl, 'atoms': at_tup, 'spec': format_atom_selection(at_tup)})
+    return ('elements', out)
+
+  if (mode == 'heavy'):
+    heavy_qm = [a for a in qm_atoms if (int(centers[a].get('Z', 0)) != 1)]
+    if (not heavy_qm):
+      return resolve_ct_fragments(centers, qm_atoms, atom_labels, elem_labels, fragments='atoms')
+    attached = {x_idx: [] for x_idx in heavy_qm}
+    unattached_h = set()
+    inv_ang = 1.0 / angstrom
+    r_h = _covalent_radius_ang(1)
+    heavy_xyz = [(x_idx, np.asarray(centers[x_idx]['xyz'], dtype=np.float64), _covalent_radius_ang(centers[x_idx].get('Z', 0))) for x_idx in heavy_qm]
+    for a_idx in qm_atoms:
+      if (int(centers[a_idx].get('Z', 0)) != 1):
+        continue
+      xyz_h = np.asarray(centers[a_idx]['xyz'], dtype=np.float64)
+      best_x = None
+      best_d = np.inf
+      for x_idx, xyz_x, r_x in heavy_xyz:
+        d_ang = float(np.linalg.norm(xyz_h - xyz_x)) * inv_ang
+        if (d_ang <= r_h + r_x + 0.45) and (d_ang < best_d):
+          best_d = d_ang
+          best_x = x_idx
+      if (best_x is not None):
+        attached[best_x].append(a_idx)
+      else:
+        unattached_h.add(a_idx)
+
+    out = []
+    for a_idx in qm_atoms:
+      if (a_idx in attached):
+        h_list = attached[a_idx]
+        at_tup = tuple(sorted([a_idx] + h_list))
+        nh = len(h_list)
+        a_lbl = atom_labels[a_idx]
+        if (nh == 0):
+          base_lbl = a_lbl
+        else:
+          h_sfx = 'H' if (nh == 1) else 'H{0}'.format(nh)
+          if (':' in a_lbl):
+            head_s, sym_s = a_lbl.split(':', 1)
+            base_lbl = '{0}{1}:{2}'.format(head_s, h_sfx, sym_s)
+          else:
+            base_lbl = '{0}{1}'.format(a_lbl, h_sfx)
+        lbl = _unique_frag_label(base_lbl, used_labels)
+        out.append({'label': lbl, 'atoms': at_tup, 'spec': format_atom_selection(at_tup)})
+      elif (a_idx in unattached_h):
+        lbl = _unique_frag_label(atom_labels[a_idx], used_labels)
+        out.append({'label': lbl, 'atoms': (a_idx,), 'spec': format_atom_selection((a_idx,))})
+    return ('heavy', out)
+
+  # Custom fragment definitions (string, dict, or sequence)
+  raw_entries = []
+  if isinstance(fragments, str):
+    pieces = [p.strip() for p in fragments.split(';') if p.strip()]
+    if (not pieces):
+      raise ValueError('Empty fragment specification')
+    for piece in pieces:
+      if ('=' in piece):
+        lhs, rhs = piece.split('=', 1)
+        lbl_cand = lhs.strip()
+        spec_cand = rhs.strip()
+        if (not lbl_cand) or (not spec_cand):
+          raise ValueError("Invalid named fragment '{0}' (expected 'Name = atoms')".format(piece))
+        raw_entries.append((lbl_cand, spec_cand))
+      elif (':' in piece):
+        # Distinguish OpenMolcas center names like 'C1:E' from 'Name: atoms'
+        parsed_whole = None
+        try:
+          parsed_whole = parse_atom_selection(centers, piece)
+        except ValueError:
+          parsed_whole = None
+        if parsed_whole:
+          raw_entries.append((None, parsed_whole))
+        else:
+          lhs, rhs = piece.split(':', 1)
+          lbl_cand = lhs.strip()
+          spec_cand = rhs.strip()
+          if (not lbl_cand) or (not spec_cand):
+            raise ValueError("Invalid named fragment '{0}' (expected 'Name: atoms')".format(piece))
+          raw_entries.append((lbl_cand, spec_cand))
+      else:
+        raw_entries.append((None, piece))
+  elif isinstance(fragments, dict):
+    if (not fragments):
+      raise ValueError('Empty fragment dictionary')
+    for k, v in fragments.items():
+      raw_entries.append((str(k).strip() or None, v))
+  elif hasattr(fragments, '__iter__'):
+    seq = list(fragments)
+    if (not seq):
+      raise ValueError('Empty fragment list')
+    for item in seq:
+      if isinstance(item, dict):
+        raw_entries.append((str(item.get('label', '') or '').strip() or None, item.get('atoms', item.get('spec'))))
+      elif isinstance(item, tuple) and (len(item) == 2) and isinstance(item[0], str):
+        lhs_s, rhs_v = item[0].strip(), item[1]
+        is_named_pair = False
+        if isinstance(rhs_v, (list, tuple, set, np.ndarray)):
+          is_named_pair = True
+        else:
+          lhs_at = None
+          try:
+            lhs_at = parse_atom_selection(centers, lhs_s)
+          except ValueError:
+            is_named_pair = True
+          if (not is_named_pair) and isinstance(rhs_v, str):
+            rhs_s = rhs_v.strip()
+            if any(ch in rhs_s for ch in ',;- '):
+              is_named_pair = True
+            else:
+              try:
+                rhs_at = parse_atom_selection(centers, rhs_s)
+                if bool(set(lhs_at) & set(rhs_at)):
+                  is_named_pair = True
+              except ValueError:
+                is_named_pair = True
+        if is_named_pair:
+          raw_entries.append((lhs_s or None, rhs_v))
+        else:
+          raw_entries.append((None, item))
+      else:
+        raw_entries.append((None, item))
+  else:
+    raise ValueError('Invalid fragment specification: {0!r}'.format(fragments))
+
+  assigned_owner = {}
+  out = []
+  for f_idx, (lbl_opt, spec_val) in enumerate(raw_entries, start=1):
+    parsed = parse_atom_selection(centers, spec_val)
+    qm_sel = tuple(sorted(a for a in parsed if (a in qm_set)))
+    if (not qm_sel):
+      tag = lbl_opt if lbl_opt else str(spec_val)
+      raise ValueError("Fragment '{0}' contains no atoms with basis functions".format(tag))
+    base_lbl = lbl_opt if lbl_opt else _default_custom_frag_label(qm_sel, f_idx, qm_atoms, atom_labels, elem_labels)
+    lbl = _unique_frag_label(base_lbl, used_labels)
+    for a_idx in qm_sel:
+      if (a_idx in assigned_owner):
+        raise ValueError(
+          "Atom {0} appears in multiple fragments ('{1}' and '{2}')".format(
+            atom_labels[a_idx], assigned_owner[a_idx], lbl,
+          )
+        )
+      assigned_owner[a_idx] = lbl
+    out.append({'label': lbl, 'atoms': qm_sel, 'spec': format_atom_selection(qm_sel)})
+
+  rem_qm = tuple(a for a in qm_atoms if (a not in assigned_owner))
+  if rem_qm:
+    lbl_rest = _unique_frag_label('Rest', used_labels)
+    out.append({'label': lbl_rest, 'atoms': rem_qm, 'spec': format_atom_selection(rem_qm)})
+
+  return ('custom', out)
+
+
+def write_omega_csv(filename, ct_data, normalized=False):
+  """Write an Omega_{AB} electron-hole correlation matrix (with marginal totals) to CSV."""
+  labels = list(ct_data['labels'])
+  frags = list(ct_data['fragments'])
+  mat = np.asarray(ct_data['normalized'] if normalized else ct_data['matrix'], dtype=np.float64)
+  row_tot = np.asarray(ct_data['hole_fractions'] if normalized else ct_data['hole_populations'], dtype=np.float64)
+  col_tot = np.asarray(ct_data['particle_fractions'] if normalized else ct_data['particle_populations'], dtype=np.float64)
+  grand_tot = (1.0 if (float(ct_data['omega']) > 0.0) else 0.0) if normalized else float(ct_data['omega'])
+
+  with open(str(filename), 'w', newline='') as f:
+    writer = csv.writer(f)
+    writer.writerow(['Hole \\ Particle', 'Atoms'] + labels + ['Hole_total'])
+    for i, fd in enumerate(frags):
+      row_vals = ['{0:.8f}'.format(float(mat[i, j])) for j in range(len(labels))]
+      writer.writerow([labels[i], fd.get('spec', '')] + row_vals + ['{0:.8f}'.format(float(row_tot[i]))])
+    col_vals = ['{0:.8f}'.format(float(col_tot[j])) for j in range(len(labels))]
+    writer.writerow(['Particle_total', ''] + col_vals + ['{0:.8f}'.format(grand_tot)])
+  return filename
+
+
+OMEGA_PALETTES = OrderedDict([
+  ('Blue', (
+    (0.00, (1.000, 1.000, 1.000)),
+    (0.20, (0.871, 0.922, 0.969)),
+    (0.45, (0.557, 0.753, 0.898)),
+    (0.72, (0.192, 0.510, 0.741)),
+    (1.00, (0.031, 0.188, 0.420)),
+  )),
+  ('Viridis', (
+    (0.00, (0.267, 0.005, 0.329)),
+    (0.25, (0.231, 0.322, 0.545)),
+    (0.50, (0.129, 0.569, 0.549)),
+    (0.75, (0.369, 0.788, 0.384)),
+    (1.00, (0.993, 0.906, 0.144)),
+  )),
+  ('Heat', (
+    (0.00, (1.000, 1.000, 1.000)),
+    (0.25, (0.996, 0.898, 0.651)),
+    (0.55, (0.980, 0.553, 0.235)),
+    (0.80, (0.839, 0.188, 0.122)),
+    (1.00, (0.420, 0.000, 0.051)),
+  )),
+  ('Gray', (
+    (0.00, (1.000, 1.000, 1.000)),
+    (0.50, (0.580, 0.580, 0.580)),
+    (1.00, (0.100, 0.100, 0.100)),
+  )),
+])
+
+
+def omega_palette_rgb(values, palette='Blue'):
+  """Map normalized [0, 1] scalar array ``values`` to float64 RGB in [0, 1]."""
+  key = 'Blue'
+  p_low = str(palette or 'Blue').strip().lower()
+  for k in OMEGA_PALETTES:
+    if (k.lower() == p_low):
+      key = k
+      break
+  stops = OMEGA_PALETTES[key]
+  xs = np.array([s[0] for s in stops], dtype=np.float64)
+  cs = np.array([s[1] for s in stops], dtype=np.float64)
+  t = np.clip(np.asarray(values, dtype=np.float64), 0.0, 1.0)
+  out = np.empty(t.shape + (3,), dtype=np.float64)
+  for ch in range(3):
+    out[..., ch] = np.interp(t, xs, cs[:, ch])
+  return out
+
+
+def format_ct_summary(ct):
+  """Format a concise one-line summary of Omega_{AB} charge-transfer and exciton descriptors."""
+  if (ct is None):
+    return ''
+  return (
+    u'Ω = {0:.4f}   |   CT = {1:.3f} (net {2:.3f}, atom {3:.3f})   |   '
+    u'PR_NTO = {4:.2f}   |   PR = {5:.2f} (h {6:.2f}, p {7:.2f})   |   '
+    u'COH = {8:.2f}   |   d(h→e) = {9:.3f} Å   |   d_exc = {10:.3f} Å'
+  ).format(
+    ct['omega'], ct['ct'], ct['ct_net'], ct['ct_atomic'],
+    ct['pr_nto'], ct['pr'], ct['pr_hole'], ct['pr_particle'],
+    ct['coh'], ct['d_he_angstrom'], ct['d_exc_angstrom'],
+  )

@@ -381,7 +381,7 @@
          </layout>
         </item>
         <item>
-         <layout class="QHBoxLayout" stretch="0,0,0,0,0,1,0,0,0">
+         <layout class="QHBoxLayout" stretch="0,0,0,0,0,1,0,0,0,0">
           <property name="spacing">
            <number>10</number>
           </property>
@@ -562,6 +562,28 @@
              </size>
             </property>
            </spacer>
+          </item>
+          <item>
+           <widget class="QPushButton" name="omegaButton">
+            <property name="enabled">
+             <bool>false</bool>
+            </property>
+            <property name="toolTip">
+             <string>Show/hide Ω_AB charge-transfer matrix</string>
+            </property>
+            <property name="whatsThis">
+             <string>Open or close a window showing the interactive Löwdin electron–hole correlation matrix (Ω_AB) and charge-transfer / exciton descriptors for transition orbitals. Clicking a row, column, or cell previews the corresponding 3D conditional density.&lt;br&gt;Key: &lt;b&gt;Shift+C&lt;/b&gt;</string>
+            </property>
+            <property name="text">
+             <string>Ω matrix</string>
+            </property>
+            <property name="shortcut">
+             <string>Shift+C</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+           </widget>
           </item>
           <item>
            <widget class="QPushButton" name="qtaimButton">

@@ -140,7 +140,7 @@ class ColorButton(QToolButton):
 
 
 class ScrollMessageBox(QDialog):
-  def __init__(self, *args, title=None, html=None, min_size=None, **kwargs):
+  def __init__(self, *args, title=None, html=None, min_size=None, initial_size=None, **kwargs):
     super().__init__(*args, **kwargs)
     uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'ScrollMessageBox.ui'), self)
     self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
@@ -149,6 +149,8 @@ class ScrollMessageBox(QDialog):
       self.setWindowTitle(title)
     if min_size is not None:
       self.scroll.setMinimumSize(*min_size)
+    if initial_size is not None:
+      self.resize(*initial_size)
     if html is None:
       html = '''
              <p>In the render window:<br>
@@ -184,6 +186,7 @@ class ScrollMessageBox(QDialog):
              <p><b>Ctrl+L</b>: Show/hide full list of orbitals</p>
              <p><b>Shift+L</b>: Show/hide mosaic of orbitals</p>
              <p><b>Shift+D</b>: Show/hide electron density analysis window</p>
+             <p><b>Shift+C</b>: Show/hide &Omega;<sub>AB</sub> charge-transfer matrix window</p>
              <p><b>F</b>: Change orbital type to frozen</p>
              <p><b>I</b>: Change orbital type to inactive</p>
              <p><b>1</b>: Change orbital type to RAS1 (active)</p>

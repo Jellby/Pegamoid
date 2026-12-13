@@ -148,6 +148,45 @@ f = pg.load('samples/formaldehyde.rassi.h5').select('Transition', (1, 2))
 f.density(kind='conditional_particle', atoms='C1, O2').write_cube('cond_particle_CO.cube')
 ```
 
+### Charge-transfer ($\Omega_{AB}$) analysis and heatmap rendering
+
+For `Transition*` and `WFA *_NTO` selections on basis-set files,
+`s.charge_transfer(fragments=None)` (`s.has_charge_transfer()`) computes the
+Löwdin (`Om_formula == 2`) electron–hole correlation matrix $\Omega_{AB}$
+(rows = **hole** $A$, columns = **particle** $B$) and returns an `OmegaResult`
+(`dict` subclass with attribute access):
+
+- `fragments`: `None`/`'atoms'` (each basis-bearing atom), `'heavy'` (each
+  non-hydrogen atom grouped with covalently bonded H atoms), `'elements'`
+  (grouped by element), or a custom definition (semicolon-separated string like
+  `'Vinyl = C1,C2,H6-H8; NO2 = N3,O4,O5'`, dict, or sequence of
+  `(label, atoms)` / `atoms` specs; unassigned basis-bearing atoms are grouped
+  as `'Rest'`).
+- Matrix & populations: `omega` ($\Omega = \sum_k w_k$), `n_pairs`,
+  `nto_weights`, `grouping`, `labels`, `fragments`, `matrix` ($\Omega_{AB}$),
+  `normalized` ($\Omega_{AB}/\Omega$), `hole_populations` ($q_A^h$),
+  `particle_populations` ($q_B^p$), `hole_fractions`, `particle_fractions`.
+- Exciton & CT descriptors: `ct` (off-diagonal charge-transfer fraction),
+  `ct_net` (directional net charge transfer), `ct_atomic`, `pr_nto`, `pr_hole`,
+  `pr_particle`, `pr`, `coh` (coherence length), `pos_hole`, `pos_particle`,
+  `pos`, `hole_centroid_bohr`, `particle_centroid_bohr`, `d_he_bohr`,
+  `d_he_angstrom` (centroid separation $d_{h \to e}$), `d_exc_bohr`,
+  `d_exc_angstrom` (RMS electron–hole separation $d_{\text{exc}}$),
+  `sigma_hole_angstrom`, `sigma_particle_angstrom`, and `summary`.
+- Export: `om.write_csv(path, normalized=False)` writes the matrix and marginal
+  totals to CSV; `om.render_png(path, normalized=True, palette='Blue', show_values=True, size=(920, 820), transparent=False)`
+  (or `s.render_omega(path, ...)` / `pg.render_omega(om, path, ...)`) renders a
+  Qt-free 2D heatmap with marginal `q_h`/`q_p` bars and colorbar (`palette` in
+  `'Blue'`, `'Viridis'`, `'Heat'`, `'Gray'`).
+
+```python
+ne = pg.load('samples/nitroethene.tddft.chk').select('Transition', (1, 2))
+om = ne.charge_transfer('Vinyl = C1, C2, H6-H8; NO2 = N3, O4, O5')
+print(om.summary)
+om.write_csv('nitroethene_omega.csv', normalized=True)
+om.render_png('nitroethene_omega.png', palette='Blue')
+```
+
 ## Rendering images
 
 `v.render_png(path, ...)` or `pg.render_png(volume, path, ...)` renders an
