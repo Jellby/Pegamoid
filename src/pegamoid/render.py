@@ -5,10 +5,14 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+import importlib.util
 import json
 import math
 import os
 import re
+import shutil
+import subprocess
+import sys
 import numpy as np
 
 from pegamoid.functions import def_background_color, qt_to_py, qt_to_bool, common_phase, classify_common_phase
@@ -50,7 +54,35 @@ COLOR_PRESETS = {
 _FONT_PATHS_CACHE = None
 
 
-# Locate the Droid fonts used for labels and panels (None where not found)
+# Locate Unicode TrueType fonts used for labels, legends, and panels (None where not found).
+# Prefer DejaVu Sans / DejaVu Sans Mono (complete Greek, subscript, math, and arrow coverage
+# with matching '+' and '−' glyph widths) before falling back to FreeFont or legacy Droid fonts.
+def _mpl_ttf_dir():
+  try:
+    spec = importlib.util.find_spec('matplotlib')
+    if (spec is not None) and spec.submodule_search_locations:
+      d = os.path.join(list(spec.submodule_search_locations)[0], 'mpl-data', 'fonts', 'ttf')
+      if os.path.isdir(d):
+        return d
+  except Exception:
+    pass
+  return None
+
+
+def _fc_match_ttf(pattern):
+  fc = shutil.which('fc-match')
+  if (not fc):
+    return None
+  try:
+    out = subprocess.check_output([fc, '-f', '%{file}', pattern], stderr=subprocess.DEVNULL, timeout=1.5)
+    p = out.decode('utf-8', errors='ignore').strip()
+    if p and p.lower().endswith('.ttf') and os.path.isfile(p):
+      return p
+  except Exception:
+    pass
+  return None
+
+
 def resolve_fonts():
   global _FONT_PATHS_CACHE
   if (_FONT_PATHS_CACHE is not None):
@@ -58,45 +90,121 @@ def resolve_fonts():
 
   def _first_existing(paths):
     for p in paths:
-      if os.path.isfile(p):
+      if p and os.path.isfile(p):
         return p
     return None
 
-  sans = _first_existing((
+  mpl_dir = _mpl_ttf_dir()
+  win_dir = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts')
+
+  sans_candidates = [
+    '/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/TTF/DejaVuSans.ttf',
+    '/usr/share/fonts/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/DejaVuSans.ttf',
+    os.path.join(sys.prefix, 'fonts', 'DejaVuSans.ttf'),
+    os.path.join(sys.prefix, 'share', 'fonts', 'DejaVuSans.ttf'),
+    os.path.join(sys.prefix, 'share', 'fonts', 'truetype', 'dejavu', 'DejaVuSans.ttf'),
+    os.path.join(mpl_dir, 'DejaVuSans.ttf') if mpl_dir else None,
+    '/usr/share/fonts/dejavu-lgc-sans-fonts/DejaVuLGCSans.ttf',
+    '/usr/share/fonts/gnu-free/FreeSans.ttf',
+    '/usr/share/fonts/truetype/freefont/FreeSans.ttf',
+    os.path.join(win_dir, 'segoeui.ttf'),
+    os.path.join(win_dir, 'arial.ttf'),
+    '/Library/Fonts/Arial Unicode.ttf',
+    '/System/Library/Fonts/Supplemental/Arial Unicode.ttf',
+    '/System/Library/Fonts/Supplemental/Arial.ttf',
     '/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf',
     '/usr/share/fonts/truetype/droid/DroidSans.ttf',
     '/usr/share/fonts/droid/DroidSans.ttf',
-  ))
-  sans_bold = _first_existing((
+  ]
+  bold_candidates = [
+    '/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/TTF/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/DejaVuSans-Bold.ttf',
+    os.path.join(sys.prefix, 'fonts', 'DejaVuSans-Bold.ttf'),
+    os.path.join(sys.prefix, 'share', 'fonts', 'DejaVuSans-Bold.ttf'),
+    os.path.join(sys.prefix, 'share', 'fonts', 'truetype', 'dejavu', 'DejaVuSans-Bold.ttf'),
+    os.path.join(mpl_dir, 'DejaVuSans-Bold.ttf') if mpl_dir else None,
+    '/usr/share/fonts/dejavu-lgc-sans-fonts/DejaVuLGCSans-Bold.ttf',
+    '/usr/share/fonts/gnu-free/FreeSansBold.ttf',
+    '/usr/share/fonts/truetype/freefont/FreeSansBold.ttf',
+    os.path.join(win_dir, 'segoeuib.ttf'),
+    os.path.join(win_dir, 'arialbd.ttf'),
+    '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
+    '/Library/Fonts/Arial Unicode.ttf',
+    '/System/Library/Fonts/Supplemental/Arial Unicode.ttf',
     '/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf',
     '/usr/share/fonts/truetype/droid/DroidSans-Bold.ttf',
     '/usr/share/fonts/droid/DroidSans-Bold.ttf',
-  ))
-  mono = _first_existing((
+  ]
+  mono_candidates = [
+    '/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+    '/usr/share/fonts/TTF/DejaVuSansMono.ttf',
+    '/usr/share/fonts/dejavu/DejaVuSansMono.ttf',
+    '/usr/share/fonts/truetype/DejaVuSansMono.ttf',
+    os.path.join(sys.prefix, 'fonts', 'DejaVuSansMono.ttf'),
+    os.path.join(sys.prefix, 'share', 'fonts', 'DejaVuSansMono.ttf'),
+    os.path.join(sys.prefix, 'share', 'fonts', 'truetype', 'dejavu', 'DejaVuSansMono.ttf'),
+    os.path.join(mpl_dir, 'DejaVuSansMono.ttf') if mpl_dir else None,
+    '/usr/share/fonts/dejavu-lgc-sans-mono-fonts/DejaVuLGCSansMono.ttf',
+    '/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf',
+    '/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf',
+    '/usr/share/fonts/gnu-free/FreeMono.ttf',
+    '/usr/share/fonts/truetype/freefont/FreeMono.ttf',
+    os.path.join(win_dir, 'consola.ttf'),
+    os.path.join(win_dir, 'cour.ttf'),
+    '/System/Library/Fonts/Supplemental/Courier New.ttf',
     '/usr/share/fonts/google-droid-sans-mono-fonts/DroidSansMono.ttf',
     '/usr/share/fonts/truetype/droid/DroidSansMono.ttf',
     '/usr/share/fonts/droid/DroidSansMono.ttf',
-  ))
+  ]
+
+  sans = _first_existing(sans_candidates)
+  sans_bold = _first_existing(bold_candidates)
+  mono = _first_existing(mono_candidates)
+
   if (sans is None) or (sans_bold is None) or (mono is None):
     try:
       from ttfquery._scriptregistry import registry
       if (sans is None):
-        try:
-          sans = registry.fontFile('Droid Sans')
-        except KeyError:
-          pass
+        for name in ('DejaVu Sans', 'FreeSans', 'Droid Sans'):
+          try:
+            sans = registry.fontFile(name)
+            if sans and os.path.isfile(sans):
+              break
+          except KeyError:
+            pass
       if (sans_bold is None):
-        try:
-          sans_bold = registry.fontFile('Droid Sans Bold')
-        except KeyError:
-          pass
+        for name in ('DejaVu Sans Bold', 'FreeSans Bold', 'Droid Sans Bold'):
+          try:
+            sans_bold = registry.fontFile(name)
+            if sans_bold and os.path.isfile(sans_bold):
+              break
+          except KeyError:
+            pass
       if (mono is None):
-        try:
-          mono = registry.fontFile('Droid Sans Mono')
-        except KeyError:
-          pass
+        for name in ('DejaVu Sans Mono', 'Noto Sans Mono', 'FreeMono', 'Droid Sans Mono'):
+          try:
+            mono = registry.fontFile(name)
+            if mono and os.path.isfile(mono):
+              break
+          except KeyError:
+            pass
     except ImportError:
       pass
+
+  if (sans is None):
+    sans = _fc_match_ttf('DejaVu Sans:style=Book') or _fc_match_ttf('sans-serif')
+  if (sans_bold is None):
+    sans_bold = _fc_match_ttf('DejaVu Sans:style=Bold') or _fc_match_ttf('sans-serif:style=Bold')
+  if (mono is None):
+    mono = _fc_match_ttf('DejaVu Sans Mono:style=Book') or _fc_match_ttf('monospace')
+
   _FONT_PATHS_CACHE = (sans, sans_bold, mono)
   return _FONT_PATHS_CACHE
 
@@ -548,7 +656,8 @@ def make_phase_lut(texture, lut=None):
 
 # Color stops (positions, RGB) for continuous surface coloring palettes
 def esp_palette_stops(palette, texture=None, invert=False):
-  if (palette == 'Rainbow'):
+  pal = str(palette or '').replace(u'–', '-')
+  if (pal == 'Rainbow'):
     stops = np.array([0.0, 0.25, 0.50, 0.75, 1.0], dtype=np.float64)
     cols = np.array([
       [0.88, 0.08, 0.08],
@@ -557,7 +666,16 @@ def esp_palette_stops(palette, texture=None, invert=False):
       [0.10, 0.82, 0.90],
       [0.10, 0.20, 0.88],
     ], dtype=np.float64)
-  elif (palette == 'Texture') and (texture is not None):
+  elif (pal == 'Blue-Green-Red'):
+    stops = np.array([0.0, 0.25, 0.50, 0.75, 1.0], dtype=np.float64)
+    cols = np.array([
+      [0.10, 0.20, 0.88],
+      [0.10, 0.82, 0.90],
+      [0.15, 0.80, 0.20],
+      [0.95, 0.85, 0.10],
+      [0.88, 0.08, 0.08],
+    ], dtype=np.float64)
+  elif (pal == 'Texture') and (texture is not None):
     stops = np.array([0.0, 0.5, 1.0], dtype=np.float64)
     cols = np.array([list(texture.negcolor), list(texture.zerocolor), list(texture.poscolor)], dtype=np.float64)
   else:
@@ -585,6 +703,177 @@ def fill_continuous_lut(lut, stops, cols, vmin, vmax, ts=None):
   lut.SetTableRange(float(vmin), float(vmax))
   lut.Modified()
   return lut
+
+
+SCALAR_BAR_WIDTH_PX = 19
+UNICODE_MINUS = u'\u2212'
+_UNICODE_FALLBACKS = {
+  u'\u2082': u'2',
+  u'\u03bb': u'lambda',
+  u'\u03c1': u'rho',
+  u'\u2212': u'-',
+}
+
+
+def format_scalar_bar_value(val, span=1.0):
+  """Format a scalar bar tick value in English ('.' decimal) using Unicode minus ('−')."""
+  v = float(val)
+  tol = 1e-12 * max(abs(float(span)), 1e-30)
+  if (abs(v) <= tol):
+    return u'0'
+  return u'{0:+.3g}'.format(v).replace(u'-', UNICODE_MINUS)
+
+
+def update_scalar_bar_labels(bar_lut, vmin, vmax, n_labels=5):
+  """Populate ``bar_lut`` annotations with locale-independent tick labels."""
+  if (bar_lut is None):
+    return []
+  n = max(2, int(n_labels))
+  lo = float(vmin)
+  hi = float(vmax)
+  span = hi - lo
+  bar_lut.ResetAnnotations()
+  labels = []
+  for idx in range(n):
+    if (idx == 0):
+      v = lo
+    elif (idx == (n - 1)):
+      v = hi
+    else:
+      v = lo + (float(idx) / float(n - 1)) * span
+    lbl = format_scalar_bar_value(v, span)
+    bar_lut.SetAnnotation(vtk.vtkVariant(v), lbl)
+    labels.append((v, lbl))
+  bar_lut.Modified()
+  return labels
+
+
+def _vtk_prop_supports_glyph(tprop, ch):
+  try:
+    tr = vtk.vtkTextRenderer.GetInstance()
+    if (tr is None):
+      return True
+    b_ref = [0, 0, 0, 0]
+    b_chk = [0, 0, 0, 0]
+    if (not tr.GetBoundingBox(tprop, u'AA', b_ref, 72)):
+      return True
+    if (not tr.GetBoundingBox(tprop, u'A' + ch + u'A', b_chk, 72)):
+      return False
+    return (b_chk[1] - b_chk[0]) > (b_ref[1] - b_ref[0])
+  except Exception:
+    return True
+
+
+def sanitize_vtk_text_for_prop(tprop, text):
+  s = u'{0}'.format(text if (text is not None) else u'')
+  for ch, repl in _UNICODE_FALLBACKS.items():
+    if (ch in s) and (not _vtk_prop_supports_glyph(tprop, ch)):
+      s = s.replace(ch, repl)
+  return s
+
+
+def set_scalar_bar_title(bar, title):
+  if (bar is None):
+    return
+  bar.SetTitle(sanitize_vtk_text_for_prop(bar.GetTitleTextProperty(), title))
+
+
+def make_scalar_bar_actor(bar_lut, title, bold_font=None, n_labels=5):
+  """Build a bottom-right legend bar using Python-formatted tick annotations."""
+  bar = vtk.vtkScalarBarActor()
+  bar.SetLookupTable(bar_lut)
+  bar.SetNumberOfLabels(int(n_labels))
+  bar.SetLabelFormat('%+.3g')
+  bar.SetPosition(0.898, 0.022)
+  bar.SetWidth(0.095)
+  bar.SetHeight(0.30)
+  try:
+    bar.DrawTickLabelsOff()
+    bar.DrawAnnotationsOn()
+    bar.SetTextPositionToPrecedeScalarBar()
+    bar.SetAnnotationLeaderPadding(0.0)
+    bar.SetAnnotationTextScaling(False)
+  except AttributeError:
+    pass
+  try:
+    bar.UnconstrainedFontSizeOn()
+    bar.SetMaximumWidthInPixels(SCALAR_BAR_WIDTH_PX)
+    bar.SetVerticalTitleSeparation(8)
+    bar.SetBarRatio(1.0)
+  except AttributeError:
+    pass
+  if (bold_font is None):
+    bold_font = resolve_fonts()[1]
+  tprops = [(bar.GetTitleTextProperty(), 16), (bar.GetLabelTextProperty(), 15)]
+  if hasattr(bar, 'GetAnnotationTextProperty'):
+    tprops.append((bar.GetAnnotationTextProperty(), 15))
+  for tprop, fsz in tprops:
+    if (bold_font is not None):
+      tprop.SetFontFamily(vtk.VTK_FONT_FILE)
+      tprop.SetFontFile(bold_font)
+    tprop.SetFontSize(fsz)
+    tprop.SetColor(1.0, 1.0, 1.0)
+    tprop.ItalicOff()
+    tprop.BoldOn()
+    tprop.ShadowOn()
+  set_scalar_bar_title(bar, title)
+  return bar
+
+
+def _measure_vtk_text_width(tprop, text, default_w):
+  if (not text) or (tprop is None):
+    return float(default_w)
+  try:
+    tr = vtk.vtkTextRenderer.GetInstance()
+    if (tr is not None):
+      bbox = [0, 0, 0, 0]
+      if tr.GetBoundingBox(tprop, u'{0}'.format(text), bbox, 72) and (bbox[1] >= bbox[0]):
+        return float(bbox[1] - bbox[0] + 1)
+  except Exception:
+    pass
+  return float(default_w)
+
+
+def sync_scalar_bar_position(bar, rw):
+  """Position ``bar`` near the bottom-right corner with uniform ~14 px margin."""
+  if (bar is None) or (rw is None):
+    return
+  try:
+    rw_w, rw_h = rw.GetSize()
+  except Exception:
+    return
+  if (rw_w <= 64) or (rw_h <= 64):
+    return
+  try:
+    bar_w_px = float(bar.GetMaximumWidthInPixels())
+  except AttributeError:
+    bar_w_px = float(SCALAR_BAR_WIDTH_PX)
+  scale = max(0.5, bar_w_px / float(SCALAR_BAR_WIDTH_PX))
+  eff_bar_w_px = min(float(bar.GetWidth()) * float(rw_w), bar_w_px)
+
+  max_label_w = 59.0 * scale
+  lut = bar.GetLookupTable()
+  annot_prop = bar.GetAnnotationTextProperty() if hasattr(bar, 'GetAnnotationTextProperty') else bar.GetLabelTextProperty()
+  if (lut is not None) and hasattr(lut, 'GetNumberOfAnnotatedValues'):
+    n_ann = int(lut.GetNumberOfAnnotatedValues())
+    if (n_ann > 0):
+      max_label_w = max(
+        _measure_vtk_text_width(annot_prop, lut.GetAnnotation(i), 24.0 * scale)
+        for i in range(n_ann)
+      )
+
+  title_w = _measure_vtk_text_width(bar.GetTitleTextProperty(), bar.GetTitle(), 88.0 * scale)
+  text_pad = float(bar.GetTextPad()) if hasattr(bar, 'GetTextPad') else (4.0 * scale)
+  body_right_px = eff_bar_w_px + text_pad + max_label_w
+  title_right_px = 0.5 * eff_bar_w_px + 0.5 * title_w
+  right_extent_px = max(body_right_px, title_right_px)
+  margin_x_px = 14.0 * scale
+
+  pos_x = max(0.40, (float(rw_w) - right_extent_px - margin_x_px) / float(rw_w))
+  pos_y = max(0.005, min(0.15, (14.0 * scale) / float(rw_h)))
+  cur_x, cur_y = bar.GetPosition()
+  if (abs(cur_x - pos_x) > 1e-4) or (abs(cur_y - pos_y) > 1e-4):
+    bar.SetPosition(pos_x, pos_y)
 
 
 # Molecule actors: (atoms+bonds actor, actor for centers without basis, inter-cell bond mappers)
@@ -817,14 +1106,13 @@ def build_dipole_actor(dipole_info, scale=3.0, color=None):
   return actor
 
 
-
 class IsosurfacePipeline(object):
   """Isosurface of an image (in grid coordinates) transformed to world coordinates,
   with positive and negative parts split for correct normals, complex phase
   computation, and the nodal (zero) surface.
   """
 
-  def __init__(self, image, transform):
+  def __init__(self, image, transform, invert_normals=False):
     c = make_image_contour_filter()
     c.SetInputData(image)
     self.contour = c
@@ -833,26 +1121,40 @@ class IsosurfacePipeline(object):
     t = vtk.vtkTransformPolyDataFilter()
     t.SetTransform(transform)
     t.SetInputConnection(self.norm_filter.GetOutputPort())
-    # split positive and negative parts to get good normals
-    pos = vtk.vtkClipPolyData()
-    pos.SetInputConnection(t.GetOutputPort())
-    neg = vtk.vtkClipPolyData()
-    neg.InsideOutOn()
-    neg.SetInputConnection(t.GetOutputPort())
-    rvneg = vtk.vtkReverseSense()
-    rvneg.SetInputConnection(neg.GetOutputPort())
-    rvneg.ReverseCellsOn()
-    rvneg.ReverseNormalsOn()
-    fix_normals = vtkRenameArrayFilter()
-    fix_normals.SetInputConnection(rvneg.GetOutputPort())
-    fix_normals.SetIndex(1)
-    fix_normals.SetName('Normals')
-    tot = vtk.vtkAppendPolyData()
-    tot.AddInputConnection(pos.GetOutputPort())
-    tot.AddInputConnection(fix_normals.GetOutputPort())
-    rv = vtk.vtkReverseSense()
-    rv.SetInputConnection(tot.GetOutputPort())
-    rv.SetReverseCells(transform.GetMatrix().Determinant() < 0)
+    det_neg = (transform.GetMatrix().Determinant() < 0)
+    if invert_normals:
+      rv_inv = vtk.vtkReverseSense()
+      rv_inv.SetInputConnection(t.GetOutputPort())
+      rv_inv.ReverseCellsOn()
+      rv_inv.ReverseNormalsOn()
+      fix_inv = vtkRenameArrayFilter()
+      fix_inv.SetInputConnection(rv_inv.GetOutputPort())
+      fix_inv.SetIndex(1)
+      fix_inv.SetName('Normals')
+      rv = vtk.vtkReverseSense()
+      rv.SetInputConnection(fix_inv.GetOutputPort())
+      rv.SetReverseCells(det_neg)
+    else:
+      # split positive and negative parts to get good normals
+      pos = vtk.vtkClipPolyData()
+      pos.SetInputConnection(t.GetOutputPort())
+      neg = vtk.vtkClipPolyData()
+      neg.InsideOutOn()
+      neg.SetInputConnection(t.GetOutputPort())
+      rvneg = vtk.vtkReverseSense()
+      rvneg.SetInputConnection(neg.GetOutputPort())
+      rvneg.ReverseCellsOn()
+      rvneg.ReverseNormalsOn()
+      fix_normals = vtkRenameArrayFilter()
+      fix_normals.SetInputConnection(rvneg.GetOutputPort())
+      fix_normals.SetIndex(1)
+      fix_normals.SetName('Normals')
+      tot = vtk.vtkAppendPolyData()
+      tot.AddInputConnection(pos.GetOutputPort())
+      tot.AddInputConnection(fix_normals.GetOutputPort())
+      rv = vtk.vtkReverseSense()
+      rv.SetInputConnection(tot.GetOutputPort())
+      rv.SetReverseCells(det_neg)
     self.phase_filter = vtkComplexPhaseFilter()
     self.phase_filter.SetInputConnection(rv.GetOutputPort())
     self.output_port = self.phase_filter.GetOutputPort()
@@ -1077,7 +1379,7 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
                  camera=None, molecule=None, names=None, box=None, nodes=None, opacity=None, color_by=None,
                  color_range=None, palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1),
                  pbc=(False, False, False), lattice=None, unique_shape=None, orb_type='?', panel=None,
-                 has_basis=None, dipole=None):
+                 has_basis=None, dipole=None, invert_normals=False):
   """Render an isosurface of `values` (3D array on `grid`) with the molecule to a PNG file.
 
   See :func:`pegamoid.api.render_png` for the meaning of the parameters.
@@ -1124,7 +1426,7 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
   ren.SetBackground(*app.background(orb_type))
   ren.SetUseFXAA(bool(app.antialias))
 
-  pipe = IsosurfacePipeline(img, tr)
+  pipe = IsosurfacePipeline(img, tr, invert_normals=bool(invert_normals))
   pipe.configure_periodic(img, pbc, unique_shape)
   if (not signed) or (comp == 'abs_phase'):
     vals = [isovalue]
@@ -1158,12 +1460,15 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
 
   bar = None
   if (color_by is not None):
-    cvals, cgrid, cpbc = color_by
     pipe.phase_filter.Update()
     poly = vtk.vtkPolyData()
     poly.DeepCopy(pipe.phase_filter.GetOutput())
     pts = numpy_support.vtk_to_numpy(poly.GetPoints().GetData()) if (poly.GetNumberOfPoints() > 0) else np.zeros((0, 3))
-    esp = interpolate_volume(cvals, cgrid, pts, pbc=cpbc)
+    if callable(color_by):
+      esp = np.asarray(color_by(pts), dtype=np.float64)
+    else:
+      cvals, cgrid, cpbc = color_by
+      esp = interpolate_volume(cvals, cgrid, pts, pbc=cpbc)
     arr = numpy_support.numpy_to_vtk(np.ascontiguousarray(esp), deep=1, array_type=vtk.VTK_DOUBLE)
     arr.SetName('ESP')
     poly.GetPointData().AddArray(arr)

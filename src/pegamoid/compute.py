@@ -4762,6 +4762,313 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
   return (elf_out, lol_out)
 
 
+_RDG_COEFF = 1.0 / (2.0 * ((3.0 * (math.pi ** 2)) ** (1.0 / 3.0)))
+_NCI_SENTINEL = 100.0
+_TWO_PI_OVER_3 = 2.0 * math.pi / 3.0
+
+
+def nci_from_rho_grad(rho, grad_norm, rho_cutoff=0.05):
+  rho_arr = np.asarray(rho, dtype=np.float64)
+  gn_arr = np.asarray(grad_norm, dtype=np.float64)
+  out = np.full(rho_arr.shape, _NCI_SENTINEL, dtype=np.float64)
+  mask = (rho_arr > 1e-12)
+  if (rho_cutoff is not None) and (float(rho_cutoff) > 0.0):
+    mask = mask & (rho_arr <= float(rho_cutoff))
+  if np.any(mask):
+    out[mask] = np.minimum(_NCI_SENTINEL, _RDG_COEFF * gn_arr[mask] / np.power(rho_arr[mask], 4.0 / 3.0))
+  return out
+
+
+def iri_from_rho_grad(rho, grad_norm, a=1.1):
+  rho_arr = np.asarray(rho, dtype=np.float64)
+  gn_arr = np.asarray(grad_norm, dtype=np.float64)
+  out = np.full(rho_arr.shape, _NCI_SENTINEL, dtype=np.float64)
+  mask = (rho_arr > 1e-12)
+  if np.any(mask):
+    out[mask] = np.minimum(_NCI_SENTINEL, gn_arr[mask] / np.power(rho_arr[mask], float(a)))
+  return out
+
+
+def hessian_middle_eigenvalue_packed(hxx, hxy, hxz, hyy, hyz, hzz):
+  hxx = np.asarray(hxx, dtype=np.float64)
+  hxy = np.asarray(hxy, dtype=np.float64)
+  hxz = np.asarray(hxz, dtype=np.float64)
+  hyy = np.asarray(hyy, dtype=np.float64)
+  hyz = np.asarray(hyz, dtype=np.float64)
+  hzz = np.asarray(hzz, dtype=np.float64)
+  p1 = hxy * hxy + hxz * hxz + hyz * hyz
+  q = (hxx + hyy + hzz) * (1.0 / 3.0)
+  dxx = hxx - q
+  dyy = hyy - q
+  dzz = hzz - q
+  p2 = dxx * dxx + dyy * dyy + dzz * dzz + 2.0 * p1
+  p = np.sqrt(np.maximum(p2 * (1.0 / 6.0), 0.0))
+  lam2 = np.array(q, dtype=np.float64, copy=True)
+  nz = (p > 1e-30 * np.maximum(1.0, np.abs(q)))
+  if np.any(nz):
+    inv_p = 1.0 / p[nz]
+    bxx = dxx[nz] * inv_p
+    byy = dyy[nz] * inv_p
+    bzz = dzz[nz] * inv_p
+    bxy = hxy[nz] * inv_p
+    bxz = hxz[nz] * inv_p
+    byz = hyz[nz] * inv_p
+    det_b = (
+      bxx * (byy * bzz - byz * byz)
+      - bxy * (bxy * bzz - byz * bxz)
+      + bxz * (bxy * byz - byy * bxz)
+    )
+    r = np.clip(0.5 * det_b, -1.0, 1.0)
+    phi = np.arccos(r) * (1.0 / 3.0)
+    lam2[nz] = q[nz] + 2.0 * p[nz] * np.cos(phi - _TWO_PI_OVER_3)
+  return lam2
+
+
+def hessian_middle_eigenvalue(hess):
+  h = np.asarray(hess, dtype=np.float64)
+  return hessian_middle_eigenvalue_packed(
+    h[..., 0, 0], h[..., 0, 1], h[..., 0, 2],
+    h[..., 1, 1], h[..., 1, 2], h[..., 2, 2],
+  )
+
+
+def sign_lambda2_rho_from_packed(rho, hxx, hxy, hxz, hyy, hyz, hzz):
+  rho_pos = np.maximum(np.asarray(rho, dtype=np.float64), 0.0)
+  out = np.zeros_like(rho_pos)
+  m = (rho_pos > 1e-12)
+  if np.any(m):
+    lam2 = hessian_middle_eigenvalue_packed(
+      np.asarray(hxx)[m], np.asarray(hxy)[m], np.asarray(hxz)[m],
+      np.asarray(hyy)[m], np.asarray(hyz)[m], np.asarray(hzz)[m],
+    )
+    out[m] = np.where(lam2 < 0.0, -rho_pos[m], np.where(lam2 > 0.0, rho_pos[m], 0.0))
+  return out
+
+
+def sign_lambda2_rho_from_hess(rho, hess):
+  h = np.asarray(hess, dtype=np.float64)
+  return sign_lambda2_rho_from_packed(
+    rho,
+    h[..., 0, 0], h[..., 0, 1], h[..., 0, 2],
+    h[..., 1, 1], h[..., 1, 2], h[..., 2, 2],
+  )
+
+
+def _contract_rho_grad_norm_slice(ao_act, coeffs_nz, occups):
+  slen = ao_act.shape[2]
+  if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
+    z = np.zeros(slen, dtype=np.float64)
+    return (z, z.copy())
+  nmo = coeffs_nz.shape[0]
+  nnz = coeffs_nz.shape[1]
+  ao_2d = np.ascontiguousarray(np.swapaxes(ao_act, 0, 1)).reshape(nnz, 4 * slen)
+  M = np.dot(coeffs_nz, ao_2d).reshape(nmo, 4, slen)
+  m0, mx, my, mz = M[:, 0, :], M[:, 1, :], M[:, 2, :], M[:, 3, :]
+  w2 = 2.0 * occups
+  rho_s = np.dot(occups, m0 * m0)
+  gx_s = np.dot(w2, m0 * mx)
+  gy_s = np.dot(w2, m0 * my)
+  gz_s = np.dot(w2, m0 * mz)
+  gn_s = np.sqrt(gx_s * gx_s + gy_s * gy_s + gz_s * gz_s)
+  return (rho_s, gn_s)
+
+
+def eval_qtaim_rho_and_grad_norm(orb, pts, occups, active_bf, active_idx, coeffs_nz,
+                                 callback=None, interrupt=False):
+  pts_2d = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
+  npts = pts_2d.shape[0]
+  rho_out = np.zeros(npts, dtype=np.float64)
+  gn_out = np.zeros(npts, dtype=np.float64)
+  if (npts == 0):
+    return (rho_out, gn_out)
+  occups = np.asarray(occups, dtype=np.float64)
+  if (occups.size == 0) or (active_idx.size == 0):
+    return (rho_out, gn_out)
+
+  cb = get_compiled_basis(orb)
+  nbas = cb.nbas
+  nmo = coeffs_nz.shape[0]
+  nnz = int(active_idx.size)
+
+  backend, _ = ensure_backend_ready(orb, callback=callback)
+  threads = _config['threads']
+  has_numba = _probe_numba()['available']
+  gpu_min_pts = max(1024, min(8192, (8192 * 96) // max(1, nnz))) if has_numba else max(512, min(2048, (2048 * 96) // max(1, nnz)))
+
+  x_flat = np.ascontiguousarray(pts_2d[:, 0], dtype=np.float64)
+  y_flat = np.ascontiguousarray(pts_2d[:, 1], dtype=np.float64)
+  z_flat = np.ascontiguousarray(pts_2d[:, 2], dtype=np.float64)
+
+  if ((backend in ('cupy', 'torch')) and (npts >= gpu_min_pts)):
+    gpu = _GPUAdapter(backend)
+    c_g = gpu.asarray(coeffs_nz, 'float64')
+    w_g = gpu.asarray(occups, 'float64')[:, None]
+    w2_g = 2.0 * w_g
+    eff_rows = max(1, nnz) if (backend == 'cupy') else max(1, nbas)
+    chunk_pts = max(4096, min(npts, (160 * (2 ** 20)) // max(1, (4 * eff_rows + 4 * nmo) * 8)))
+    starts = list(range(0, npts, chunk_pts))
+    for ci, p0 in enumerate(starts):
+      if bool(interrupt):
+        break
+      p1 = min(p0 + chunk_pts, npts)
+      blen = p1 - p0
+      if (callback is not None):
+        callback('Computing NCI/IRI (GPU): {0}/{1} ...'.format(ci + 1, len(starts)))
+      xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
+      ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
+      zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
+      ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, 1)
+      ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 4 * blen))
+      M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, 4, blen))
+      m0, mx, my, mz = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :]
+      wm0 = w2_g * m0
+      r_g = (w_g * m0 * m0).sum(axis=0)
+      gx_g = (wm0 * mx).sum(axis=0)
+      gy_g = (wm0 * my).sum(axis=0)
+      gz_g = (wm0 * mz).sum(axis=0)
+      gn2_g = gx_g * gx_g + gy_g * gy_g + gz_g * gz_g
+      packed = gpu.to_numpy(gpu.stack([r_g, gn2_g], axis=0))
+      rho_out[p0:p1] = packed[0]
+      gn_out[p0:p1] = np.sqrt(np.maximum(packed[1], 0.0))
+    return (rho_out, gn_out)
+
+  chunk = 32768
+  nchunks = max(1, (npts + chunk - 1) // chunk)
+  single_c_max = max(512, min(4096, (4096 * 128) // max(1, nnz)))
+  for ci, start in enumerate(range(0, npts, chunk), 1):
+    if bool(interrupt):
+      break
+    if (callback is not None):
+      callback('Computing NCI/IRI: {0}/{1} ...'.format(ci, nchunks))
+    end = min(npts, start + chunk)
+    slen = end - start
+    ao = eval_ao(orb, x_flat[start:end], y_flat[start:end], z_flat[start:end], active_bf, cache=None, der=1, interrupt=interrupt)
+    if (ao is None):
+      break
+    ao_act = ao if (nnz == ao.shape[1]) else ao[:, active_idx, :]
+    if ((slen <= single_c_max) or (threads <= 1)):
+      with _limit_blas_threads(1):
+        rho_out[start:end], gn_out[start:end] = _contract_rho_grad_norm_slice(ao_act, coeffs_nz, occups)
+    else:
+      c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
+      def _c_fn(s0, s1, _st=start, _ao=ao_act):
+        rho_out[_st + s0:_st + s1], gn_out[_st + s0:_st + s1] = _contract_rho_grad_norm_slice(
+          _ao[:, :, s0:s1], coeffs_nz, occups
+        )
+      _run_numpy_slices(slen, threads, _c_fn, interrupt=interrupt, blk=c_blk)
+  return (rho_out, gn_out)
+
+
+def _contract_sign_lambda2_rho_slice(ao_act, coeffs_nz, occups):
+  slen = ao_act.shape[2]
+  if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
+    return np.zeros(slen, dtype=np.float64)
+  nmo = coeffs_nz.shape[0]
+  nnz = coeffs_nz.shape[1]
+  ao_2d = np.ascontiguousarray(np.swapaxes(ao_act, 0, 1)).reshape(nnz, 10 * slen)
+  M = np.dot(coeffs_nz, ao_2d).reshape(nmo, 10, slen)
+  m0, mx, my, mz = M[:, 0, :], M[:, 1, :], M[:, 2, :], M[:, 3, :]
+  mxx, mxy, mxz = M[:, 4, :], M[:, 5, :], M[:, 6, :]
+  myy, myz, mzz = M[:, 7, :], M[:, 8, :], M[:, 9, :]
+  w2 = 2.0 * occups
+  rho_s = np.dot(occups, m0 * m0)
+  hxx = np.dot(w2, mx * mx + m0 * mxx)
+  hxy = np.dot(w2, mx * my + m0 * mxy)
+  hxz = np.dot(w2, mx * mz + m0 * mxz)
+  hyy = np.dot(w2, my * my + m0 * myy)
+  hyz = np.dot(w2, my * mz + m0 * myz)
+  hzz = np.dot(w2, mz * mz + m0 * mzz)
+  return sign_lambda2_rho_from_packed(rho_s, hxx, hxy, hxz, hyy, hyz, hzz)
+
+
+def eval_qtaim_sign_lambda2_rho(orb, pts, occups, active_bf, active_idx, coeffs_nz,
+                                callback=None, interrupt=False):
+  pts_2d = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
+  npts = pts_2d.shape[0]
+  out = np.zeros(npts, dtype=np.float64)
+  if (npts == 0):
+    return out
+  occups = np.asarray(occups, dtype=np.float64)
+  if (occups.size == 0) or (active_idx.size == 0):
+    return out
+
+  cb = get_compiled_basis(orb)
+  nbas = cb.nbas
+  nmo = coeffs_nz.shape[0]
+  nnz = int(active_idx.size)
+
+  backend, _ = ensure_backend_ready(orb, callback=callback)
+  threads = _config['threads']
+  has_numba = _probe_numba()['available']
+  gpu_min_pts = max(1024, min(16384, (16384 * 96) // max(1, nnz))) if has_numba else max(512, min(4096, (4096 * 96) // max(1, nnz)))
+
+  x_flat = np.ascontiguousarray(pts_2d[:, 0], dtype=np.float64)
+  y_flat = np.ascontiguousarray(pts_2d[:, 1], dtype=np.float64)
+  z_flat = np.ascontiguousarray(pts_2d[:, 2], dtype=np.float64)
+
+  if ((backend in ('cupy', 'torch')) and (npts >= gpu_min_pts)):
+    gpu = _GPUAdapter(backend)
+    c_g = gpu.asarray(coeffs_nz, 'float64')
+    w_g = gpu.asarray(occups, 'float64')[:, None]
+    w2_g = 2.0 * w_g
+    eff_rows = max(1, nnz) if (backend == 'cupy') else max(1, nbas)
+    chunk_pts = max(4096, min(npts, (128 * (2 ** 20)) // max(1, (10 * eff_rows + 10 * nmo) * 8)))
+    starts = list(range(0, npts, chunk_pts))
+    for ci, p0 in enumerate(starts):
+      if bool(interrupt):
+        break
+      p1 = min(p0 + chunk_pts, npts)
+      blen = p1 - p0
+      if (callback is not None):
+        callback('Computing sign(λ₂)ρ (GPU): {0}/{1} ...'.format(ci + 1, len(starts)))
+      xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
+      ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
+      zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
+      ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, 3)
+      ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 10 * blen))
+      M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, 10, blen))
+      m0, mx, my, mz = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :]
+      mxx, mxy, mxz = M_g[:, 4, :], M_g[:, 5, :], M_g[:, 6, :]
+      myy, myz, mzz = M_g[:, 7, :], M_g[:, 8, :], M_g[:, 9, :]
+      wm0 = w2_g * m0
+      r_g = (w_g * m0 * m0).sum(axis=0)
+      hxx_g = (w2_g * mx * mx + wm0 * mxx).sum(axis=0)
+      hxy_g = (w2_g * mx * my + wm0 * mxy).sum(axis=0)
+      hxz_g = (w2_g * mx * mz + wm0 * mxz).sum(axis=0)
+      hyy_g = (w2_g * my * my + wm0 * myy).sum(axis=0)
+      hyz_g = (w2_g * my * mz + wm0 * myz).sum(axis=0)
+      hzz_g = (w2_g * mz * mz + wm0 * mzz).sum(axis=0)
+      packed = gpu.to_numpy(gpu.stack([r_g, hxx_g, hxy_g, hxz_g, hyy_g, hyz_g, hzz_g], axis=0))
+      out[p0:p1] = sign_lambda2_rho_from_packed(
+        packed[0], packed[1], packed[2], packed[3], packed[4], packed[5], packed[6]
+      )
+    return out
+
+  chunk = 16384
+  nchunks = max(1, (npts + chunk - 1) // chunk)
+  single_c_max = max(512, min(4096, (4096 * 128) // max(1, nnz)))
+  for ci, start in enumerate(range(0, npts, chunk), 1):
+    if bool(interrupt):
+      break
+    if (callback is not None):
+      callback('Computing sign(λ₂)ρ: {0}/{1} ...'.format(ci, nchunks))
+    end = min(npts, start + chunk)
+    slen = end - start
+    ao = eval_ao(orb, x_flat[start:end], y_flat[start:end], z_flat[start:end], active_bf, cache=None, der=3, interrupt=interrupt)
+    if (ao is None):
+      break
+    ao_act = ao if (nnz == ao.shape[1]) else ao[:, active_idx, :]
+    if ((slen <= single_c_max) or (threads <= 1)):
+      with _limit_blas_threads(1):
+        out[start:end] = _contract_sign_lambda2_rho_slice(ao_act, coeffs_nz, occups)
+    else:
+      c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
+      def _c_fn(s0, s1, _st=start, _ao=ao_act):
+        out[_st + s0:_st + s1] = _contract_sign_lambda2_rho_slice(_ao[:, :, s0:s1], coeffs_nz, occups)
+      _run_numpy_slices(slen, threads, _c_fn, interrupt=interrupt, blk=c_blk)
+  return out
+
+
 # ==============================================================================
 # 5. Electrostatic Potential (McMurchie–Davidson Analytical & 3D FFT Grid)
 # ==============================================================================

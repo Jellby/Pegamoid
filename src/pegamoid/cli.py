@@ -20,7 +20,17 @@ _DENSITY_SPECS = {
   'conditional_hole': 'conditional_hole', 'conditional-hole': 'conditional_hole',
   'conditional_particle': 'conditional_particle', 'conditional-particle': 'conditional_particle',
 }
-_FIELD_SPECS = ('esp', 'laplacian', 'elf', 'lol')
+_FIELD_SPECS = {
+  'esp': 'esp',
+  'laplacian': 'laplacian',
+  'elf': 'elf',
+  'lol': 'lol',
+  'nci': 'nci',
+  'rdg': 'nci',
+  'iri': 'iri',
+  'sign_lambda2_rho': 'sign_lambda2_rho',
+  'sign-lambda2-rho': 'sign_lambda2_rho',
+}
 
 
 # Whether the command line asks for headless operation
@@ -64,8 +74,11 @@ def build_parser():
   sel.add_argument('--orbital', metavar='SPEC', default=None,
                    help='what to compute: orbital index, range "10-15", list "3,7", homo, lumo, homo-1, lumo+2, '
                         'or one of: density, unpaired, spin, difference, attachment, detachment, transition, hole, '
-                        'particle, unrelaxed, conditional-hole, conditional-particle, esp, laplacian, elf, lol '
+                        'particle, unrelaxed, conditional-hole, conditional-particle, esp, laplacian, elf, lol, '
+                        'nci (or rdg), iri, sign-lambda2-rho '
                         '(default: HOMO, or the first volume of grid files)')
+  sel.add_argument('--nci-cutoff', type=float, default=0.05, metavar='RHO',
+                   help='high-density cutoff in a.u. for nci/rdg (default: 0.05; <= 0 disables cutoff)')
   sel.add_argument('--atoms', metavar='ATOMS', default=None,
                    help='reference atoms for conditional-hole / conditional-particle densities, '
                         'e.g. "1-4,7", "C1,O2" or "C"')
@@ -87,7 +100,8 @@ def build_parser():
                    help='fractional shift of the periodic unit cell along a,b,c')
 
   ren = p.add_argument_group('rendering')
-  ren.add_argument('--isovalue', type=float, default=0.05, metavar='V', help='isosurface value (default: 0.05)')
+  ren.add_argument('--isovalue', type=float, default=None, metavar='V',
+                   help='isosurface value (default: 0.5 for nci, 1.0 for iri, 0.05 otherwise)')
   ren.add_argument('--sign', choices=('both', '+', '-'), default='both', help='surfaces to draw for signed volumes')
   ren.add_argument('--opacity', type=float, metavar='O', help='surface opacity (0-1)')
   ren.add_argument('--size', metavar='WxH', type=lambda t: [int(v) for v in _floats(t, 2, 'size')], default=[800, 600],
@@ -109,9 +123,12 @@ def build_parser():
   ren.add_argument('--box-outline', action='store_true', default=None, help='show the grid box')
   ren.add_argument('--nodes', action='store_true', default=None, help='show the nodal surface')
   ren.add_argument('--panel', action='store_true', help='show the description panel')
-  ren.add_argument('--color-by', metavar='esp|FILE', help='color the surface by the ESP or by a grid file')
+  ren.add_argument('--color-by', metavar='esp|sign-lambda2-rho|none|FILE',
+                   help='color the surface by esp, sign-lambda2-rho, none (flat color), or a grid file '
+                        '(nci and iri are colored by sign-lambda2-rho by default)')
   ren.add_argument('--color-range', metavar='MIN,MAX', type=lambda t: _floats(t, 2, 'color range'), help='range for --color-by')
-  ren.add_argument('--palette', choices=('Red-White-Blue', 'Rainbow', 'Texture'), default='Red-White-Blue', help='palette for --color-by')
+  ren.add_argument('--palette', choices=('Red-White-Blue', 'Blue-Green-Red', 'Rainbow', 'Texture'), default=None,
+                   help='palette for surface coloring (default: Blue-Green-Red for nci/iri/sign-lambda2-rho, Red-White-Blue otherwise)')
   ren.add_argument('--cells', metavar='A,B,C', type=lambda t: [int(v) for v in _floats(t, 3, 'cells')], default=[1, 1, 1],
                    help='number of periodic cells to draw')
 
@@ -140,7 +157,7 @@ def expand_spec(session, spec):
     if (part in _DENSITY_SPECS):
       items.append(('density', _DENSITY_SPECS[part]))
     elif (part in _FIELD_SPECS):
-      items.append(('field', part))
+      items.append(('field', _FIELD_SPECS[part]))
     elif ('-' in part) and (not part.startswith(('homo', 'lumo', '-'))):
       a, b = part.split('-', 1)
       lo, hi = int(a), int(b)
@@ -150,7 +167,7 @@ def expand_spec(session, spec):
   return items
 
 
-def _compute(session, item, grid, atoms=None):
+def _compute(session, item, grid, atoms=None, nci_cutoff=0.05):
   kind, what = item
   if (kind == 'orbital'):
     return session.orbital(what, grid)
@@ -161,6 +178,9 @@ def _compute(session, item, grid, atoms=None):
         raise pg.PegamoidError('--atoms is required for {0}'.format(what.replace('_', '-')))
       return session.density(grid, kind=what, atoms=atoms)
     return session.density(grid, kind=what)
+  if (what == 'nci'):
+    cut = float(nci_cutoff) if ((nci_cutoff is not None) and (float(nci_cutoff) > 0.0)) else None
+    return session.nci(grid, rho_cutoff=cut)
   return getattr(session, what)(grid)
 
 
@@ -252,7 +272,7 @@ def print_listing(session, out=None, filter_spec=None, dipole_mode=None):
       o.index, o.sym, o.energy, o.occupation, o.type, low_s, cplx, mark), file=out)
 
 
-_SIGNED_VALUE_OPTS = frozenset(('--camera', '--cell-shift', '--color-range', '--rotate', '--view'))
+_SIGNED_VALUE_OPTS = frozenset(('--camera', '--cell-shift', '--color-range', '--nci-cutoff', '--rotate', '--view'))
 _DIPOLE_CLI_MODES = frozenset(('auto', 'file', 'computed', 'none'))
 
 
@@ -331,14 +351,23 @@ def run(argv=None):
       log('Grid: {0} points'.format('x'.join(str(n) for n in grid.shape)))
     multi = (len(items) > 1)
     color = None
-    if args.color_by and (args.color_by.lower() == 'esp'):
-      log('Computing ESP for surface coloring...')
-      color = session.esp(grid)
-    elif args.color_by:
-      color = args.color_by
+    eff_palette = args.palette
+    if args.color_by:
+      cb_low = args.color_by.strip().lower()
+      if (cb_low == 'esp'):
+        log('Computing ESP for surface coloring...')
+        color = session.esp(grid)
+      elif (cb_low in ('sign-lambda2-rho', 'sign_lambda2_rho')):
+        color = session._field().evaluate_sign_lambda2_rho
+        if (eff_palette is None):
+          eff_palette = 'Blue-Green-Red'
+      elif (cb_low == 'none'):
+        color = 'none'
+      else:
+        color = args.color_by
     for item in items:
       log('Computing {0} {1}...'.format(*item))
-      vol = _compute(session, item, grid, atoms=args.atoms)
+      vol = _compute(session, item, grid, atoms=args.atoms, nci_cutoff=args.nci_cutoff)
       if args.cube:
         fn = _fmt_name(args.cube, session, item, vol, multi)
         vol.write_cube(fn, component=args.component)
@@ -349,8 +378,9 @@ def run(argv=None):
           fn, isovalue=args.isovalue, sign=args.sign, component=args.component, size=args.size,
           transparent=args.transparent, view=args.view, rotate=args.rotate, zoom=args.zoom,
           camera=cam_parsed, molecule=args.molecule, names=args.names, box=args.box_outline,
-          nodes=args.nodes, dipole=args.dipole, opacity=args.opacity, color_by=color, color_range=args.color_range,
-          palette=args.palette, cells=args.cells, panel=args.panel, use_settings=use_settings,
+          nodes=args.nodes, dipole=args.dipole, opacity=args.opacity, color_by=color,
+          color_range=args.color_range, palette=eff_palette, cells=args.cells, panel=args.panel,
+          use_settings=use_settings,
         )
         log('Wrote {0}'.format(fn))
   except (pg.PegamoidError, ValueError, FileNotFoundError, KeyError, IndexError) as e:

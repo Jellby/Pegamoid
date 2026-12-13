@@ -7,7 +7,7 @@
 
 New features:
 * Input parsers for Gaussian `.fchk`/`.fch`, PySCF `.chk` (`scf`, `mcscf`, `tddft`), TREXIO (`.trexio`/`.h5`), AIMPAC `.wfn` and AIMAll `.wfx`, ORCA `orca_2json` `.json` (plus broader Molden dialect and h-shell support), binary OpenMolcas `.grid`, unformatted Gaussian `.cube`, XCrySDen `.xsf`, and VASP (`CHGCAR`, `ELFCAR`, `LOCPOT`) files
-* Electron density analysis window (Shift+D) with QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, and LOL
+* Electron density analysis window (Shift+D) with QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, LOL, and Non-Covalent Interactions (NCI / RDG) & Interaction Region Indicator (IRI) isosurfaces colored by sign(λ₂)ρ
 * Electrostatic potential and difference ESP (as 3D isosurfaces), and continuous surface coloring of electron density isosurfaces by ESP or external grid files (`.cube`, `.grid`, `.lus`, `.xsf`, VASP)
 * Periodic cell shifting along lattice vectors (a, b, c) and multi-cell visualization (Na × Nb × Nc) for periodic grids (VASP and periodic `CRYSTAL`/`SLAB`/`POLYMER` `.xsf`), including inter-cell covalent bonds, periodic Ewald+FFT electrostatic potential and surface coloring, and periodic QTAIM density analysis
 * Complex-valued orbitals and spin-orbit wavefunctions: constant-magnitude (|ϕ|) isosurfaces colored continuously by phase, paired real/imaginary file loading (Molden, InpOrb on `.h5`, Cube/Grid), complex TREXIO, spin-orbit state/difference/transition natural orbitals from OpenMolcas `rassi.h5`, and gauge-invariant Current-ELF

@@ -363,3 +363,44 @@ def test_dipole_png_cli(tmp_path, capsys, can_render):
   ]) == 1
   assert 'No dipole moment stored in input file' in capsys.readouterr().err
 
+
+def test_nci_and_iri_cli(tmp_path, can_render):
+  ur = sample('uracil.rasscf.h5')
+  urea = sample('CHGCAR.urea')
+  fn_nci = str(tmp_path / 'nci.cube')
+  fn_rdg_raw = str(tmp_path / 'rdg_raw.cube')
+  fn_iri = str(tmp_path / 'iri.cube')
+  fn_sl2 = str(tmp_path / 'sl2.cube')
+  fn_urea_nci = str(tmp_path / 'urea_nci.cube')
+
+  assert run(['--root', '1', '--orbital', 'nci', '--points', '18', '--cube', fn_nci, '--defaults', '-q', ur]) == 0
+  assert run(['--root', '1', '--orbital', 'rdg', '--nci-cutoff', '0', '--points', '18',
+              '--cube', fn_rdg_raw, '--defaults', '-q', ur]) == 0
+  assert run(['--root', '1', '--orbital', 'iri', '--points', '18', '--cube', fn_iri, '--defaults', '-q', ur]) == 0
+  assert run(['--root', '1', '--orbital', 'sign-lambda2-rho', '--points', '18',
+              '--cube', fn_sl2, '--defaults', '-q', ur]) == 0
+  assert run(['--orbital', 'nci', '--cube', fn_urea_nci, '--defaults', '-q', urea]) == 0
+
+  v_nci = np.asarray(read_file(fn_nci).mo(0))
+  v_raw = np.asarray(read_file(fn_rdg_raw).mo(0))
+  v_iri = np.asarray(read_file(fn_iri).mo(0))
+  v_sl2 = np.asarray(read_file(fn_sl2).mo(0))
+  v_urea = np.asarray(read_file(fn_urea_nci).mo(0))
+  assert np.count_nonzero(v_raw < 0.5) > np.count_nonzero(v_nci < 0.5)
+  assert np.count_nonzero(v_iri < 1.0) > 0
+  assert float(np.min(v_sl2)) < 0.0 and float(np.max(v_sl2)) > 0.0
+  assert np.count_nonzero(v_urea < 0.5) > 500
+
+  png_bgr = str(tmp_path / 'urea_nci_bgr.png')
+  png_flat = str(tmp_path / 'urea_nci_flat.png')
+  png_dens_sl2 = str(tmp_path / 'ur_dens_sl2.png')
+  assert run(['--orbital', 'nci', '--size', '140x100', '--png', png_bgr, '--defaults', '-q', urea]) == 0
+  assert run(['--orbital', 'nci', '--color-by', 'none', '--size', '140x100', '--png', png_flat,
+              '--defaults', '-q', urea]) == 0
+  assert run(['--root', '1', '--orbital', 'density', '--color-by', 'sign-lambda2-rho',
+              '--color-range', '-0.05,0.05', '--palette', 'Blue-Green-Red',
+              '--points', '16', '--size', '140x100', '--png', png_dens_sl2, '--defaults', '-q', ur]) == 0
+  with open(png_bgr, 'rb') as f1, open(png_flat, 'rb') as f2, open(png_dens_sl2, 'rb') as f3:
+    b1, b2, b3 = f1.read(), f2.read(), f3.read()
+    assert b1.startswith(b'\x89PNG\r\n\x1a\n') and b2.startswith(b'\x89PNG\r\n\x1a\n') and b3.startswith(b'\x89PNG\r\n\x1a\n')
+    assert b1 != b2

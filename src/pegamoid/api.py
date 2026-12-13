@@ -21,6 +21,7 @@ Typical usage::
 See ``docs/API.md`` for a complete description.
 """
 
+import math
 import os
 from collections import namedtuple
 from itertools import zip_longest
@@ -927,6 +928,73 @@ class Session(object):
     field, grid, _, lol = self._elf_lol(grid)
     return self._volume(lol, grid, '1-RDM LOL', 'lol', signed=False, extra='1-RDM LOL of {0}'.format(field.label))
 
+  def nci(self, grid=None, rho_cutoff=0.05):
+    """Reduced density gradient s(r) (NCI, Johnson et al. 2010) of the selected state density.
+
+    Points with ``rho(r) > rho_cutoff`` (a.u., default ``0.05``; pass ``None`` or
+    ``<= 0`` to disable) or ``rho(r) <= 1e-12`` are set to ``100.0``. Available
+    for both basis-set wavefunctions and precomputed grid files. By default,
+    :meth:`Volume.render_png` draws the ``isovalue=0.5`` contour colored by
+    ``sign(lambda_2)*rho`` on a ``'Blue-Green-Red'`` ``(-0.05, 0.05)`` a.u. scale
+    (pass ``color_by='none'`` for a flat uniform color).
+    """
+    field = self._field()
+    grid = self._check_grid(grid)
+    pts = np.column_stack(grid.points())
+    cut = float(rho_cutoff) if ((rho_cutoff is not None) and (float(rho_cutoff) > 0.0)) else None
+    vals = field.evaluate_nci(pts, rho_cutoff=cut)
+    v = self._volume(vals, grid, 'NCI (RDG)', 'nci', signed=False, extra='NCI (RDG) of {0}'.format(field.label))
+    v.default_isovalue = 0.5
+    v.invert_normals = True
+    v._default_color_fn = field.evaluate_sign_lambda2_rho
+    v._default_color_range = (-0.05, 0.05)
+    v._default_palette = 'Blue-Green-Red'
+    return v
+
+  def iri(self, grid=None, a=1.1):
+    """Interaction Region Indicator ``IRI(r) = |grad rho(r)| / rho(r)**a`` (Lu & Chen 2021, default ``a=1.1``).
+
+    Points with ``rho(r) <= 1e-12`` are set to ``100.0``. Available for both
+    basis-set wavefunctions and precomputed grid files. By default,
+    :meth:`Volume.render_png` draws the ``isovalue=1.0`` contour colored by
+    ``sign(lambda_2)*rho`` on a ``'Blue-Green-Red'`` ``(-0.05, 0.05)`` a.u. scale
+    (pass ``color_by='none'`` for a flat uniform color).
+    """
+    try:
+      a_val = float(a)
+    except (TypeError, ValueError):
+      raise PegamoidError('Invalid IRI exponent a={0!r}'.format(a))
+    if (not math.isfinite(a_val)) or (a_val <= 0.0):
+      raise PegamoidError('IRI exponent a must be positive (got {0})'.format(a))
+    field = self._field()
+    grid = self._check_grid(grid)
+    pts = np.column_stack(grid.points())
+    vals = field.evaluate_iri(pts, a=a_val)
+    v = self._volume(vals, grid, 'IRI', 'iri', signed=False, extra='IRI of {0}'.format(field.label))
+    v.default_isovalue = 1.0
+    v.invert_normals = True
+    v._default_color_fn = field.evaluate_sign_lambda2_rho
+    v._default_color_range = (-0.05, 0.05)
+    v._default_palette = 'Blue-Green-Red'
+    return v
+
+  def sign_lambda2_rho(self, grid=None):
+    """``sign(lambda_2) * rho(r)`` (a.u.) of the selected state density.
+
+    ``lambda_1 <= lambda_2 <= lambda_3`` are the ordered eigenvalues of the
+    electron-density Hessian ``H(rho)(r)``. Negative values indicate attractive
+    interactions (hydrogen bonds, covalent bonds), near-zero values van der Waals
+    dispersion, and positive values steric repulsion or ring/cage strain.
+    """
+    field = self._field()
+    grid = self._check_grid(grid)
+    pts = np.column_stack(grid.points())
+    vals = field.evaluate_sign_lambda2_rho(pts)
+    return self._volume(
+      vals, grid, 'sign(lambda2)*rho', 'sign_lambda2_rho', signed=True,
+      extra='sign(lambda2)*rho of {0}'.format(field.label),
+    )
+
   def qtaim(self, grid=None, accuracy='Medium', paths=True):
     """QTAIM analysis of the selected state density (data only).
 
@@ -1024,6 +1092,11 @@ class Volume(object):
     self.has_basis = has_basis
     self.index = None
     self.sym = None
+    self.default_isovalue = 0.05
+    self.invert_normals = False
+    self._default_color_fn = None
+    self._default_color_range = None
+    self._default_palette = None
     self._dipole_resolver = None
 
   def __repr__(self):
@@ -1060,6 +1133,11 @@ class Volume(object):
                  native_shape=self.native_shape, has_basis=self.has_basis)
     new.index = self.index
     new.sym = self.sym
+    new.default_isovalue = self.default_isovalue
+    new.invert_normals = self.invert_normals
+    new._default_color_fn = self._default_color_fn
+    new._default_color_range = self._default_color_range
+    new._default_palette = self._default_palette
     new._dipole_resolver = self._dipole_resolver
     return new
 
@@ -1114,15 +1192,16 @@ class Volume(object):
     return render_png(self, filepath, **kwargs)
 
 
-def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', size=(800, 600),
+def render_png(volume, filepath, isovalue=None, sign='both', component='auto', size=(800, 600),
                transparent=False, view='z', rotate=None, zoom=1.0, camera=None, molecule=None, names=None,
                box=None, nodes=None, dipole=None, opacity=None, color_by=None, color_range=None,
-               palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1), panel=False,
+               palette=None, invert_palette=False, cells=(1, 1, 1), panel=False,
                appearance=None, use_settings=True):
   """Render an isosurface of a :class:`Volume` with the molecule to a PNG file (offscreen).
 
-  - ``isovalue``: absolute contour value; ``sign``: 'both', '+' or '-' (signed volumes;
-    total and unpaired densities, ELF and LOL show a single surface).
+  - ``isovalue``: absolute contour value (default ``0.5`` for NCI, ``1.0`` for
+    IRI, ``0.05`` otherwise); ``sign``: 'both', '+' or '-' (signed volumes; total
+    and unpaired densities, ELF, LOL, NCI and IRI show a single surface).
   - ``component``: for complex volumes, 'auto' (constant-|ϕ| surface colored by
     phase, or flat-colored ± surfaces when a common phase factor exists),
     'abs', 're' or 'im'.
@@ -1136,15 +1215,19 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
     show 3D dipole / transition dipole vector (``'file'``, ``'computed'``,
     ``'auto'``/``True``, ``'none'``/``False``, or a :class:`DipoleInfo`/dict);
     ``opacity``: 0-1.
-  - ``color_by``: color the surface by another :class:`Volume` (e.g. the ESP) or
-    a grid file path (first volume); ``color_range`` (min, max), default
-    symmetric automatic; ``palette``: 'Red-White-Blue', 'Rainbow' or 'Texture';
-    ``invert_palette``.
+  - ``color_by``: color the surface by another :class:`Volume` (e.g. the ESP or
+    :meth:`Session.sign_lambda2_rho`), a callable ``fn(pts)``, a grid file path
+    (first volume), or ``'none'``/``False`` for a flat uniform color (NCI and IRI
+    volumes default to ``sign(lambda_2)*rho`` on ``'Blue-Green-Red'``
+    ``(-0.05, 0.05)`` a.u.); ``color_range`` (min, max), default symmetric
+    automatic; ``palette``: 'Red-White-Blue', 'Blue-Green-Red', 'Rainbow' or
+    'Texture'; ``invert_palette``.
   - ``cells``: number of cells to show along each lattice vector (periodic grids).
   - ``panel``: show the description text panel (True) or a custom text (str).
   - ``appearance``: an :class:`Appearance` (colors, material, lights...);
     by default the GUI saved settings (``use_settings``) or the defaults.
   """
+  eff_iso = float(getattr(volume, 'default_isovalue', 0.05) if (isovalue is None) else isovalue)
   cam_parsed = None
   if (camera is not None):
     try:
@@ -1177,16 +1260,31 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
       if (resolver is not None):
         dip_dict = resolver(mode=app_d_mode, strict=False)
   cb = None
-  if (color_by is not None):
-    if isinstance(color_by, (str, bytes, os.PathLike)):
+  if (color_by is False) or (isinstance(color_by, str) and (color_by.strip().lower() == 'none')):
+    cb = None
+  elif (color_by is not None):
+    if callable(color_by):
+      cb = color_by
+    elif isinstance(color_by, (str, bytes, os.PathLike)):
       cs = load(str(color_by), use_settings=use_settings)
       if (not cs.is_grid):
         raise PegamoidError('Coloring requires a grid file')
       cv = cs.orbital(1)
+      cvals = cv.component('re').values if cv.is_complex else np.real(cv.values)
+      cb = (cvals, cv.grid, cv.pbc)
     else:
       cv = color_by
-    cvals = cv.component('re').values if cv.is_complex else np.real(cv.values)
-    cb = (cvals, cv.grid, cv.pbc)
+      cvals = cv.component('re').values if cv.is_complex else np.real(cv.values)
+      cb = (cvals, cv.grid, cv.pbc)
+  else:
+    def_cfn = getattr(volume, '_default_color_fn', None)
+    if (def_cfn is not None):
+      cb = def_cfn
+      if (color_range is None):
+        color_range = getattr(volume, '_default_color_range', (-0.05, 0.05))
+      if (palette is None):
+        palette = getattr(volume, '_default_palette', 'Blue-Green-Red')
+  eff_palette = 'Red-White-Blue' if (palette is None) else palette
   if (panel is True):
     panel_txt = volume.description.rstrip('\n')
     if (dip_dict is not None):
@@ -1198,11 +1296,12 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
   else:
     panel_txt = None
   return render_scene(
-    volume.values, volume.grid, volume.centers, str(filepath), isovalue=float(isovalue), sign=sign,
+    volume.values, volume.grid, volume.centers, str(filepath), isovalue=eff_iso, sign=sign,
     signed=volume.signed, component=component, appearance=app, size=size, transparent=transparent,
     view=view, rotate=rotate, zoom=zoom, camera=cam_parsed, molecule=molecule, names=names,
-    box=box, nodes=nodes, opacity=opacity, color_by=cb, color_range=color_range, palette=palette,
+    box=box, nodes=nodes, opacity=opacity, color_by=cb, color_range=color_range, palette=eff_palette,
     invert_palette=invert_palette, cells=cells, pbc=volume.pbc, lattice=volume.lattice,
     unique_shape=volume.unique_shape, orb_type=volume.orb_type, panel=panel_txt,
     has_basis=volume.has_basis, dipole=dip_dict,
+    invert_normals=bool(getattr(volume, 'invert_normals', False)),
   )

@@ -24,10 +24,11 @@ def main():
     os.environ['QT_QPA_PLATFORM'] = 'xcb'
 
   from pegamoid.fileio import order_cli_file_list
-  from pegamoid.importqt import QApplication, exec_qt
+  from pegamoid.importqt import QApplication, exec_qt, ensure_c_numeric_locale
   from pegamoid.pegamoid import MainWindow
 
   app = QApplication(sys.argv)
+  ensure_c_numeric_locale()
   win = MainWindow()
   cli_files = [os.path.abspath(p) for p in sys.argv[1:4] if p]
   if cli_files:

@@ -1199,3 +1199,189 @@ def test_dipole_render_png(tmp_path, can_render):
   with pytest.raises(pg.PegamoidError):
     v_sp.render_png(tmp_path / 'bad.png', size=(80, 60), dipole=True, use_settings=False)
 
+
+def test_nci_iri_and_sign_lambda2_rho(tmp_path):
+  import math
+  c_rdg = 1.0 / (2.0 * ((3.0 * (math.pi ** 2)) ** (1.0 / 3.0)))
+
+  # 1) Closed-form reference match across RASSCF, open-shell UHF, complex SO, non-periodic & periodic grids
+  for fn, sel in [
+    ('uracil.rasscf.h5', ('State', 1)),
+    ('O2.scf.h5', None),
+    ('BiO.rassi.h5', ('State (SO)', 1)),
+    ('water.grid', None),
+    ('CHGCAR.urea', None),
+  ]:
+    s = pg.load(sample(fn), use_settings=False)
+    if (sel is not None):
+      s.select(*sel)
+    g = s.grid() if s.is_grid else s.grid(points=18)
+    v_nci = s.nci(g, rho_cutoff=0.05)
+    v_nci_raw = s.nci(g, rho_cutoff=None)
+    v_iri = s.iri(g, a=1.1)
+    v_sl2 = s.sign_lambda2_rho(g)
+
+    assert (not v_nci.signed) and (v_nci.default_isovalue == 0.5) and v_nci.invert_normals
+    assert (not v_iri.signed) and (v_iri.default_isovalue == 1.0) and v_iri.invert_normals
+    assert v_sl2.signed
+
+    pts = np.column_stack(g.points())
+    rho, grad, hess, _ = s._field().evaluate(pts, need_hess=True)
+    gn = np.linalg.norm(grad, axis=1)
+    ref_raw = np.where(rho > 1e-12, np.minimum(100.0, c_rdg * gn / np.power(np.maximum(rho, 1e-30), 4.0 / 3.0)), 100.0)
+    ref_cut = np.where(rho > 0.05, 100.0, ref_raw)
+    ref_iri = np.where(rho > 1e-12, np.minimum(100.0, gn / np.power(np.maximum(rho, 1e-30), 1.1)), 100.0)
+    ev = np.linalg.eigvalsh(hess)
+    ref_sl2 = np.where(rho > 1e-12, np.sign(ev[:, 1]) * np.maximum(rho, 0.0), 0.0)
+
+    assert np.allclose(v_nci.values.ravel(order='F'), ref_cut, atol=1e-12, rtol=1e-12)
+    assert np.allclose(v_nci_raw.values.ravel(order='F'), ref_raw, atol=1e-12, rtol=1e-12)
+    assert np.allclose(v_iri.values.ravel(order='F'), ref_iri, atol=1e-12, rtol=1e-12)
+    assert np.allclose(v_sl2.values.ravel(order='F'), ref_sl2, atol=1e-12, rtol=1e-12)
+    # Unmasked RDG includes covalent-bond troughs (s < 0.5 at rho > 0.05) masked out by rho_cutoff=0.05
+    assert np.count_nonzero(v_nci_raw.values < 0.5) > np.count_nonzero(v_nci.values < 0.5)
+
+  # 2) Periodic urea crystal exhibits attractive intermolecular H-bonds (sign(lambda2)*rho < -0.02 at s < 0.5)
+  s_u = pg.load(sample('CHGCAR.urea'), use_settings=False)
+  nci_u = s_u.nci().values
+  sl2_u = s_u.sign_lambda2_rho().values
+  nci_mask = (nci_u < 0.5)
+  assert np.count_nonzero(nci_mask) > 500
+  assert float(np.min(sl2_u[nci_mask])) < -0.02
+  assert float(np.max(sl2_u[nci_mask])) > 0.005
+
+  fn_cube = tmp_path / 'urea_nci.cube'
+  s_u.nci().write_cube(fn_cube)
+  back = read_file(str(fn_cube))
+  assert list(back.raw_ngrid) == list(s_u.data.raw_ngrid)
+
+  # 3) Cross-backend consistency (numpy vs numba, and GPU if available)
+  s_bp = pg.load(sample('biphenyl.scf.trexio'), use_settings=False)
+  g_bp = s_bp.grid(points=14)
+  try:
+    pg.set_compute(backend='numpy', use_settings=False)
+    nci_np = s_bp.nci(g_bp).values
+    iri_np = s_bp.iri(g_bp, a=1.15).values
+    sl2_np = s_bp.sign_lambda2_rho(g_bp).values
+    pg.set_compute(backend='numba', use_settings=False)
+    assert np.allclose(s_bp.nci(g_bp).values, nci_np, atol=1e-12)
+    assert np.allclose(s_bp.iri(g_bp, a=1.15).values, iri_np, atol=1e-12)
+    assert np.allclose(s_bp.sign_lambda2_rho(g_bp).values, sl2_np, atol=1e-12)
+  finally:
+    pg.set_compute(backend='auto', use_settings=False)
+
+  # 4) Validation errors on invalid state / exponent
+  s_sa = pg.load(sample('uracil.rasscf.h5'), use_settings=False)
+  s_sa.select('State', 0)
+  with pytest.raises(pg.PegamoidError):
+    s_sa.nci()
+  s_sa.select('State', 1)
+  with pytest.raises(pg.PegamoidError):
+    s_sa.iri(a=0.0)
+  with pytest.raises(pg.PegamoidError):
+    s_sa.iri(a=-1.1)
+
+
+def test_nci_iri_render_png(tmp_path, can_render):
+  s = pg.load(sample('CHGCAR.urea'), use_settings=False)
+  v_nci = s.nci()
+  v_iri = s.iri()
+  p_bgr = tmp_path / 'urea_nci_bgr.png'
+  p_flat = tmp_path / 'urea_nci_flat.png'
+  p_iri = tmp_path / 'urea_iri_bgr.png'
+  v_nci.render_png(p_bgr, size=(160, 120), use_settings=False)
+  v_nci.render_png(p_flat, size=(160, 120), color_by='none', use_settings=False)
+  v_iri.render_png(p_iri, size=(160, 120), cells=(2, 1, 1), use_settings=False)
+  b_bgr = p_bgr.read_bytes()
+  b_flat = p_flat.read_bytes()
+  b_iri = p_iri.read_bytes()
+  assert b_bgr.startswith(b'\x89PNG\r\n\x1a\n')
+  assert b_flat.startswith(b'\x89PNG\r\n\x1a\n')
+  assert b_iri.startswith(b'\x89PNG\r\n\x1a\n')
+  assert b_bgr != b_flat and b_bgr != b_iri
+
+
+def test_scalar_bar_unicode_and_locale(can_render):
+  import locale
+  from pegamoid.vtk_tools import vtk, numpy_support
+  from pegamoid.render import (
+    UNICODE_MINUS, resolve_fonts, esp_palette_stops, fill_continuous_lut,
+    format_scalar_bar_value, update_scalar_bar_labels, sanitize_vtk_text_for_prop,
+    make_scalar_bar_actor, sync_scalar_bar_position, _vtk_prop_supports_glyph,
+    _measure_vtk_text_width, _offscreen_render_window,
+  )
+
+  # 1) Formatting is always English ('.' decimal) and uses Unicode minus ('−', U+2212), even under comma locales
+  prev_loc = locale.setlocale(locale.LC_NUMERIC)
+  try:
+    for cand in ('de_DE.UTF-8', 'es_ES.UTF-8', 'fr_FR.UTF-8', 'it_IT.UTF-8'):
+      try:
+        locale.setlocale(locale.LC_NUMERIC, cand)
+        break
+      except locale.Error:
+        continue
+    assert format_scalar_bar_value(-0.05, 0.1) == (UNICODE_MINUS + u'0.05')
+    assert format_scalar_bar_value(0.05, 0.1) == u'+0.05'
+    assert format_scalar_bar_value(0.0, 0.1) == u'0'
+    assert format_scalar_bar_value(-1e-18, 0.1) == u'0'
+    assert format_scalar_bar_value(-6.25e-5, 2.5e-4) == (UNICODE_MINUS + u'6.25e' + UNICODE_MINUS + u'05')
+    assert format_scalar_bar_value(6.25e-5, 2.5e-4) == (u'+6.25e' + UNICODE_MINUS + u'05')
+
+    lut = vtk.vtkLookupTable()
+    stops, cols = esp_palette_stops('Blue-Green-Red')
+    fill_continuous_lut(lut, stops, cols, -0.05, 0.05)
+    pairs = update_scalar_bar_labels(lut, -0.05, 0.05, n_labels=5)
+    strs = [lbl for _, lbl in pairs]
+    assert strs == [
+      UNICODE_MINUS + u'0.05',
+      UNICODE_MINUS + u'0.025',
+      u'0',
+      u'+0.025',
+      u'+0.05',
+    ]
+    assert all((u',' not in s) and (u'-' not in s) for s in strs)
+    assert lut.GetNumberOfAnnotatedValues() == 5
+  finally:
+    locale.setlocale(locale.LC_NUMERIC, prev_loc)
+
+  # 2) Resolved bold font supports 'λ', '₂', 'ρ', '−', '+' and gives '+' and '−' equal pixel width
+  _, bold_font, _ = resolve_fonts()
+  bar = make_scalar_bar_actor(lut, u'sign(λ₂)ρ (a.u.)', bold_font=bold_font)
+  tprop = bar.GetTitleTextProperty()
+  aprop = bar.GetAnnotationTextProperty()
+  if (bold_font is not None) and ('Droid' not in bold_font):
+    assert bar.GetTitle() == u'sign(λ₂)ρ (a.u.)'
+    for ch in (u'λ', u'₂', u'ρ', UNICODE_MINUS, u'+'):
+      assert _vtk_prop_supports_glyph(tprop, ch)
+  w_plus = _measure_vtk_text_width(aprop, u'+0.025', 0.0)
+  w_minus = _measure_vtk_text_width(aprop, UNICODE_MINUS + u'0.025', 0.0)
+  assert w_plus > 10.0 and abs(w_plus - w_minus) <= 1.0
+
+  # Built-in Latin-1 fallback degrades missing Greek/subscript glyphs cleanly instead of dropping them
+  tp_builtin = vtk.vtkTextProperty()
+  tp_builtin.SetFontFamilyToArial()
+  degraded = sanitize_vtk_text_for_prop(tp_builtin, u'sign(λ₂)ρ (a.u.)')
+  assert ('2' in degraded) and ('sign(' in degraded)
+
+  # 3) Offscreen render keeps the full legend and 'sign(λ₂)ρ (a.u.)' title inside viewport margins
+  rw_w, rw_h = (640, 480)
+  ren = vtk.vtkRenderer()
+  ren.SetBackground(0.0, 0.0, 0.0)
+  ren.AddViewProp(bar)
+  rw = _offscreen_render_window()
+  rw.SetOffScreenRendering(1)
+  rw.SetSize(rw_w, rw_h)
+  rw.AddRenderer(ren)
+  sync_scalar_bar_position(bar, rw)
+  rw.Render()
+  wti = vtk.vtkWindowToImageFilter()
+  wti.SetInput(rw)
+  wti.SetInputBufferTypeToRGB()
+  wti.ReadFrontBufferOff()
+  wti.Update()
+  arr = numpy_support.vtk_to_numpy(wti.GetOutput().GetPointData().GetScalars()).reshape(rw_h, rw_w, 3)
+  rw.Finalize()
+  ys, xs = np.where(arr.max(axis=2) > 5)
+  assert xs.size > 200
+  assert int(xs.max()) <= (rw_w - 6)
+  assert int(ys.min()) >= 5

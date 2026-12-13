@@ -6,6 +6,7 @@
 ################################################################################
 
 import enum
+import locale
 import os
 import sys
 import traceback
@@ -113,6 +114,20 @@ except ImportError:
     print(traceback.format_exc())
     print('VTK {0} does not support {1}.'.format(vtk.vtkVersion.GetVTKVersion(), QtAPI))
     sys.exit(1)
+
+
+def ensure_c_numeric_locale():
+  try:
+    locale.setlocale(locale.LC_NUMERIC, 'C')
+  except Exception:
+    pass
+  try:
+    QtCore.QLocale.setDefault(QtCore.QLocale.c())
+  except Exception:
+    pass
+
+
+ensure_c_numeric_locale()
 
 
 def exec_qt(obj, *args):

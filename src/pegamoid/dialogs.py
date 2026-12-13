@@ -230,7 +230,10 @@ class TakeScreenshot(QDialog):
     orig_box_lw = None
     orig_bar_tfs = None
     orig_bar_lfs = None
+    orig_bar_afs = None
     orig_bar_mw = None
+    orig_bar_vsep = None
+    orig_bar_tpad = None
 
     w = vtk.vtkPNGWriter()
     w.SetFileName(filename)
@@ -280,11 +283,24 @@ class TakeScreenshot(QDialog):
           orig_bar_lfs = esp_bar.GetLabelTextProperty().GetFontSize()
           esp_bar.GetTitleTextProperty().SetFontSize(max(6, int(round(orig_bar_tfs * scale))))
           esp_bar.GetLabelTextProperty().SetFontSize(max(6, int(round(orig_bar_lfs * scale))))
+          if hasattr(esp_bar, 'GetAnnotationTextProperty'):
+            orig_bar_afs = esp_bar.GetAnnotationTextProperty().GetFontSize()
+            esp_bar.GetAnnotationTextProperty().SetFontSize(max(6, int(round(orig_bar_afs * scale))))
           try:
             orig_bar_mw = esp_bar.GetMaximumWidthInPixels()
-            esp_bar.SetMaximumWidthInPixels(max(30, int(round(orig_bar_mw * scale))))
+            esp_bar.SetMaximumWidthInPixels(max(8, int(round(orig_bar_mw * scale))))
           except AttributeError:
             orig_bar_mw = None
+          try:
+            orig_bar_vsep = esp_bar.GetVerticalTitleSeparation()
+            esp_bar.SetVerticalTitleSeparation(max(2, int(round(orig_bar_vsep * scale))))
+          except AttributeError:
+            orig_bar_vsep = None
+          try:
+            orig_bar_tpad = esp_bar.GetTextPad()
+            esp_bar.SetTextPad(max(1, int(round(orig_bar_tpad * scale))))
+          except AttributeError:
+            orig_bar_tpad = None
 
       if (use_offscreen):
         renwin.SetUseOffScreenBuffers(True)
@@ -349,9 +365,21 @@ class TakeScreenshot(QDialog):
         if (esp_bar is not None):
           esp_bar.GetTitleTextProperty().SetFontSize(orig_bar_tfs)
           esp_bar.GetLabelTextProperty().SetFontSize(orig_bar_lfs)
+          if (orig_bar_afs is not None) and hasattr(esp_bar, 'GetAnnotationTextProperty'):
+            esp_bar.GetAnnotationTextProperty().SetFontSize(orig_bar_afs)
           if (orig_bar_mw is not None):
             try:
               esp_bar.SetMaximumWidthInPixels(orig_bar_mw)
+            except AttributeError:
+              pass
+          if (orig_bar_vsep is not None):
+            try:
+              esp_bar.SetVerticalTitleSeparation(orig_bar_vsep)
+            except AttributeError:
+              pass
+          if (orig_bar_tpad is not None):
+            try:
+              esp_bar.SetTextPad(orig_bar_tpad)
             except AttributeError:
               pass
       if (panel_changed):

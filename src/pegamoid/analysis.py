@@ -11,6 +11,9 @@ import numpy as np
 
 from pegamoid.compute import (
   eval_qtaim_field, eval_qtaim_rho_or_lapl, eval_qtaim_elf_and_lol,
+  eval_qtaim_rho_and_grad_norm, eval_qtaim_sign_lambda2_rho,
+  nci_from_rho_grad, iri_from_rho_grad, hessian_middle_eigenvalue,
+  sign_lambda2_rho_from_hess, _NCI_SENTINEL,
   expand_real_density_components, _probe_numba, _run_numpy_slices, _config,
 )
 from pegamoid.orbitals import is_complex_orbital, parse_density_label
@@ -2341,6 +2344,65 @@ class AnalyticalDensityField(object):
       self.orb, pts, self.spin_channels, callback=ao_cb, interrupt=interrupt
     )
 
+  def evaluate_nci_and_iri(self, pts, rho_cutoff=0.05, iri_a=1.1, return_raw_nci=False,
+                           progress_fn=None, interrupt=False):
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    npts = pts.shape[0]
+    if (self.occups.size == 0) or (npts == 0):
+      s = np.full(npts, _NCI_SENTINEL, dtype=np.float64)
+      if return_raw_nci:
+        return (s, s.copy(), s.copy(), np.zeros(npts, dtype=np.float64))
+      return (s, s.copy())
+    ao_cb = (lambda txt, **kw: _emit_progress(progress_fn, str(txt))) if (progress_fn is not None) else None
+    rho, gn = eval_qtaim_rho_and_grad_norm(
+      self.orb, pts, self.occups, self.active_bf, self.active_idx, self.coeffs_nz,
+      callback=ao_cb, interrupt=interrupt
+    )
+    nci_raw = nci_from_rho_grad(rho, gn, rho_cutoff=None)
+    if (rho_cutoff is not None) and (float(rho_cutoff) > 0.0):
+      nci = np.where(rho > float(rho_cutoff), _NCI_SENTINEL, nci_raw)
+    else:
+      nci = nci_raw.copy() if return_raw_nci else nci_raw
+    iri = iri_from_rho_grad(rho, gn, a=iri_a)
+    if return_raw_nci:
+      return (nci, iri, nci_raw, rho)
+    return (nci, iri)
+
+  def evaluate_nci(self, pts, rho_cutoff=0.05, progress_fn=None, interrupt=False):
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    npts = pts.shape[0]
+    if (self.occups.size == 0) or (npts == 0):
+      return np.full(npts, _NCI_SENTINEL, dtype=np.float64)
+    ao_cb = (lambda txt, **kw: _emit_progress(progress_fn, str(txt))) if (progress_fn is not None) else None
+    rho, gn = eval_qtaim_rho_and_grad_norm(
+      self.orb, pts, self.occups, self.active_bf, self.active_idx, self.coeffs_nz,
+      callback=ao_cb, interrupt=interrupt
+    )
+    return nci_from_rho_grad(rho, gn, rho_cutoff=rho_cutoff)
+
+  def evaluate_iri(self, pts, a=1.1, progress_fn=None, interrupt=False):
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    npts = pts.shape[0]
+    if (self.occups.size == 0) or (npts == 0):
+      return np.full(npts, _NCI_SENTINEL, dtype=np.float64)
+    ao_cb = (lambda txt, **kw: _emit_progress(progress_fn, str(txt))) if (progress_fn is not None) else None
+    rho, gn = eval_qtaim_rho_and_grad_norm(
+      self.orb, pts, self.occups, self.active_bf, self.active_idx, self.coeffs_nz,
+      callback=ao_cb, interrupt=interrupt
+    )
+    return iri_from_rho_grad(rho, gn, a=a)
+
+  def evaluate_sign_lambda2_rho(self, pts, progress_fn=None, interrupt=False):
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    npts = pts.shape[0]
+    if (self.occups.size == 0) or (npts == 0):
+      return np.zeros(npts, dtype=np.float64)
+    ao_cb = (lambda txt, **kw: _emit_progress(progress_fn, str(txt))) if (progress_fn is not None) else None
+    return eval_qtaim_sign_lambda2_rho(
+      self.orb, pts, self.occups, self.active_bf, self.active_idx, self.coeffs_nz,
+      callback=ao_cb, interrupt=interrupt
+    )
+
 
 class SplineGridDensityField(object):
 
@@ -2671,6 +2733,70 @@ class SplineGridDensityField(object):
       _, _, hess, _ = lin.evaluate(pts[start:end], need_hess=True, interrupt=bool(interrupt))
       lapl_out[start:end] = hess[:, 0, 0] + hess[:, 1, 1] + hess[:, 2, 2]
     return lapl_out
+
+  def _evaluate_rho_and_grad_norm(self, pts, progress_fn=None, interrupt=False):
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    npts = pts.shape[0]
+    rho_out = np.zeros(npts, dtype=np.float64)
+    gn_out = np.zeros(npts, dtype=np.float64)
+    if (npts == 0):
+      return (rho_out, gn_out)
+    chunk = 32768
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    for ci, start in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        break
+      _emit_progress(progress_fn, 'Computing NCI/IRI: {0}/{1} ...'.format(ci, nchunks))
+      end = min(npts, start + chunk)
+      r_c, g_c = self.evaluate(pts[start:end], need_hess=False, interrupt=bool(interrupt))
+      rho_out[start:end] = r_c
+      gn_out[start:end] = np.linalg.norm(g_c, axis=1)
+    return (rho_out, gn_out)
+
+  def evaluate_nci_and_iri(self, pts, rho_cutoff=0.05, iri_a=1.1, return_raw_nci=False,
+                           progress_fn=None, interrupt=False):
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    npts = pts.shape[0]
+    if (npts == 0):
+      s = np.full(0, _NCI_SENTINEL, dtype=np.float64)
+      if return_raw_nci:
+        return (s, s.copy(), s.copy(), np.zeros(0, dtype=np.float64))
+      return (s, s.copy())
+    rho, gn = self._evaluate_rho_and_grad_norm(pts, progress_fn=progress_fn, interrupt=interrupt)
+    nci_raw = nci_from_rho_grad(rho, gn, rho_cutoff=None)
+    if (rho_cutoff is not None) and (float(rho_cutoff) > 0.0):
+      nci = np.where(rho > float(rho_cutoff), _NCI_SENTINEL, nci_raw)
+    else:
+      nci = nci_raw.copy() if return_raw_nci else nci_raw
+    iri = iri_from_rho_grad(rho, gn, a=iri_a)
+    if return_raw_nci:
+      return (nci, iri, nci_raw, rho)
+    return (nci, iri)
+
+  def evaluate_nci(self, pts, rho_cutoff=0.05, progress_fn=None, interrupt=False):
+    rho, gn = self._evaluate_rho_and_grad_norm(pts, progress_fn=progress_fn, interrupt=interrupt)
+    return nci_from_rho_grad(rho, gn, rho_cutoff=rho_cutoff)
+
+  def evaluate_iri(self, pts, a=1.1, progress_fn=None, interrupt=False):
+    rho, gn = self._evaluate_rho_and_grad_norm(pts, progress_fn=progress_fn, interrupt=interrupt)
+    return iri_from_rho_grad(rho, gn, a=a)
+
+  def evaluate_sign_lambda2_rho(self, pts, progress_fn=None, interrupt=False):
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    npts = pts.shape[0]
+    out = np.zeros(npts, dtype=np.float64)
+    if (npts == 0):
+      return out
+    chunk = 32768
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    for ci, start in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        break
+      _emit_progress(progress_fn, 'Computing sign(λ₂)ρ: {0}/{1} ...'.format(ci, nchunks))
+      end = min(npts, start + chunk)
+      r_c, _, h_c, _ = self.evaluate(pts[start:end], need_hess=True, interrupt=bool(interrupt))
+      out[start:end] = sign_lambda2_rho_from_hess(r_c, h_c)
+    return out
 
 
 def compute_numerical_laplacian_3d(rho_3d, step_matrix, pbc=(False, False, False), unique_shape=None):

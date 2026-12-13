@@ -734,6 +734,48 @@ class vtkComplexPhaseFilter(vtk.vtkProgrammableFilter):
     out.GetPointData().AddArray(vtk_ph)
 
 
+class vtkPointScalarEvalFilter(vtk.vtkProgrammableFilter):
+  """Evaluate a Python scalar callback fn(pts_nx3) -> vals_n on the world-space
+  vertices of a vtkPolyData mesh and attach it as a PointData array (no-op when
+  disabled).
+  """
+
+  def __init__(self):
+    super().__init__()
+    self._eval_fn = None
+    self._array_name = 'SignLambda2Rho'
+    self.SetExecuteMethod(self._execute)
+
+  def set_evaluator(self, eval_fn, array_name='SignLambda2Rho'):
+    changed = (self._eval_fn is not eval_fn) or (self._array_name != str(array_name))
+    self._eval_fn = eval_fn
+    self._array_name = str(array_name)
+    if changed:
+      self.Modified()
+
+  def _execute(self):
+    inp = self.GetPolyDataInput()
+    out = self.GetPolyDataOutput()
+    if (inp is None):
+      return
+    out.ShallowCopy(inp)
+    if (self._eval_fn is None):
+      out.GetPointData().RemoveArray(self._array_name)
+      return
+    npts = inp.GetNumberOfPoints()
+    if (npts == 0):
+      vtk_sc = vtk.vtkDoubleArray()
+      vtk_sc.SetNumberOfComponents(1)
+      vtk_sc.SetName(self._array_name)
+      out.GetPointData().AddArray(vtk_sc)
+      return
+    pts = numpy_support.vtk_to_numpy(inp.GetPoints().GetData())
+    vals = _np.ascontiguousarray(self._eval_fn(pts), dtype=_np.float64)
+    vtk_sc = numpy_support.numpy_to_vtk(vals, deep=1, array_type=vtk.VTK_DOUBLE)
+    vtk_sc.SetName(self._array_name)
+    out.GetPointData().AddArray(vtk_sc)
+
+
 def _srgb_to_oklab(rgb):
   c = _np.clip(_np.asarray(rgb, dtype=_np.float64), 0.0, 1.0)
   lin = _np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)

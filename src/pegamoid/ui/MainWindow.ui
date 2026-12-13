@@ -988,6 +988,11 @@
             </item>
             <item>
              <property name="text">
+              <string>Blue–Green–Red</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
               <string>Rainbow</string>
              </property>
             </item>

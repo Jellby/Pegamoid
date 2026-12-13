@@ -12,7 +12,7 @@ import numpy as np
 # The Qt-free analysis engine lives in pegamoid.analysis (re-exported here)
 from pegamoid.analysis import *
 from pegamoid.analysis import (
-  _ANGSTROM_TO_BOHR, _config, _expand_periodic_targets, _field_pbc_info, _get_ias_merge_backends,
+  _ANGSTROM_TO_BOHR, _NCI_SENTINEL, _config, _expand_periodic_targets, _field_pbc_info, _get_ias_merge_backends,
   _get_qtaim_hot_numba_fns, _min_image_dist2_and_vec, _run_numpy_slices, _assign_points_to_attractors,
   _wrap_points_pbc, _fold_polyline_pbc, _fold_ias_surface_pbc,
 )
@@ -38,11 +38,14 @@ from pegamoid.importqt import (
 )
 from pegamoid.functions import background_color, fix_box, parse_size, qt_to_py, qt_to_bool
 from pegamoid.vtk_tools import (
-  vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper,
+  vtk, numpy_support, AOIShader, vtkRenameArrayFilter, vtkPointScalarEvalFilter, set_opacity_wrapper,
   get_input_type, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
   clone_translated_actors, set_actor_group_visibility, vtkPeriodicGradientNormalsFilter,
 )
-from pegamoid.render import format_camera, apply_camera_to_vtk
+from pegamoid.render import (
+  format_camera, apply_camera_to_vtk, esp_palette_stops, fill_continuous_lut,
+  update_scalar_bar_labels, make_scalar_bar_actor, sync_scalar_bar_position, resolve_fonts,
+)
 from pegamoid.widgets import SimpleVTK, ScrollMessageBox
 from pegamoid.dialogs import TakeScreenshot
 
@@ -393,6 +396,13 @@ _CP_BASE_RADII = {
 _DENSITY_SURF_COLOR = (0.76, 0.79, 0.84)
 _IAS_BASE_COLOR = (0.22, 0.56, 0.70)
 _BASIN_HIGHLIGHT_COLOR = (0.96, 0.68, 0.18)
+
+_SEC_LINEAR_RANGES = {
+  'elf': (0.0, 1.0),
+  'lol': (0.0, 1.0),
+  'nci': (0.05, 2.0),
+  'iri': (0.10, 3.0),
+}
 
 
 def _set_vtk_input(mapper_or_filter, data_obj):
@@ -2121,6 +2131,7 @@ class QTAIMWorker(QThread):
                need_density_grid=False, grid_points_xyz=None, grid_dims=None,
                ao_cache=None, quad_data=None,
                need_laplacian_grid=False, num_laplacian=False, need_elf_lol_grid=False,
+               need_nci_iri_grid=False, nci_rho_cutoff=0.05,
                need_cps=False, need_bond_paths=False, need_ring_paths=False,
                need_cage_paths=False, need_basins=False, merge_ias=True,
                grid_info=None, box_spec=None, parent=None):
@@ -2136,6 +2147,8 @@ class QTAIMWorker(QThread):
     self.need_laplacian_grid = need_laplacian_grid
     self.num_laplacian = bool(num_laplacian)
     self.need_elf_lol_grid = bool(need_elf_lol_grid)
+    self.need_nci_iri_grid = bool(need_nci_iri_grid)
+    self.nci_rho_cutoff = nci_rho_cutoff
     self.need_cps = need_cps
     self.need_bond_paths = need_bond_paths
     self.need_ring_paths = need_ring_paths
@@ -2232,6 +2245,21 @@ class QTAIMWorker(QThread):
           self.finished_result.emit(None, 'Interrupted.')
           return
 
+      nci_flat = None
+      iri_flat = None
+      nci_raw_flat = None
+      nci_rho_flat = None
+      if self.need_nci_iri_grid and (self.box_spec is not None):
+        pts_ni = self.grid_points_xyz if (self.grid_points_xyz is not None) else build_grid_points_from_box_spec(self.box_spec)
+        cancel_proxy = _BoolCancelProxy(self.is_interrupted)
+        nci_flat, iri_flat, nci_raw_flat, nci_rho_flat = self.field.evaluate_nci_and_iri(
+          pts_ni, rho_cutoff=self.nci_rho_cutoff, iri_a=1.1, return_raw_nci=True,
+          progress_fn=self._emit_progress_msg, interrupt=cancel_proxy
+        )
+        if self._interrupted:
+          self.finished_result.emit(None, 'Interrupted.')
+          return
+
       any_qtaim = (
         self.need_cps or self.need_bond_paths or self.need_ring_paths
         or self.need_cage_paths or self.need_basins
@@ -2281,6 +2309,10 @@ class QTAIMWorker(QThread):
         'lapl_is_num': lapl_is_num,
         'elf_flat': elf_flat,
         'lol_flat': lol_flat,
+        'nci_flat': nci_flat,
+        'iri_flat': iri_flat,
+        'nci_raw_flat': nci_raw_flat,
+        'nci_rho_flat': nci_rho_flat,
         'state': stage_res,
       }, '')
     except Exception as exc:
@@ -2402,15 +2434,23 @@ class QTAIMWindow(QMainWindow):
     self._isovalue = 0.05
     self._opacity = 0.40
 
-    # Independent secondary scalar field (Laplacian / 1-RDM ELF / LOL) isosurface properties
-    # (colors & shading synced from MainWindow.textureDock)
+    # Independent secondary scalar field (Laplacian / 1-RDM ELF / LOL / NCI / IRI) isosurface properties
+    # (colors & shading synced from MainWindow.textureDock; NCI/IRI colored by sign(lambda2)*rho BGR by default)
     self._sec_field = 'lapl'
-    self._sec_values = {'lapl': 0.5, 'elf': 0.75, 'lol': 0.55}
+    self._sec_values = {'lapl': 0.5, 'elf': 0.75, 'lol': 0.55, 'nci': 0.5, 'iri': 1.0}
     self._lapl_minval = 1e-6
     self._lapl_maxval = 100.0
     self._lapl_isovalue = 0.5
     self._lapl_opacity = 1.0
     self.num_laplacian = bool(getattr(parent, 'num_laplacian', False)) or bool(os.environ.get('PEGAMOID_NUMERICAL_LAPLACIAN', ''))
+    self._nci_color_range = (-0.05, 0.05)
+    self._nci_rho_cutoff = 0.05
+    self._nci_lut = None
+    self._nci_bar_lut = None
+    self._nci_bar = None
+    self._sec_color_filter = None
+    self._color_eval_field = None
+    self._color_eval_sig = None
 
     # VTK viewport & compatibility attributes for TakeScreenshot dialog
     self.vtkWidget = None
@@ -2450,6 +2490,14 @@ class QTAIMWindow(QMainWindow):
     self._lol_img = None
     self._lol_transform = None
     self._lol_3d = None
+    self._nci_img = None
+    self._nci_transform = None
+    self._nci_3d = None
+    self._nci_raw_3d = None
+    self._nci_rho_3d = None
+    self._iri_img = None
+    self._iri_transform = None
+    self._iri_3d = None
     self._built_sec_field_img_id = None
     self._quad_data = None
     self._box_spec = None
@@ -2564,6 +2612,9 @@ class QTAIMWindow(QMainWindow):
     self.secondaryFieldCombo.setItemData(0, 'lapl')
     self.secondaryFieldCombo.setItemData(1, 'elf')
     self.secondaryFieldCombo.setItemData(2, 'lol')
+    self.secondaryFieldCombo.setItemData(3, 'nci')
+    self.secondaryFieldCombo.setItemData(4, 'iri')
+    self.nciOptionsWidget.hide()
 
     self.laplacianSignCombo.addItem('+', (True, False))
     self.laplacianSignCombo.addItem('−', (False, True))
@@ -2594,6 +2645,10 @@ class QTAIMWindow(QMainWindow):
     self._panel_actor = value
     if (self._panel_actor is not None) and (self.ren is not None):
       self.ren.AddViewProp(self._panel_actor)
+
+  @property
+  def esp_bar(self):
+    return self._nci_bar
 
   @property
   def result(self):
@@ -2665,9 +2720,12 @@ class QTAIMWindow(QMainWindow):
     # Bottom-left text panel matching MainWindow
     p_act = vtk.vtkTextActor()
     main = self.parent()
-    if (main is not None) and (getattr(main, 'monoFont', None) is not None) and os.path.exists('/usr/share/fonts/truetype/droid/DroidSansMono.ttf'):
+    mono_font = getattr(main, 'monoFont', None) if (main is not None) else None
+    if (mono_font is None):
+      mono_font = resolve_fonts()[2]
+    if (mono_font is not None) and os.path.isfile(mono_font):
       p_act.GetTextProperty().SetFontFamily(vtk.VTK_FONT_FILE)
-      p_act.GetTextProperty().SetFontFile('/usr/share/fonts/truetype/droid/DroidSansMono.ttf')
+      p_act.GetTextProperty().SetFontFile(mono_font)
     p_act.GetTextProperty().SetFontSize(12)
     p_act.GetTextProperty().SetLineSpacing(1.2)
     p_act.GetTextProperty().SetBackgroundOpacity(0.1)
@@ -2675,6 +2733,24 @@ class QTAIMWindow(QMainWindow):
     p_act.SetWidth(300)
     p_act.SetHeight(300)
     self.panel = p_act
+
+    # Continuous Blue-Green-Red lookup table & legend bar for sign(lambda2)*rho on NCI/IRI isosurfaces
+    self._nci_lut = vtk.vtkLookupTable()
+    self._nci_lut.SetNumberOfTableValues(256)
+    self._nci_lut.SetNanColor(0.5, 0.5, 0.5, 1.0)
+    self._nci_bar_lut = vtk.vtkLookupTable()
+    self._nci_bar_lut.SetNumberOfTableValues(256)
+    self._nci_bar_lut.SetNanColor(0.5, 0.5, 0.5, 1.0)
+    self._rebuild_nci_lut()
+
+    bold_font = getattr(main, 'sansBoldFont', None) if (main is not None) else None
+    if (bold_font is None):
+      bold_font = resolve_fonts()[1]
+    self._nci_bar = make_scalar_bar_actor(self._nci_bar_lut, u'sign(λ₂)ρ (a.u.)', bold_font=bold_font)
+    rw.AddObserver(vtk.vtkCommand.StartEvent, self._sync_nci_bar_position)
+    self._sync_nci_bar_position()
+    self._nci_bar.VisibilityOff()
+    self.ren.AddViewProp(self._nci_bar)
 
     self._vtk_gl_ready = False
     self.ready = True
@@ -2820,6 +2896,10 @@ class QTAIMWindow(QMainWindow):
         self.laplacian_surface = None
         self._laplacian_clones = []
         self._lapl_lut = None
+        self._nci_lut = None
+        self._nci_bar_lut = None
+        self._nci_bar = None
+        self._sec_color_filter = None
         self._built_sec_field_img_id = None
         self.gradient = None
         self._gradient_clones = []
@@ -2878,6 +2958,7 @@ class QTAIMWindow(QMainWindow):
     self.useInMainAction.triggered.connect(self.apply_to_main_window)
     self.exportCsvAction.triggered.connect(self.export_csv)
     self.saveCubeAction.triggered.connect(self.save_cube)
+    self.saveSignLambda2CubeAction.triggered.connect(self.save_sign_lambda2_cube)
     self.screenshotAction.triggered.connect(self.show_screenshot)
     self.closeAction.triggered.connect(self.close)
     self.orthographicAction.triggered.connect(self._toggle_orthographic)
@@ -2948,6 +3029,12 @@ class QTAIMWindow(QMainWindow):
     self.laplacianOpacitySlider.valueChanged.connect(self._on_lapl_opacity_slider_changed)
     self.laplacianOpacityBox.textChanged.connect(partial(self._on_lapl_opacity_box_changed, False))
     self.laplacianOpacityBox.editingFinished.connect(partial(self._on_lapl_opacity_box_changed, True))
+    self.nciColorBox.toggled.connect(self._on_nci_color_toggled)
+    self.nciMinBox.editingFinished.connect(self._on_nci_range_edited)
+    self.nciMaxBox.editingFinished.connect(self._on_nci_range_edited)
+    self.nciLegendBox.toggled.connect(self._on_nci_legend_toggled)
+    self.nciCutoffBox.toggled.connect(self._on_nci_cutoff_toggled)
+    self.nciCutoffEdit.editingFinished.connect(self._on_nci_cutoff_edited)
 
     # Accuracy-driven Gradient stream lines controls
     self.gradientBox.toggled.connect(self._on_gradient_toggled)
@@ -3286,6 +3373,40 @@ class QTAIMWindow(QMainWindow):
           mat_l.SetElement(r, 3, float(orb.origin[r]))
         self._laplacian_transform.SetMatrix(mat_l)
 
+    if (self._nci_raw_3d is not None):
+      self._nci_raw_3d = roll_periodic_closed_volume(self._nci_raw_3d, orb.pbc, orb.unique_shape, dk)
+    if (self._nci_rho_3d is not None):
+      self._nci_rho_3d = roll_periodic_closed_volume(self._nci_rho_3d, orb.pbc, orb.unique_shape, dk)
+    if (self._nci_3d is not None):
+      self._nci_3d = roll_periodic_closed_volume(self._nci_3d, orb.pbc, orb.unique_shape, dk)
+      if (self._nci_img is not None):
+        flat_n = np.ascontiguousarray(self._nci_3d.ravel(order='F'), dtype=np.float64)
+        vtk_n = numpy_support.numpy_to_vtk(flat_n, deep=True, array_type=vtk.VTK_DOUBLE)
+        vtk_n.SetName('Values')
+        self._nci_img.GetPointData().SetScalars(vtk_n)
+        self._nci_img.Modified()
+      if (self._nci_transform is not None):
+        mat_n = vtk.vtkMatrix4x4()
+        mat_n.DeepCopy(self._nci_transform.GetMatrix())
+        for r in range(3):
+          mat_n.SetElement(r, 3, float(orb.origin[r]))
+        self._nci_transform.SetMatrix(mat_n)
+
+    if (self._iri_3d is not None):
+      self._iri_3d = roll_periodic_closed_volume(self._iri_3d, orb.pbc, orb.unique_shape, dk)
+      if (self._iri_img is not None):
+        flat_i = np.ascontiguousarray(self._iri_3d.ravel(order='F'), dtype=np.float64)
+        vtk_i = numpy_support.numpy_to_vtk(flat_i, deep=True, array_type=vtk.VTK_DOUBLE)
+        vtk_i.SetName('Values')
+        self._iri_img.GetPointData().SetScalars(vtk_i)
+        self._iri_img.Modified()
+      if (self._iri_transform is not None):
+        mat_i = vtk.vtkMatrix4x4()
+        mat_i.DeepCopy(self._iri_transform.GetMatrix())
+        for r in range(3):
+          mat_i.SetElement(r, 3, float(orb.origin[r]))
+        self._iri_transform.SetMatrix(mat_i)
+
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
     self._ias_obb_cache = None
@@ -3591,7 +3712,7 @@ class QTAIMWindow(QMainWindow):
     if render:
       self.vtk_update()
 
-  # --- Secondary Scalar Field (Laplacian / 1-RDM ELF / LOL) & Gradient Streamlines ---
+  # --- Secondary Scalar Field (Laplacian / 1-RDM ELF / LOL / NCI / IRI) & Gradient Streamlines ---
 
   def _current_secondary_field(self):
     idx = self.secondaryFieldCombo.currentIndex()
@@ -3599,6 +3720,10 @@ class QTAIMWindow(QMainWindow):
       return 'elf'
     if (idx == 2):
       return 'lol'
+    if (idx == 3):
+      return 'nci'
+    if (idx == 4):
+      return 'iri'
     return 'lapl'
 
   def _active_secondary_volume(self):
@@ -3607,6 +3732,10 @@ class QTAIMWindow(QMainWindow):
       return (self._elf_img, self._elf_transform, self._elf_3d, False)
     if (sec == 'lol'):
       return (self._lol_img, self._lol_transform, self._lol_3d, False)
+    if (sec == 'nci'):
+      return (self._nci_img, self._nci_transform, self._nci_3d, False)
+    if (sec == 'iri'):
+      return (self._iri_img, self._iri_transform, self._iri_3d, False)
     return (self._laplacian_img, self._laplacian_transform, self._laplacian_3d, self._laplacian_is_num)
 
   def _update_secondary_field_availability(self, is_analytical):
@@ -3621,8 +3750,161 @@ class QTAIMWindow(QMainWindow):
         it.setEnabled(allow_kin)
       tip = base_tip if allow_kin else (base_tip + ' — unavailable for precomputed grid files')
       self.secondaryFieldCombo.setItemData(idx, tip, Qt.ToolTipRole)
-    if (not allow_kin) and (self.secondaryFieldCombo.currentIndex() != 0):
+    for idx, tip in (
+      (3, 'Non-Covalent Interactions / Reduced Density Gradient s(r) (Johnson et al. 2010)'),
+      (4, 'Interaction Region Indicator IRI(r) = |∇ρ| / ρ^1.1 (Lu & Chen 2021)'),
+    ):
+      it = model.item(idx) if (model is not None) else None
+      if (it is not None):
+        it.setEnabled(True)
+      self.secondaryFieldCombo.setItemData(idx, tip, Qt.ToolTipRole)
+    if (not allow_kin) and (self.secondaryFieldCombo.currentIndex() in (1, 2)):
       self.secondaryFieldCombo.setCurrentIndex(0)
+
+  def _effective_nci_cutoff(self):
+    if self.nciCutoffBox.isChecked() and (self._nci_rho_cutoff > 0.0):
+      return float(self._nci_rho_cutoff)
+    return None
+
+  def _sync_nci_bar_position(self, obj=None, event=None):
+    if (self._nci_bar is None):
+      return
+    if (obj is not None) and hasattr(obj, 'GetSize'):
+      rw = obj
+    elif (getattr(self, 'vtkWidget', None) is not None):
+      rw = self.vtkWidget.GetRenderWindow()
+    else:
+      return
+    sync_scalar_bar_position(self._nci_bar, rw)
+
+  def _rebuild_nci_lut(self):
+    stops, cols = esp_palette_stops('Blue-Green-Red')
+    vmin, vmax = self._nci_color_range
+    if (not np.isfinite(vmin)) or (not np.isfinite(vmax)) or (vmax <= vmin):
+      vmin, vmax = (-0.05, 0.05)
+    if (self._nci_lut is not None):
+      fill_continuous_lut(self._nci_lut, stops, cols, vmin, vmax)
+    if (self._nci_bar_lut is not None):
+      fill_continuous_lut(self._nci_bar_lut, stops, cols, vmin, vmax)
+      update_scalar_bar_labels(self._nci_bar_lut, vmin, vmax, n_labels=5)
+
+  def _update_nci_bar_visibility(self):
+    if (self._nci_bar is None):
+      return
+    sec = self._current_secondary_field()
+    show_bar = (
+      (sec in ('nci', 'iri'))
+      and (self.laplacian_surface is not None)
+      and bool(self.laplacianBox.isChecked())
+      and bool(self.nciColorBox.isChecked())
+      and bool(self.nciLegendBox.isChecked())
+      and (self._active_secondary_volume()[0] is not None)
+    )
+    self._nci_bar.SetVisibility(bool(show_bar))
+
+  def _get_color_eval_field(self):
+    if (self._color_eval_field is None) or (self._color_eval_sig != self._density_signature):
+      self._color_eval_field = self._build_field()
+      self._color_eval_sig = self._density_signature
+    return self._color_eval_field
+
+  def _eval_sign_lambda2_at_vertices(self, pts):
+    field = self._get_color_eval_field()
+    if (field is None):
+      return np.zeros(len(pts), dtype=np.float64)
+    return field.evaluate_sign_lambda2_rho(pts)
+
+  def _apply_secondary_surface_coloring(self):
+    sec = self._current_secondary_field()
+    use_bgr = (sec in ('nci', 'iri')) and bool(self.nciColorBox.isChecked())
+    if (self.laplacian_surface is not None) and (self._sec_color_filter is not None):
+      m = self.laplacian_surface.GetMapper()
+      if use_bgr:
+        self._sec_color_filter.set_evaluator(self._eval_sign_lambda2_at_vertices, array_name='SignLambda2Rho')
+        if (self._nci_lut is not None):
+          m.SetLookupTable(self._nci_lut)
+        m.UseLookupTableScalarRangeOn()
+        m.SetScalarModeToUsePointFieldData()
+        m.SelectColorArray('SignLambda2Rho')
+        m.InterpolateScalarsBeforeMappingOn()
+        m.SetScalarVisibility(True)
+      else:
+        self._sec_color_filter.set_evaluator(None, array_name='SignLambda2Rho')
+        if (self._lapl_lut is not None):
+          m.SetLookupTable(self._lapl_lut)
+        m.UseLookupTableScalarRangeOn()
+        m.SetScalarModeToDefault()
+        m.InterpolateScalarsBeforeMappingOff()
+        m.SetScalarVisibility(True)
+    self._update_nci_bar_visibility()
+
+  def _on_nci_color_toggled(self, checked):
+    en = bool(checked)
+    self.nciRangeLabel.setEnabled(en)
+    self.nciMinBox.setEnabled(en)
+    self.nciRangeDashLabel.setEnabled(en)
+    self.nciMaxBox.setEnabled(en)
+    self.nciLegendBox.setEnabled(en)
+    self._apply_secondary_surface_coloring()
+    self.vtk_update()
+
+  def _on_nci_range_edited(self):
+    try:
+      vmin = float(self.nciMinBox.text())
+      vmax = float(self.nciMaxBox.text())
+      if np.isfinite(vmin) and np.isfinite(vmax) and (vmax > vmin):
+        self._nci_color_range = (vmin, vmax)
+        fix_box(self.nciMinBox, '{0:.4g}'.format(vmin))
+        fix_box(self.nciMaxBox, '{0:.4g}'.format(vmax))
+        self._rebuild_nci_lut()
+        self.vtk_update()
+        return
+    except Exception:
+      pass
+    fix_box(self.nciMinBox, '{0:.4g}'.format(self._nci_color_range[0]))
+    fix_box(self.nciMaxBox, '{0:.4g}'.format(self._nci_color_range[1]))
+
+  def _on_nci_legend_toggled(self, _checked):
+    self._update_nci_bar_visibility()
+    self.vtk_update()
+
+  def _apply_nci_cutoff_to_volume(self, render=True):
+    if (self._nci_raw_3d is None):
+      return
+    rho_ref = self._nci_rho_3d if (self._nci_rho_3d is not None) else self._density_rho_3d
+    cut = self._effective_nci_cutoff()
+    if (cut is not None) and (rho_ref is not None):
+      new_nci = np.where(rho_ref > cut, _NCI_SENTINEL, self._nci_raw_3d)
+    else:
+      new_nci = self._nci_raw_3d.copy()
+    self._nci_3d = new_nci
+    if (self._nci_img is not None):
+      flat_n = np.ascontiguousarray(new_nci.ravel(order='F'), dtype=np.float64)
+      vtk_n = numpy_support.numpy_to_vtk(flat_n, deep=True, array_type=vtk.VTK_DOUBLE)
+      vtk_n.SetName('Values')
+      self._nci_img.GetPointData().SetScalars(vtk_n)
+      self._nci_img.Modified()
+    self._save_current_volumes_to_cache()
+    if render and self.laplacianBox.isChecked() and (self._current_secondary_field() == 'nci'):
+      self.vtk_update()
+
+  def _on_nci_cutoff_toggled(self, checked):
+    self.nciCutoffEdit.setEnabled(bool(checked) and (self._current_secondary_field() == 'nci'))
+    self._apply_nci_cutoff_to_volume(render=True)
+
+  def _on_nci_cutoff_edited(self):
+    try:
+      val = float(self.nciCutoffEdit.text())
+      if np.isfinite(val):
+        if (val > 0.0):
+          self._nci_rho_cutoff = val
+          fix_box(self.nciCutoffEdit, '{0:.4g}'.format(val))
+          self._apply_nci_cutoff_to_volume(render=True)
+          return
+        self.nciCutoffBox.setChecked(False)
+    except Exception:
+      pass
+    fix_box(self.nciCutoffEdit, '{0:.4g}'.format(self._nci_rho_cutoff))
 
   def _cycle_secondary_field(self, step):
     cnt = self.secondaryFieldCombo.count()
@@ -3645,9 +3927,21 @@ class QTAIMWindow(QMainWindow):
     sec = self._current_secondary_field()
     self._sec_field = sec
     is_lapl = (sec == 'lapl')
+    is_nci_iri = (sec in ('nci', 'iri'))
+    is_nci = (sec == 'nci')
     self.laplacianSignCombo.setEnabled(is_lapl)
     self.laplacianValueSlider.setInvertedAppearance(is_lapl)
     self.laplacianValueSlider.setInvertedControls(is_lapl)
+    self.nciOptionsWidget.setVisible(is_nci_iri)
+    en_col = bool(self.nciColorBox.isChecked())
+    self.nciRangeLabel.setEnabled(en_col)
+    self.nciMinBox.setEnabled(en_col)
+    self.nciRangeDashLabel.setEnabled(en_col)
+    self.nciMaxBox.setEnabled(en_col)
+    self.nciLegendBox.setEnabled(en_col)
+    self.nciCutoffBox.setVisible(is_nci)
+    self.nciCutoffEdit.setVisible(is_nci)
+    self.nciCutoffEdit.setEnabled(is_nci and bool(self.nciCutoffBox.isChecked()))
     if is_lapl:
       if self.num_laplacian:
         self.laplacianBox.setToolTip('Compute and display numerical Laplacian (∇²ρ) isosurface (Ctrl+Shift+L for analytical)')
@@ -3664,12 +3958,25 @@ class QTAIMWindow(QMainWindow):
       self.saveCubeAction.setToolTip('Save 1-RDM ELF volume in cube format')
       self.laplacianValueSlider.setToolTip('Set 1-RDM ELF isovalue in [0, 1] (linear scale)')
       self.laplacianValueBox.setToolTip('1-RDM ELF isovalue (0–1)')
-    else:
+    elif (sec == 'lol'):
       self.laplacianBox.setToolTip('Compute and display Localized-Orbital Locator (LOL) isosurface')
       self.saveCubeAction.setText('Save LOL c&ube...')
       self.saveCubeAction.setToolTip('Save LOL volume in cube format')
       self.laplacianValueSlider.setToolTip('Set LOL isovalue in [0, 1] (linear scale)')
       self.laplacianValueBox.setToolTip('LOL isovalue (0–1)')
+    elif (sec == 'nci'):
+      self.laplacianBox.setToolTip('Compute and display Non-Covalent Interactions (Reduced Density Gradient s) isosurface')
+      self.saveCubeAction.setText('Save NCI (RDG) c&ube...')
+      self.saveCubeAction.setToolTip('Save NCI (RDG) volume in cube format')
+      self.laplacianValueSlider.setToolTip('Set RDG isovalue s (standard default: 0.5)')
+      self.laplacianValueBox.setToolTip('Reduced density gradient s isovalue (default 0.5)')
+    else:
+      self.laplacianBox.setToolTip('Compute and display Interaction Region Indicator (IRI) isosurface')
+      self.saveCubeAction.setText('Save IRI c&ube...')
+      self.saveCubeAction.setToolTip('Save IRI volume in cube format')
+      self.laplacianValueSlider.setToolTip('Set IRI isovalue (standard default: 1.0)')
+      self.laplacianValueBox.setToolTip('Interaction Region Indicator IRI isovalue (default 1.0)')
+    self._update_nci_bar_visibility()
     self._update_save_cube_enabled()
 
   def _on_secondary_field_changed(self, _idx):
@@ -3686,14 +3993,17 @@ class QTAIMWindow(QMainWindow):
       if need_recompute:
         if (self.laplacian_surface is not None):
           set_actor_group_visibility(self.laplacian_surface, self._laplacian_clones, False)
-          self.vtk_update()
+        self._update_nci_bar_visibility()
+        self.vtk_update()
         self._ensure_needed_stages()
         return
       if (self.laplacian_surface is None) or (self._built_sec_field_img_id != id(act_img)):
         self._build_laplacian_surface_actor()
       else:
+        self._apply_secondary_surface_coloring()
         self._apply_laplacian_contours(render=False)
         set_actor_group_visibility(self.laplacian_surface, self._laplacian_clones, True)
+      self._update_nci_bar_visibility()
       self.vtk_update()
     else:
       if (self.laplacian_surface is not None) and ((act_img is None) or (self._built_sec_field_img_id != id(act_img))):
@@ -3701,7 +4011,9 @@ class QTAIMWindow(QMainWindow):
         if (self.ren is not None):
           self.ren.RemoveActor(self.laplacian_surface)
         self.laplacian_surface = None
+        self._sec_color_filter = None
         self._built_sec_field_img_id = None
+      self._update_nci_bar_visibility()
 
   def toggle_numerical_laplacian(self):
     self.num_laplacian = not self.num_laplacian
@@ -3745,6 +4057,8 @@ class QTAIMWindow(QMainWindow):
     if (sec == 'lapl'):
       val = float(np.clip(value, self._lapl_minval, max(self._lapl_maxval, self._lapl_minval * 1.1)))
       self._lapl_isovalue = val
+    elif (sec in ('nci', 'iri')):
+      val = float(max(1e-4, min(float(_NCI_SENTINEL - 1e-4), float(value))))
     else:
       val = float(np.clip(value, 0.0, 1.0))
     self._sec_values[sec] = val
@@ -3760,7 +4074,8 @@ class QTAIMWindow(QMainWindow):
       logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
       reldist = np.clip(math.log(max(cur_val, self._lapl_minval) / max(self._lapl_minval, 1e-30)) / logrange, 0.0, 1.0)
     else:
-      reldist = float(np.clip(cur_val, 0.0, 1.0))
+      lo, hi = _SEC_LINEAR_RANGES.get(sec, (0.0, 1.0))
+      reldist = float(np.clip((cur_val - lo) / max(1e-12, hi - lo), 0.0, 1.0))
     sval = int(round(smin + reldist * (smax - smin)))
     self.laplacianValueSlider.blockSignals(True)
     self.laplacianValueSlider.setValue(sval)
@@ -3793,17 +4108,24 @@ class QTAIMWindow(QMainWindow):
     smin = self.laplacianValueSlider.minimum()
     smax = self.laplacianValueSlider.maximum()
     reldist = float(value - smin) / max(1, smax - smin)
-    if (self._current_secondary_field() == 'lapl'):
+    sec = self._current_secondary_field()
+    if (sec == 'lapl'):
       logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
       self.lapl_isovalue = self._lapl_minval * math.exp(reldist * logrange)
     else:
-      self.lapl_isovalue = float(np.clip(reldist, 0.0, 1.0))
+      lo, hi = _SEC_LINEAR_RANGES.get(sec, (0.0, 1.0))
+      self.lapl_isovalue = float(lo + np.clip(reldist, 0.0, 1.0) * (hi - lo))
 
   def _on_lapl_value_box_changed(self, fix=False, _txt=None):
     sec = self._current_secondary_field()
     try:
       val = float(self.laplacianValueBox.text())
-      valid = (val > 0.0) if (sec == 'lapl') else (0.0 <= val <= 1.0)
+      if (sec == 'lapl'):
+        valid = (val > 0.0)
+      elif (sec in ('nci', 'iri')):
+        valid = (0.0 < val < float(_NCI_SENTINEL))
+      else:
+        valid = (0.0 <= val <= 1.0)
       if valid and (not fix):
         self._sec_values[sec] = val
         if (sec == 'lapl'):
@@ -3811,7 +4133,8 @@ class QTAIMWindow(QMainWindow):
           logrange = math.log(max(self._lapl_maxval / max(self._lapl_minval, 1e-30), 1.000001))
           reldist = np.clip(math.log(max(val, self._lapl_minval) / max(self._lapl_minval, 1e-30)) / logrange, 0.0, 1.0)
         else:
-          reldist = float(np.clip(val, 0.0, 1.0))
+          lo, hi = _SEC_LINEAR_RANGES.get(sec, (0.0, 1.0))
+          reldist = float(np.clip((val - lo) / max(1e-12, hi - lo), 0.0, 1.0))
         smin = self.laplacianValueSlider.minimum()
         smax = self.laplacianValueSlider.maximum()
         self.laplacianValueSlider.blockSignals(True)
@@ -3879,6 +4202,7 @@ class QTAIMWindow(QMainWindow):
         self._build_laplacian_surface_actor()
     if (self.laplacian_surface is not None):
       set_actor_group_visibility(self.laplacian_surface, self._laplacian_clones, bool(checked))
+    self._update_nci_bar_visibility()
     self.vtk_update()
 
   def sync_laplacian_texture_from_main(self, render=True):
@@ -3920,6 +4244,9 @@ class QTAIMWindow(QMainWindow):
         self.ren.RemoveActor(self.laplacian_surface)
       self.laplacian_surface = None
     self._lapl_lut = None
+    self._sec_color_filter = None
+    self._color_eval_field = None
+    self._color_eval_sig = None
     self._laplacian_img = None
     self._laplacian_transform = None
     self._laplacian_3d = None
@@ -3933,7 +4260,16 @@ class QTAIMWindow(QMainWindow):
     self._lol_img = None
     self._lol_transform = None
     self._lol_3d = None
+    self._nci_img = None
+    self._nci_transform = None
+    self._nci_3d = None
+    self._nci_raw_3d = None
+    self._nci_rho_3d = None
+    self._iri_img = None
+    self._iri_transform = None
+    self._iri_3d = None
     self._built_sec_field_img_id = None
+    self._update_nci_bar_visibility()
     self._update_save_cube_enabled()
 
   def _install_laplacian_volume(self, img, tr, lapl_3d, is_numerical=False, save_cache=True):
@@ -3987,6 +4323,24 @@ class QTAIMWindow(QMainWindow):
       self._build_laplacian_surface_actor()
       self.vtk_update()
 
+  def _install_nci_iri_volumes(self, nci_img, nci_tr, nci_3d, iri_img, iri_tr, iri_3d,
+                               nci_raw_3d=None, nci_rho_3d=None, save_cache=True):
+    self._nci_img = nci_img
+    self._nci_transform = nci_tr
+    self._nci_3d = nci_3d
+    self._nci_raw_3d = nci_raw_3d if (nci_raw_3d is not None) else nci_3d
+    self._nci_rho_3d = nci_rho_3d
+    self._iri_img = iri_img
+    self._iri_transform = iri_tr
+    self._iri_3d = iri_3d
+    if save_cache:
+      self._save_current_volumes_to_cache()
+    self._update_save_cube_enabled()
+    if (self._current_secondary_field() in ('nci', 'iri')):
+      self._sync_lapl_value_widgets()
+      self._build_laplacian_surface_actor()
+      self.vtk_update()
+
   def _build_laplacian_surface_actor(self):
     act_img, act_tr, _, act_is_num = self._active_secondary_volume()
     if (self.ren is None) or (act_img is None) or (act_tr is None):
@@ -4011,7 +4365,9 @@ class QTAIMWindow(QMainWindow):
       self._lapl_lut.SetTableValue(1, 0.67, 0.74, 0.82)
       self._lapl_lut.SetTableValue(2, 0.80, 0.87, 0.24)
     eps_f = float(np.finfo(float).eps)
-    is_nonneg = (self._current_secondary_field() in ('elf', 'lol'))
+    sec_now = self._current_secondary_field()
+    is_nonneg = (sec_now in ('elf', 'lol', 'nci', 'iri'))
+    is_low_inside = (sec_now in ('nci', 'iri'))
     if is_nonneg:
       self._lapl_lut.SetTableRange(-3.0 * eps_f, -eps_f)
     else:
@@ -4051,10 +4407,23 @@ class QTAIMWindow(QMainWindow):
     t.SetTransform(act_tr)
     t.SetInputConnection(geom_port)
 
-    if is_nonneg:
+    det_neg = (act_tr.GetMatrix().Determinant() < 0)
+    if is_low_inside:
+      rv_inv = vtk.vtkReverseSense()
+      rv_inv.SetInputConnection(t.GetOutputPort())
+      rv_inv.ReverseCellsOn()
+      rv_inv.ReverseNormalsOn()
+      fix_inv = vtkRenameArrayFilter()
+      fix_inv.SetInputConnection(rv_inv.GetOutputPort())
+      fix_inv.SetIndex(1)
+      fix_inv.SetName('Normals')
+      rv = vtk.vtkReverseSense()
+      rv.SetInputConnection(fix_inv.GetOutputPort())
+      rv.SetReverseCells(det_neg)
+    elif is_nonneg:
       rv = vtk.vtkReverseSense()
       rv.SetInputConnection(t.GetOutputPort())
-      rv.SetReverseCells(act_tr.GetMatrix().Determinant() < 0)
+      rv.SetReverseCells(det_neg)
     else:
       pos = vtk.vtkClipPolyData()
       pos.SetInputConnection(t.GetOutputPort())
@@ -4074,7 +4443,10 @@ class QTAIMWindow(QMainWindow):
       tot.AddInputConnection(fix_normals.GetOutputPort())
       rv = vtk.vtkReverseSense()
       rv.SetInputConnection(tot.GetOutputPort())
-      rv.SetReverseCells(act_tr.GetMatrix().Determinant() < 0)
+      rv.SetReverseCells(det_neg)
+
+    self._sec_color_filter = vtkPointScalarEvalFilter()
+    self._sec_color_filter.SetInputConnection(rv.GetOutputPort())
 
     self.laplacian_surface = vtk.vtkActor()
     sh = AOIShader(texture=tex)
@@ -4084,7 +4456,7 @@ class QTAIMWindow(QMainWindow):
       m = vtk.vtkOpenGLPolyDataMapper()
       self.laplacian_surface.SetShaderProperty(sh)
     m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
-    m.SetInputConnection(rv.GetOutputPort())
+    m.SetInputConnection(self._sec_color_filter.GetOutputPort())
     m.UseLookupTableScalarRangeOn()
     m.SetLookupTable(self._lapl_lut)
     m.SetScalarVisibility(True)
@@ -4092,9 +4464,11 @@ class QTAIMWindow(QMainWindow):
 
     self.sync_laplacian_texture_from_main(render=False)
     self._apply_laplacian_contours(render=False)
+    self._apply_secondary_surface_coloring()
     self.laplacian_surface.SetVisibility(bool(self.laplacianBox.isChecked()))
     self.ren.AddActor(self.laplacian_surface)
     self._rebuild_single_actor_clones(self.laplacian_surface, '_laplacian_clones')
+    self._update_nci_bar_visibility()
 
   def _clear_gradient_actor(self):
     self._remove_clone_list('_gradient_clones')
@@ -4505,6 +4879,9 @@ class QTAIMWindow(QMainWindow):
       'lapl_num_3d': self._lapl_num_3d,
       'elf_3d': self._elf_3d,
       'lol_3d': self._lol_3d,
+      'nci_raw_3d': self._nci_raw_3d,
+      'nci_rho_3d': self._nci_rho_3d,
+      'iri_3d': self._iri_3d,
     })
 
   def _save_current_topology_to_cache(self):
@@ -4550,6 +4927,20 @@ class QTAIMWindow(QMainWindow):
       e_img, e_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, elf_3d)
       o_img, o_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, lol_3d)
       self._install_elf_lol_volumes(e_img, e_tr, elf_3d, o_img, o_tr, lol_3d, save_cache=False)
+
+    nci_raw_3d = cached_vol.get('nci_raw_3d')
+    nci_rho_3d = cached_vol.get('nci_rho_3d')
+    iri_3d = cached_vol.get('iri_3d')
+    if (nci_raw_3d is not None) and (iri_3d is not None):
+      rho_ref = nci_rho_3d if (nci_rho_3d is not None) else cached_vol['rho_3d']
+      cut = self._effective_nci_cutoff()
+      nci_3d = np.where(rho_ref > cut, _NCI_SENTINEL, nci_raw_3d) if ((cut is not None) and (rho_ref is not None)) else nci_raw_3d.copy()
+      n_img, n_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, nci_3d)
+      i_img, i_tr = _make_vtk_volume_from_3d(ng, orig, spac, mat4, iri_3d)
+      self._install_nci_iri_volumes(
+        n_img, n_tr, nci_3d, i_img, i_tr, iri_3d,
+        nci_raw_3d=nci_raw_3d, nci_rho_3d=nci_rho_3d, save_cache=False,
+      )
     return True
 
   def _restore_topology_from_cache(self, dens_sig, box_spec):
@@ -5019,6 +5410,9 @@ class QTAIMWindow(QMainWindow):
     need_elf_lol = self.laplacianBox.isChecked() and (sec_field in ('elf', 'lol')) and (
       (self._elf_img is None) or (self._lol_img is None)
     )
+    need_nci_iri = self.laplacianBox.isChecked() and (sec_field in ('nci', 'iri')) and (
+      (self._nci_img is None) or (self._iri_img is None)
+    )
     any_elem = (want_cps or want_bp or want_rp or want_cp or want_basins)
     miss_cps = any_elem and (st.get('cps') is None)
     miss_partition = any_elem and (not miss_cps) and (st.get('grid_att') is None) and (self._density_rho_3d is not None)
@@ -5031,7 +5425,7 @@ class QTAIMWindow(QMainWindow):
       or ((not want_merge) and (st.get('basin_surfaces_raw') is None))
     )
 
-    if (not need_grid) and (not need_lapl) and (not need_elf_lol) and (not (miss_cps or miss_partition or miss_bp or miss_rp or miss_cp or miss_basins)):
+    if (not need_grid) and (not need_lapl) and (not need_elf_lol) and (not need_nci_iri) and (not (miss_cps or miss_partition or miss_bp or miss_rp or miss_cp or miss_basins)):
       self._sync_qtaim_actors_and_visibility()
       self._update_use_in_main_enabled()
       return
@@ -5045,6 +5439,9 @@ class QTAIMWindow(QMainWindow):
           w.num_laplacian = self.num_laplacian
         if need_elf_lol:
           w.need_elf_lol_grid = True
+        if need_nci_iri:
+          w.need_nci_iri_grid = True
+          w.nci_rho_cutoff = self._effective_nci_cutoff()
         if req_cps:
           w.need_cps = True
         if miss_bp:
@@ -5101,6 +5498,8 @@ class QTAIMWindow(QMainWindow):
       need_laplacian_grid=need_lapl,
       num_laplacian=self.num_laplacian,
       need_elf_lol_grid=need_elf_lol,
+      need_nci_iri_grid=need_nci_iri,
+      nci_rho_cutoff=self._effective_nci_cutoff(),
       need_cps=(miss_cps or miss_partition),
       need_bond_paths=miss_bp,
       need_ring_paths=miss_rp,
@@ -5239,6 +5638,48 @@ class QTAIMWindow(QMainWindow):
       lol_3d = np.reshape(lol_flat, ng_e, order='F')
       self._install_elf_lol_volumes(e_img, e_tr, elf_3d, o_img, o_tr, lol_3d)
 
+    nci_flat = payload.get('nci_flat')
+    iri_flat = payload.get('iri_flat')
+    if (nci_flat is not None) and (iri_flat is not None) and (self._density_img is not None) and (self._density_transform is not None):
+      ng_n = [0, 0, 0]
+      self._density_img.GetDimensions(ng_n)
+      ng_n = tuple(int(n) for n in ng_n)
+      nci_raw_flat = payload.get('nci_raw_flat')
+      nci_rho_flat = payload.get('nci_rho_flat')
+      nci_raw_3d = np.reshape(nci_raw_flat, ng_n, order='F') if (nci_raw_flat is not None) else np.reshape(nci_flat, ng_n, order='F')
+      nci_rho_3d = np.reshape(nci_rho_flat, ng_n, order='F') if (nci_rho_flat is not None) else self._density_rho_3d
+      cut = self._effective_nci_cutoff()
+      if (cut is not None) and (nci_rho_3d is not None):
+        nci_3d = np.where(nci_rho_3d > cut, _NCI_SENTINEL, nci_raw_3d)
+      else:
+        nci_3d = nci_raw_3d.copy()
+      iri_3d = np.reshape(iri_flat, ng_n, order='F')
+
+      n_img = vtk.vtkImageData()
+      n_img.SetDimensions(*ng_n)
+      n_img.SetOrigin(*self._density_img.GetOrigin())
+      n_img.SetSpacing(*self._density_img.GetSpacing())
+      vtk_n = numpy_support.numpy_to_vtk(np.ascontiguousarray(nci_3d.ravel(order='F'), dtype=np.float64), deep=True, array_type=vtk.VTK_DOUBLE)
+      vtk_n.SetName('Values')
+      n_img.GetPointData().SetScalars(vtk_n)
+      n_tr = vtk.vtkTransform()
+      n_tr.DeepCopy(self._density_transform)
+
+      i_img = vtk.vtkImageData()
+      i_img.SetDimensions(*ng_n)
+      i_img.SetOrigin(*self._density_img.GetOrigin())
+      i_img.SetSpacing(*self._density_img.GetSpacing())
+      vtk_i = numpy_support.numpy_to_vtk(np.ascontiguousarray(iri_flat, dtype=np.float64), deep=True, array_type=vtk.VTK_DOUBLE)
+      vtk_i.SetName('Values')
+      i_img.GetPointData().SetScalars(vtk_i)
+      i_tr = vtk.vtkTransform()
+      i_tr.DeepCopy(self._density_transform)
+
+      self._install_nci_iri_volumes(
+        n_img, n_tr, nci_3d, i_img, i_tr, iri_3d,
+        nci_raw_3d=nci_raw_3d, nci_rho_3d=nci_rho_3d,
+      )
+
     new_state = payload.get('state')
     if (new_state is not None):
       self.qtaim_state = new_state
@@ -5263,9 +5704,13 @@ class QTAIMWindow(QMainWindow):
     still_missing_elf_lol = self.laplacianBox.isChecked() and (sec_now in ('elf', 'lol')) and (
       (self._elf_img is None) or (self._lol_img is None)
     )
+    still_missing_nci_iri = self.laplacianBox.isChecked() and (sec_now in ('nci', 'iri')) and (
+      (self._nci_img is None) or (self._iri_img is None)
+    )
     still_missing = (
       still_missing_lapl
       or still_missing_elf_lol
+      or still_missing_nci_iri
       or (any_elem and (st.get('cps') is None))
       or (any_elem and (st.get('grid_att') is None) and (self._density_rho_3d is not None))
       or ((want_bp or want_basins) and (st.get('bond_paths') is None))
@@ -6264,11 +6709,15 @@ class QTAIMWindow(QMainWindow):
     )
 
   def _computed_secondary_volume(self, sec=None):
-    sec = sec if (sec in ('lapl', 'elf', 'lol')) else self._current_secondary_field()
+    sec = sec if (sec in ('lapl', 'elf', 'lol', 'nci', 'iri')) else self._current_secondary_field()
     if (sec == 'elf'):
       return (self._elf_3d, False)
     if (sec == 'lol'):
       return (self._lol_3d, False)
+    if (sec == 'nci'):
+      return (self._nci_3d, False)
+    if (sec == 'iri'):
+      return (self._iri_3d, False)
     want_num = bool(self.num_laplacian)
     vol = self._lapl_num_3d if want_num else self._lapl_ana_3d
     return (vol, want_num)
@@ -6282,6 +6731,8 @@ class QTAIMWindow(QMainWindow):
   def _update_save_cube_enabled(self, force_disable=False):
     can_cube = (not force_disable) and self._has_computed_secondary_volume()
     self.saveCubeAction.setEnabled(can_cube)
+    can_sl2 = (not force_disable) and (not self.is_computing()) and (self._box_spec is not None) and bool(self._density_choices)
+    self.saveSignLambda2CubeAction.setEnabled(can_sl2)
 
   def _update_use_in_main_enabled(self, force_disable=False):
     ok = (not force_disable) and self._has_visible_graph_elements()
@@ -6377,6 +6828,8 @@ class QTAIMWindow(QMainWindow):
       'lapl': 'Save Laplacian cube',
       'elf': 'Save 1-RDM ELF cube',
       'lol': 'Save LOL cube',
+      'nci': 'Save NCI (RDG) cube',
+      'iri': 'Save IRI cube',
     }
     res_dlg = QFileDialog.getSaveFileName(
       self, dlg_titles.get(sec, 'Save cube'), '', 'Cube files (*.cube *.cub);;All files (*)'
@@ -6392,11 +6845,62 @@ class QTAIMWindow(QMainWindow):
     except Exception as e:
       self.show_error('Error writing cube file {0}:\n{1}'.format(filename, e))
 
+  def save_sign_lambda2_cube(self):
+    main = self.parent()
+    if (main is None) or (getattr(main, 'orbitals', None) is None) or (self._box_spec is None) or self.is_computing():
+      return
+    res_dlg = QFileDialog.getSaveFileName(
+      self, u'Save sign(λ₂)ρ cube', '', 'Cube files (*.cube *.cub);;All files (*)'
+    )
+    try:
+      filename, _ = res_dlg
+    except ValueError:
+      filename = res_dlg
+    if (not filename):
+      return
+    try:
+      self.write_sign_lambda2_cube_file(filename)
+    except Exception as e:
+      self.show_error('Error writing cube file {0}:\n{1}'.format(filename, e))
+
+  def write_sign_lambda2_cube_file(self, filename):
+    main = self.parent()
+    if (main is None) or (getattr(main, 'orbitals', None) is None) or (self._box_spec is None):
+      return
+    field = self._build_field()
+    if (field is None):
+      raise RuntimeError('No electron density field available.')
+    QApplication.setOverrideCursor(Qt.WaitCursor)
+    try:
+      pts = build_grid_points_from_box_spec(self._box_spec)
+      sl2_flat = field.evaluate_sign_lambda2_rho(pts)
+      vol_w = np.reshape(sl2_flat, self._box_spec['ngrid'], order='F')
+      if self._is_periodic_grid() and hasattr(main.orbitals, 'native_volume'):
+        vol_w = main.orbitals.native_volume(vol_w)
+      vol_w = np.nan_to_num(vol_w, nan=0.0, posinf=0.0, neginf=0.0)
+      src_file = getattr(main, 'filename', None) or getattr(main.orbitals, 'file', '')
+      field_title = 'sign(lambda2)*rho'
+      desc = '{0} [{1}]'.format(field_title, self._field_label) if self._field_label else field_title
+      centers = getattr(main.orbitals, 'centers', None) or []
+      from pegamoid.fileio import write_cube_file
+      write_cube_file(
+        filename,
+        centers=centers,
+        origin=np.array(self._box_spec['r0'], dtype=np.float64),
+        step_matrix=np.array(self._box_spec['A'], dtype=np.float64),
+        volume=vol_w,
+        comment1='File generated by {0} from {1}'.format(__appname__, src_file),
+        comment2=desc,
+      )
+    finally:
+      QApplication.restoreOverrideCursor()
+    self.setStatus(u'Saved sign(λ₂)ρ cube: {0}'.format(os.path.basename(str(filename))), force=True)
+
   def write_secondary_cube_file(self, filename, sec_field=None):
     main = self.parent()
     if (main is None) or (getattr(main, 'orbitals', None) is None) or (self._box_spec is None):
       return
-    sec = sec_field if (sec_field in ('lapl', 'elf', 'lol')) else self._current_secondary_field()
+    sec = sec_field if (sec_field in ('lapl', 'elf', 'lol', 'nci', 'iri')) else self._current_secondary_field()
     vol_3d, is_num = self._computed_secondary_volume(sec)
     if (vol_3d is None):
       raise RuntimeError('Selected secondary field has not been computed yet.')
@@ -6424,8 +6928,12 @@ class QTAIMWindow(QMainWindow):
       field_title = 'Laplacian (numerical)' if is_num else 'Laplacian'
     elif (sec == 'elf'):
       field_title = '1-RDM ELF'
-    else:
+    elif (sec == 'lol'):
       field_title = 'LOL'
+    elif (sec == 'nci'):
+      field_title = 'NCI (RDG)'
+    else:
+      field_title = 'IRI'
     desc = '{0} [{1}]'.format(field_title, self._field_label) if self._field_label else field_title
     centers = getattr(main.orbitals, 'centers', None) or []
 
@@ -6461,7 +6969,8 @@ class QTAIMWindow(QMainWindow):
     if (self.helpDialog is None):
       html = u'''
       <h3>Electron Density Analysis</h3>
-      <p>Computes real-space localization descriptors (<b>Laplacian</b>, <b>1-RDM ELF</b>, and <b>LOL</b>) and Bader's
+      <p>Computes real-space localization and interaction descriptors (<b>Laplacian</b>, <b>1-RDM ELF</b>, <b>LOL</b>,
+      <b>NCI (RDG)</b>, and <b>IRI</b>) and Bader's
       <b>Quantum Theory of Atoms in Molecules (QTAIM)</b> topology of state-specific electron densities ρ(<b>r</b>)
       on demand as elements are enabled, using analytical density, gradient ∇ρ, and Hessian <b>H</b><sub>ρ</sub> evaluations
       (or <i>C</i><sup>2</sup> cubic B-spline interpolation for precomputed density grid files).</p>
@@ -6470,11 +6979,13 @@ class QTAIMWindow(QMainWindow):
       &nbsp;&nbsp;• <b>Accuracy</b>: Adjusts seed density, Newton–Raphson convergence tolerances, RK4 integration step sizes, and IAS mesh resolution (<i>Low</i>, <i>Medium</i>, <i>High</i>, <i>Ultra</i>).<br>
       &nbsp;&nbsp;• <b>Periodic grids</b>: Replicates unit-cell isosurfaces, critical points, folded paths, and zero-flux basin sheets across <i>N<sub>a</sub></i> × <i>N<sub>b</sub></i> × <i>N<sub>c</sub></i> cells using referenced clones, follows unit-cell repetitions and shifts along lattice vectors <b>a</b>, <b>b</b>, <b>c</b> from the main window, and reports the periodic Morse invariant (<i>Morse</i> = 0).<br>
       &nbsp;&nbsp;• <b>Density surface &amp; Basin electrons</b>: Controls the electron density isosurface ρ(<b>r</b>) = ρ<sub>iso</sub> and reports the integrated electron count inside ρ(<b>r</b>) ≥ ρ<sub>iso</sub> and inside the currently selected atomic/NNA basin Ω (both bounded by ρ<sub>iso</sub> and unbounded total <i>N</i>(Ω); <i>N</i>(Ω) is also listed in the critical-point table).</p>
-      <p><b>Laplacian, 1-RDM ELF &amp; LOL</b> (<b>Alt+PgUp</b>/<b>PgDown</b> to switch, <b>Ctrl+N</b> to toggle):<br>
+      <p><b>Laplacian, 1-RDM ELF, LOL, NCI &amp; IRI</b> (<b>Alt+PgUp</b>/<b>PgDown</b> to switch, <b>Ctrl+N</b> to toggle):<br>
       &nbsp;&nbsp;• <b>Laplacian (∇²ρ)</b>: Displays ∇²ρ isosurfaces (+, −, or + &amp; −; <b>Ctrl+Shift+PgUp</b>/<b>PgDown</b>) on an inverse log scale. Evaluated analytically by default (or via cubic B-spline on grid files); press <b>Ctrl+Shift+L</b> (or set <code>PEGAMOID_NUMERICAL_LAPLACIAN=1</code>) to toggle numerical finite-difference evaluation.<br>
       &nbsp;&nbsp;• <b>1-RDM ELF</b>: Electron Localization Function evaluated from 1-RDM natural/canonical orbitals and occupations using the Savin / Kohout–Savin Pauli kinetic-energy formulation (exact for single-determinant wavefunctions, and a 1-RDM approximation for multiconfigurational wavefunctions where exact ELF requires the 2-RDM). Bounded in [0, 1] on a linear slider.<br>
       &nbsp;&nbsp;• <b>LOL</b>: Schmider–Becke Localized-Orbital Locator, an exact 1-RDM kinetic-energy descriptor bounded in [0, 1] (0.5 corresponds to the uniform electron gas).<br>
-      Colors and shading of the selected secondary field are synced from the main window's <i>Texture</i> settings, and the selected secondary field volume can be exported via <b>File → Save ... cube...</b>.</p>
+      &nbsp;&nbsp;• <b>NCI (RDG)</b>: Johnson–Yang Non-Covalent Interactions reduced density gradient <i>s</i>(<b>r</b>) = |∇ρ| / (2(3π²)<sup>1/3</sup> ρ<sup>4/3</sup>) (default isovalue 0.5). Available for both analytical wavefunctions and precomputed grid files. The optional <b>ρ max</b> cutoff (default 0.05 a.u.) masks covalent bond cores.<br>
+      &nbsp;&nbsp;• <b>IRI</b>: Lu–Chen Interaction Region Indicator IRI(<b>r</b>) = |∇ρ| / ρ<sup>1.1</sup> (default isovalue 1.0), revealing covalent and non-covalent interactions simultaneously on both wavefunctions and grid files.<br>
+      &nbsp;&nbsp;• <b>Color by sign(λ₂)ρ</b>: Colors NCI and IRI isosurfaces on a Blue–Green–Red scale (default [−0.05, +0.05] a.u.; blue: λ₂ &lt; 0 attractive H-bonds / covalent bonds; green: ρ ≈ 0 van der Waals; red: λ₂ &gt; 0 steric repulsion / ring strain), or with a flat uniform color when unchecked. Both the active secondary field and sign(λ₂)ρ volumes can be exported via <b>File → Save ... cube...</b>.</p>
       <p><b>QTAIM Critical Points (ω, σ)</b>:<br>
       &nbsp;&nbsp;• <b>NCP / NNA (3, −3)</b> (blue / magenta): Local maxima of ρ.<br>
       &nbsp;&nbsp;• <b>BCP (3, −1)</b> (red-orange): Bond critical points.<br>

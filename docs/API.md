@@ -112,9 +112,14 @@ All these methods return a `Volume`; `grid` defaults to `s.grid()`.
 | `s.esp(grid=None, source=None)` | Electrostatic potential of the state density (nuclei included) or difference ESP; FFT/Ewald on grid files (`source` from `s.esp_sources()`) |
 | `s.laplacian(grid=None)` | Laplacian of a state-specific density (numerical for grid files) |
 | `s.elf(grid=None)`, `s.lol(grid=None)` | 1-RDM electron localization function and localized orbital locator (gauge-invariant current-corrected for complex wavefunctions) |
-Laplacian, ELF, LOL and QTAIM require a state-specific density: a single-state
-wavefunction, or a specific root (`s.select('State', 1)`), `'State (SO)'`
-root, or WFA natural orbitals.
+| `s.nci(grid=None, rho_cutoff=0.05)` | Reduced density gradient `s(r)` (NCI; points with `rho > rho_cutoff` or `rho <= 1e-12` set to `100.0`; pass `None` or `<= 0` to disable cutoff); available for both basis-set and grid files |
+| `s.iri(grid=None, a=1.1)` | Interaction Region Indicator `IRI(r) = \|grad rho\| / rho**a` (default `a=1.1`); available for both basis-set and grid files |
+| `s.sign_lambda2_rho(grid=None)` | `sign(lambda_2) * rho(r)` (a.u.) from the middle eigenvalue `lambda_2` of the electron-density Hessian `H(rho)(r)`; available for both basis-set and grid files |
+
+Laplacian, ELF, LOL, NCI, IRI, `sign_lambda2_rho` and QTAIM require a
+state-specific density: a single-state wavefunction, or a specific root
+(`s.select('State', 1)`), `'State (SO)'` root, WFA natural orbitals, or a
+density grid file (ELF and LOL require basis-set orbitals).
 
 A `Volume` has:
 
@@ -149,8 +154,8 @@ or OSMesa support), with the same look as the GUI.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `isovalue` | `0.05` | Contour value |
-| `sign` | `'both'` | `'both'`, `'+'` or `'-'` surfaces for signed volumes (total and unpaired densities, ELF and LOL show one surface) |
+| `isovalue` | `0.05` (`0.5` for NCI, `1.0` for IRI) | Contour value |
+| `sign` | `'both'` | `'both'`, `'+'` or `'-'` surfaces for signed volumes (total and unpaired densities, ELF, LOL, NCI and IRI show one surface) |
 | `component` | `'auto'` | Complex volumes: `'auto'` (constant-\|ϕ\| surface colored by phase, or flat-colored ± surfaces with a common phase factor), `'abs'`, `'re'`, `'im'` |
 | `size` | `(800, 600)` | Image size in pixels |
 | `transparent` | `False` | Transparent background |
@@ -161,8 +166,8 @@ or OSMesa support), with the same look as the GUI.
 | `molecule` | settings | `'balls'`, `'sticks'`, `'nuclei'` or `'none'` |
 | `names`, `box`, `nodes`, `dipole` | settings | Atom names, grid outline, nodal surface, 3D dipole / transition dipole vector (`'file'`, `'computed'`, `'auto'`/`True`, `'none'`/`False`, or a `DipoleInfo`/dict) |
 | `opacity` | settings | Surface opacity |
-| `color_by` | `None` | Color the surface by another `Volume` (e.g. `s.esp(g)`) or a grid file path |
-| `color_range`, `palette`, `invert_palette` | auto, `'Red-White-Blue'`, `False` | Coloring range (default symmetric), palette (`'Red-White-Blue'`, `'Rainbow'`, `'Texture'`) |
+| `color_by` | `None` | Color the surface by another `Volume` (e.g. `s.esp(g)` or `s.sign_lambda2_rho(g)`), a callable `fn(pts)`, a grid file path, or `'none'`/`False` for flat uniform coloring (NCI and IRI volumes default to `sign(lambda_2)*rho` on `'Blue-Green-Red'` `(-0.05, 0.05)` a.u.) |
+| `color_range`, `palette`, `invert_palette` | auto, `'Red-White-Blue'` (`'Blue-Green-Red'` for NCI/IRI), `False` | Coloring range (default symmetric), palette (`'Red-White-Blue'`, `'Blue-Green-Red'`, `'Rainbow'`, `'Texture'`) |
 | `cells` | `(1, 1, 1)` | Cells shown along each lattice vector (periodic grids) |
 | `panel` | `False` | Show the description panel (`True`) or a custom text |
 | `appearance` | settings | An `Appearance` object (see below) |
@@ -179,6 +184,8 @@ u.orbital(1).render_png('urea.png', isovalue=0.1, cells=(2, 2, 1))
 s = pg.load('samples/uracil.rasscf.h5').select('State', 1)
 g = s.grid(points=60)
 s.density(g).render_png('esp.png', isovalue=0.002, color_by=s.esp(g), transparent=True)
+s.nci(g).render_png('nci.png')                     # s = 0.5 colored by sign(lambda_2)*rho (Blue-Green-Red)
+s.iri(g).render_png('iri.png')                     # IRI = 1.0 colored by sign(lambda_2)*rho
 s.orbital('homo', g).render_png('cam.png', camera='pos=12,-8,10:focal=0,0,0:up=0,0,1:scale=5:angle=30:proj=persp')
 ```
 

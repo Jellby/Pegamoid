@@ -45,6 +45,7 @@
     <addaction name="useInMainAction"/>
     <addaction name="exportCsvAction"/>
     <addaction name="saveCubeAction"/>
+    <addaction name="saveSignLambda2CubeAction"/>
     <addaction name="screenshotAction"/>
     <addaction name="separator"/>
     <addaction name="closeAction"/>
@@ -454,7 +455,7 @@
              <string>Select secondary real-space scalar field to display (Alt+PgUp / Alt+PgDown)</string>
             </property>
             <property name="whatsThis">
-             <string>Select which real-space scalar field is displayed by this row's isosurface controls: Laplacian of the electron density (∇²ρ), 1-RDM Electron Localization Function (1-RDM ELF), or Localized-Orbital Locator (LOL).&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string>
+             <string>Select which real-space scalar field is displayed by this row's isosurface controls: Laplacian of the electron density (∇²ρ), 1-RDM Electron Localization Function (1-RDM ELF), Localized-Orbital Locator (LOL), Non-Covalent Interactions / Reduced Density Gradient (NCI / RDG), or Interaction Region Indicator (IRI).&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string>
             </property>
             <property name="sizeAdjustPolicy">
              <enum>QComboBox::AdjustToContents</enum>
@@ -472,6 +473,16 @@
             <item>
              <property name="text">
               <string>LOL</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>NCI (RDG)</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>IRI</string>
              </property>
             </item>
            </widget>
@@ -602,6 +613,165 @@
            </widget>
           </item>
          </layout>
+        </item>
+        <item>
+         <widget class="QWidget" name="nciOptionsWidget" native="true">
+          <layout class="QHBoxLayout" name="nciOptionsLayout">
+           <property name="spacing">
+            <number>8</number>
+           </property>
+           <property name="leftMargin">
+            <number>0</number>
+           </property>
+           <property name="topMargin">
+            <number>0</number>
+           </property>
+           <property name="rightMargin">
+            <number>0</number>
+           </property>
+           <property name="bottomMargin">
+            <number>0</number>
+           </property>
+           <item>
+            <widget class="QCheckBox" name="nciColorBox">
+             <property name="toolTip">
+              <string>Color the NCI/IRI isosurface by sign(λ₂)ρ on a Blue–Green–Red scale (uncheck for flat single color)</string>
+             </property>
+             <property name="whatsThis">
+              <string>When checked, NCI (RDG) and IRI isosurfaces are colored continuously by sign(λ₂)ρ on a Blue–Green–Red scale (blue: λ₂ &amp;lt; 0 attractive H-bonds / covalent bonds; green: ρ ≈ 0 van der Waals; red: λ₂ &amp;gt; 0 steric repulsion). Uncheck to render with a flat uniform color from Texture settings.</string>
+             </property>
+             <property name="text">
+              <string>Color by sign(λ₂)ρ</string>
+             </property>
+             <property name="checked">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QLabel" name="nciRangeLabel">
+             <property name="text">
+              <string>Range:</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QLineEdit" name="nciMinBox">
+             <property name="minimumSize">
+              <size>
+               <width>65</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>65</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Lower bound of sign(λ₂)ρ Blue–Green–Red color scale (a.u.)</string>
+             </property>
+             <property name="text">
+              <string>-0.05</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QLabel" name="nciRangeDashLabel">
+             <property name="text">
+              <string>–</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QLineEdit" name="nciMaxBox">
+             <property name="minimumSize">
+              <size>
+               <width>65</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>65</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Upper bound of sign(λ₂)ρ Blue–Green–Red color scale (a.u.)</string>
+             </property>
+             <property name="text">
+              <string>0.05</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QCheckBox" name="nciLegendBox">
+             <property name="toolTip">
+              <string>Show/hide sign(λ₂)ρ color scale legend bar</string>
+             </property>
+             <property name="text">
+              <string>Legend</string>
+             </property>
+             <property name="checked">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <spacer name="nciOptionsSpacer">
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+             <property name="sizeHint" stdset="0">
+              <size>
+               <width>8</width>
+               <height>0</height>
+              </size>
+             </property>
+            </spacer>
+           </item>
+           <item>
+            <widget class="QCheckBox" name="nciCutoffBox">
+             <property name="toolTip">
+              <string>Mask covalent high-density regions (ρ &gt; ρ max) in NCI (RDG) isosurfaces</string>
+             </property>
+             <property name="whatsThis">
+              <string>When checked (default 0.05 a.u.), grid points with electron density ρ(r) &amp;gt; ρ max are masked out of the NCI (RDG) isosurface so covalent bond cores do not obscure non-covalent interactions. Uncheck to display raw RDG across all densities.</string>
+             </property>
+             <property name="text">
+              <string>ρ max:</string>
+             </property>
+             <property name="checked">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QLineEdit" name="nciCutoffEdit">
+             <property name="minimumSize">
+              <size>
+               <width>65</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>65</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>High-density cutoff ρ max (a.u.) for NCI (RDG)</string>
+             </property>
+             <property name="text">
+              <string>0.05</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </widget>
         </item>
         <item>
          <layout class="QGridLayout" name="cpPathGridLayout" columnstretch="0,0,0,0,0,0,0,0,0,0,0,1">
@@ -1234,7 +1404,18 @@
     <string>Save Laplacian c&amp;ube...</string>
    </property>
    <property name="toolTip">
-    <string>Save the selected secondary field (Laplacian, 1-RDM ELF, or LOL) volume in cube format</string>
+    <string>Save the selected secondary field (Laplacian, 1-RDM ELF, LOL, NCI, or IRI) volume in cube format</string>
+   </property>
+  </action>
+  <action name="saveSignLambda2CubeAction">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Save sign(λ₂)ρ cu&amp;be...</string>
+   </property>
+   <property name="toolTip">
+    <string>Compute and save the sign(λ₂)ρ volume (for NCI/IRI coloring) in cube format</string>
    </property>
   </action>
   <action name="screenshotAction">

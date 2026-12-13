@@ -23,12 +23,13 @@ from pegamoid.importqt import (
   Qt, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap, QColor, QPalette,
   QApplication, QMainWindow, QDialog, QDockWidget, QAction, QShortcut, QWhatsThis,
   QLabel, QPushButton, QCheckBox, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QStyle,
-  QtVersion, uic, exec_qt, qt_to_qsize,
+  QtVersion, uic, exec_qt, qt_to_qsize, ensure_c_numeric_locale,
 )
 from pegamoid.gridspec import default_box, box_grid_shape
 from pegamoid.render import (
   resolve_fonts, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
-  fill_continuous_lut, build_molecule_actors, set_molecule_mappers, build_dipole_actor,
+  fill_continuous_lut, update_scalar_bar_labels, make_scalar_bar_actor, set_scalar_bar_title,
+  sync_scalar_bar_position, build_molecule_actors, set_molecule_mappers, build_dipole_actor,
   IsosurfacePipeline, make_surface_actor, make_nodes_actor, format_camera, apply_camera_to_vtk,
 )
 from pegamoid.functions import (
@@ -77,6 +78,7 @@ def _get_qtaim_mod():
 class MainWindow(QMainWindow):
 
   def __init__(self, *args, **kwargs):
+    ensure_c_numeric_locale()
     super().__init__(*args, **kwargs)
     self._ready = False
     self.init_priv_properties()
@@ -702,30 +704,7 @@ class MainWindow(QMainWindow):
     self.esp_bar_lut.SetNanColor(0.5, 0.5, 0.5, 1.0)
     self._rebuild_esp_lut()
 
-    self.esp_bar = vtk.vtkScalarBarActor()
-    self.esp_bar.SetLookupTable(self.esp_bar_lut)
-    self.esp_bar.SetTitle('ESP (a.u.)')
-    self.esp_bar.SetNumberOfLabels(5)
-    self.esp_bar.SetLabelFormat('%+.3g')
-    self.esp_bar.SetPosition(0.898, 0.022)
-    self.esp_bar.SetWidth(0.095)
-    self.esp_bar.SetHeight(0.30)
-    try:
-      self.esp_bar.UnconstrainedFontSizeOn()
-      self.esp_bar.SetMaximumWidthInPixels(88)
-      self.esp_bar.SetVerticalTitleSeparation(8)
-      self.esp_bar.SetBarRatio(0.22)
-    except AttributeError:
-      pass
-    for tprop, fsz in ((self.esp_bar.GetTitleTextProperty(), 16), (self.esp_bar.GetLabelTextProperty(), 15)):
-      if (self.sansBoldFont is not None):
-        tprop.SetFontFamily(vtk.VTK_FONT_FILE)
-        tprop.SetFontFile(self.sansBoldFont)
-      tprop.SetFontSize(fsz)
-      tprop.SetColor(1.0, 1.0, 1.0)
-      tprop.ItalicOff()
-      tprop.BoldOn()
-      tprop.ShadowOn()
+    self.esp_bar = make_scalar_bar_actor(self.esp_bar_lut, 'ESP (a.u.)', bold_font=self.sansBoldFont)
     self._sync_esp_bar_position()
     self.esp_bar.VisibilityOff()
     self.ren.AddViewProp(self.esp_bar)
@@ -1560,37 +1539,20 @@ class MainWindow(QMainWindow):
       return
     mode = self._color_source_mode()
     if (mode == 'ext') and (self._ext_color_data is not None):
-      self.esp_bar.SetTitle(self._ext_color_data['bar_title'])
+      set_scalar_bar_title(self.esp_bar, self._ext_color_data['bar_title'])
     else:
-      self.esp_bar.SetTitle('ESP (a.u.)')
+      set_scalar_bar_title(self.esp_bar, 'ESP (a.u.)')
 
   def _sync_esp_bar_position(self, obj=None, event=None):
     if (self.esp_bar is None):
       return
-    try:
-      if (obj is not None) and hasattr(obj, 'GetSize'):
-        rw = obj
-      elif (getattr(self, 'vtkWidget', None) is not None):
-        rw = self.vtkWidget.GetRenderWindow()
-      else:
-        return
-      rw_w, rw_h = rw.GetSize()
-    except Exception:
+    if (obj is not None) and hasattr(obj, 'GetSize'):
+      rw = obj
+    elif (getattr(self, 'vtkWidget', None) is not None):
+      rw = self.vtkWidget.GetRenderWindow()
+    else:
       return
-    if (rw_w <= 64) or (rw_h <= 64):
-      return
-    try:
-      max_w_px = float(self.esp_bar.GetMaximumWidthInPixels())
-    except AttributeError:
-      max_w_px = 88.0
-    scale = max(0.5, max_w_px / 88.0)
-    eff_w = min(float(self.esp_bar.GetWidth()), max_w_px / float(rw_w))
-    # Match the ~14 px visual right and top corner spacing of the axes widget
-    pos_x = max(0.50, 1.0 - eff_w - (7.0 * scale) / float(rw_w))
-    pos_y = max(0.005, min(0.15, (14.0 * scale) / float(rw_h)))
-    cur_x, cur_y = self.esp_bar.GetPosition()
-    if (abs(cur_x - pos_x) > 1e-4) or (abs(cur_y - pos_y) > 1e-4):
-      self.esp_bar.SetPosition(pos_x, pos_y)
+    sync_scalar_bar_position(self.esp_bar, rw)
 
   def _set_esp_auto_checked(self, checked):
     checked = bool(checked)
@@ -1666,6 +1628,7 @@ class MainWindow(QMainWindow):
         bar_ts = np.linspace(0.0, 1.0, 256)
         bar_vmin, bar_vmax = (float(vmin), float(vmax))
       fill_continuous_lut(self.esp_bar_lut, stops, cols, bar_vmin, bar_vmax, ts=bar_ts)
+      update_scalar_bar_labels(self.esp_bar_lut, bar_vmin, bar_vmax, n_labels=5)
 
   def sync_esp_texture_colors(self):
     if (self.esp_lut is not None) and (self.espPaletteButton.currentText() == 'Texture'):

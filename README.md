@@ -142,6 +142,12 @@ enabled, with an accuracy/speed control:
     gauge-invariant current correction for complex spin-orbit orbitals).
   - Localized-Orbital Locator (LOL), evaluated analytically from the 1-RDM
     positive-definite kinetic energy density.
+  - Non-Covalent Interactions / Reduced Density Gradient (`NCI (RDG)`, default
+    isovalue 0.5 and configurable high-density covalent cutoff `ρ max = 0.05`
+    a.u.) and Interaction Region Indicator (`IRI`, default isovalue 1.0),
+    evaluated analytically from the basis set or via cubic B-spline
+    interpolation on volumetric grid files and colored continuously by
+    `sign(λ₂)ρ` on a Blue–Green–Red scale (or uniformly with a flat color).
 
 * QTAIM critical points — nuclear/non-nuclear attractors (3,-3), bond (3,-1),
   ring (3,+1), and cage (3,+3) critical points, rendered as ellipsoids shaped
@@ -273,6 +279,8 @@ command line (see `pegamoid --help` for all options):
     pegamoid --orbital homo --cube homo.cube --png homo.png uracil.rasscf.h5
     pegamoid --set State --root 1 --orbital 25-30 --points 60 --png 'mo_{orbital}.png' uracil.rasscf.h5
     pegamoid --orbital density --color-by esp --isovalue 0.002 --png esp.png --transparent uracil.rasscf.h5
+    pegamoid --set State --root 1 --orbital nci --points 60 --png nci.png uracil.rasscf.h5
+    pegamoid --orbital iri --cells 2,2,1 --png urea_iri.png CHGCAR.urea
     pegamoid --set "State (SO)" --root 1 --orbital 46 --png bio.png BiO.rassi.h5
     pegamoid --set Transition --root 1,5 --orbital transition --dipole --panel --png naph_tdm.png naphthalene.rassi.h5
     pegamoid --set Transition --root 1,2 --orbital conditional-particle --atoms 1,2 --cube cond_p.cube formaldehyde.rassi.h5
@@ -284,7 +292,8 @@ command line (see `pegamoid --help` for all options):
 offsets like `homo-1`), and `density`, `unpaired`, `spin`, `difference`,
 `attachment`, `detachment`, `transition`, `hole`, `particle`, `unrelaxed`,
 `conditional-hole`, `conditional-particle` (with `--atoms`), `esp`,
-`laplacian`, `elf` or `lol`; `--filter` restricts `--list` or batch orbital
+`laplacian`, `elf`, `lol`, `nci` (or `rdg`, with optional `--nci-cutoff`),
+`iri` or `sign-lambda2-rho`; `--filter` restricts `--list` or batch orbital
 exports by Löwdin atomic/*l*-shell weight (e.g. `"Ni d >= 30%"`, `"C1-C4 p"`,
 `"O"`). Images are rendered offscreen (no display server
 is needed when VTK supports EGL or OSMesa) and use the colors, materials and
