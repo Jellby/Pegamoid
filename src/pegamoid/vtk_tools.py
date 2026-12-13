@@ -834,3 +834,78 @@ def build_phase_sign_lut(lut, phase_lut, theta, zerocolor):
   lut.SetNanColor(1, 1, 1, 1)
   lut.Modified()
   return lut
+
+
+_GUI_OPENGL_VERIFIED = False
+
+
+def check_vtk_opengl(rw, require_window=False):
+  """Verify that `rw` has a usable OpenGL 3.2+ rendering context.
+
+  Returns `(ok, reason)`. When `require_window=True` (interactive Qt widget via
+  `QVTKRenderWindowInteractor`), offscreen-only fallback classes (`vtkEGLRenderWindow`,
+  `vtkOSOpenGLRenderWindow`) cannot attach to a native widget handle and indicate that
+  the window-system OpenGL backend failed to initialize.
+  """
+  global _GUI_OPENGL_VERIFIED
+  if (rw is None):
+    return (False, 'VTK failed to create a render window.')
+  cls_name = rw.GetClassName()
+  if isinstance(rw, getattr(vtk, 'vtkGenericOpenGLRenderWindow', ())):
+    return (True, '')
+  if require_window and (cls_name in ('vtkEGLRenderWindow', 'vtkOSOpenGLRenderWindow')):
+    return (
+      False,
+      'VTK could not initialize a window-system OpenGL 3.2+ context and fell back to '
+      '{0}, which cannot render inside an interactive Qt window.'.format(cls_name),
+    )
+  if require_window and _GUI_OPENGL_VERIFIED:
+    return (True, '')
+  if (cls_name == 'vtkOSOpenGLRenderWindow'):
+    # vtkOSOpenGLRenderWindow.SupportsOpenGL() returns 1 even when libOSMesa is missing;
+    # Initialize() + GetGenericContext() checks whether an OSMesa context was created.
+    rw.Initialize()
+    if (not rw.GetGenericContext()):
+      return (False, 'VTK fell back to vtkOSOpenGLRenderWindow, but libOSMesa is not available.')
+    return (True, '')
+  ver = vtk.vtkVersion()
+  already_probed = (
+    ('VTK_DEFAULT_OPENGL_WINDOW' not in os.environ)
+    and ((ver.GetVTKMajorVersion(), ver.GetVTKMinorVersion()) >= (9, 4))
+  )
+  if (not already_probed) and (not rw.SupportsOpenGL()):
+    return (False, 'VTK ({0}) could not initialize a valid OpenGL 3.2+ context.'.format(cls_name))
+  if require_window:
+    _GUI_OPENGL_VERIFIED = True
+  return (True, '')
+
+
+def format_opengl_error(reason, interactive=True):
+  hdr = (
+    'Pegamoid could not initialize an interactive OpenGL 3.2+ rendering context.'
+    if interactive else
+    'Pegamoid could not initialize an offscreen OpenGL 3.2+ rendering context.'
+  )
+  lines = [hdr]
+  if reason:
+    lines.append(reason)
+  if interactive:
+    lines.append(
+      'Please verify that hardware or software OpenGL 3.2+ is working (e.g. `glxinfo -B` on Linux/WSL).'
+    )
+    if os.environ.get('CONDA_PREFIX'):
+      lines.append(
+        'Detected a Conda environment: an older bundled `$CONDA_PREFIX/lib/libstdc++.so.6` often prevents '
+        'system Mesa/WSLg OpenGL drivers from loading (try `conda install -c conda-forge libstdcxx-ng` '
+        'or a non-Conda Python environment).'
+      )
+    if os.environ.get('WSL_DISTRO_NAME') or os.environ.get('WSL_INTEROP'):
+      lines.append(
+        'Detected WSL: ensure WSL2 with WSLg is up to date (`wsl --update`), or install and run '
+        'Pegamoid natively on Windows outside WSL.'
+      )
+  else:
+    lines.append(
+      'Install an EGL-capable GPU/Mesa driver or `libOSMesa` (or `vtk-osmesa`) for headless rendering.'
+    )
+  return '\n'.join(lines)

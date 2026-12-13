@@ -11,6 +11,12 @@ import sys
 import traceback
 from pegamoid import __appname__
 
+# VTK & Qt not supported on Wayland yet (including WSLg, where XDG_SESSION_TYPE is unset)...
+if (not os.environ.get('QT_QPA_PLATFORM')) and (
+  (os.environ.get('XDG_SESSION_TYPE') == 'wayland') or bool(os.environ.get('WAYLAND_DISPLAY'))
+):
+  os.environ['QT_QPA_PLATFORM'] = 'xcb'
+
 tb = ''
 try:
   from qtpy.QtCore import Qt, QObject, QThread, QEvent, QSettings, QTimer, QRectF, QSize

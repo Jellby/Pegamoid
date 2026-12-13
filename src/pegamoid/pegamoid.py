@@ -590,7 +590,7 @@ class MainWindow(QMainWindow):
     framelayout = QVBoxLayout()
     try:
       self.vtkWidget = SimpleVTK(self.frame, stereo=1)
-    except:
+    except TypeError:
       self.vtkWidget = SimpleVTK(self.frame, Qt.WindowFlags(), stereo=1)
     self.vtkWidget.setWhatsThis('Render window where the orbitals are displayed. Click on an atom to toggle its name label; click and drag with the primary (left) mouse button to rotate; use the secondary (right) button, the wheel, or Ctrl+Shift+primary to zoom; the tertiary (middle) button or Shift+primary to translate; Ctrl+primary to rotate in the screen plane.')
     framelayout.addWidget(self.vtkWidget)

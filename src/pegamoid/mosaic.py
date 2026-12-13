@@ -339,7 +339,7 @@ class MosaicTile(QFrame):
   def _create_live_vtk_widget(self, container, layout, vtkmo):
     try:
       w = SimpleVTK(container, stereo=1)
-    except:
+    except TypeError:
       w = SimpleVTK(container, Qt.WindowFlags(), stereo=1)
     w.setFixedSize(self.inner_size, self.inner_size)
     layout.addWidget(w)

@@ -2607,7 +2607,7 @@ class QTAIMWindow(QMainWindow):
 
     try:
       self.vtkWidget = SimpleVTK(self.frame, stereo=1)
-    except Exception:
+    except TypeError:
       self.vtkWidget = SimpleVTK(self.frame, Qt.WindowFlags(), stereo=1)
     self.vtkWidget.setWhatsThis(
       'Render window displaying the electron density isosurface and QTAIM topological elements. '

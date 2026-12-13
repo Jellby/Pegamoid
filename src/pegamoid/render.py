@@ -14,6 +14,7 @@ from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
   vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter, build_cyclic_phase_lut, build_phase_sign_lut,
   clone_translated_actors, build_periodic_intercell_bond_mappers, clone_intercell_bond_actors,
+  check_vtk_opengl, format_opengl_error,
 )
 
 # Molecule representations (indices as in the GUI combo box)
@@ -583,12 +584,18 @@ def _offscreen_render_window():
   env_key = 'VTK_DEFAULT_OPENGL_WINDOW'
   if (not os.environ.get('DISPLAY')) and (not os.environ.get('WAYLAND_DISPLAY')) and (env_key not in os.environ):
     os.environ[env_key] = 'vtkEGLRenderWindow'
-    rw = vtk.vtkRenderWindow()
-    if (rw.GetClassName() != 'vtkEGLRenderWindow'):
-      del os.environ[env_key]
+    try:
       rw = vtk.vtkRenderWindow()
-    return rw
-  return vtk.vtkRenderWindow()
+    finally:
+      os.environ.pop(env_key, None)
+    if (rw.GetClassName() != 'vtkEGLRenderWindow'):
+      rw = vtk.vtkRenderWindow()
+  else:
+    rw = vtk.vtkRenderWindow()
+  ok, reason = check_vtk_opengl(rw, require_window=False)
+  if (not ok):
+    raise RuntimeError(format_opengl_error(reason, interactive=False))
+  return rw
 
 
 _VIEWS = {

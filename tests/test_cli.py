@@ -6,11 +6,14 @@
 ################################################################################
 
 import os
+import subprocess
+import sys
 
 from conftest import sample
 
 from pegamoid.cli import run, is_headless
 from pegamoid.fileio import read_file
+from pegamoid.vtk_tools import check_vtk_opengl, format_opengl_error
 
 
 def test_is_headless():
@@ -60,3 +63,84 @@ def test_periodic_cell_shift_cli(tmp_path):
   g1 = read_file(fn1)
   assert list(g0.raw_ngrid) == list(g1.raw_ngrid)
   assert not (g0.origin == g1.origin).all()
+
+
+def test_wayland_wslg_and_opengl_guard(tmp_path, monkeypatch):
+  class _FakeRW:
+    def __init__(self, cls_name, ctx=None, ok=0):
+      self._cls = cls_name
+      self._ctx = ctx
+      self._ok = ok
+    def GetClassName(self):
+      return self._cls
+    def Initialize(self):
+      pass
+    def GetGenericContext(self):
+      return self._ctx
+    def SupportsOpenGL(self):
+      return self._ok
+
+  assert check_vtk_opengl(None, require_window=True)[0] is False
+  assert check_vtk_opengl(_FakeRW('vtkEGLRenderWindow', ok=1), require_window=True)[0] is False
+  assert check_vtk_opengl(_FakeRW('vtkOSOpenGLRenderWindow', ctx=None), require_window=True)[0] is False
+  assert check_vtk_opengl(_FakeRW('vtkOSOpenGLRenderWindow', ctx=None), require_window=False)[0] is False
+  assert check_vtk_opengl(_FakeRW('vtkOSOpenGLRenderWindow', ctx='_ptr'), require_window=False)[0] is True
+
+  monkeypatch.setenv('CONDA_PREFIX', '/fake/conda')
+  monkeypatch.setenv('WSL_DISTRO_NAME', 'Ubuntu')
+  msg = format_opengl_error('test reason', interactive=True)
+  assert 'OpenGL 3.2+' in msg
+  assert 'libstdcxx-ng' in msg
+  assert 'WSL' in msg
+
+  if sys.platform.startswith('linux'):
+    src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'src')
+    env = dict(os.environ)
+    env['PYTHONPATH'] = src_dir + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    env['XDG_CONFIG_HOME'] = str(tmp_path)
+    env.pop('XDG_SESSION_TYPE', None)
+    env.pop('QT_QPA_PLATFORM', None)
+    env['WAYLAND_DISPLAY'] = 'wayland-0'
+    probe = subprocess.run(
+      [
+        sys.executable, '-c',
+        'import os, sys\n'
+        'try:\n'
+        '  import qtpy\n'
+        'except Exception:\n'
+        '  try:\n'
+        '    import PyQt5\n'
+        '  except Exception:\n'
+        '    try:\n'
+        '      import PyQt6\n'
+        '    except Exception:\n'
+        '      sys.exit(77)\n'
+        'import pegamoid.importqt\n'
+        'assert os.environ.get("QT_QPA_PLATFORM") == "xcb", os.environ.get("QT_QPA_PLATFORM")\n',
+      ],
+      env=env, capture_output=True, text=True,
+    )
+    if (probe.returncode != 77):
+      assert probe.returncode == 0, probe.stderr
+
+      env2 = dict(env)
+      env2['QT_QPA_PLATFORM'] = 'minimal'
+      env2.pop('DISPLAY', None)
+      env2.pop('WAYLAND_DISPLAY', None)
+      env2.pop('VTK_DEFAULT_OPENGL_WINDOW', None)
+      env2['CONDA_PREFIX'] = '/fake/conda'
+      env2['WSL_DISTRO_NAME'] = 'Ubuntu'
+      res = subprocess.run(
+        [
+          sys.executable, '-c',
+          'from pegamoid.importqt import QApplication\n'
+          'from pegamoid.pegamoid import MainWindow\n'
+          'app = QApplication([])\n'
+          'MainWindow()\n',
+        ],
+        env=env2, capture_output=True, text=True,
+      )
+      assert res.returncode == 1, (res.returncode, res.stderr)
+      assert 'OpenGL 3.2+' in res.stderr
+      assert 'libstdcxx-ng' in res.stderr
+      assert 'WSL' in res.stderr

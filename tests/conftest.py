@@ -33,8 +33,8 @@ def sample(name):
 @pytest.fixture(scope='session')
 def can_render():
   try:
-    import vtk
-    rw = vtk.vtkRenderWindow()
+    from pegamoid.render import _offscreen_render_window
+    rw = _offscreen_render_window()
     rw.SetOffScreenRendering(1)
     rw.SetSize(8, 8)
     rw.Render()

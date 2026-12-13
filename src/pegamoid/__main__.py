@@ -17,8 +17,10 @@ def main():
     cli_main(sys.argv[1:])
     return
 
-  # VTK & Qt not supported on Wayland yet...
-  if os.environ.get('XDG_SESSION_TYPE') == 'wayland':
+  # VTK & Qt not supported on Wayland yet (including WSLg, where XDG_SESSION_TYPE is unset)...
+  if (not os.environ.get('QT_QPA_PLATFORM')) and (
+    (os.environ.get('XDG_SESSION_TYPE') == 'wayland') or bool(os.environ.get('WAYLAND_DISPLAY'))
+  ):
     os.environ['QT_QPA_PLATFORM'] = 'xcb'
 
   from pegamoid.fileio import order_cli_file_list

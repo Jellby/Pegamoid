@@ -7,12 +7,13 @@
 
 import os
 import os.path
+import sys
 from pegamoid.importqt import (
   Qt, QEvent, QKeySequence, QColor, QPalette,
   QWidget, QFrame, QHBoxLayout, QLineEdit, QToolButton, QMenu, QDialog,
   QStyle, QToolTip, QColorDialog, uic, QVTKRenderWindowInteractor, exec_qt,
 )
-from pegamoid.vtk_tools import vtk
+from pegamoid.vtk_tools import vtk, check_vtk_opengl, format_opengl_error
 
 
 def group_widgets(*args, **kwargs):
@@ -28,11 +29,12 @@ def group_widgets(*args, **kwargs):
 
 class SimpleVTK(QVTKRenderWindowInteractor):
   def __init__(self, *args, **kwargs):
+    custom_rw = ('rw' in kwargs)
     self._offscreen_noop = (
       (os.environ.get('QT_QPA_PLATFORM', '') == 'offscreen')
       and ('VTK_DEFAULT_OPENGL_WINDOW' not in os.environ)
     )
-    if self._offscreen_noop and ('rw' not in kwargs) and hasattr(vtk, 'vtkGenericOpenGLRenderWindow'):
+    if self._offscreen_noop and (not custom_rw) and hasattr(vtk, 'vtkGenericOpenGLRenderWindow'):
       class _OffscreenRW(vtk.vtkGenericOpenGLRenderWindow):
         def Render(self):
           pass
@@ -44,6 +46,15 @@ class SimpleVTK(QVTKRenderWindowInteractor):
     super().__init__(*args, **kwargs)
     if self._offscreen_noop:
       self.Initialize = lambda: None
+    elif (not custom_rw):
+      ok, reason = check_vtk_opengl(self.GetRenderWindow(), require_window=True)
+      if (not ok):
+        self.Finalize = lambda: None
+        win = self.window()
+        if hasattr(win, 'deltmp'):
+          win.deltmp()
+        sys.stderr.write('Error: {0}\n'.format(format_opengl_error(reason, interactive=True)))
+        sys.exit(1)
   def resizeEvent(self, event):
     super().resizeEvent(event)
     win = self.window()

@@ -18,6 +18,9 @@ New features:
 * Command-line export of cube files and PNG images without the GUI (`--cube`, `--png`, `--list`)
 * Qt-free Python API (`pegamoid.api`) for loading files, computing orbitals, densities, ESP, Laplacian, ELF, LOL and QTAIM data, and writing cube files and PNG images from scripts
 
+Bug fixes:
+* Detect Wayland/WSLg via `WAYLAND_DISPLAY` and exit cleanly with diagnostic hints instead of crashing when VTK cannot initialize an OpenGL 3.2+ context
+
 **2.14.0** (2026-11-18)
 
 New features:
