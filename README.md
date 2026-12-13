@@ -108,6 +108,10 @@ are supported:
 * Transition, hole, particle and unrelaxed difference density, as well as
   Löwdin-partitioned conditional hole and conditional particle densities.
 
+* Electric permanent, difference, and transition dipole moments (including 3D
+  polarization ellipses for circularly/elliptically polarized complex spin-orbit
+  transitions).
+
 * Complex-valued orbitals from spin-orbit (SO) coupled states in OpenMolcas
   `rassi.h5` and TREXIO files, or paired real/imaginary Molden, InpOrb and
   volumetric grid files. Displayed as isosurfaces colored by phase.
@@ -172,6 +176,9 @@ of the following elements can be toggled:
   nuclei only, or none.
 
 * Atom labels (all at once, or individually by clicking on atoms).
+
+* Dipole or transition dipole vector (`Ctrl+D`), read from the input file when
+  available or optionally computed analytically (or numerically on density grids).
 
 * Volume box.
 
@@ -267,6 +274,7 @@ command line (see `pegamoid --help` for all options):
     pegamoid --set State --root 1 --orbital 25-30 --points 60 --png 'mo_{orbital}.png' uracil.rasscf.h5
     pegamoid --orbital density --color-by esp --isovalue 0.002 --png esp.png --transparent uracil.rasscf.h5
     pegamoid --set "State (SO)" --root 1 --orbital 46 --png bio.png BiO.rassi.h5
+    pegamoid --set Transition --root 1,5 --orbital transition --dipole --panel --png naph_tdm.png naphthalene.rassi.h5
     pegamoid --set Transition --root 1,2 --orbital conditional-particle --atoms 1,2 --cube cond_p.cube formaldehyde.rassi.h5
     pegamoid --filter "Ni d >= 30%" --png 'mo_{orbital}.png' NiCO4.scf.h5
     pegamoid --orbital 1 --cell-shift -0.5,0,-0.2 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea

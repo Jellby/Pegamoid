@@ -61,6 +61,8 @@ and the current selection, with the same meaning as the GUI selectors.
 | `s.resolve_orbital(spec)` | Index from `23`, `'homo'`, `'homo-1'`, `'lumo+2'`, … |
 | `s.orbital_composition(index=None)` | `OrbitalComposition(index, summary, by_atom, by_l, atom_l, atom_labels, l_labels, norm)` for one orbital (`index` or `'homo'`, …) or all `s.orbitals` (`index=None`) |
 | `s.filter_orbitals(spec, min_weight=0.20)` | Subset of `s.orbitals` matching a Löwdin atomic/*l*-shell query (e.g. `'Ni d >= 30%'`, `'C1-C4 p'`, `'O'`, `'Bi p + O p >= 60%'`, `'Ni d >= 20%; O p <= 25%'`) |
+| `s.dipole_modes()` | Tuple of dipole modes available for the current selection (subset of `('file', 'computed')`) |
+| `s.dipole(mode='auto', source=None)` | `DipoleInfo` (`kind`, `method`, `origin`, `vector_au`, `vector_debye`, `magnitude_au`, `magnitude_debye`, `is_complex`, `is_elliptical`, `phase`, `major_au`, `minor_au`, `nuclear_au`, `electronic_au`, `summary`) for the current state, difference, or transition selection (`mode`: `'auto'` uses `'file'` when stored in the input file and `'computed'` otherwise, `'file'`, `'computed'`, or `'none'`; physics / OpenMolcas `− → +` convention, origin at the center of nuclear charge; for non-periodic density grids `source` selects the 0-based volume index) |
 | `s.density_kinds()` | Density kinds available for the current orbital set |
 | `s.shift_cell(a, b, c)` / `s.cell_shift` | Shift a periodic grid cell along `(a, b, c)` in fractional units (snapped to grid planes) and read the applied shift |
 
@@ -73,6 +75,8 @@ print(s.roots('Difference'))
 s.select('Transition', (1, 2), spin='hole')
 for o in s.orbitals:
   print(o.index, o.sym, o.occupation)
+s.select('State', 1)
+print(s.dipole().summary, s.dipole().vector_debye)
 
 ni = pg.load('samples/NiCO4.scf.h5')
 print(ni.orbital_composition('homo').summary)
@@ -108,7 +112,6 @@ All these methods return a `Volume`; `grid` defaults to `s.grid()`.
 | `s.esp(grid=None, source=None)` | Electrostatic potential of the state density (nuclei included) or difference ESP; FFT/Ewald on grid files (`source` from `s.esp_sources()`) |
 | `s.laplacian(grid=None)` | Laplacian of a state-specific density (numerical for grid files) |
 | `s.elf(grid=None)`, `s.lol(grid=None)` | 1-RDM electron localization function and localized orbital locator (gauge-invariant current-corrected for complex wavefunctions) |
-
 Laplacian, ELF, LOL and QTAIM require a state-specific density: a single-state
 wavefunction, or a specific root (`s.select('State', 1)`), `'State (SO)'`
 root, or WFA natural orbitals.
@@ -156,10 +159,10 @@ or OSMesa support), with the same look as the GUI.
 | `zoom` | `1.0` | Zoom factor |
 | `camera` | `None` | Full camera pose overriding `view` (string as copied by `View > Copy camera`, dict, or 9–12 numbers; parsed/formatted via `pg.parse_camera` and `pg.format_camera`) |
 | `molecule` | settings | `'balls'`, `'sticks'`, `'nuclei'` or `'none'` |
-| `names`, `box`, `nodes` | settings | Atom names, grid outline, nodal surface |
+| `names`, `box`, `nodes`, `dipole` | settings | Atom names, grid outline, nodal surface, 3D dipole / transition dipole vector (`'file'`, `'computed'`, `'auto'`/`True`, `'none'`/`False`, or a `DipoleInfo`/dict) |
 | `opacity` | settings | Surface opacity |
 | `color_by` | `None` | Color the surface by another `Volume` (e.g. `s.esp(g)`) or a grid file path |
-| `color_range`, `palette`, `invert_palette` | auto, `'Red-White-Blue'`, `False` | Coloring range (default symmetric), palette (`'Rainbow'`, `'Texture'`) |
+| `color_range`, `palette`, `invert_palette` | auto, `'Red-White-Blue'`, `False` | Coloring range (default symmetric), palette (`'Red-White-Blue'`, `'Rainbow'`, `'Texture'`) |
 | `cells` | `(1, 1, 1)` | Cells shown along each lattice vector (periodic grids) |
 | `panel` | `False` | Show the description panel (`True`) or a custom text |
 | `appearance` | settings | An `Appearance` object (see below) |
@@ -192,7 +195,7 @@ settings (or the defaults). Its attributes can be changed before rendering:
   `representation` (0 points, 1 wireframe, 2 surface), `size`.
 - Scene: `background_colors` (by orbital type), `background_by_type`, `lights`
   (list of `(position, intensity)`), `molecule`, `names`, `opacity`, `nodes`,
-  `box`, `lowdin`, `antialias`, `orthographic`.
+  `box`, `lowdin`, `dipole`, `antialias`, `orthographic`.
 
 ```python
 app = pg.get_appearance(use_settings=False)

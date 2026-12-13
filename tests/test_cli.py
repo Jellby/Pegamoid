@@ -277,3 +277,89 @@ def test_filter_and_composition_cli(tmp_path, capsys):
   assert 'not densities' in capsys.readouterr().err
   assert run(['--filter', 'O p', '--list', '--defaults', '-q', sample('CHGCAR.urea')]) == 1
   assert 'grid file' in capsys.readouterr().err
+
+
+def test_dipole_cli(capsys):
+  fa = sample('formaldehyde.rassi.h5')
+  # File dipole is shown by default in --list when stored in the input file
+  assert run(['--list', '--set', 'State', '--root', '1', '--defaults', '-q', fa]) == 0
+  out_st = capsys.readouterr().out
+  assert 'Dipole:' in out_st and 'a.u.)' in out_st and 'computed' not in out_st
+
+  # --dipole=computed forces analytical calculation in --list
+  assert run(['--list', '--set', 'State', '--root', '1', '--dipole=computed', '--defaults', '-q', fa]) == 0
+  out_comp = capsys.readouterr().out
+  assert 'Dipole:' in out_comp and 'computed)' in out_comp
+
+  assert run(['--list', '--set', 'Difference', '--root', '1,2', '--defaults', '-q', fa]) == 0
+  out_df = capsys.readouterr().out
+  assert u'ΔDipole:' in out_df and 'computed' not in out_df
+
+  assert run(['--list', '--set', 'Transition', '--root', '1,5', '--defaults', '-q', sample('naphthalene.rassi.h5')]) == 0
+  out_tr = capsys.readouterr().out
+  assert 'Trans. dipole:' in out_tr and 'computed' not in out_tr
+
+  assert run(['--list', '--defaults', '-q', sample('CF3I.fchk')]) == 0
+  assert 'Dipole:' in capsys.readouterr().out
+
+  # Files / selections without stored file dipoles do NOT compute analytically by default in --list,
+  # unless --dipole (or --dipole=computed) is explicitly requested
+  bio = sample('BiO.rassi.h5')
+  assert run(['--list', '--set', 'Transition (SO)', '--root', '1,6', '--defaults', '-q', bio]) == 0
+  assert 'Trans. dipole:' not in capsys.readouterr().out
+
+  assert run(['--list', '--set', 'Transition (SO)', '--root', '1,6', '--dipole', bio, '--defaults', '-q']) == 0
+  out_so = capsys.readouterr().out
+  assert 'Trans. dipole:' in out_so and 'circular, computed' in out_so and 'Re [' in out_so and 'Im [' in out_so
+
+  assert run(['--list', '--defaults', '-q', sample('water.grid')]) == 0
+  assert 'Dipole:' not in capsys.readouterr().out
+  assert run(['--list', '--dipole', '--defaults', '-q', sample('water.grid')]) == 0
+  out_wg = capsys.readouterr().out
+  assert 'Dipole:' in out_wg and 'computed)' in out_wg
+
+  # Requesting --dipole=file when no file dipole exists exits with error code 1
+  assert run(['--list', '--set', 'Transition (SO)', '--root', '1,6', '--dipole', 'file', '--defaults', '-q', bio]) == 1
+  assert 'No dipole moment stored in input file' in capsys.readouterr().err
+
+  # Spin sets and periodic grids omit dipole line cleanly in default --list
+  assert run(['--list', '--set', 'Spin', '--defaults', '-q', sample('4-cyano-tempo.fchk')]) == 0
+  assert 'Dipole:' not in capsys.readouterr().out
+  assert run(['--list', '--defaults', '-q', sample('CHGCAR.urea')]) == 0
+  assert 'Dipole:' not in capsys.readouterr().out
+
+
+def test_dipole_png_cli(tmp_path, capsys, can_render):
+  fa = sample('formaldehyde.rassi.h5')
+  fn_no = str(tmp_path / 'no_dip.png')
+  fn_file = str(tmp_path / 'file_dip.png')
+  fn_comp = str(tmp_path / 'comp_dip.png')
+  assert run([
+    '--set', 'State', '--root', '1', '--points', '15', '--size', '140x100',
+    '--panel', '--png', fn_no, '--defaults', '-q', fa,
+  ]) == 0
+  assert run([
+    '--set', 'State', '--root', '1', '--points', '15', '--size', '140x100',
+    '--panel', '--png', fn_file, '--defaults', '-q', '--dipole', fa,
+  ]) == 0
+  assert run([
+    '--set', 'State', '--root', '1', '--points', '15', '--size', '140x100',
+    '--dipole', 'computed', '--panel', '--png', fn_comp, '--defaults', '-q', fa,
+  ]) == 0
+  with open(fn_no, 'rb') as f0, open(fn_file, 'rb') as f1, open(fn_comp, 'rb') as f2:
+    b0, b1, b2 = f0.read(), f1.read(), f2.read()
+    assert b0 != b1 and b0 != b2
+
+  # Requesting --dipole when unavailable (or --dipole=file without stored dipole) exits with error code 1
+  fn_bad = str(tmp_path / 'bad.png')
+  assert run([
+    '--set', 'Spin', '--orbital', 'spin', '--points', '12', '--size', '100x80',
+    '--dipole', '--png', fn_bad, '--defaults', '-q', sample('4-cyano-tempo.fchk'),
+  ]) == 1
+  assert 'Dipole moment is not available' in capsys.readouterr().err
+  assert run([
+    '--points', '12', '--size', '100x80', '--dipole=file', '--png', fn_bad,
+    '--defaults', '-q', sample('uracil.rasscf.h5'),
+  ]) == 1
+  assert 'No dipole moment stored in input file' in capsys.readouterr().err
+

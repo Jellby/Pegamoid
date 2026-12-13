@@ -28,8 +28,8 @@ from pegamoid.importqt import (
 from pegamoid.gridspec import default_box, box_grid_shape
 from pegamoid.render import (
   resolve_fonts, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
-  fill_continuous_lut, build_molecule_actors, set_molecule_mappers, IsosurfacePipeline,
-  make_surface_actor, make_nodes_actor, format_camera, apply_camera_to_vtk,
+  fill_continuous_lut, build_molecule_actors, set_molecule_mappers, build_dipole_actor,
+  IsosurfacePipeline, make_surface_actor, make_nodes_actor, format_camera, apply_camera_to_vtk,
 )
 from pegamoid.functions import (
   background_color, qt_to_py, qt_to_bool, wrap_list, parse_size,
@@ -45,6 +45,7 @@ from pegamoid.orbitals import (
   Orbitals, Grid, available_densities,
   parse_density_label, normalize_density_label, is_so_density_label,
   parse_atom_selection, format_atom_selection,
+  format_dipole_summary, format_dipole_tooltip,
 )
 from pegamoid.fileio import (
   WriterContext, VolumePayload,
@@ -257,6 +258,9 @@ class MainWindow(QMainWindow):
     self._click_pos = None
     self._box_actor = None
     self._box_clones = []
+    self._dipole_actor = None
+    self._current_dipole = None
+    self._dipole_pref = 'none'
     self._axes_actor = None
     self._panel_actor = None
     self._dens = None
@@ -348,6 +352,9 @@ class MainWindow(QMainWindow):
     self.mol_nb = None
     self.names = None
     self.box = None
+    self.dipole = None
+    self._current_dipole = None
+    self._dipole_pref = 'none'
     self.axes = None
     self.haveBasis = False
     self.haveInpOrb = False
@@ -375,6 +382,10 @@ class MainWindow(QMainWindow):
     self.nodesBox.setChecked(False)
     self.nodesBox.setEnabled(False)
     self.namesBox.setChecked(False)
+    self.dipoleButton.blockSignals(True)
+    self.dipoleButton.setCurrentIndex(0)
+    self.dipoleButton.blockSignals(False)
+    self.dipoleGroup.setEnabled(False)
     self.boxBox.setChecked(False)
 
     self.interrupt = MutableBool()
@@ -503,6 +514,8 @@ class MainWindow(QMainWindow):
     self.nextRootShortcut.activated.connect(self.next_root)
     self.nextMoleculeShortcut = QShortcut(QKeySequence('Ctrl+A'), self)
     self.nextMoleculeShortcut.activated.connect(self.next_molecule)
+    self.nextDipoleShortcut = QShortcut(QKeySequence('Ctrl+D'), self)
+    self.nextDipoleShortcut.activated.connect(self.next_dipole)
     self.prevIrrepShortcut = QShortcut(QKeySequence('Ctrl+PgUp'), self)
     self.prevIrrepShortcut.activated.connect(self.prev_irrep)
     self.nextIrrepShortcut = QShortcut(QKeySequence('Ctrl+PgDown'), self)
@@ -600,6 +613,7 @@ class MainWindow(QMainWindow):
     self.nodesBox.stateChanged.connect(self.toggle_nodes)
     self.moleculeButton.currentIndexChanged.connect(self.molecule_changed)
     self.namesBox.stateChanged.connect(self.toggle_names)
+    self.dipoleButton.currentIndexChanged.connect(self.on_dipole_changed)
     self.boxBox.stateChanged.connect(self.toggle_box)
     self.boxSizeBox.editingFinished.connect(self.boxSizeBox_changed)
     self.boxSizeBox.button.clicked.connect(self.reset_box)
@@ -2285,6 +2299,13 @@ class MainWindow(QMainWindow):
       self.filterGroup.hide()
     self.listDock.update_filter_enabled(bool(enabled and isinstance(new, Orbitals)))
     if (not enabled):
+      self.dipole = None
+      self._current_dipole = None
+      self.dipoleButton.blockSignals(True)
+      self.dipoleButton.setCurrentIndex(0)
+      self.dipoleButton.blockSignals(False)
+      self.dipoleGroup.setEnabled(False)
+      self.dipoleButton.setToolTip(format_dipole_tooltip(None))
       self._update_ao_ui_state()
       self._update_periodic_ui_state()
       self.orbital = None
@@ -2342,6 +2363,7 @@ class MainWindow(QMainWindow):
     self.nodes = None
     self.new_box()
     self.toggle_names()
+    self.update_dipole(render=False)
     not_reset = bool(new.source.is_overlay)
     if (self.box is not None):
       v = self.box.GetVisibility()
@@ -2365,6 +2387,8 @@ class MainWindow(QMainWindow):
 
   def _orbital_changed(self, new, old):
     self._update_esp_ui_visibility()
+    if self.isGrid and (self.orbitals is not None):
+      self.update_dipole(render=False)
     if (new == old):
       if ((new is not None) and (not self._tainted)):
         return
@@ -2532,6 +2556,18 @@ class MainWindow(QMainWindow):
   def _box_changed(self, new):
     enabled = new is not None
     self.boxBox.setEnabled(enabled)
+
+  @property
+  def dipole(self):
+    return self._dipole_actor
+
+  @dipole.setter
+  def dipole(self, value):
+    if (self._dipole_actor is not None):
+      self.ren.RemoveActor(self._dipole_actor)
+    self._dipole_actor = value
+    if (self._dipole_actor is not None):
+      self.ren.AddActor(self._dipole_actor)
 
   @property
   def axes(self):
@@ -2731,6 +2767,7 @@ class MainWindow(QMainWindow):
       self.spin_select(self.spin)
     inporb_w = get_writer('inporb')
     self.haveInpOrb = (inporb_w is not None) and inporb_w.can_write(self.orbitals, self._writer_context())
+    self.update_dipole(render=self.ready)
     if (self.ready and (self.surface is not None)):
       self.set_panel()
 
@@ -3173,6 +3210,9 @@ class MainWindow(QMainWindow):
     self.mol_nb = None
     self.names = None
     self.box = None
+    self.dipole = None
+    self._current_dipole = None
+    self._dipole_pref = 'none'
     self.axes = None
     self.panel = None
     self._surface_geom_port = None
@@ -5079,6 +5119,102 @@ class MainWindow(QMainWindow):
             nna_show[k] = checked
     self.update_names()
 
+  _DIPOLE_COMBO_MODES = ('none', 'file', 'computed')
+
+  def _set_dipole_item_enabled(self, idx, enabled):
+    try:
+      model = self.dipoleButton.model()
+      it = model.item(idx) if (model is not None) else None
+      if (it is not None):
+        it.setEnabled(bool(enabled))
+    except Exception:
+      pass
+
+  def dipole_mode(self):
+    idx = self.dipoleButton.currentIndex()
+    return self._DIPOLE_COMBO_MODES[idx] if (0 <= idx < len(self._DIPOLE_COMBO_MODES)) else 'none'
+
+  def update_dipole(self, render=True):
+    orb = self.orbitals
+    has_file = bool((orb is not None) and hasattr(orb, 'has_file_dipole_available') and orb.has_file_dipole_available())
+    has_comp = bool((orb is not None) and hasattr(orb, 'has_computed_dipole_available') and orb.has_computed_dipole_available())
+    self._set_dipole_item_enabled(1, has_file)
+    self._set_dipole_item_enabled(2, has_comp)
+    if (not has_file) and (not has_comp):
+      self._current_dipole = None
+      self.dipole = None
+      self.dipoleButton.blockSignals(True)
+      self.dipoleButton.setCurrentIndex(0)
+      self.dipoleButton.blockSignals(False)
+      self.dipoleGroup.setEnabled(False)
+      self.dipoleButton.setToolTip(format_dipole_tooltip(None))
+      if render:
+        if (orb is not None) and (self.MO is not None):
+          self.set_panel()
+        if self.ready:
+          self.vtk_update()
+      return
+    self.dipoleGroup.setEnabled(True)
+    if (self._dipole_pref == 'file') and has_file:
+      eff_mode = 'file'
+    elif (self._dipole_pref == 'computed') and has_comp:
+      eff_mode = 'computed'
+    else:
+      eff_mode = 'none'
+    target_idx = self._DIPOLE_COMBO_MODES.index(eff_mode)
+    if (self.dipoleButton.currentIndex() != target_idx):
+      self.dipoleButton.blockSignals(True)
+      self.dipoleButton.setCurrentIndex(target_idx)
+      self.dipoleButton.blockSignals(False)
+    if (eff_mode == 'none'):
+      self._current_dipole = None
+      self.dipole = None
+      self.dipoleButton.setToolTip(format_dipole_tooltip(None))
+      if render:
+        if (self.MO is not None):
+          self.set_panel()
+        if self.ready:
+          self.vtk_update()
+      return
+    if self.isGrid:
+      src = None
+      if (self.orbital is not None) and (self.orbital >= 1):
+        cand_src = self.orbital - 1
+        if any((s[0] == cand_src) for s in orb.list_dipole_sources()):
+          src = cand_src
+      dip = orb.compute_dipole(source=src, mode=eff_mode)
+    else:
+      dip = orb.compute_dipole(mode=eff_mode)
+    self._current_dipole = dip
+    self.dipoleButton.setToolTip(format_dipole_tooltip(dip))
+    self.dipole = build_dipole_actor(dip)
+    if render:
+      if (self.MO is not None):
+        self.set_panel()
+      if (self.ren is not None) and (self.dipole is not None):
+        self.ren.ResetCameraClippingRange()
+      if self.ready:
+        self.vtk_update()
+
+  def on_dipole_changed(self, index):
+    if (index < 0):
+      return
+    self._dipole_pref = self.dipole_mode()
+    self.update_dipole(render=True)
+
+  def next_dipole(self):
+    if (not self.dipoleGroup.isEnabled()) or (not self.dipoleButton.isEnabled()):
+      return
+    cnt = self.dipoleButton.count()
+    cur = self.dipoleButton.currentIndex()
+    model = self.dipoleButton.model()
+    for step in range(1, cnt + 1):
+      idx = (cur + step) % cnt
+      it = model.item(idx) if (model is not None) else None
+      if (it is None) or it.isEnabled():
+        self.dipoleButton.setCurrentIndex(idx)
+        break
+
   def left_button_press(self, obj, event):
     if (self.iren.GetShiftKey() or self.iren.GetControlKey() or self.iren.GetAltKey()):
       self._click_pos = None
@@ -5452,6 +5588,10 @@ class MainWindow(QMainWindow):
             comp_sum = comp_info['summaries'][self.orbital - 1]
             if comp_sum:
               text += u'\nLöwdin: {0}'.format(comp_sum)
+    if ((self.dipole_mode() != 'none') and (self._current_dipole is not None)):
+      dip_sum = format_dipole_summary(self._current_dipole)
+      if dip_sum:
+        text += '\n' + dip_sum
     # Update the counts
     irrep = [i for i in self.orbitals.irrep if (i != 'z')]
     nsym = len(irrep)

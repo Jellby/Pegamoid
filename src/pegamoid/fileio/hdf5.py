@@ -47,7 +47,8 @@ class Hdf5StateProvider(BaseStateProvider):
   # Maximum size of individual state/transition density datasets cached in memory
   dataset_cache_bytes = 128 * 1024 ** 2
 
-  def __init__(self, filepath, N_bas, so_info=None, preloaded_ds=None, state_irreps=None):
+  def __init__(self, filepath, N_bas, so_info=None, preloaded_ds=None, state_irreps=None,
+               sfs_edipmom=None, sos_edipmom=None):
     self.filepath = filepath
     self.N_bas = [int(n) for n in N_bas]
     self._ao_overlap_blocks = None
@@ -55,6 +56,8 @@ class Hdf5StateProvider(BaseStateProvider):
     self._ds_cache = dict(preloaded_ds) if preloaded_ds else {}
     self._so_tdm_cache = self._ds_cache.get('SFS_TRANSITION_DENSITIES')
     self._state_irreps = None if (state_irreps is None) else np.asarray(state_irreps, dtype=np.int64)
+    self._sfs_edipmom = sfs_edipmom
+    self._sos_edipmom = sos_edipmom
 
   def _open(self, _ctx=None):
     if (_ctx is not None):
@@ -260,6 +263,40 @@ class Hdf5StateProvider(BaseStateProvider):
       norb = len(occ)
       vec = np.reshape(f['WFA/DESYM_{0}_VECTORS'.format(label)], (norb, -1))
     return (label, occ, vec)
+
+  def get_file_dipole(self, density, root, roots=(), _ctx=None):
+    base, is_so = parse_density_label(density)
+    edip = self._sos_edipmom if is_so else self._sfs_edipmom
+    if (edip is None):
+      return None
+    nst = int(edip.shape[1])
+    if (base == 'State'):
+      r = int(root)
+      if (r == 0):
+        ids = [
+          int(k) - 1 for k, _ in (roots or ())
+          if isinstance(k, (int, np.integer)) and (1 <= int(k) <= nst)
+        ]
+        if (not ids):
+          ids = list(range(nst))
+        vec = np.mean(np.real(edip[:, ids, ids]), axis=1)
+        return ('permanent', np.ascontiguousarray(vec, dtype=np.float64))
+      if (1 <= r <= nst):
+        vec = np.real(edip[:, r - 1, r - 1])
+        return ('permanent', np.ascontiguousarray(vec, dtype=np.float64))
+      return None
+    if (base == 'Difference') and isinstance(root, (tuple, list)) and (len(root) == 2):
+      r1, r2 = (int(root[0]), int(root[1]))
+      if (1 <= r1 <= nst) and (1 <= r2 <= nst):
+        vec = np.real(edip[:, r2 - 1, r2 - 1] - edip[:, r1 - 1, r1 - 1])
+        return ('difference', np.ascontiguousarray(vec, dtype=np.float64))
+      return None
+    if (base == 'Transition') and isinstance(root, (tuple, list)) and (len(root) == 2):
+      r1, r2 = (int(root[0]), int(root[1]))
+      if (1 <= r1 <= nst) and (1 <= r2 <= nst):
+        return ('transition', np.array(edip[:, r1 - 1, r2 - 1], copy=True))
+      return None
+    return None
 
   def get_state_matrices(self, density, root, wf='SCF', roots=(),
                          base_MO=None, tp_act=(), sdm_available=False, _ctx=None):
@@ -839,6 +876,25 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
   if ('Pegamoid_notes' in f):
     notes = [str(i.decode('ascii')) for i in f['Pegamoid_notes'][:]]
 
+  sfs_edipmom = None
+  if ('SFS_EDIPMOM' in f):
+    sfs_arr = np.asarray(f['SFS_EDIPMOM'][:], dtype=np.float64)
+    if (sfs_arr.ndim == 3) and (sfs_arr.shape[0] == 3) and (sfs_arr.shape[1] == sfs_arr.shape[2]) and np.any(sfs_arr != 0.0):
+      sfs_edipmom = sfs_arr
+
+  sos_edipmom = None
+  if ('SOS_EDIPMOM_REAL' in f):
+    sos_re = np.asarray(f['SOS_EDIPMOM_REAL'][:], dtype=np.float64)
+    sos_im = np.asarray(f['SOS_EDIPMOM_IMAG'][:], dtype=np.float64) if ('SOS_EDIPMOM_IMAG' in f) else np.zeros_like(sos_re)
+    if (
+      (sos_re.ndim == 3)
+      and (sos_re.shape[0] == 3)
+      and (sos_re.shape[1] == sos_re.shape[2])
+      and (sos_im.shape == sos_re.shape)
+      and (np.any(sos_re != 0.0) or np.any(sos_im != 0.0))
+    ):
+      sos_edipmom = sos_re + 1j * sos_im
+
   return {
     'wf': wf,
     'energy': energy,
@@ -856,6 +912,8 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
     'so_info': so_info,
     'preloaded_ds': preloaded_ds,
     'state_irreps': state_irreps,
+    'sfs_edipmom': sfs_edipmom,
+    'sos_edipmom': sos_edipmom,
     'wfa_orbs': wfa_orbs,
     'notes': notes,
   }
@@ -868,6 +926,7 @@ def read_hdf5(filepath, target=None):
     provider = Hdf5StateProvider(
       filepath, binfo['N_bas'], so_info=winfo['so_info'],
       preloaded_ds=winfo['preloaded_ds'], state_irreps=winfo['state_irreps'],
+      sfs_edipmom=winfo['sfs_edipmom'], sos_edipmom=winfo['sos_edipmom'],
     )
     if ('AO_OVERLAP_MATRIX' in h5f):
       provider.get_ao_overlap_blocks(_ctx=h5f)

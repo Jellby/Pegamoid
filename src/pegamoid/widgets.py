@@ -201,6 +201,7 @@ class ScrollMessageBox(QDialog):
              <p><b>Ctrl+N</b>: Toggle nodal surface display</p>
              <p><b>Ctrl+A</b>: Cycle through molecule representations</p>
              <p><b>Ctrl+M</b>: Toggle name labels display</p>
+             <p><b>Ctrl+D</b>: Cycle dipole / transition dipole display</p>
              <p><b>Ctrl+B</b>: Toggle grid box display</p>
              <p><b>Alt+B</b>: Set focus to box size</p>
              <p><b>Ctrl+T</b>: Show/hide grid box transform editor</p>

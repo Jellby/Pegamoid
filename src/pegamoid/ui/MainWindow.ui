@@ -641,7 +641,7 @@
        </property>
        <layout class="QVBoxLayout">
         <item>
-         <layout class="QHBoxLayout" stretch="0,0,0,1,0,0">
+         <layout class="QHBoxLayout" stretch="0,0,0,1,0,0,0">
           <item>
            <widget class="QFrame" name="typeContainer">
             <layout class="QHBoxLayout">
@@ -1315,6 +1315,62 @@
             <property name="shortcut">
              <string>Ctrl+M</string>
             </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QFrame" name="dipoleGroup">
+            <property name="enabled">
+             <bool>false</bool>
+            </property>
+            <layout class="QHBoxLayout">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item>
+              <widget class="QLabel" name="dipoleLabel">
+               <property name="text">
+                <string>Dipole:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="dipoleButton">
+               <property name="toolTip">
+                <string>Select dipole or transition dipole moment display</string>
+               </property>
+               <property name="whatsThis">
+                <string>Select whether to display the electric dipole, difference dipole, or transition dipole moment: none, read from the input file (when available), or computed analytically from the basis set (or numerically from a non-periodic density grid).&lt;br&gt;Key: &lt;b&gt;Ctrl+D&lt;/b&gt;</string>
+               </property>
+               <item>
+                <property name="text">
+                 <string>None</string>
+                </property>
+               </item>
+               <item>
+                <property name="text">
+                 <string>From file</string>
+                </property>
+               </item>
+               <item>
+                <property name="text">
+                 <string>Computed</string>
+                </property>
+               </item>
+              </widget>
+             </item>
+            </layout>
            </widget>
           </item>
          </layout>

@@ -84,6 +84,9 @@ class BaseStateProvider(object):
   def get_wfa_orbitals(self, root, wfa_orbs, _ctx=None):
     raise KeyError('WFA orbitals are not available for this provider')
 
+  def get_file_dipole(self, density, root, roots=(), _ctx=None):
+    return None
+
 
 class BaseVolumeProvider(object):
 

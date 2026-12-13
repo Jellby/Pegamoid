@@ -408,6 +408,7 @@ class Appearance(object):
     self.nodes = False
     self.box = False
     self.lowdin = False
+    self.dipole = 'none'
     self.antialias = False
     self.orthographic = False
     self.grid_points = 30
@@ -678,6 +679,145 @@ def set_molecule_mappers(mol_actor, mol_nb_actor, rep):
     mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
 
 
+def _append_arrow_segment(appender, p_start, p_end, double_headed=False,
+                          shaft_r=0.06, tip_r=0.18, tip_len=0.44, res=32):
+  vec = np.asarray(p_end, dtype=np.float64) - np.asarray(p_start, dtype=np.float64)
+  L = float(np.linalg.norm(vec))
+  if (L <= 1e-6):
+    return
+  u_hat = vec / L
+  max_frac = 0.34 if double_headed else 0.44
+  eff_tip = min(float(tip_len), max_frac * L)
+  ratio = eff_tip / float(tip_len) if (tip_len > 0.0) else 1.0
+  eff_tip_r = float(tip_r) * ratio
+  eff_shaft_r = min(float(shaft_r), 0.45 * eff_tip_r)
+
+  s0 = np.asarray(p_start, dtype=np.float64) + ((eff_tip * u_hat) if double_headed else 0.0)
+  s1 = np.asarray(p_end, dtype=np.float64) - (eff_tip * u_hat)
+  if (float(np.linalg.norm(s1 - s0)) > 1e-6):
+    line = vtk.vtkLineSource()
+    line.SetPoint1(*s0)
+    line.SetPoint2(*s1)
+    tube = vtk.vtkTubeFilter()
+    tube.SetInputConnection(line.GetOutputPort())
+    tube.SetRadius(eff_shaft_r)
+    tube.SetNumberOfSides(int(res))
+    tube.CappingOn()
+    tube.Update()
+    appender.AddInputData(tube.GetOutput())
+
+  cone_f = vtk.vtkConeSource()
+  cone_f.SetHeight(eff_tip)
+  cone_f.SetRadius(eff_tip_r)
+  cone_f.SetResolution(int(res))
+  cone_f.SetDirection(*u_hat)
+  cone_f.SetCenter(*(np.asarray(p_end, dtype=np.float64) - 0.5 * eff_tip * u_hat))
+  cone_f.CappingOn()
+  cone_f.Update()
+  appender.AddInputData(cone_f.GetOutput())
+
+  if double_headed:
+    cone_b = vtk.vtkConeSource()
+    cone_b.SetHeight(eff_tip)
+    cone_b.SetRadius(eff_tip_r)
+    cone_b.SetResolution(int(res))
+    cone_b.SetDirection(*(-u_hat))
+    cone_b.SetCenter(*(np.asarray(p_start, dtype=np.float64) + 0.5 * eff_tip * u_hat))
+    cone_b.CappingOn()
+    cone_b.Update()
+    appender.AddInputData(cone_b.GetOutput())
+
+
+# Build a 3D VTK actor for a permanent/difference dipole (single-headed ->) or
+# transition dipole (double-headed <->, plus polarization ellipse for complex SO transitions)
+def build_dipole_actor(dipole_info, scale=3.0, color=None):
+  if (dipole_info is None):
+    return None
+  mag = float(dipole_info.get('magnitude_au', 0.0))
+  if (mag < 1e-4):
+    return None
+
+  r0 = np.asarray(dipole_info['origin'], dtype=np.float64)
+  kind = str(dipole_info.get('kind', 'permanent'))
+  is_trans = (kind == 'transition')
+  u1 = np.asarray(dipole_info.get('major_au', np.real(dipole_info['vector_au'])), dtype=np.float64)
+  u2 = np.asarray(dipole_info.get('minor_au', np.zeros(3)), dtype=np.float64)
+  n1 = float(np.linalg.norm(u1))
+  if (n1 <= 1e-12):
+    return None
+
+  L_vis = min(16.0, max(0.85, float(scale) * mag))
+  vis_factor = L_vis / mag
+  a1 = 0.5 * vis_factor * u1
+  a2 = 0.5 * vis_factor * u2
+
+  appender = vtk.vtkAppendPolyData()
+  _append_arrow_segment(
+    appender, r0 - a1, r0 + a1, double_headed=is_trans,
+    shaft_r=0.06, tip_r=0.18, tip_len=0.44, res=32,
+  )
+
+  sph = vtk.vtkSphereSource()
+  sph.SetCenter(*r0)
+  sph.SetRadius(0.085)
+  sph.SetThetaResolution(20)
+  sph.SetPhiResolution(20)
+  sph.Update()
+  appender.AddInputData(sph.GetOutput())
+
+  if is_trans and bool(dipole_info.get('is_elliptical', False)):
+    n2 = float(np.linalg.norm(u2))
+    if (n2 >= 0.20 * n1):
+      _append_arrow_segment(
+        appender, r0 - a2, r0 + a2, double_headed=True,
+        shaft_r=0.045, tip_r=0.135, tip_len=0.33, res=24,
+      )
+    n_seg = 96
+    pts = vtk.vtkPoints()
+    pts.SetNumberOfPoints(n_seg)
+    for k in range(n_seg):
+      ang = (2.0 * math.pi * k) / n_seg
+      pt = r0 + a1 * math.cos(ang) + a2 * math.sin(ang)
+      pts.SetPoint(k, float(pt[0]), float(pt[1]), float(pt[2]))
+    lines = vtk.vtkCellArray()
+    lines.InsertNextCell(n_seg + 1)
+    for k in range(n_seg):
+      lines.InsertCellPoint(k)
+    lines.InsertCellPoint(0)
+    loop_pd = vtk.vtkPolyData()
+    loop_pd.SetPoints(pts)
+    loop_pd.SetLines(lines)
+    ell_tube = vtk.vtkTubeFilter()
+    ell_tube.SetInputData(loop_pd)
+    ell_tube.SetRadius(0.038)
+    ell_tube.SetNumberOfSides(20)
+    ell_tube.Update()
+    appender.AddInputData(ell_tube.GetOutput())
+
+  norms = vtk.vtkPolyDataNormals()
+  norms.SetInputConnection(appender.GetOutputPort())
+  norms.ComputePointNormalsOn()
+  norms.SplittingOn()
+  norms.SetFeatureAngle(45.0)
+  norms.Update()
+
+  mapper = vtk.vtkPolyDataMapper()
+  mapper.SetInputData(norms.GetOutput())
+  mapper.ScalarVisibilityOff()
+
+  actor = vtk.vtkActor()
+  actor.SetMapper(mapper)
+  rgb = tuple(color) if (color is not None) else ((0.72, 0.16, 0.78) if is_trans else (0.92, 0.45, 0.05))
+  prop = actor.GetProperty()
+  prop.SetColor(*rgb)
+  prop.SetAmbient(0.25)
+  prop.SetDiffuse(0.75)
+  prop.SetSpecular(0.35)
+  prop.SetSpecularPower(24.0)
+  return actor
+
+
+
 class IsosurfacePipeline(object):
   """Isosurface of an image (in grid coordinates) transformed to world coordinates,
   with positive and negative parts split for correct normals, complex phase
@@ -937,7 +1077,7 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
                  camera=None, molecule=None, names=None, box=None, nodes=None, opacity=None, color_by=None,
                  color_range=None, palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1),
                  pbc=(False, False, False), lattice=None, unique_shape=None, orb_type='?', panel=None,
-                 has_basis=None):
+                 has_basis=None, dipole=None):
   """Render an isosurface of `values` (3D array on `grid`) with the molecule to a PNG file.
 
   See :func:`pegamoid.api.render_png` for the meaning of the parameters.
@@ -1103,6 +1243,10 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
     ba.GetProperty().SetColor(1, 1, 1)
     set_opacity_wrapper(ba, 0.5)
     ren.AddActor(ba)
+  if (dipole is not None):
+    dip_act = dipole if isinstance(dipole, vtk.vtkActor) else build_dipole_actor(dipole)
+    if (dip_act is not None):
+      ren.AddActor(dip_act)
 
   width, height = int(size[0]), int(size[1])
   scale = min(width, height) / 600.0

@@ -11,7 +11,7 @@ import numpy as np
 from pegamoid.functions import fortran_float
 from pegamoid.orbitals import (
   Orbitals, SourceInfo, maxZ, _SYMBOL_TO_Z,
-  cartesian_m, cartesian_norm_factor,
+  cartesian_m, cartesian_norm_factor, normalize_density_label,
 )
 from pegamoid.fileio.base import (
   FormatError, BaseStateProvider, ReaderSpec, parse_float_text_fast,
@@ -60,6 +60,7 @@ _WANTED_ARRAYS = frozenset((
   'Beta Orbital Energies',
   'Alpha MO coefficients',
   'Beta MO coefficients',
+  'Dipole Moment',
 ))
 
 _LEVEL_ORDER = ('SCF', 'MP2', 'MP3', 'MP4', 'CI', 'CIS', 'TD', 'QCI', 'CC')
@@ -134,7 +135,8 @@ def _read_packed_symmetric_matrix(filepath, offset, count, nbas):
 
 class FchkStateProvider(BaseStateProvider):
 
-  def __init__(self, filepath, nbas, levels, total_offsets, spin_offsets, ref_dm=None, ref_sdm=None):
+  def __init__(self, filepath, nbas, levels, total_offsets, spin_offsets,
+               ref_dm=None, ref_sdm=None, file_dipole=None, dipole_level=None):
     self.filepath = filepath
     self.nbas = int(nbas)
     self.levels = list(levels)
@@ -142,6 +144,8 @@ class FchkStateProvider(BaseStateProvider):
     self.spin_offsets = dict(spin_offsets)
     self._ref_dm = ref_dm
     self._ref_sdm = ref_sdm
+    self._file_dipole = file_dipole
+    self._dipole_level = dipole_level
     self._cache_dm = {}
     self._cache_sdm = {}
 
@@ -205,12 +209,25 @@ class FchkStateProvider(BaseStateProvider):
 
     return {'algo': 'non'}
 
+  def get_file_dipole(self, density, root, roots=(), _ctx=None):
+    if (self._file_dipole is None) or (normalize_density_label(density) != 'State'):
+      return None
+    r = int(root)
+    if (not self.levels):
+      if (r == 0):
+        return ('permanent', self._file_dipole.copy())
+      return None
+    if (1 <= r <= len(self.levels)) and (self.levels[r - 1] == self._dipole_level):
+      return ('permanent', self._file_dipole.copy())
+    return None
+
 
 def read_fchk(filepath, target=None):
   scalars = {}
   arrays = {}
   total_dens_offsets = {}
   spin_dens_offsets = {}
+  last_total_dens_level = None
 
   with open(filepath, 'r', errors='replace') as f:
     title = f.readline().strip()
@@ -246,6 +263,7 @@ def read_fchk(filepath, target=None):
         arr_offset = f.tell()
         if (kind_d == 'Total'):
           total_dens_offsets[lvl_d] = (arr_offset, cnt)
+          last_total_dens_level = lvl_d
         else:
           spin_dens_offsets[lvl_d] = (arr_offset, cnt)
         while True:
@@ -445,15 +463,24 @@ def read_fchk(filepath, target=None):
   roots = [(0, 'SCF')]
   has_sdm = bool(MO_b) or bool(spin_dens_offsets)
   select_initial = True
+  raw_dip = arrays.get('Dipole Moment')
+  file_dip = (
+    np.ascontiguousarray(raw_dip, dtype=np.float64)
+    if ((raw_dip is not None) and (raw_dip.size == 3) and np.all(np.isfinite(raw_dip)))
+    else None
+  )
+  single_state_dip = None
 
   if non_scf_levels or ((not has_mos) and ordered_levels):
     state_levels = list(ordered_levels)
     if has_mos and ('SCF' not in state_levels) and (ref_dm_ao is not None):
       state_levels.insert(0, 'Reference')
+    dip_lvl = last_total_dens_level if (last_total_dens_level in state_levels) else (state_levels[-1] if state_levels else None)
     provider = FchkStateProvider(
       filepath, tot_bas, state_levels,
       total_dens_offsets, spin_dens_offsets,
       ref_dm=ref_dm_ao, ref_sdm=ref_sdm_ao,
+      file_dipole=file_dip, dipole_level=dip_lvl,
     )
     if has_mos:
       roots = [(0, 'Canonical MOs')] + [
@@ -463,7 +490,12 @@ def read_fchk(filepath, target=None):
       roots = [(idx, '{0}: {1}'.format(idx, lvl)) for idx, lvl in enumerate(state_levels, start=1)]
       select_initial = False
   elif ('SCF' in spin_dens_offsets) and (not MO_b):
-    provider = FchkStateProvider(filepath, tot_bas, [], total_dens_offsets, spin_dens_offsets)
+    provider = FchkStateProvider(
+      filepath, tot_bas, [], total_dens_offsets, spin_dens_offsets,
+      file_dipole=file_dip, dipole_level='SCF',
+    )
+  else:
+    single_state_dip = file_dip
 
   job_toks = job_line.split()
   wf_lbl = job_toks[1] if (len(job_toks) >= 2) else 'SCF'
@@ -485,6 +517,7 @@ def read_fchk(filepath, target=None):
     roots=roots,
     sdm=has_sdm,
     state_provider=provider,
+    file_dipole=single_state_dip,
     select_initial=select_initial,
   )
   if (not select_initial) and roots:

@@ -31,7 +31,7 @@ from pegamoid import __appname__
 from pegamoid.functions import common_phase, classify_common_phase, isEmpty
 from pegamoid.orbitals import (
   Grid, available_densities, parse_density_label, normalize_density_label, is_complex_orbital,
-  parse_atom_selection, format_atom_selection,
+  parse_atom_selection, format_atom_selection, format_dipole_summary, normalize_dipole_mode,
 )
 from pegamoid.fileio import load_files, write_file, get_writer, VolumePayload, WriterContext, format_paired_display_path
 from pegamoid.gridspec import GridSpec, default_box, align_transform
@@ -39,7 +39,7 @@ from pegamoid.compute import set_compute_options, normalize_backend_name, parse_
 from pegamoid.render import Appearance, render_scene, parse_camera, format_camera
 
 __all__ = [
-  'load', 'Session', 'Volume', 'GridSpec', 'OrbitalInfo', 'OrbitalComposition', 'Appearance',
+  'load', 'Session', 'Volume', 'GridSpec', 'OrbitalInfo', 'OrbitalComposition', 'DipoleInfo', 'Appearance',
   'set_compute', 'get_appearance', 'render_png', 'parse_camera', 'format_camera', 'PegamoidError',
 ]
 
@@ -64,6 +64,23 @@ OrbitalComposition.__doc__ = """Per-orbital Löwdin atomic and *l*-shell composi
 ``by_atom`` and ``by_l`` map atom labels and *l*-shell letters (``'s'``, ``'p'``,
 ``'d'``, ...) to fractional Löwdin weights summing to 1; ``atom_l`` is the 2D
 ``(n_atoms, n_l)`` weight array aligned with ``atom_labels`` and ``l_labels``.
+"""
+
+DipoleInfo = namedtuple('DipoleInfo', [
+  'kind', 'method', 'origin', 'vector_au', 'vector_debye', 'magnitude_au', 'magnitude_debye',
+  'is_complex', 'is_elliptical', 'phase', 'major_au', 'minor_au',
+  'nuclear_au', 'electronic_au', 'summary',
+])
+DipoleInfo.__doc__ = """Electric permanent, difference, or transition dipole moment.
+
+``method`` is ``'file'`` when read directly from the input file or ``'computed'``
+when evaluated analytically from basis functions (or numerically from a density
+grid). Vectors follow the physics / OpenMolcas convention (− → +, origin at the
+center of nuclear charge ``origin`` in bohr), with values in both atomic units
+(``vector_au``, ``magnitude_au``) and Debye (``vector_debye``, ``magnitude_debye``).
+For complex spin-orbit transition dipoles, ``major_au`` and ``minor_au`` give the
+orthogonal semi-axes of the 3D polarization ellipse (``is_elliptical=True`` when
+non-collinear).
 """
 
 _SETTINGS_APPEARANCE = None
@@ -493,6 +510,66 @@ class Session(object):
       raise PegamoidError(str(e))
     return [o for o in self.orbitals if bool(matched[o.index - 1])]
 
+  def dipole_modes(self):
+    """Tuple of dipole modes available for the current selection (subset of ``('file', 'computed')``)."""
+    return self.data.available_dipole_modes()
+
+  def dipole(self, mode='auto', source=None):
+    """Return :class:`DipoleInfo` for the current state, difference, or transition selection.
+
+    ``mode`` selects ``'auto'`` (uses the dipole stored in the input file when
+    available, otherwise computes it), ``'file'`` (stored in the input file only),
+    or ``'computed'`` (analytical basis-set integral, or numerical integral over
+    a non-periodic density grid). Uses the physics / OpenMolcas convention
+    (− → +, origin at the center of nuclear charge). For non-periodic grid files
+    containing a density volume, ``source`` optionally selects the 0-based volume
+    index.
+    """
+    try:
+      m = normalize_dipole_mode(mode)
+    except ValueError as e:
+      raise PegamoidError(str(e))
+    if (m == 'none'):
+      return None
+    if self.is_grid:
+      if (m == 'file'):
+        raise PegamoidError('Grid files do not store explicit dipole vectors; use mode="computed"')
+      if self.is_periodic:
+        raise PegamoidError('Dipole moment is not defined for periodic grids')
+      srcs = self.data.list_dipole_sources()
+      if (not srcs):
+        raise PegamoidError('No electron or difference density volume found for computing the dipole')
+      if (source is not None) and (not any((s[0] == int(source)) for s in srcs)):
+        raise PegamoidError('Volume {0} is not a valid density source for computing the dipole'.format(source))
+      d = self.data.compute_dipole(source=source, mode=m)
+      if (d is None):
+        raise PegamoidError('No electron or difference density volume found for computing the dipole')
+    else:
+      if (source is not None):
+        raise PegamoidError("The 'source' argument is only valid for grid files")
+      if (m == 'file') and (not self.data.has_file_dipole_available()):
+        raise PegamoidError('No dipole moment stored in input file for {0} {1}'.format(self._set, self._root))
+      d = self.data.compute_dipole(mode=m)
+      if (d is None):
+        raise PegamoidError('Dipole moment is not available for {0}'.format(self._set))
+    return DipoleInfo(
+      kind=d['kind'],
+      method=d['method'],
+      origin=d['origin'].copy(),
+      vector_au=d['vector_au'].copy(),
+      vector_debye=d['vector_debye'].copy(),
+      magnitude_au=float(d['magnitude_au']),
+      magnitude_debye=float(d['magnitude_debye']),
+      is_complex=bool(d['is_complex']),
+      is_elliptical=bool(d['is_elliptical']),
+      phase=float(d['phase']),
+      major_au=d['major_au'].copy(),
+      minor_au=d['minor_au'].copy(),
+      nuclear_au=(None if (d['nuclear_au'] is None) else d['nuclear_au'].copy()),
+      electronic_au=(None if (d['electronic_au'] is None) else d['electronic_au'].copy()),
+      summary=format_dipole_summary(d),
+    )
+
   # ----------------------------------------------------------------------------
   # Grids
 
@@ -540,8 +617,50 @@ class Session(object):
       kw = dict(pbc=self.data.pbc, lattice=self.data.lattice, unique_shape=self.data.unique_shape,
                 native_shape=tuple(self.data.raw_ngrid))
     has_basis = [not isEmpty(c.get('basis', [0])) for c in self.data.centers]
-    return Volume(vals, grid, self.data.centers, label=label, kind=kind, signed=signed, orb_type=orb_type,
-                  source=self.source, description=self._describe() + extra, has_basis=has_basis, **kw)
+    v = Volume(vals, grid, self.data.centers, label=label, kind=kind, signed=signed, orb_type=orb_type,
+               source=self.source, description=self._describe() + extra, has_basis=has_basis, **kw)
+    cur_orbs = getattr(self.data, 'current_orbs', None)
+    cur_set = self._set
+
+    def _resolve_dip(mode='auto', strict=True, _data=self.data, _is_grid=self.is_grid, _is_per=self.is_periodic,
+                     _orbs=cur_orbs, _set=cur_set):
+      m = normalize_dipole_mode(mode)
+      if (m == 'none'):
+        return None
+      if _is_grid:
+        if (m == 'file'):
+          if strict:
+            raise PegamoidError('Grid files do not store explicit dipole vectors; use dipole="computed"')
+          return None
+        if _is_per:
+          if strict:
+            raise PegamoidError('Dipole moment is not defined for periodic grids')
+          return None
+        src_idx = None
+        if (v.index is not None) and any((s[0] == v.index - 1) for s in _data.list_dipole_sources()):
+          src_idx = v.index - 1
+        d = _data.compute_dipole(source=src_idx, mode=m)
+        if (d is None) and strict:
+          raise PegamoidError('No electron or difference density volume found for computing the dipole')
+        return d
+      prev_orbs = _data.current_orbs
+      try:
+        if (_orbs is not None) and (prev_orbs != _orbs):
+          _data.get_orbitals(_orbs[0], _orbs[1])
+        if (m == 'file') and (not _data.has_file_dipole_available()):
+          if strict:
+            raise PegamoidError('No dipole moment stored in input file for {0}'.format(_set))
+          return None
+        d = _data.compute_dipole(mode=m)
+      finally:
+        if (_orbs is not None) and (prev_orbs is not None) and (_data.current_orbs != prev_orbs):
+          _data.get_orbitals(prev_orbs[0], prev_orbs[1])
+      if (d is None) and strict:
+        raise PegamoidError('Dipole moment is not available for {0}'.format(_set))
+      return d
+
+    v._dipole_resolver = _resolve_dip
+    return v
 
   def _describe(self):
     if self.is_grid or (self._set is None):
@@ -905,6 +1024,7 @@ class Volume(object):
     self.has_basis = has_basis
     self.index = None
     self.sym = None
+    self._dipole_resolver = None
 
   def __repr__(self):
     return '<pegamoid Volume {0!r} {1} {2}>'.format(self.label, self.grid.shape, 'complex' if self.is_complex else 'real')
@@ -940,6 +1060,7 @@ class Volume(object):
                  native_shape=self.native_shape, has_basis=self.has_basis)
     new.index = self.index
     new.sym = self.sym
+    new._dipole_resolver = self._dipole_resolver
     return new
 
   def _resolve_component(self, which):
@@ -995,13 +1116,13 @@ class Volume(object):
 
 def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', size=(800, 600),
                transparent=False, view='z', rotate=None, zoom=1.0, camera=None, molecule=None, names=None,
-               box=None, nodes=None, opacity=None, color_by=None, color_range=None,
+               box=None, nodes=None, dipole=None, opacity=None, color_by=None, color_range=None,
                palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1), panel=False,
                appearance=None, use_settings=True):
   """Render an isosurface of a :class:`Volume` with the molecule to a PNG file (offscreen).
 
-  - ``isovalue``: absolute contour value; ``sign``: 'both', '+' or '-' (signed
-    volumes; total and unpaired densities, ELF and LOL show a single surface).
+  - ``isovalue``: absolute contour value; ``sign``: 'both', '+' or '-' (signed volumes;
+    total and unpaired densities, ELF and LOL show a single surface).
   - ``component``: for complex volumes, 'auto' (constant-|ϕ| surface colored by
     phase, or flat-colored ± surfaces when a common phase factor exists),
     'abs', 're' or 'im'.
@@ -1011,7 +1132,10 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
   - ``camera``: full camera specification overriding ``view`` (string as copied by
     "View > Copy camera", dict, or 9-12 numbers; see :func:`parse_camera`).
   - ``molecule``: 'balls', 'sticks', 'nuclei' or 'none'; ``names``: show atom
-    names; ``box``: show grid outline; ``nodes``: show nodal surface; ``opacity``: 0-1.
+    names; ``box``: show grid outline; ``nodes``: show nodal surface; ``dipole``:
+    show 3D dipole / transition dipole vector (``'file'``, ``'computed'``,
+    ``'auto'``/``True``, ``'none'``/``False``, or a :class:`DipoleInfo`/dict);
+    ``opacity``: 0-1.
   - ``color_by``: color the surface by another :class:`Volume` (e.g. the ESP) or
     a grid file path (first volume); ``color_range`` (min, max), default
     symmetric automatic; ``palette``: 'Red-White-Blue', 'Rainbow' or 'Texture';
@@ -1028,6 +1152,30 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
     except ValueError as e:
       raise PegamoidError(str(e))
   app = appearance if (appearance is not None) else get_appearance(use_settings)
+  dip_dict = None
+  if isinstance(dipole, DipoleInfo):
+    dip_dict = dipole._asdict()
+  elif isinstance(dipole, dict):
+    dip_dict = dipole
+  elif (dipole is not None):
+    try:
+      d_mode = normalize_dipole_mode(dipole)
+    except ValueError as e:
+      raise PegamoidError(str(e))
+    if (d_mode != 'none'):
+      resolver = getattr(volume, '_dipole_resolver', None)
+      if (resolver is None):
+        raise PegamoidError('No dipole moment available for this volume; pass dipole=session.dipole()')
+      dip_dict = resolver(mode=d_mode, strict=True)
+  else:
+    try:
+      app_d_mode = normalize_dipole_mode(getattr(app, 'dipole', 'none'))
+    except ValueError:
+      app_d_mode = 'none'
+    if (app_d_mode != 'none'):
+      resolver = getattr(volume, '_dipole_resolver', None)
+      if (resolver is not None):
+        dip_dict = resolver(mode=app_d_mode, strict=False)
   cb = None
   if (color_by is not None):
     if isinstance(color_by, (str, bytes, os.PathLike)):
@@ -1041,6 +1189,10 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
     cb = (cvals, cv.grid, cv.pbc)
   if (panel is True):
     panel_txt = volume.description.rstrip('\n')
+    if (dip_dict is not None):
+      dsum = format_dipole_summary(dip_dict)
+      if dsum and (dsum not in panel_txt):
+        panel_txt = (panel_txt + '\n' + dsum) if panel_txt else dsum
   elif panel:
     panel_txt = str(panel)
   else:
@@ -1052,5 +1204,5 @@ def render_png(volume, filepath, isovalue=0.05, sign='both', component='auto', s
     box=box, nodes=nodes, opacity=opacity, color_by=cb, color_range=color_range, palette=palette,
     invert_palette=invert_palette, cells=cells, pbc=volume.pbc, lattice=volume.lattice,
     unique_shape=volume.unique_shape, orb_type=volume.orb_type, panel=panel_txt,
-    has_basis=volume.has_basis,
+    has_basis=volume.has_basis, dipole=dip_dict,
   )

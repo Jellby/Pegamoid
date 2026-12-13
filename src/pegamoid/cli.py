@@ -101,6 +101,11 @@ def build_parser():
                         '(pos=X,Y,Z:focal=X,Y,Z:up=X,Y,Z:scale=S:angle=A:proj=persp|ortho)')
   ren.add_argument('--molecule', choices=('balls', 'sticks', 'nuclei', 'none'), help='molecule representation')
   ren.add_argument('--names', action='store_true', default=None, help='show atom names')
+  ren.add_argument('--dipole', nargs='?', const='auto', default=None,
+                   choices=('auto', 'file', 'computed', 'none'), metavar='MODE',
+                   help='show the dipole or transition dipole vector: file (stored in input file), '
+                        'computed (analytical or grid integral), auto (file if stored, else computed; '
+                        'default when --dipole is given without argument), or none')
   ren.add_argument('--box-outline', action='store_true', default=None, help='show the grid box')
   ren.add_argument('--nodes', action='store_true', default=None, help='show the nodal surface')
   ren.add_argument('--panel', action='store_true', help='show the description panel')
@@ -176,15 +181,36 @@ def _fmt_name(template, session, item, vol, multi):
   return name
 
 
-def print_listing(session, out=None, filter_spec=None):
+def _format_cli_dipole(dip):
+  vd = dip.vector_debye
+  if dip.is_complex:
+    vec_s = 'Re [{0:+.3f}, {1:+.3f}, {2:+.3f}] Im [{3:+.3f}, {4:+.3f}, {5:+.3f}] D'.format(
+      float(vd.real[0]), float(vd.real[1]), float(vd.real[2]),
+      float(vd.imag[0]), float(vd.imag[1]), float(vd.imag[2]),
+    )
+  else:
+    vr = vd.real
+    vec_s = '[{0:+.3f}, {1:+.3f}, {2:+.3f}] D'.format(float(vr[0]), float(vr[1]), float(vr[2]))
+  return '{0}  {1}'.format(dip.summary, vec_s)
+
+
+def print_listing(session, out=None, filter_spec=None, dipole_mode=None):
   out = sys.stdout if (out is None) else out
   has_filter = (filter_spec is not None) and bool(str(filter_spec).strip())
   if session.is_grid and has_filter:
     session.filter_orbitals(filter_spec)
+  if (dipole_mode is None):
+    list_dip = session.dipole(mode='file') if session.data.has_file_dipole_available() else None
+  elif (dipole_mode == 'none'):
+    list_dip = None
+  else:
+    list_dip = session.dipole(mode=dipole_mode)
   print('Source: {0}'.format(session.source), file=out)
   if session.is_grid:
     print('Grid: {0} points{1}'.format('x'.join(str(n) for n in session.data.ngrid),
                                       ' (periodic)' if session.is_periodic else ''), file=out)
+    if (list_dip is not None):
+      print(_format_cli_dipole(list_dip), file=out)
     print('Volumes:', file=out)
     for o in session.orbitals:
       print('  {0:4d}  {1}'.format(o.index, o.label), file=out)
@@ -205,6 +231,8 @@ def print_listing(session, out=None, filter_spec=None):
   kinds = session.density_kinds()
   if kinds:
     print('Density kinds: {0}'.format(', '.join(kinds)), file=out)
+  if (list_dip is not None):
+    print(_format_cli_dipole(list_dip), file=out)
   if has_filter:
     print('Orbitals matching {0!r} ({1} of {2}):'.format(
       str(filter_spec).strip(), len(shown_orbs), len(session.orbitals)), file=out)
@@ -225,6 +253,7 @@ def print_listing(session, out=None, filter_spec=None):
 
 
 _SIGNED_VALUE_OPTS = frozenset(('--camera', '--cell-shift', '--color-range', '--rotate', '--view'))
+_DIPOLE_CLI_MODES = frozenset(('auto', 'file', 'computed', 'none'))
 
 
 def _normalize_signed_argv(argv):
@@ -236,6 +265,19 @@ def _normalize_signed_argv(argv):
     if (a == '--'):
       out.extend(args[i:])
       break
+    if (a == '--dipole'):
+      if (
+        (i + 1 < len(args))
+        and (not args[i + 1].startswith('-'))
+        and (args[i + 1].strip().lower() in _DIPOLE_CLI_MODES)
+        and (not os.path.exists(args[i + 1]))
+      ):
+        out.append('--dipole={0}'.format(args[i + 1].strip().lower()))
+        i += 2
+      else:
+        out.append('--dipole=auto')
+        i += 1
+      continue
     if (a in _SIGNED_VALUE_OPTS) and (i + 1 < len(args)) and (not args[i + 1].startswith('--')):
       out.append('{0}={1}'.format(a, args[i + 1]))
       i += 2
@@ -264,7 +306,7 @@ def run(argv=None):
     if (args.cell_shift is not None):
       session.shift_cell(args.cell_shift)
     if args.list:
-      print_listing(session, filter_spec=args.filter)
+      print_listing(session, filter_spec=args.filter, dipole_mode=args.dipole)
       if not (args.cube or args.png):
         return 0
     has_filter = (args.filter is not None) and bool(str(args.filter).strip())
@@ -307,7 +349,7 @@ def run(argv=None):
           fn, isovalue=args.isovalue, sign=args.sign, component=args.component, size=args.size,
           transparent=args.transparent, view=args.view, rotate=args.rotate, zoom=args.zoom,
           camera=cam_parsed, molecule=args.molecule, names=args.names, box=args.box_outline,
-          nodes=args.nodes, opacity=args.opacity, color_by=color, color_range=args.color_range,
+          nodes=args.nodes, dipole=args.dipole, opacity=args.opacity, color_by=color, color_range=args.color_range,
           palette=args.palette, cells=args.cells, panel=args.panel, use_settings=use_settings,
         )
         log('Wrote {0}'.format(fn))

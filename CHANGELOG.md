@@ -14,6 +14,7 @@ New features:
 * Conditional hole and particle densities (Löwdin partitioning) for transition and WFA NTO sets, with interactive 3D atom selection/highlighting
 * Non-linear Head-Gordon unpaired-electron ("radicalloid") density for open-shell, diradicaloid, multireference, and spin-orbit state densities
 * Per-orbital Löwdin atomic and l-shell composition breakdown and query filtering
+* Computation and 3D display of permanent, difference, and transition dipole moments (including polarization ellipses for complex spin-orbit transitions)
 * View basis functions (AO) and Löwdin-orthonormalized basis functions (Löwdin AO), both symmetry-adapted and atom-centered
 * Orbital mosaic window for quick overview
 * Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation

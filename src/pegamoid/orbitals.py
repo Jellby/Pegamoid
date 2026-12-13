@@ -22,6 +22,7 @@ from pegamoid.compute import (
 _SPH_C_CACHE = {}
 
 angstrom = 1.88972612590 # = 1 / 0.529177210544
+au_to_debye = 2.5417464739297717 # CODATA-2022: e * a_0 * c * 10^21
 
 # Atomic radii are only available up to Z=109 in VTK, apparently
 maxZ = 109
@@ -192,6 +193,186 @@ def _expand_r2_power(p):
   return terms
 
 
+def nuclear_charge_center(centers, geomcenter=None):
+  all_q = []
+  pos_q_sum = 0.0
+  pos_r_sum = np.zeros(3, dtype=np.float64)
+  tot_q = 0.0
+  for c in (centers or ()):
+    q = float(c.get('charge', c.get('Z', 0.0)))
+    xyz = np.asarray(c['xyz'], dtype=np.float64)
+    all_q.append((q, xyz))
+    tot_q += q
+    if (q > 0.0):
+      pos_q_sum += q
+      pos_r_sum += q * xyz
+  if (pos_q_sum > 1e-12):
+    r0 = pos_r_sum / pos_q_sum
+  elif (geomcenter is not None):
+    r0 = np.asarray(geomcenter, dtype=np.float64).copy()
+  elif centers:
+    coords = np.array([c['xyz'] for c in centers], dtype=np.float64)
+    r0 = 0.5 * (np.amin(coords, axis=0) + np.amax(coords, axis=0))
+  else:
+    r0 = np.zeros(3, dtype=np.float64)
+  nuc_dip = np.zeros(3, dtype=np.float64)
+  for q, xyz in all_q:
+    if (q != 0.0):
+      nuc_dip += q * (xyz - r0)
+  return (r0, nuc_dip, float(tot_q))
+
+
+def decompose_complex_dipole(vec_au, tol=1e-3):
+  v = np.asarray(vec_au)
+  if (not np.iscomplexobj(v)) or (float(np.max(np.abs(v.imag))) <= 1e-12):
+    vr = np.ascontiguousarray(v.real, dtype=np.float64)
+    return {
+      'is_complex': False,
+      'is_elliptical': False,
+      'phase': 0.0,
+      'major_au': vr.copy(),
+      'minor_au': np.zeros(3, dtype=np.float64),
+      'norm_au': float(np.linalg.norm(vr)),
+    }
+  a = np.asarray(v.real, dtype=np.float64)
+  b = np.asarray(v.imag, dtype=np.float64)
+  aa = float(np.dot(a, a))
+  bb = float(np.dot(b, b))
+  ab = float(np.dot(a, b))
+  mag = math.sqrt(max(0.0, aa + bb))
+  if (mag <= 1e-15):
+    return {
+      'is_complex': True,
+      'is_elliptical': False,
+      'phase': 0.0,
+      'major_au': np.zeros(3, dtype=np.float64),
+      'minor_au': np.zeros(3, dtype=np.float64),
+      'norm_au': 0.0,
+    }
+  theta = 0.5 * math.atan2(2.0 * ab, aa - bb)
+  u1 = a * math.cos(theta) + b * math.sin(theta)
+  u2 = -a * math.sin(theta) + b * math.cos(theta)
+  if (float(np.dot(u1, u1)) < float(np.dot(u2, u2))):
+    theta += 0.5 * math.pi
+    u1, u2 = u2, -u1
+  if (theta <= -0.5 * math.pi):
+    theta += math.pi
+    u1, u2 = -u1, -u2
+  elif (theta > 0.5 * math.pi):
+    theta -= math.pi
+    u1, u2 = -u1, -u2
+  n1 = float(np.linalg.norm(u1))
+  n2 = float(np.linalg.norm(u2))
+  is_ellip = bool(n2 > float(tol) * max(n1, 1e-15))
+  if (not is_ellip):
+    u2 = np.zeros(3, dtype=np.float64)
+  return {
+    'is_complex': True,
+    'is_elliptical': is_ellip,
+    'phase': float(theta),
+    'major_au': np.ascontiguousarray(u1, dtype=np.float64),
+    'minor_au': np.ascontiguousarray(u2, dtype=np.float64),
+    'norm_au': mag,
+  }
+
+
+def normalize_dipole_mode(mode):
+  if (mode is None) or (mode is False):
+    return 'none'
+  if (mode is True):
+    return 'auto'
+  s = str(mode).strip().lower().replace('-', '_')
+  if (s in ('', 'none', 'off', 'false', '0')):
+    return 'none'
+  if (s in ('auto', 'true', '1')):
+    return 'auto'
+  if (s in ('file', 'from_file', 'from file', 'stored')):
+    return 'file'
+  if (s in ('computed', 'analytical', 'grid', 'calc')):
+    return 'computed'
+  raise ValueError('Unknown dipole mode {0!r} (choose from none, file, computed, auto)'.format(mode))
+
+
+def _build_dipole_dict(kind, r0, vec_au, nuc_au=None, el_au=None, method='computed'):
+  v = np.asarray(vec_au)
+  if np.iscomplexobj(v) and (float(np.max(np.abs(v.imag))) <= 1e-12):
+    v = np.ascontiguousarray(v.real, dtype=np.float64)
+  elif np.iscomplexobj(v):
+    v = np.ascontiguousarray(v, dtype=np.complex128)
+  else:
+    v = np.ascontiguousarray(v, dtype=np.float64)
+  dec = decompose_complex_dipole(v)
+  if (el_au is None):
+    el_v = None if (str(method) == 'file') else v.copy()
+  else:
+    el_v = np.asarray(el_au).copy()
+    if np.iscomplexobj(el_v) and (float(np.max(np.abs(el_v.imag))) <= 1e-12):
+      el_v = np.ascontiguousarray(el_v.real, dtype=np.float64)
+  return {
+    'kind': str(kind),
+    'method': str(method),
+    'origin': np.ascontiguousarray(r0, dtype=np.float64),
+    'vector_au': v,
+    'vector_debye': v * au_to_debye,
+    'magnitude_au': dec['norm_au'],
+    'magnitude_debye': dec['norm_au'] * au_to_debye,
+    'is_complex': dec['is_complex'],
+    'is_elliptical': dec['is_elliptical'],
+    'phase': dec['phase'],
+    'major_au': dec['major_au'],
+    'minor_au': dec['minor_au'],
+    'nuclear_au': (None if (nuc_au is None) else np.ascontiguousarray(nuc_au, dtype=np.float64)),
+    'electronic_au': el_v,
+  }
+
+
+def format_dipole_summary(dip):
+  if (dip is None):
+    return ''
+  kind = dip['kind']
+  lbl = {'permanent': 'Dipole', 'difference': u'ΔDipole', 'transition': 'Trans. dipole'}.get(kind, 'Dipole')
+  tags = []
+  if dip.get('is_elliptical'):
+    n1 = float(np.linalg.norm(dip['major_au']))
+    n2 = float(np.linalg.norm(dip['minor_au']))
+    tags.append('circular' if (n1 > 0.0 and abs(n1 - n2) <= 0.05 * n1) else 'elliptical')
+  if (dip.get('method') == 'computed'):
+    tags.append('computed')
+  sfx = (', ' + ', '.join(tags)) if tags else ''
+  return '{0}: {1:.3f} D ({2:.4f} a.u.{3})'.format(lbl, dip['magnitude_debye'], dip['magnitude_au'], sfx)
+
+
+def format_dipole_tooltip(dip):
+  if (dip is None):
+    return 'Select dipole or transition dipole moment display'
+  hdr = format_dipole_summary(dip)
+  v_au = np.asarray(dip['vector_au'])
+  v_d = np.asarray(dip['vector_debye'])
+  if dip.get('is_complex'):
+    lines = [
+      hdr,
+      'Re: ({0:+.3f}, {1:+.3f}, {2:+.3f}) D  |  ({3:+.4f}, {4:+.4f}, {5:+.4f}) a.u.'.format(
+        float(v_d.real[0]), float(v_d.real[1]), float(v_d.real[2]),
+        float(v_au.real[0]), float(v_au.real[1]), float(v_au.real[2]),
+      ),
+      'Im: ({0:+.3f}, {1:+.3f}, {2:+.3f}) D  |  ({3:+.4f}, {4:+.4f}, {5:+.4f}) a.u.'.format(
+        float(v_d.imag[0]), float(v_d.imag[1]), float(v_d.imag[2]),
+        float(v_au.imag[0]), float(v_au.imag[1]), float(v_au.imag[2]),
+      ),
+    ]
+  else:
+    vr_d = np.real(v_d)
+    vr_au = np.real(v_au)
+    lines = [
+      hdr,
+      '({0:+.3f}, {1:+.3f}, {2:+.3f}) D  |  ({3:+.4f}, {4:+.4f}, {5:+.4f}) a.u.'.format(
+        float(vr_d[0]), float(vr_d[1]), float(vr_d[2]),
+        float(vr_au[0]), float(vr_au[1]), float(vr_au[2]),
+      ),
+    ]
+  return '\n'.join(lines)
+
+
 #===============================================================================
 # Provenance metadata linking an internal dataset to its source file(s), if any.
 
@@ -249,7 +430,10 @@ class Orbitals(object):
     self.total_occup = 0.0
     self.current_orbs = None
     self.state_provider = None
+    self._file_dipole = None
     self._overlap_cache = None
+    self._ao_dipole_cache = None
+    self._dipole_cache = {}
     self._desym_eigs_cache = None
     self._s_half_cache = None
     self._sym_lowdin_cache = None
@@ -350,6 +534,9 @@ class Orbitals(object):
       self.geomcenter = np.zeros(3, dtype=np.float64)
 
     self._overlap_cache = None
+    self._ao_dipole_cache = None
+    self._dipole_cache = {}
+    self._file_dipole = None
     self._desym_eigs_cache = None
     self._s_half_cache = None
     self._sym_lowdin_cache = None
@@ -381,7 +568,7 @@ class Orbitals(object):
                        roots=None, msroots=None, sdm=None, tdm=None, tsdm=None,
                        have_tdm=None, has_so=False, so_roots=None, so_tdm=False,
                        have_so_tdm=None, wfa_orbs=None, notes=None,
-                       state_provider=None, select_initial=True, _ctx=None):
+                       state_provider=None, file_dipole=None, select_initial=True, _ctx=None):
     self.wf = wf
     if (title is not None):
       self.title = title
@@ -422,6 +609,10 @@ class Orbitals(object):
     self.wfa_orbs = list(wfa_orbs) if (wfa_orbs is not None) else []
     self.notes = list(notes) if (notes is not None) else None
     self.state_provider = state_provider
+    self._file_dipole = (
+      np.ascontiguousarray(file_dipole, dtype=np.float64).copy()
+      if (file_dipole is not None) else None
+    )
     self.current_orbs = None
     self._saved_non_ao = None
     self._esp_hermite_cache = OrderedDict()
@@ -430,6 +621,7 @@ class Orbitals(object):
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
     self._comp_cache = OrderedDict()
+    self._dipole_cache = {}
     if select_initial:
       self.get_orbitals('State', 0, _ctx=_ctx)
 
@@ -467,6 +659,7 @@ class Orbitals(object):
     self.have_so_tdm = None
     self.wfa_orbs = []
     self.state_provider = None
+    self._file_dipole = None
     self.current_orbs = ('State', 0)
     self._saved_non_ao = None
     self._esp_hermite_cache = OrderedDict()
@@ -475,6 +668,7 @@ class Orbitals(object):
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
     self._comp_cache = OrderedDict()
+    self._dipole_cache = {}
     if (filepath is not None):
       self.source.filepath = filepath
     if (format_id is not None):
@@ -502,12 +696,7 @@ class Orbitals(object):
         out.append(nm)
     return out
 
-  # Compute exact closed-form 3D Gaussian overlap matrix in internal AO basis order
-  def _compute_analytical_overlap(self):
-    nbas = int(sum(self.N_bas))
-    if (nbas == 0):
-      return np.zeros((0, 0), dtype=np.float64)
-    S_sorted = np.zeros((nbas, nbas), dtype=np.float64)
+  def _build_analytical_atom_groups(self):
     atom_groups = []
     f = 0
     for c in self.centers:
@@ -624,6 +813,15 @@ class Orbitals(object):
           'max_deg': max(g['deg'] for g in subs),
           'subs': subs,
         })
+    return atom_groups
+
+  # Compute exact closed-form 3D Gaussian overlap matrix in internal AO basis order
+  def _compute_analytical_overlap(self):
+    nbas = int(sum(self.N_bas))
+    if (nbas == 0):
+      return np.zeros((0, 0), dtype=np.float64)
+    S_sorted = np.zeros((nbas, nbas), dtype=np.float64)
+    atom_groups = self._build_analytical_atom_groups()
 
     for ia_at, atA in enumerate(atom_groups):
       A = atA['xyz']
@@ -787,6 +985,389 @@ class Orbitals(object):
     S_int = np.empty((nbas, nbas), dtype=np.float64)
     S_int[np.ix_(self.bf_sort, self.bf_sort)] = S_sorted
     return 0.5 * (S_int + S_int.T)
+
+  # Compute exact closed-form 3D Gaussian overlap and dipole moment matrices (S_int, D_int[3, nbas, nbas])
+  def _compute_analytical_dipole(self):
+    nbas = int(sum(self.N_bas))
+    if (nbas == 0):
+      return (np.zeros((0, 0), dtype=np.float64), np.zeros((3, 0, 0), dtype=np.float64))
+    S_sorted = np.zeros((nbas, nbas), dtype=np.float64)
+    D_sorted = np.zeros((3, nbas, nbas), dtype=np.float64)
+    atom_groups = self._build_analytical_atom_groups()
+
+    for ia_at, atA in enumerate(atom_groups):
+      A = atA['xyz']
+      eA = atA['e']
+      nEA = eA.size
+      degA = atA['max_deg']
+      subsA = atA['subs']
+      for ib_at in range(ia_at, len(atom_groups)):
+        atB = atom_groups[ib_at]
+        B = atB['xyz']
+        eB = atB['e']
+        nEB = eB.size
+        degB1 = atB['max_deg'] + 1
+        subsB = atB['subs']
+        same_atom_entry = (ia_at == ib_at)
+        AB = A - B
+        AB2 = 0.0 if same_atom_entry else float(AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2])
+        zeta_2d = eA[:, np.newaxis] + eB[np.newaxis, :]
+
+        if (AB2 == 0.0):
+          inv_2z = 0.5 / zeta_2d
+          I1 = np.zeros((nEA, nEB, degA + 1, degB1 + 1), dtype=np.float64)
+          I1[:, :, 0, 0] = np.sqrt(np.pi / zeta_2d)
+          for a in range(2, degA + 1, 2):
+            I1[:, :, a, 0] = (float(a - 1) * inv_2z) * I1[:, :, a - 2, 0]
+          for b in range(1, degB1 + 1):
+            for a in range((b & 1), degA + 1, 2):
+              val = 0.0
+              if (a > 0):
+                val = (float(a) * inv_2z) * I1[:, :, a - 1, b - 1]
+              if (b > 1):
+                val = val + (float(b - 1) * inv_2z) * I1[:, :, a, b - 2]
+              I1[:, :, a, b] = val
+
+          for idx_sa, gA in enumerate(subsA):
+            nsA = gA['ns']
+            nmonoA = gA['nmono']
+            f0A, f1A = gA['f0'], gA['f1']
+            ax_c = gA['mx'][:, np.newaxis]
+            ay_c = gA['my'][:, np.newaxis]
+            az_c = gA['mz'][:, np.newaxis]
+            CA = gA['C']
+            TA = gA['T_bf']
+            I1_a = I1 if gA['full_exp'] else I1[gA['e_idx']]
+            b_start = idx_sa if same_atom_entry else 0
+            for idx_sb in range(b_start, len(subsB)):
+              gB = subsB[idx_sb]
+              nsB = gB['ns']
+              nmonoB = gB['nmono']
+              CB = gB['C']
+              TB_T = gB['T_bf'].T
+              I1_ab = I1_a if gB['full_exp'] else I1_a[:, gB['e_idx']]
+              bx_r = gB['mx'][np.newaxis, :]
+              by_r = gB['my'][np.newaxis, :]
+              bz_r = gB['mz'][np.newaxis, :]
+              ix0 = I1_ab[:, :, ax_c, bx_r]
+              iy0 = I1_ab[:, :, ay_c, by_r]
+              iz0 = I1_ab[:, :, az_c, bz_r]
+              ix1 = I1_ab[:, :, ax_c, bx_r + 1]
+              iy1 = I1_ab[:, :, ay_c, by_r + 1]
+              iz1 = I1_ab[:, :, az_c, bz_r + 1]
+              yz0 = iy0 * iz0
+              nmonoAB = nmonoA * nmonoB
+              I_4 = np.stack([ix0 * yz0, ix1 * yz0, (ix0 * iy1) * iz0, (ix0 * iz1) * iy0], axis=2).reshape(
+                CA.shape[1], CB.shape[1], 4 * nmonoAB
+              )
+              T1 = np.tensordot(CA, I_4, axes=([1], [0]))
+              T2 = np.tensordot(T1, CB, axes=([1], [1])).reshape(nsA, 4, nmonoA, nmonoB, nsB)
+              G_4 = np.ascontiguousarray(np.transpose(T2, (1, 0, 2, 4, 3))).reshape(4, nsA * nmonoA, nsB * nmonoB)
+              S_blk = np.dot(np.dot(TA, G_4[0]), TB_T)
+              f0B, f1B = gB['f0'], gB['f1']
+              S_sorted[f0A:f1A, f0B:f1B] = S_blk
+              if (not same_atom_entry) or (idx_sa < idx_sb):
+                S_sorted[f0B:f1B, f0A:f1A] = S_blk.T
+              for d_ax in range(3):
+                D_blk = np.dot(np.dot(TA, G_4[d_ax + 1]), TB_T) + B[d_ax] * S_blk
+                D_sorted[d_ax, f0A:f1A, f0B:f1B] = D_blk
+                if (not same_atom_entry) or (idx_sa < idx_sb):
+                  D_sorted[d_ax, f0B:f1B, f0A:f1A] = D_blk.T
+        else:
+          zeta_all = zeta_2d.ravel()
+          mu_ab2 = ((eA[:, np.newaxis] * eB[np.newaxis, :]).ravel() / zeta_all) * AB2
+          keep = np.flatnonzero(mu_ab2 < 56.0)
+          if (keep.size == 0):
+            continue
+          ka = keep // nEB
+          kb = keep - ka * nEB
+          zeta = zeta_all[keep]
+          pref_exp = np.exp(-mu_ab2[keep])
+          a_k = eA[ka]
+          b_k = eB[kb]
+          Px = (a_k * A[0] + b_k * B[0]) / zeta
+          Py = (a_k * A[1] + b_k * B[1]) / zeta
+          Pz = (a_k * A[2] + b_k * B[2]) / zeta
+          PA = np.stack([Px - A[0], Py - A[1], Pz - A[2]], axis=0)
+          PB = np.stack([Px - B[0], Py - B[1], Pz - B[2]], axis=0)
+
+          P = zeta.size
+          inv_2z = 0.5 / zeta
+          I1d = np.zeros((3, P, degA + 1, degB1 + 1), dtype=np.float64)
+          I1d[:, :, 0, 0] = np.sqrt(np.pi / zeta)[np.newaxis, :]
+          for a in range(1, degA + 1):
+            val = PA * I1d[:, :, a - 1, 0]
+            if (a > 1):
+              val = val + (float(a - 1) * inv_2z[np.newaxis, :]) * I1d[:, :, a - 2, 0]
+            I1d[:, :, a, 0] = val
+          a_factors = (
+            np.arange(1, degA + 1, dtype=np.float64)[np.newaxis, np.newaxis, :]
+            * inv_2z[np.newaxis, :, np.newaxis]
+          ) if (degA > 0) else None
+          for b in range(1, degB1 + 1):
+            I1d[:, :, :, b] = PB[:, :, np.newaxis] * I1d[:, :, :, b - 1]
+            if (degA > 0):
+              I1d[:, :, 1:, b] += a_factors * I1d[:, :, :-1, b - 1]
+            if (b > 1):
+              I1d[:, :, :, b] += (float(b - 1) * inv_2z[np.newaxis, :, np.newaxis]) * I1d[:, :, :, b - 2]
+
+          all_full_pair = (keep.size == nEA * nEB)
+          for gA in subsA:
+            nsA = gA['ns']
+            nmonoA = gA['nmono']
+            f0A, f1A = gA['f0'], gA['f1']
+            ax_c = gA['mx'][:, np.newaxis]
+            ay_c = gA['my'][:, np.newaxis]
+            az_c = gA['mz'][:, np.newaxis]
+            CA = gA['C']
+            TA = gA['T_bf']
+            loc_a_all = ka if gA['full_exp'] else gA['atom_to_loc'][ka]
+            for gB in subsB:
+              nsB = gB['ns']
+              nmonoB = gB['nmono']
+              CB = gB['C']
+              TB_T = gB['T_bf'].T
+              loc_b_all = kb if gB['full_exp'] else gB['atom_to_loc'][kb]
+              if gA['full_exp'] and gB['full_exp']:
+                I1x, I1y, I1z = I1d[0], I1d[1], I1d[2]
+                la, lb, p_sub = ka, kb, pref_exp
+                dense_grid = all_full_pair
+              else:
+                sub_k = np.flatnonzero((loc_a_all >= 0) & (loc_b_all >= 0))
+                if (sub_k.size == 0):
+                  continue
+                I1x, I1y, I1z = I1d[0, sub_k], I1d[1, sub_k], I1d[2, sub_k]
+                la = loc_a_all[sub_k]
+                lb = loc_b_all[sub_k]
+                p_sub = pref_exp[sub_k]
+                dense_grid = (sub_k.size == CA.shape[1] * CB.shape[1]) and gA['e_sorted'] and gB['e_sorted']
+
+              P_sub = p_sub.size
+              nmonoAB = nmonoA * nmonoB
+              bx_r = gB['mx'][np.newaxis, :]
+              by_r = gB['my'][np.newaxis, :]
+              bz_r = gB['mz'][np.newaxis, :]
+              ix0 = I1x[:, ax_c, bx_r]
+              iy0 = I1y[:, ay_c, by_r]
+              iz0 = I1z[:, az_c, bz_r]
+              ix1 = I1x[:, ax_c, bx_r + 1]
+              iy1 = I1y[:, ay_c, by_r + 1]
+              iz1 = I1z[:, az_c, bz_r + 1]
+              yz0 = iy0 * iz0
+              I_4 = (
+                np.stack([ix0 * yz0, ix1 * yz0, (ix0 * iy1) * iz0, (ix0 * iz1) * iy0], axis=1).reshape(P_sub, 4 * nmonoAB)
+                * p_sub[:, np.newaxis]
+              )
+
+              n_exp_grid = CA.shape[1] * CB.shape[1]
+              if (nsA * nsB > 4) and (P_sub >= max(8, n_exp_grid // 3)):
+                if dense_grid:
+                  J_3d = I_4.reshape(CA.shape[1], CB.shape[1], 4 * nmonoAB)
+                else:
+                  J_3d = np.zeros((CA.shape[1], CB.shape[1], 4 * nmonoAB), dtype=np.float64)
+                  J_3d[la, lb] = I_4
+                T1 = np.tensordot(CA, J_3d, axes=([1], [0]))
+                T2 = np.tensordot(T1, CB, axes=([1], [1])).reshape(nsA, 4, nmonoA, nmonoB, nsB)
+                G_4 = np.ascontiguousarray(np.transpose(T2, (1, 0, 2, 4, 3))).reshape(4, nsA * nmonoA, nsB * nmonoB)
+              else:
+                W_sh = (CA[:, la][:, np.newaxis, :] * CB[:, lb][np.newaxis, :, :]).reshape(nsA * nsB, P_sub)
+                G_sm = np.dot(W_sh, I_4).reshape(nsA, nsB, 4, nmonoA, nmonoB)
+                G_4 = np.ascontiguousarray(np.transpose(G_sm, (2, 0, 3, 1, 4))).reshape(4, nsA * nmonoA, nsB * nmonoB)
+
+              S_blk = np.dot(np.dot(TA, G_4[0]), TB_T)
+              f0B, f1B = gB['f0'], gB['f1']
+              S_sorted[f0A:f1A, f0B:f1B] = S_blk
+              S_sorted[f0B:f1B, f0A:f1A] = S_blk.T
+              for d_ax in range(3):
+                D_blk = np.dot(np.dot(TA, G_4[d_ax + 1]), TB_T) + B[d_ax] * S_blk
+                D_sorted[d_ax, f0A:f1A, f0B:f1B] = D_blk
+                D_sorted[d_ax, f0B:f1B, f0A:f1A] = D_blk.T
+
+    S_int = np.empty((nbas, nbas), dtype=np.float64)
+    S_int[np.ix_(self.bf_sort, self.bf_sort)] = S_sorted
+    S_int = 0.5 * (S_int + S_int.T)
+    D_int = np.empty((3, nbas, nbas), dtype=np.float64)
+    D_int[:, self.bf_sort[:, np.newaxis], self.bf_sort[np.newaxis, :]] = D_sorted
+    D_int = 0.5 * (D_int + np.swapaxes(D_int, 1, 2))
+    return (S_int, D_int)
+
+  def _get_ao_dipole_matrices(self):
+    if (self._ao_dipole_cache is None):
+      self._ao_dipole_cache = self._compute_analytical_dipole()
+    return self._ao_dipole_cache
+
+  def _get_raw_file_dipole(self):
+    cur_dens, cur_root = self.current_orbs if (self.current_orbs is not None) else ('State', 0)
+    if (cur_dens in ('AO', 'Löwdin AO')):
+      return None
+    base_density, is_so = parse_density_label(cur_dens)
+    if (self.state_provider is not None):
+      active_roots = self.so_roots if (is_so and (self.so_roots is not None)) else self.roots
+      return self.state_provider.get_file_dipole(cur_dens, cur_root, roots=active_roots)
+    if (self._file_dipole is not None) and (base_density == 'State') and (not is_so) and (int(cur_root) == 0):
+      return ('permanent', self._file_dipole.copy())
+    return None
+
+  def has_file_dipole_available(self):
+    return (self._get_raw_file_dipole() is not None)
+
+  # Fast check whether the current orbital set supports analytical dipole / transition dipole evaluation
+  def has_computed_dipole_available(self):
+    if (int(sum(self.N_bas)) == 0):
+      return False
+    cur_dens, cur_root = self.current_orbs if (self.current_orbs is not None) else ('State', 0)
+    if (cur_dens in ('AO', 'Löwdin AO')):
+      return False
+    base_density, is_so = parse_density_label(cur_dens)
+    if (base_density == 'Spin'):
+      return False
+    if (base_density == 'WFA'):
+      wfa_lbl = str(self.wfa_orbs[cur_root]) if (isinstance(cur_root, int) and (0 <= cur_root < len(self.wfa_orbs))) else str(cur_root)
+      return ('_NDO' in wfa_lbl)
+    if (base_density == 'State'):
+      mos = (self.MO_a + self.MO_b) if self.MO_b else self.MO
+      is_spin_only = (not is_so) and (not bool(self.MO_b)) and any((float(o['occup']) < -1e-4) for o in self.MO)
+      if is_spin_only or (not any((abs(float(o['occup'])) > self.eps) for o in mos)):
+        return False
+    return True
+
+  def available_dipole_modes(self):
+    modes = []
+    if self.has_file_dipole_available():
+      modes.append('file')
+    if self.has_computed_dipole_available():
+      modes.append('computed')
+    return tuple(modes)
+
+  def has_dipole_available(self, mode='auto'):
+    m = normalize_dipole_mode(mode)
+    if (m == 'none'):
+      return False
+    if (m == 'file'):
+      return self.has_file_dipole_available()
+    if (m == 'computed'):
+      return self.has_computed_dipole_available()
+    return self.has_file_dipole_available() or self.has_computed_dipole_available()
+
+  # Obtain permanent, difference, or transition electric dipole moment for the current orbital set
+  def compute_dipole(self, mode='auto'):
+    m = normalize_dipole_mode(mode)
+    if (m == 'none'):
+      return None
+    if (m == 'auto'):
+      m = 'file' if self.has_file_dipole_available() else 'computed'
+    if (m in self._dipole_cache):
+      return self._dipole_cache[m]
+
+    if (m == 'file'):
+      raw = self._get_raw_file_dipole()
+      if (raw is None):
+        self._dipole_cache['file'] = None
+        return None
+      kind, vec_au = raw
+      r0, _, _ = nuclear_charge_center(self.centers, self.geomcenter)
+      dip = _build_dipole_dict(kind, r0, vec_au, nuc_au=None, el_au=None, method='file')
+      self._dipole_cache['file'] = dip
+      return dip
+
+    nbas = int(sum(self.N_bas))
+    if (nbas == 0):
+      self._dipole_cache['computed'] = None
+      return None
+
+    cur_dens, cur_root = self.current_orbs if (self.current_orbs is not None) else ('State', 0)
+    if (cur_dens in ('AO', 'Löwdin AO')):
+      self._dipole_cache['computed'] = None
+      return None
+    base_density, is_so = parse_density_label(cur_dens)
+    if (base_density == 'Spin'):
+      self._dipole_cache['computed'] = None
+      return None
+
+    is_wfa_ndo = False
+    if (base_density == 'WFA'):
+      wfa_lbl = str(self.wfa_orbs[cur_root]) if (isinstance(cur_root, int) and (0 <= cur_root < len(self.wfa_orbs))) else str(cur_root)
+      if ('_NDO' in wfa_lbl):
+        is_wfa_ndo = True
+      else:
+        self._dipole_cache['computed'] = None
+        return None
+
+    r0, nuc_dip, _ = nuclear_charge_center(self.centers, self.geomcenter)
+    S_int, D_int = self._get_ao_dipole_matrices()
+
+    if base_density.startswith('Transition'):
+      n_pairs = min(len(self.MO_a), len(self.MO_b))
+      sig_scale = 1.0 if (('(alpha)' in base_density) or ('(beta)' in base_density)) else 2.0
+      sig_list = []
+      ch_list = []
+      cp_list = []
+      for ii in range(n_pairs):
+        w_val = float(self.MO_a[ii]['occup'])
+        if (w_val > self.eps):
+          sig_list.append(math.sqrt(sig_scale * w_val))
+          ch_list.append(self.MO_b[ii]['coeff'])
+          cp_list.append(self.MO_a[ii]['coeff'])
+      if (not sig_list):
+        dip = _build_dipole_dict('transition', r0, np.zeros(3, dtype=np.float64), method='computed')
+      else:
+        is_cplx = any(np.iscomplexobj(c) for c in ch_list) or any(np.iscomplexobj(c) for c in cp_list)
+        dt = np.complex128 if is_cplx else np.float64
+        Ch = np.asarray(ch_list, dtype=dt)
+        Cp = np.asarray(cp_list, dtype=dt)
+        sig = np.asarray(sig_list, dtype=np.float64)
+        ovl_tr = np.sum(sig * np.sum(Ch.conj() * np.dot(Cp, S_int.T), axis=1))
+        r_tr = np.array([
+          np.sum(sig * np.sum(Ch.conj() * np.dot(Cp, D_int[d_ax].T), axis=1))
+          for d_ax in range(3)
+        ], dtype=dt)
+        vec_au = -(r_tr - ovl_tr * r0)
+        dip = _build_dipole_dict('transition', r0, vec_au, nuc_au=None, el_au=vec_au, method='computed')
+      self._dipole_cache['computed'] = dip
+      return dip
+
+    mos = (self.MO_a + self.MO_b) if self.MO_b else self.MO
+    if (base_density == 'State'):
+      is_spin_only = (not is_so) and (not bool(self.MO_b)) and any((float(o['occup']) < -1e-4) for o in self.MO)
+      if is_spin_only or (not any((abs(float(o['occup'])) > self.eps) for o in mos)):
+        self._dipole_cache['computed'] = None
+        return None
+
+    occ_list = []
+    c_list = []
+    for o in mos:
+      occ = float(o['occup'])
+      if (abs(occ) > self.eps):
+        occ_list.append(occ)
+        c_list.append(o['coeff'])
+
+    if (not occ_list):
+      if (base_density == 'Difference') or is_wfa_ndo:
+        dip = _build_dipole_dict('difference', r0, np.zeros(3, dtype=np.float64), method='computed')
+        self._dipole_cache['computed'] = dip
+        return dip
+      self._dipole_cache['computed'] = None
+      return None
+
+    is_cplx = any(np.iscomplexobj(c) for c in c_list)
+    dt = np.complex128 if is_cplx else np.float64
+    C_act = np.asarray(c_list, dtype=dt)
+    occ_arr = np.asarray(occ_list, dtype=np.float64)
+    norms = np.real(np.sum(C_act.conj() * np.dot(C_act, S_int.T), axis=1))
+    nelec = float(np.dot(occ_arr, norms))
+    r_exp = np.array([
+      float(np.dot(occ_arr, np.real(np.sum(C_act.conj() * np.dot(C_act, D_int[d_ax].T), axis=1))))
+      for d_ax in range(3)
+    ], dtype=np.float64)
+    el_dip = -(r_exp - nelec * r0)
+
+    if (base_density == 'Difference') or is_wfa_ndo:
+      dip = _build_dipole_dict('difference', r0, el_dip, nuc_au=None, el_au=el_dip, method='computed')
+    else:
+      tot_dip = nuc_dip + el_dip
+      dip = _build_dipole_dict('permanent', r0, tot_dip, nuc_au=nuc_dip, el_au=el_dip, method='computed')
+    self._dipole_cache['computed'] = dip
+    return dip
 
   # Check whether self.mat has mutually orthogonal columns (M^T M = diag(d))
   def _get_desym_col_norm2(self):
@@ -1636,6 +2217,7 @@ class Orbitals(object):
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
     self._comp_cache.clear()
+    self._dipole_cache = {}
     if (canon_density in ('AO', 'Löwdin AO')):
       if ((self.current_orbs is not None) and (self.current_orbs[0] not in ('AO', 'Löwdin AO'))):
         self._saved_non_ao = (self.current_orbs, self.MO, self.MO_a, self.MO_b)
@@ -2541,6 +3123,7 @@ class Grid(object):
     self.total_occup = 0.0
     self._esp_grid_cache = {}
     self._esp_sources_cache = None
+    self._dipole_grid_cache = {}
 
     self.centers = [
       {
@@ -2917,6 +3500,82 @@ class Grid(object):
           pass
     self._esp_sources_cache = items
     return list(items)
+
+  # Identify eligible density volumes for grid dipole evaluation: [(mo_idx, label, kind), ...]
+  def list_dipole_sources(self):
+    if self.is_periodic:
+      return []
+    out = []
+    seen = set()
+    for src_idx, lbl, is_diff, inc_nuc in self.list_esp_density_sources():
+      if is_diff or inc_nuc:
+        out.append((int(src_idx), lbl, 'difference' if is_diff else 'permanent'))
+        seen.add(int(src_idx))
+    mos = getattr(self, 'MO', None) or []
+    for i, m in enumerate(mos):
+      if (i in seen) or (not isinstance(m, dict)) or ('label' not in m):
+        continue
+      lbl_str = str(m.get('label') or '').strip()
+      low = lbl_str.lower()
+      if ('trans' in low) and (('dens' in low) or ('rho' in low)):
+        out.append((i, lbl_str or 'Transition density', 'transition'))
+        seen.add(i)
+    return out
+
+  def has_file_dipole_available(self):
+    return False
+
+  def has_computed_dipole_available(self):
+    return bool((not self.is_periodic) and self.list_dipole_sources())
+
+  def available_dipole_modes(self):
+    return ('computed',) if self.has_computed_dipole_available() else ()
+
+  def has_dipole_available(self, mode='auto'):
+    m = normalize_dipole_mode(mode)
+    if (m in ('none', 'file')):
+      return False
+    return self.has_computed_dipole_available()
+
+  # Compute dipole moment numerically from a non-periodic density volume
+  def compute_dipole(self, source=None, mode='auto'):
+    m = normalize_dipole_mode(mode)
+    if (m in ('none', 'file')):
+      return None
+    if self.is_periodic:
+      return None
+    srcs = self.list_dipole_sources()
+    if (not srcs):
+      return None
+    if (source is None):
+      src_idx, _, kind = srcs[0]
+    else:
+      match = [s for s in srcs if (s[0] == int(source))]
+      if (not match):
+        return None
+      src_idx, _, kind = match[0]
+    if (src_idx in self._dipole_grid_cache):
+      return self._dipole_grid_cache[src_idx]
+    rho_3d = np.asarray(self.mo(src_idx))
+    if (rho_3d.size == 0):
+      return None
+    orig, step_mat = self.get_grid_geometry()
+    dv = abs(float(np.linalg.det(step_mat)))
+    nx, ny, nz = rho_3d.shape
+    tot_vol = np.sum(rho_3d) * dv
+    s_i = np.dot(np.arange(nx, dtype=np.float64), np.sum(rho_3d, axis=(1, 2))) * dv
+    s_j = np.dot(np.arange(ny, dtype=np.float64), np.sum(rho_3d, axis=(0, 2))) * dv
+    s_k = np.dot(np.arange(nz, dtype=np.float64), np.sum(rho_3d, axis=(0, 1))) * dv
+    r_exp = tot_vol * orig + np.dot(step_mat, np.array([s_i, s_j, s_k]))
+    r0, nuc_dip, _ = nuclear_charge_center(self.centers, self.geomcenter)
+    el_dip = -(r_exp - tot_vol * r0)
+    if (kind == 'permanent'):
+      el_r = np.asarray(np.real(el_dip), dtype=np.float64)
+      dip = _build_dipole_dict('permanent', r0, nuc_dip + el_r, nuc_au=nuc_dip, el_au=el_r, method='computed')
+    else:
+      dip = _build_dipole_dict(kind, r0, el_dip, nuc_au=None, el_au=el_dip, method='computed')
+    self._dipole_grid_cache[src_idx] = dip
+    return dip
 
   # Compute 3D ESP grid via periodic Ewald+FFT or isolated-boundary FFT Poisson solver
   def esp(self, src_idx, include_nuc=True, interrupt=False):

@@ -860,3 +860,342 @@ def test_orbital_composition_and_filter():
   for bad_spec in ('Ni zzz', 'Ni d >= 150%', '>= 20%', 'Ni d +', 'Xe d'):
     with pytest.raises(pg.PegamoidError):
       s_ni.filter_orbitals(bad_spec)
+
+
+def test_dipoles_and_transition_dipoles(tmp_path):
+  import shutil
+  import h5py
+  from pegamoid.orbitals import au_to_debye, nuclear_charge_center, decompose_complex_dipole
+  from pegamoid.render import build_dipole_actor
+
+  # 1) Stored file dipoles ('file', default) vs analytical dipoles ('computed') on OpenMolcas RASSI HDF5
+  fa_path = sample('formaldehyde.rassi.h5')
+  with h5py.File(fa_path, 'r') as f:
+    fa_edip = f['SFS_EDIPMOM'][:]
+  s_fa = pg.load(fa_path, use_settings=False)
+  exp_origin = nuclear_charge_center(s_fa.centers)[0]
+
+  # First check 'file' mode across all states before any 'computed' call so _ao_dipole_cache stays None
+  for r, _ in s_fa.roots('State'):
+    if (r == 0):
+      continue
+    s_fa.select('State', r)
+    assert s_fa.dipole_modes() == ('file', 'computed')
+    dip_f = s_fa.dipole()
+    assert dip_f.method == 'file'
+    assert s_fa.data._ao_dipole_cache is None
+    assert dip_f.nuclear_au is None and dip_f.electronic_au is None
+    assert 'computed' not in dip_f.summary
+    ref = fa_edip[:, r - 1, r - 1]
+    assert dip_f.kind == 'permanent'
+    assert not dip_f.is_complex
+    assert not dip_f.is_elliptical
+    assert np.allclose(dip_f.origin, exp_origin, atol=1e-12)
+    assert np.allclose(dip_f.vector_au.real, ref, atol=1e-14)
+    assert np.allclose(dip_f.vector_debye.real, ref * au_to_debye, atol=1e-14)
+    assert dip_f.magnitude_au == pytest.approx(float(np.linalg.norm(ref)), abs=1e-14)
+    assert dip_f.magnitude_debye == pytest.approx(dip_f.magnitude_au * au_to_debye, abs=1e-14)
+    assert dip_f.summary.startswith('Dipole:')
+
+  for r, _ in s_fa.roots('State'):
+    if (r == 0):
+      continue
+    s_fa.select('State', r)
+    ref = fa_edip[:, r - 1, r - 1]
+    dip_c = s_fa.dipole(mode='computed')
+    assert dip_c.method == 'computed'
+    assert 'computed' in dip_c.summary
+    assert dip_c.nuclear_au is not None
+    assert np.allclose(dip_c.nuclear_au + dip_c.electronic_au, dip_c.vector_au, atol=1e-12)
+    assert np.allclose(dip_c.vector_au.real, ref, atol=1e-12)
+
+  assert s_fa.dipole(mode='none') is None
+
+  for (r1, r2), _ in s_fa.roots('Difference'):
+    s_fa.select('Difference', (r1, r2))
+    assert s_fa.dipole_modes() == ('file', 'computed')
+    dip_f = s_fa.dipole()
+    dip_c = s_fa.dipole('computed')
+    ref = fa_edip[:, r2 - 1, r2 - 1] - fa_edip[:, r1 - 1, r1 - 1]
+    assert dip_f.kind == 'difference' and dip_f.method == 'file'
+    assert dip_c.kind == 'difference' and dip_c.method == 'computed'
+    assert np.allclose(dip_f.vector_au.real, ref, atol=1e-14)
+    assert np.allclose(dip_c.vector_au.real, ref, atol=1e-12)
+    assert dip_f.summary.startswith(u'ΔDipole:')
+
+  wfa_map = {lbl: k for k, lbl in s_fa.roots('WFA')}
+  if ('S1_NDO' in wfa_map):
+    s_fa.select('WFA', wfa_map['S1_NDO'])
+    assert s_fa.dipole_modes() == ('computed',)
+    with pytest.raises(pg.PegamoidError):
+      s_fa.dipole('file')
+    dip_ndo = s_fa.dipole()
+    assert dip_ndo.kind == 'difference' and dip_ndo.method == 'computed'
+    assert np.allclose(dip_ndo.vector_au.real, fa_edip[:, 1, 1] - fa_edip[:, 0, 0], atol=1e-12)
+  for bad_wfa in ('S0_NO', 'S0-S1_NTO'):
+    if (bad_wfa in wfa_map):
+      s_fa.select('WFA', wfa_map[bad_wfa])
+      assert s_fa.dipole_modes() == ()
+      with pytest.raises(pg.PegamoidError):
+        s_fa.dipole()
+
+  for (r1, r2), _ in s_fa.roots('Transition'):
+    s_fa.select('Transition', (r1, r2), spin='hole')
+    dip_fh = s_fa.dipole('file')
+    dip_ch = s_fa.dipole('computed')
+    s_fa.select('Transition', (r1, r2), spin='particle')
+    dip_cp = s_fa.dipole('computed')
+    ref = fa_edip[:, r1 - 1, r2 - 1]
+    assert dip_fh.kind == 'transition' and dip_fh.method == 'file'
+    assert np.allclose(dip_fh.vector_au.real, ref, atol=1e-14)
+    assert np.allclose(dip_ch.vector_au, dip_cp.vector_au, atol=1e-14)
+    assert (
+      np.allclose(dip_ch.vector_au.real, ref, atol=1e-12)
+      or np.allclose(dip_ch.vector_au.real, -ref, atol=1e-12)
+    )
+    assert dip_fh.summary.startswith('Trans. dipole:')
+
+  # Centrosymmetric permanent dipole == 0 and exact multi-state transition dipoles on naphthalene
+  naph_path = sample('naphthalene.rassi.h5')
+  with h5py.File(naph_path, 'r') as f:
+    naph_edip = f['SFS_EDIPMOM'][:]
+  s_naph = pg.load(naph_path, use_settings=False)
+  s_naph.select('State', 1)
+  d_naph1 = s_naph.dipole()
+  assert d_naph1.method == 'file' and d_naph1.magnitude_au < 1e-12
+  assert build_dipole_actor(d_naph1._asdict()) is None
+  for (r1, r2), _ in s_naph.roots('Transition'):
+    s_naph.select('Transition', (r1, r2))
+    dt_f = s_naph.dipole('file')
+    dt_c = s_naph.dipole('computed')
+    ref = naph_edip[:, r1 - 1, r2 - 1]
+    assert np.allclose(dt_f.vector_au.real, ref, atol=1e-14)
+    assert np.allclose(dt_c.vector_au.real, ref, atol=1e-12)
+
+  # 2) Spin-orbit dipoles: all-zero SOS_EDIPMOM in BiO.rassi.h5 treated as absent ('computed' only),
+  #    while populated SOS_EDIPMOM is read directly in 'file' mode
+  bio_path = sample('BiO.rassi.h5')
+  with h5py.File(bio_path, 'r') as f:
+    bio_edip = f['SFS_EDIPMOM'][:]
+  s_bio = pg.load(bio_path, use_settings=False)
+  s_bio.select('State (SF)', 1)
+  assert s_bio.dipole_modes() == ('file', 'computed')
+  assert np.allclose(s_bio.dipole('file').vector_au.real, bio_edip[:, 0, 0], atol=1e-14)
+  assert np.allclose(s_bio.dipole('computed').vector_au.real, bio_edip[:, 0, 0], atol=1e-12)
+  s_bio.select('Transition (SF)', (1, 5))
+  assert np.allclose(s_bio.dipole('file').vector_au.real, bio_edip[:, 0, 4], atol=1e-14)
+  assert np.allclose(s_bio.dipole('computed').vector_au.real, bio_edip[:, 0, 4], atol=1e-7)
+
+  s_bio.select('State (SO)', 1)
+  assert s_bio.dipole_modes() == ('computed',)
+  with pytest.raises(pg.PegamoidError):
+    s_bio.dipole('file')
+  d_so1 = s_bio.dipole()
+  assert d_so1.kind == 'permanent' and d_so1.method == 'computed' and (not d_so1.is_complex)
+
+  s_bio.select('Difference (SO)', (1, 6))
+  d_so_diff = s_bio.dipole()
+  assert d_so_diff.kind == 'difference' and d_so_diff.method == 'computed' and (not d_so_diff.is_complex)
+
+  s_bio.select('Transition (SO)', (1, 6))
+  assert s_bio.dipole_modes() == ('computed',)
+  d_circ = s_bio.dipole()
+  assert d_circ.kind == 'transition' and d_circ.method == 'computed'
+  assert d_circ.is_complex
+  assert d_circ.is_elliptical
+  assert 'circular' in d_circ.summary and 'computed' in d_circ.summary
+  assert abs(float(np.dot(d_circ.major_au, d_circ.minor_au))) < 1e-14
+  assert np.isclose(np.linalg.norm(d_circ.major_au), np.linalg.norm(d_circ.minor_au), rtol=1e-2)
+  assert np.isclose(
+    np.linalg.norm(d_circ.major_au) ** 2 + np.linalg.norm(d_circ.minor_au) ** 2,
+    d_circ.magnitude_au ** 2, atol=1e-14,
+  )
+
+  s_bio.select('Transition (SO)', (1, 7))
+  d_lin = s_bio.dipole()
+  assert d_lin.kind == 'transition' and (not d_lin.is_elliptical)
+  assert np.linalg.norm(d_lin.minor_au) < 1e-3 * np.linalg.norm(d_lin.major_au)
+
+  # Verify populated complex SOS_EDIPMOM_REAL/IMAG is read as 'file' mode
+  bio_so_h5 = tmp_path / 'bio_with_sos_edip.rassi.h5'
+  shutil.copyfile(bio_path, bio_so_h5)
+  with h5py.File(bio_so_h5, 'r+') as f:
+    f['SOS_EDIPMOM_REAL'][:, 0, 5] = d_circ.vector_au.real
+    f['SOS_EDIPMOM_IMAG'][:, 0, 5] = d_circ.vector_au.imag
+  s_bio_so = pg.load(bio_so_h5, use_settings=False).select('Transition (SO)', (1, 6))
+  assert s_bio_so.dipole_modes() == ('file', 'computed')
+  d_circ_f = s_bio_so.dipole('file')
+  assert d_circ_f.method == 'file' and d_circ_f.is_complex and d_circ_f.is_elliptical
+  assert 'circular' in d_circ_f.summary and 'computed' not in d_circ_f.summary
+  assert np.allclose(d_circ_f.vector_au, d_circ.vector_au, atol=1e-14)
+
+  # Global phase invariance of polarization ellipse decomposition
+  dec0 = decompose_complex_dipole(d_circ.vector_au)
+  dec1 = decompose_complex_dipole(np.exp(0.73j) * d_circ.vector_au)
+  assert dec0['is_elliptical'] and dec1['is_elliptical']
+  assert np.isclose(np.linalg.norm(dec0['major_au']), np.linalg.norm(dec1['major_au']), atol=1e-14)
+  assert np.isclose(np.linalg.norm(dec0['minor_au']), np.linalg.norm(dec1['minor_au']), atol=1e-14)
+
+  # VTK actor builder produces valid polydata for permanent, linear transition, and elliptical transition
+  for d_obj in (s_fa.select('State', 1).dipole(), d_lin, d_circ):
+    act = build_dipole_actor(d_obj._asdict())
+    assert act is not None
+    assert act.GetMapper().GetInput().GetNumberOfPoints() > 50
+
+  # 3) Spin-channel transition dipole additivity: alpha + beta == total (computed only, no file TDM)
+  s_no = pg.load(sample('NO.rasscf.h5'), use_settings=False)
+  assert s_no.select('Transition', (1, 2)).dipole_modes() == ('computed',)
+  d_tot = s_no.dipole()
+  d_a = s_no.select('Transition (alpha)', (1, 2)).dipole()
+  d_b = s_no.select('Transition (beta)', (1, 2)).dipole()
+  assert np.allclose(d_a.vector_au + d_b.vector_au, d_tot.vector_au, atol=1e-12)
+
+  # 4) FCHK file dipoles (single-level SCF vs multi-level CIS), .wfn, PySCF TDDFT, ECP, and QM/MM
+  s_tempo = pg.load(sample('4-cyano-tempo.fchk'), use_settings=False)
+  # Root 0 (Canonical MOs) and Root 1 (SCF) have no stored file dipole in a CIS Density=Current .fchk
+  s_tempo.select('State', 0)
+  assert s_tempo.dipole_modes() == ('computed',)
+  with pytest.raises(pg.PegamoidError):
+    s_tempo.dipole('file')
+  d_fchk_scf = s_tempo.dipole('computed')
+  d_wfn = pg.load(sample('4-cyano-tempo.wfn'), use_settings=False).dipole()
+  assert np.allclose(d_fchk_scf.vector_au, d_wfn.vector_au, atol=2e-5)
+  # Root 2 (2: CI) is the Current density matching FCHK 'Dipole Moment'
+  ci_roots = [k for k, lbl in s_tempo.roots('State') if lbl.endswith(': CI')]
+  assert len(ci_roots) == 1
+  s_tempo.select('State', ci_roots[0])
+  assert s_tempo.dipole_modes() == ('file', 'computed')
+  d_ci_file = s_tempo.dipole('file')
+  d_ci_comp = s_tempo.dipole('computed')
+  assert d_ci_file.method == 'file' and d_ci_comp.method == 'computed'
+  assert np.allclose(d_ci_file.vector_au, d_ci_comp.vector_au, atol=1e-6)
+
+  s_td = pg.load(sample('nitroethene.tddft.chk'), use_settings=False)
+  assert s_td.select('State', 1).dipole_modes() == ('computed',)
+  d_s1 = s_td.dipole()
+  d_s2 = s_td.select('State', 2).dipole()
+  d_df = s_td.select('Difference', (1, 2)).dipole()
+  d_tr = s_td.select('Transition', (1, 2)).dipole()
+  assert np.allclose(d_df.vector_au, d_s2.vector_au - d_s1.vector_au, atol=1e-12)
+  g_td = s_td.grid(points=45, clearance=5.5)
+  v_tr = s_td.density(g_td, kind='transition')
+  x_g, y_g, z_g = g_td.points()
+  dv_td = abs(float(np.linalg.det(g_td.axes)))
+  rho_flat = v_tr.values.ravel(order='F')
+  num_tr = -dv_td * np.array([
+    np.dot(x_g - d_tr.origin[0], rho_flat),
+    np.dot(y_g - d_tr.origin[1], rho_flat),
+    np.dot(z_g - d_tr.origin[2], rho_flat),
+  ])
+  assert np.allclose(d_tr.vector_au.real, num_tr, atol=0.04)
+
+  s_ecp = pg.load(sample('CF3I.fchk'), use_settings=False)
+  assert s_ecp.dipole_modes() == ('file', 'computed')
+  d_ecp_f = s_ecp.dipole('file')
+  d_ecp_c = s_ecp.dipole('computed')
+  assert np.allclose(d_ecp_f.vector_au, d_ecp_c.vector_au, atol=1e-6)
+  iodine = [c for c in s_ecp.centers if (c['Z'] == 53)][0]
+  assert iodine['charge'] < iodine['Z']
+  assert np.allclose(d_ecp_c.origin, nuclear_charge_center(s_ecp.centers)[0], atol=1e-12)
+
+  s_qmmm = pg.load(sample('QMMM.scf.h5'), use_settings=False)
+  d_qmmm = s_qmmm.dipole()
+  qm_only = [c for c in s_qmmm.centers if (c.get('charge', c['Z']) > 0.0)]
+  assert len(qm_only) < len(s_qmmm.centers)
+  assert np.allclose(d_qmmm.origin, nuclear_charge_center(qm_only)[0], atol=1e-12)
+
+  # 5) Non-periodic density grid files & cube round-trip ('computed' only)
+  s_wg = pg.load(sample('water.grid'), use_settings=False)
+  assert s_wg.dipole_modes() == ('computed',)
+  with pytest.raises(pg.PegamoidError):
+    s_wg.dipole('file')
+  d_wg = s_wg.dipole()
+  assert d_wg.kind == 'permanent' and d_wg.method == 'computed'
+  assert d_wg.magnitude_debye > 1.5
+  wg_dens_src = s_wg.esp_sources()[0][0]
+  assert np.allclose(s_wg.dipole(source=wg_dens_src).vector_au, d_wg.vector_au, atol=1e-14)
+  with pytest.raises(pg.PegamoidError):
+    s_wg.dipole(source=0)
+  with pytest.raises(pg.PegamoidError):
+    s_wg.dipole(source=99)
+
+  s_fa.select('State', 1)
+  cube_rho = tmp_path / 'fa_rho.cube'
+  v_rho = s_fa.density(s_fa.grid(points=30, clearance=5.0), kind='total')
+  v_rho.write_cube(cube_rho)
+  s_cube_rho = pg.load(cube_rho, use_settings=False)
+  d_cube_rho = s_cube_rho.dipole()
+  assert d_cube_rho.kind == 'permanent' and d_cube_rho.method == 'computed'
+  r0_c, nuc_c, _ = nuclear_charge_center(s_cube_rho.centers)
+  xg, yg, zg = s_cube_rho.grid().points()
+  dv_c = abs(float(np.linalg.det(s_cube_rho.grid().axes)))
+  rf = s_cube_rho.orbital(1).values.ravel(order='F')
+  ref_grid_dip = nuc_c - dv_c * np.array([
+    np.dot(xg - r0_c[0], rf), np.dot(yg - r0_c[1], rf), np.dot(zg - r0_c[2], rf),
+  ])
+  assert np.allclose(d_cube_rho.vector_au.real, ref_grid_dip, atol=1e-12)
+
+  # Smooth valence difference density (core 1s cusps cancel) agrees closely between grid cube and analytical integral
+  s_fa.select('Difference', (1, 2))
+  d_fa_diff = s_fa.dipole()
+  cube_drho = tmp_path / 'fa_drho.cube'
+  s_fa.density(s_fa.grid(points=45, clearance=5.5), kind='difference').write_cube(cube_drho)
+  d_cube_diff = pg.load(cube_drho, use_settings=False).dipole()
+  assert d_cube_diff.kind == 'difference'
+  assert np.allclose(d_cube_diff.vector_au.real, d_fa_diff.vector_au.real, atol=0.01)
+
+  # 6) Unavailable selections & invalid modes raise PegamoidError cleanly
+  for bad_set in ('Spin', 'AO', u'Löwdin AO'):
+    s_tempo.select(bad_set)
+    assert s_tempo.dipole_modes() == ()
+    with pytest.raises(pg.PegamoidError):
+      s_tempo.dipole()
+  s_tempo.select('State')
+  with pytest.raises(pg.PegamoidError):
+    s_tempo.dipole(source=0)
+  with pytest.raises(pg.PegamoidError):
+    s_tempo.dipole(mode='bogus')
+  for bad_grid in ('CHGCAR.urea', 'NH3.cube'):
+    s_bg = pg.load(sample(bad_grid), use_settings=False)
+    assert s_bg.dipole_modes() == ()
+    with pytest.raises(pg.PegamoidError):
+      s_bg.dipole()
+
+
+def test_dipole_render_png(tmp_path, can_render):
+  s = pg.load(sample('formaldehyde.rassi.h5'), use_settings=False)
+  s.select('State', 1)
+  g = s.grid(points=15)
+  v_homo = s.orbital('homo', g)
+  # Mutate active selection before rendering to verify Volume captures its creation-time state dipole
+  s.select('Transition', (1, 2))
+  p_no = tmp_path / 'no_dip.png'
+  p_file = tmp_path / 'file_dip.png'
+  p_comp = tmp_path / 'comp_dip.png'
+  v_homo.render_png(p_no, size=(160, 120), dipole=False, panel=True, use_settings=False)
+  v_homo.render_png(p_file, size=(160, 120), dipole='file', panel=True, use_settings=False)
+  v_homo.render_png(p_comp, size=(160, 120), dipole='computed', panel=True, use_settings=False)
+  b_no = p_no.read_bytes()
+  b_file = p_file.read_bytes()
+  b_comp = p_comp.read_bytes()
+  assert b_no.startswith(b'\x89PNG\r\n\x1a\n') and b_file.startswith(b'\x89PNG\r\n\x1a\n')
+  assert b_comp.startswith(b'\x89PNG\r\n\x1a\n')
+  assert b_no != b_file and b_no != b_comp
+
+  # Render circularly polarized SO transition dipole with 3D ellipse ('computed', while 'file' errors)
+  s_bio = pg.load(sample('BiO.rassi.h5'), use_settings=False)
+  s_bio.select('Transition (SO)', (1, 6))
+  v_tr = s_bio.density(s_bio.grid(points=14), kind='transition')
+  with pytest.raises(pg.PegamoidError):
+    v_tr.render_png(tmp_path / 'no_file.png', size=(80, 60), dipole='file', use_settings=False)
+  p_circ = tmp_path / 'bio_circ.png'
+  v_tr.render_png(p_circ, isovalue=0.002, size=(160, 120), dipole='computed', panel=True, use_settings=False)
+  assert p_circ.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+
+  # Rendering with dipole=True on a Spin set raises PegamoidError
+  s_sp = pg.load(sample('4-cyano-tempo.fchk'), use_settings=False)
+  s_sp.select('Spin')
+  v_sp = s_sp.density(s_sp.grid(points=12), kind='spin')
+  with pytest.raises(pg.PegamoidError):
+    v_sp.render_png(tmp_path / 'bad.png', size=(80, 60), dipole=True, use_settings=False)
+
