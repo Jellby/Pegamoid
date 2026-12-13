@@ -14,6 +14,7 @@ from pegamoid.analysis import *
 from pegamoid.analysis import (
   _ANGSTROM_TO_BOHR, _config, _expand_periodic_targets, _field_pbc_info, _get_ias_merge_backends,
   _get_qtaim_hot_numba_fns, _min_image_dist2_and_vec, _run_numpy_slices, _assign_points_to_attractors,
+  _wrap_points_pbc, _fold_polyline_pbc, _fold_ias_surface_pbc,
 )
 
 
@@ -93,11 +94,19 @@ def _clone_qtaim_state_shallow(st):
   out = dict(st)
   cp_list = st.get('cps')
   if (cp_list is not None):
-    out['cps'] = [dict(c, connected_cps=list(c.get('connected_cps', ()))) for c in cp_list]
+    out['cps'] = [
+      dict(c, xyz=np.asarray(c['xyz'], dtype=np.float64).copy(), connected_cps=list(c.get('connected_cps', ())))
+      for c in cp_list
+    ]
+  for pk in ('bond_paths', 'ring_paths', 'cage_paths'):
+    if (st.get(pk) is not None):
+      out[pk] = [dict(p) for p in st[pk]]
   if (st.get('counts') is not None):
     out['counts'] = dict(st['counts'])
   if (st.get('basin_electrons') is not None):
     out['basin_electrons'] = dict(st['basin_electrons'])
+  if (st.get('_periodic_base') is not None):
+    out['_periodic_base'] = dict(st['_periodic_base'])
   return out
 
 
@@ -586,7 +595,7 @@ def _append_colored_polydata(colored_items):
 def build_qtaim_representation_data(cps, visible_cp_types, bond_paths=None, ring_paths=None,
                                     cage_paths=None, basin_surfaces=None, glyph_scale=1.0,
                                     clip_ias_to_iso=True, ias_isovalue=0.05, basin_opacity=0.40,
-                                    grid_rho_3d=None, box_spec=None):
+                                    grid_rho_3d=None, box_spec=None, shift_steps=None):
   cps = cps or []
   vis_types = set(visible_cp_types or ())
   scale = float(glyph_scale)
@@ -705,7 +714,93 @@ def build_qtaim_representation_data(cps, visible_cp_types, bond_paths=None, ring
     'basin_opacity': float(basin_opacity),
     'attractors': attractors,
     'nna_show': nna_show,
+    'source_spec': {
+      'cps': [dict(c, xyz=np.asarray(c['xyz'], dtype=np.float64).copy()) for c in cps],
+      'visible_cp_types': tuple(vis_types),
+      'bond_paths': ([dict(p) for p in bond_paths] if (bond_paths is not None) else None),
+      'ring_paths': ([dict(p) for p in ring_paths] if (ring_paths is not None) else None),
+      'cage_paths': ([dict(p) for p in cage_paths] if (cage_paths is not None) else None),
+      'basin_surfaces': ([dict(s) for s in basin_surfaces] if (basin_surfaces is not None) else None),
+      'glyph_scale': float(glyph_scale),
+      'clip_ias_to_iso': bool(clip_ias_to_iso),
+      'ias_isovalue': float(ias_isovalue),
+      'basin_opacity': float(basin_opacity),
+      'grid_rho_3d': (np.array(grid_rho_3d, copy=True) if (grid_rho_3d is not None) else None),
+      'box_spec': (dict(box_spec) if (box_spec is not None) else None),
+      'shift_steps': (tuple(int(k) for k in shift_steps) if (shift_steps is not None) else None),
+    },
   }
+
+
+def shift_qtaim_representation_data(mol_data, grid_orb):
+  if (mol_data is None) or (grid_orb is None) or (not getattr(grid_orb, 'is_periodic', False)):
+    return mol_data
+  src = mol_data.get('source_spec')
+  if (src is None):
+    return mol_data
+  A = np.asarray(grid_orb.step_matrix, dtype=np.float64)
+  if (abs(float(np.linalg.det(A))) < 1.0e-18):
+    return mol_data
+  J = np.linalg.inv(A)
+  new_box_spec = {
+    'r0': grid_orb.origin.copy(),
+    'A': A,
+    'J': J,
+    'ngrid': tuple(int(n) for n in grid_orb.ngrid),
+    'unique_shape': tuple(int(n) for n in grid_orb.unique_shape),
+    'pbc': tuple(bool(b) for b in grid_orb.pbc),
+    'lattice': (grid_orb.lattice.copy() if (grid_orb.lattice is not None) else None),
+  }
+  base_cps = src['cps']
+  if base_cps:
+    base_xyz = np.array([c['xyz'] for c in base_cps], dtype=np.float64)
+    w_xyz = _wrap_points_pbc(base_xyz, None, box_spec=new_box_spec)
+    shifted_cps = [dict(c, xyz=w_xyz[i].copy()) for i, c in enumerate(base_cps)]
+  else:
+    shifted_cps = []
+
+  def _refold_paths(plist):
+    if (plist is None):
+      return None
+    out_p = []
+    for p in plist:
+      p_new = dict(p)
+      pts = p.get('points')
+      if (pts is not None) and (len(pts) >= 2):
+        p_new['segments'] = _fold_polyline_pbc(pts, None, box_spec=new_box_spec)
+      out_p.append(p_new)
+    return out_p
+
+  shifted_basins = None
+  if (src['basin_surfaces'] is not None):
+    shifted_basins = []
+    for s in src['basin_surfaces']:
+      shifted_basins.extend(_fold_ias_surface_pbc(s, None, box_spec=new_box_spec))
+
+  shifted_rho = src['grid_rho_3d']
+  if (shifted_rho is not None) and (src['shift_steps'] is not None):
+    dk = tuple(int(grid_orb.cell_shift_steps[d]) - int(src['shift_steps'][d]) for d in range(3))
+    shifted_rho = roll_periodic_closed_volume(shifted_rho, grid_orb.pbc, grid_orb.unique_shape, dk)
+
+  out_data = build_qtaim_representation_data(
+    shifted_cps,
+    visible_cp_types=src['visible_cp_types'],
+    bond_paths=_refold_paths(src['bond_paths']),
+    ring_paths=_refold_paths(src['ring_paths']),
+    cage_paths=_refold_paths(src['cage_paths']),
+    basin_surfaces=shifted_basins,
+    glyph_scale=src['glyph_scale'],
+    clip_ias_to_iso=src['clip_ias_to_iso'],
+    ias_isovalue=src['ias_isovalue'],
+    basin_opacity=src['basin_opacity'],
+    grid_rho_3d=shifted_rho,
+    box_spec=new_box_spec,
+    shift_steps=grid_orb.cell_shift_steps,
+  )
+  out_data['source_spec'] = src
+  if (mol_data.get('nna_show') is not None):
+    out_data['nna_show'] = dict(mol_data['nna_show'])
+  return out_data
 
 
 def make_qtaim_representation_actors(qtaim_mol_data):
@@ -2478,8 +2573,6 @@ class QTAIMWindow(QMainWindow):
     self.gradDirectionGroup.setId(self.gradBothButton, vtk.vtkStreamTracer.BOTH)
     self.gradDirectionGroup.setId(self.gradUpButton, vtk.vtkStreamTracer.FORWARD)
 
-    self.cellsGroup.hide()
-
     self._init_vtk(initialize_gl=False)
     self._connect_signals()
     self._sync_isovalue_widgets()
@@ -2631,7 +2724,6 @@ class QTAIMWindow(QMainWindow):
       self._sync_qtaim_actors_and_visibility()
     if (self._cell_counts != self._built_clone_counts):
       self._rebuild_periodic_clones()
-    self._update_periodic_ui_state()
     self._update_summary_labels()
 
     if self.tableButton.isChecked() and (not self.tableDock.isVisible()):
@@ -2814,13 +2906,9 @@ class QTAIMWindow(QMainWindow):
     self.decMoreOpacShortcut = QShortcut(QKeySequence('Shift+T'), self)
     self.decMoreOpacShortcut.activated.connect(partial(self.step_opacity, -1, True))
 
-    # Top bar: state-specific density selector, accuracy preset, periodic cells, recompute, CP table
+    # Top bar: state-specific density selector, accuracy preset, recompute, CP table
     self.densityCombo.currentIndexChanged.connect(self._on_density_combo_changed)
     self.accuracyCombo.currentIndexChanged.connect(self._on_accuracy_combo_changed)
-    self.cellsABox.valueChanged.connect(self._on_cells_spin_changed)
-    self.cellsBBox.valueChanged.connect(self._on_cells_spin_changed)
-    self.cellsCBox.valueChanged.connect(self._on_cells_spin_changed)
-    self.cellsResetButton.clicked.connect(self.reset_cells)
     self.useInMainButton.clicked.connect(self.apply_to_main_window)
     self.recomputeButton.clicked.connect(self.recompute_enabled)
     self.cancelButton.clicked.connect(self.cancel_computation)
@@ -3079,37 +3167,7 @@ class QTAIMWindow(QMainWindow):
     self._rebuild_single_actor_clones(self.gradient, '_gradient_clones')
     self._rebuild_qtaim_topo_clones()
 
-  def _update_periodic_ui_state(self):
-    is_per = self._is_periodic_grid()
-    if is_per:
-      pbc = self.parent().orbitals.pbc
-      self.cellsGroup.show()
-      for box, idx, flag in (
-        (self.cellsABox, 0, pbc[0]),
-        (self.cellsBBox, 1, pbc[1]),
-        (self.cellsCBox, 2, pbc[2]),
-      ):
-        box.blockSignals(True)
-        box.setValue(int(self._cell_counts[idx]) if flag else 1)
-        box.setEnabled(bool(flag))
-        box.blockSignals(False)
-      self.cellsResetButton.setEnabled(self._cell_counts != (1, 1, 1))
-    else:
-      self.cellsGroup.hide()
-
-  def _on_cells_spin_changed(self, _val=None):
-    if (not self.ready):
-      return
-    self.set_cell_counts(
-      (self.cellsABox.value(), self.cellsBBox.value(), self.cellsCBox.value()),
-      fit_view=True,
-      sync_main=True,
-    )
-
-  def reset_cells(self):
-    self.set_cell_counts((1, 1, 1), fit_view=True, sync_main=True)
-
-  def set_cell_counts(self, counts, fit_view=True, sync_main=True):
+  def set_cell_counts(self, counts, fit_view=True, sync_main=False):
     if (not self._is_periodic_grid()):
       norm_counts = (1, 1, 1)
     else:
@@ -3121,7 +3179,6 @@ class QTAIMWindow(QMainWindow):
       )
     changed = (norm_counts != self._cell_counts)
     self._cell_counts = norm_counts
-    self._update_periodic_ui_state()
     if (not changed) and (self._built_clone_counts == self._cell_counts):
       return
     t_vecs = self._current_cell_translations()
@@ -3139,6 +3196,126 @@ class QTAIMWindow(QMainWindow):
     main = self.parent()
     if sync_main and (main is not None) and hasattr(main, 'set_cell_counts'):
       main.set_cell_counts(self._cell_counts, fit_view=True, sync_qtaim=False)
+
+  def finalize_periodic_shift(self):
+    if (not self._is_periodic_grid()):
+      return
+    self._save_current_volumes_to_cache()
+    self._save_current_topology_to_cache()
+    self._populate_table()
+    if self._is_attractor_selected():
+      self._update_detail_panel()
+    if self.isVisible() and (self._density_img is not None):
+      self._ensure_needed_stages()
+
+  def on_periodic_shift_changed(self, old_steps, new_steps, delta_r, is_dragging=False):
+    if (not self._is_periodic_grid()):
+      return
+    main = self.parent()
+    orb = main.orbitals
+    dk = tuple(int(new_steps[d]) - int(old_steps[d]) for d in range(3))
+    if (dk == (0, 0, 0)):
+      return
+
+    was_computing = self.is_computing()
+    if was_computing:
+      self._cancel_active_worker()
+      self.cancelButton.setEnabled(False)
+      self.cancelButton.hide()
+      self.recomputeButton.setEnabled(True)
+
+    if (float(np.dot(delta_r, delta_r)) > 1.0e-24):
+      if (self.ren is not None):
+        cam = self.ren.GetActiveCamera()
+        cam.SetFocalPoint(*(np.asarray(cam.GetFocalPoint(), dtype=np.float64) + delta_r))
+        cam.SetPosition(*(np.asarray(cam.GetPosition(), dtype=np.float64) + delta_r))
+      elif (self._saved_camera is not None):
+        pos, fp, vup, pproj, pscale, vang = self._saved_camera
+        self._saved_camera = (
+          tuple(np.asarray(pos, dtype=np.float64) + delta_r),
+          tuple(np.asarray(fp, dtype=np.float64) + delta_r),
+          vup, pproj, pscale, vang,
+        )
+
+    if (self._box_spec is None):
+      if self.isVisible() and (not is_dragging):
+        self.sync()
+      return
+
+    self._box_spec = dict(self._box_spec)
+    self._box_spec['r0'] = orb.origin.copy()
+    if (self._density_signature is not None):
+      self._grid_signature = self._compute_grid_signature(self._density_signature, self._box_spec)
+
+    if (self._density_rho_3d is not None):
+      self._density_rho_3d = roll_periodic_closed_volume(self._density_rho_3d, orb.pbc, orb.unique_shape, dk)
+      if (self._density_img is not None):
+        flat_d = np.ascontiguousarray(self._density_rho_3d.ravel(order='F'), dtype=np.float64)
+        vtk_d = numpy_support.numpy_to_vtk(flat_d, deep=True, array_type=vtk.VTK_DOUBLE)
+        vtk_d.SetName('Values')
+        self._density_img.GetPointData().SetScalars(vtk_d)
+        self._density_img.Modified()
+      if (self._density_transform is not None):
+        mat_d = vtk.vtkMatrix4x4()
+        mat_d.DeepCopy(self._density_transform.GetMatrix())
+        for r in range(3):
+          mat_d.SetElement(r, 3, float(orb.origin[r]))
+        self._density_transform.SetMatrix(mat_d)
+      self._quad_data = build_electron_quadrature(None, self._density_rho_3d, self._box_spec)
+
+    if (self._lapl_ana_3d is not None):
+      self._lapl_ana_3d = roll_periodic_closed_volume(self._lapl_ana_3d, orb.pbc, orb.unique_shape, dk)
+    if (self._lapl_num_3d is not None):
+      self._lapl_num_3d = roll_periodic_closed_volume(self._lapl_num_3d, orb.pbc, orb.unique_shape, dk)
+    l3d = self._lapl_num_3d if self._laplacian_is_num else self._lapl_ana_3d
+    if (l3d is not None):
+      self._laplacian_3d = l3d
+      if (self._laplacian_img is not None):
+        flat_l = np.ascontiguousarray(l3d.ravel(order='F'), dtype=np.float64)
+        vtk_l = numpy_support.numpy_to_vtk(flat_l, deep=True, array_type=vtk.VTK_DOUBLE)
+        vtk_l.SetName('Values')
+        self._laplacian_img.GetPointData().SetScalars(vtk_l)
+        self._laplacian_img.Modified()
+      if (self._laplacian_transform is not None):
+        mat_l = vtk.vtkMatrix4x4()
+        mat_l.DeepCopy(self._laplacian_transform.GetMatrix())
+        for r in range(3):
+          mat_l.SetElement(r, 3, float(orb.origin[r]))
+        self._laplacian_transform.SetMatrix(mat_l)
+
+    self._surf_vert_att_cache = None
+    self._surf_split_pd_cache = {}
+    self._ias_obb_cache = None
+    self._target_ias_obb_cache = {}
+
+    if (self.qtaim_state is not None):
+      shift_periodic_qtaim_state(
+        self.qtaim_state, self._box_spec, old_steps, new_steps, merge_ias=self._want_merge_ias()
+      )
+      self._built_cps_id = None
+      self._built_bp_id = None
+      self._built_rp_id = None
+      self._built_cp_id = None
+      self._built_basins_id = None
+      if (self.ren is not None):
+        self._sync_qtaim_actors_and_visibility()
+      if (not is_dragging) or self.tableDock.isVisible():
+        self._populate_table()
+        if self._is_attractor_selected():
+          self._update_detail_panel()
+
+    if self.gradientBox.isChecked() and (self.ren is not None):
+      self._grad_built_sig = None
+      self._rebuild_or_update_gradient(render=False)
+
+    self._update_summary_labels()
+    if (not is_dragging):
+      self._save_current_volumes_to_cache()
+      self._save_current_topology_to_cache()
+      if was_computing and self.isVisible():
+        self._ensure_needed_stages()
+    if (self.ren is not None):
+      self.vtk_update()
 
   def _current_density_choice(self):
     idx = self.densityCombo.currentIndex()
@@ -4258,7 +4435,6 @@ class QTAIMWindow(QMainWindow):
     self._cell_counts = (1, 1, 1)
     self._built_clone_counts = (1, 1, 1)
     self._selected_cp_shift = np.zeros(3, dtype=np.float64)
-    self._update_periodic_ui_state()
 
   def purge_disk_cache(self):
     self._state_cache.purge_disk()
@@ -4296,11 +4472,18 @@ class QTAIMWindow(QMainWindow):
   def _save_current_topology_to_cache(self):
     if (self._density_signature is None) or (self.qtaim_state is None) or (self.qtaim_state.get('cps') is None):
       return
+    main = self.parent()
+    sh_steps = (
+      tuple(main.orbitals.cell_shift_steps)
+      if (self._is_periodic_grid() and (main is not None) and (main.orbitals is not None))
+      else None
+    )
     self._state_cache.put(
       ('topo', self._density_signature, self.current_accuracy()),
       {
         'qtaim_state': _clone_qtaim_state_shallow(self.qtaim_state),
         'box_only_sig': self._compute_box_only_signature(self._box_spec),
+        'shift_steps': sh_steps,
       },
     )
 
@@ -4340,11 +4523,18 @@ class QTAIMWindow(QMainWindow):
     st = _clone_qtaim_state_shallow(cached_topo['qtaim_state'])
     box_only_sig = self._compute_box_only_signature(box_spec)
     if (cached_topo.get('box_only_sig') != box_only_sig):
-      st['basin_surfaces'] = None
-      st['basin_surfaces_raw'] = None
-      st['basin_surfaces_merged'] = None
-      st['grid_att'] = None
-      st['basin_electrons'] = None
+      main = self.parent()
+      cached_steps = cached_topo.get('shift_steps')
+      if self._is_periodic_grid() and (cached_steps is not None) and (main is not None) and (main.orbitals is not None):
+        shift_periodic_qtaim_state(
+          st, box_spec, cached_steps, main.orbitals.cell_shift_steps, merge_ias=self._want_merge_ias()
+        )
+      else:
+        st['basin_surfaces'] = None
+        st['basin_surfaces_raw'] = None
+        st['basin_surfaces_merged'] = None
+        st['grid_att'] = None
+        st['basin_electrons'] = None
     self.qtaim_state = st
     return True
 
@@ -4508,7 +4698,6 @@ class QTAIMWindow(QMainWindow):
     self._cell_counts = (1, 1, 1)
     self._built_clone_counts = (1, 1, 1)
     self._selected_cp_shift = np.zeros(3, dtype=np.float64)
-    self._update_periodic_ui_state()
     self._surf_normals_filter = None
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
@@ -4556,7 +4745,6 @@ class QTAIMWindow(QMainWindow):
     want_cells = tuple(getattr(main, 'cell_counts', (1, 1, 1))) if self._is_periodic_grid() else (1, 1, 1)
     cells_changed = (want_cells != self._cell_counts)
     self._cell_counts = want_cells
-    self._update_periodic_ui_state()
 
     dens_sig = self._compute_density_signature()
     box_spec, ready_grid, pending_eval = self._extract_main_box_and_grid()
@@ -6090,6 +6278,7 @@ class QTAIMWindow(QMainWindow):
       basin_opacity=self._basin_opacity(),
       grid_rho_3d=self._density_rho_3d,
       box_spec=self._box_spec,
+      shift_steps=(main.orbitals.cell_shift_steps if self._is_periodic_grid() else None),
     )
     main.set_qtaim_representation(mol_data)
     self.setStatus('Set current QTAIM graph in main view.', force=True)
@@ -6241,7 +6430,7 @@ class QTAIMWindow(QMainWindow):
       <p><b>Density, Accuracy &amp; Integrated Electrons</b>:<br>
       &nbsp;&nbsp;• <b>Density</b>: Selects among state-specific electron densities in the loaded file (average, spin, difference, and transition densities are excluded). Computed volumes and QTAIM results are cached automatically across electronic states when memory/scratch allow.<br>
       &nbsp;&nbsp;• <b>Accuracy</b>: Adjusts seed density, Newton–Raphson convergence tolerances, RK4 integration step sizes, and IAS mesh resolution (<i>Low</i>, <i>Medium</i>, <i>High</i>, <i>Ultra</i>).<br>
-      &nbsp;&nbsp;• <b>Cells (periodic grids)</b>: Replicates unit-cell isosurfaces, critical points, folded paths, and zero-flux basin sheets across <i>N<sub>a</sub></i> × <i>N<sub>b</sub></i> × <i>N<sub>c</sub></i> cells using referenced clones (synchronized with the main window) and reports the periodic Morse invariant (<i>Morse</i> = 0).<br>
+      &nbsp;&nbsp;• <b>Periodic grids</b>: Replicates unit-cell isosurfaces, critical points, folded paths, and zero-flux basin sheets across <i>N<sub>a</sub></i> × <i>N<sub>b</sub></i> × <i>N<sub>c</sub></i> cells using referenced clones, follows unit-cell repetitions and shifts along lattice vectors <b>a</b>, <b>b</b>, <b>c</b> from the main window, and reports the periodic Morse invariant (<i>Morse</i> = 0).<br>
       &nbsp;&nbsp;• <b>Density surface &amp; Basin electrons</b>: Controls the electron density isosurface ρ(<b>r</b>) = ρ<sub>iso</sub> and reports the integrated electron count inside ρ(<b>r</b>) ≥ ρ<sub>iso</sub> and inside the currently selected atomic/NNA basin Ω (both bounded by ρ<sub>iso</sub> and unbounded total <i>N</i>(Ω); <i>N</i>(Ω) is also listed in the critical-point table).</p>
       <p><b>Laplacian, 1-RDM ELF &amp; LOL</b> (<b>Alt+PgUp</b>/<b>PgDown</b> to switch, <b>Ctrl+N</b> to toggle):<br>
       &nbsp;&nbsp;• <b>Laplacian (∇²ρ)</b>: Displays ∇²ρ isosurfaces (+, −, or + &amp; −; <b>Ctrl+Shift+PgUp</b>/<b>PgDown</b>) on an inverse log scale. Evaluated analytically by default (or via cubic B-spline on grid files); press <b>Ctrl+Shift+L</b> (or set <code>PEGAMOID_NUMERICAL_LAPLACIAN=1</code>) to toggle numerical finite-difference evaluation.<br>

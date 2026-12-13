@@ -1819,6 +1819,24 @@ class Grid(object):
     else:
       self.geomcenter = self.origin + 0.5 * np.dot(self.step_matrix, self.end)
 
+    self._base_origin = self.origin.copy()
+    self._base_centers = [
+      {
+        'name': c['name'],
+        'Z': c['Z'],
+        'charge': c['charge'],
+        'xyz': c['xyz'].copy(),
+      }
+      for c in self.centers
+    ]
+    self._inv_step = (
+      np.linalg.inv(self.step_matrix)
+      if (abs(float(np.linalg.det(self.step_matrix))) > 1.0e-18) else None
+    )
+    self._cell_shift_steps = (0, 0, 0)
+    self._cell_shift_frac = (0.0, 0.0, 0.0)
+    self._raw_vol_cache = OrderedDict()
+
     self.MO = [dict(v) for v in (volumes or ())]
     self.MO_a = []
     self.MO_b = []
@@ -1862,6 +1880,117 @@ class Grid(object):
   @property
   def is_periodic(self):
     return any(self.pbc)
+
+  @property
+  def cell_shift(self):
+    return self._cell_shift_frac
+
+  @property
+  def cell_shift_steps(self):
+    return self._cell_shift_steps
+
+  def shift_step_bounds(self):
+    return tuple((-(u // 2), u // 2) if self.pbc[d] else (0, 0) for d, u in enumerate(self.unique_shape))
+
+  def set_cell_shift(self, shift=None, steps=None):
+    if (not self.is_periodic):
+      self._cell_shift_steps = (0, 0, 0)
+      self._cell_shift_frac = (0.0, 0.0, 0.0)
+      return False
+    new_steps = [0, 0, 0]
+    if (steps is not None):
+      for d in range(3):
+        if self.pbc[d]:
+          ud = int(self.unique_shape[d])
+          half = ud // 2
+          kd = int(steps[d])
+          if (kd < -half) or (kd > half):
+            kd = ((kd + half) % ud) - half
+          new_steps[d] = kd
+    elif (shift is not None):
+      for d in range(3):
+        if self.pbc[d]:
+          ud = int(self.unique_shape[d])
+          half = ud // 2
+          sd = float(shift[d])
+          if (-0.5 - 1.0e-12 <= sd <= 0.5 + 1.0e-12):
+            kd = int(round(float(np.clip(sd, -0.5, 0.5)) * float(ud)))
+          else:
+            sw = ((sd + 0.5) % 1.0) - 0.5
+            kd = int(round(sw * float(ud)))
+          if (kd > half):
+            kd -= ud
+          elif (kd < -half):
+            kd += ud
+          new_steps[d] = kd
+    new_steps = tuple(new_steps)
+    changed = (new_steps != self._cell_shift_steps)
+    self._cell_shift_steps = new_steps
+    self._cell_shift_frac = tuple(
+      (float(new_steps[d]) / float(self.unique_shape[d])) if self.pbc[d] else 0.0
+      for d in range(3)
+    )
+    self.origin = (
+      self._base_origin
+      + new_steps[0] * self.step_matrix[:, 0]
+      + new_steps[1] * self.step_matrix[:, 1]
+      + new_steps[2] * self.step_matrix[:, 2]
+    )
+    self.transform[0:3, 3] = self.origin
+    self.geomcenter = self.origin + 0.5 * np.dot(self.step_matrix, self.end)
+    if (new_steps == (0, 0, 0)):
+      for dst, src in zip(self.centers, self._base_centers):
+        dst['xyz'] = src['xyz'].copy()
+    else:
+      for dst, src in zip(self.centers, self._base_centers):
+        xyz = src['xyz'].copy()
+        if (self._inv_step is not None) and (self.lattice is not None):
+          u = np.dot(self._inv_step, xyz - self.origin)
+          for d in range(3):
+            if self.pbc[d]:
+              fd = float(u[d]) / float(self.unique_shape[d])
+              if (abs(fd - round(fd)) < 1.0e-12):
+                fd = float(round(fd))
+              nd = int(math.floor(fd))
+              if (nd != 0):
+                xyz = xyz - float(nd) * self.lattice[:, d]
+        dst['xyz'] = xyz
+    return changed
+
+  def _store_raw_vol_cache(self, idx, vol):
+    max_bytes = 64 * (2 ** 20)
+    nb = int(vol.nbytes)
+    if (nb > max_bytes):
+      return
+    self._raw_vol_cache.pop(idx, None)
+    self._raw_vol_cache[idx] = vol
+    while (len(self._raw_vol_cache) > 1) and (
+      (len(self._raw_vol_cache) > 8)
+      or (sum(int(v.nbytes) for v in self._raw_vol_cache.values()) > max_bytes)
+    ):
+      self._raw_vol_cache.popitem(last=False)
+
+  def _read_base_volume(self, n, interrupt=False):
+    idx = int(n)
+    if self.is_periodic and (idx in self._raw_vol_cache):
+      self._raw_vol_cache.move_to_end(idx)
+      return self._raw_vol_cache[idx]
+    vol = self._volume_provider.read_volume(idx, interrupt=interrupt)
+    if (not bool(interrupt)) and self.is_periodic and isinstance(vol, np.ndarray):
+      self._store_raw_vol_cache(idx, vol)
+    return vol
+
+  def _shift_and_wrap_volume(self, vol_3d):
+    if (not self.is_periodic) or (self._cell_shift_steps == (0, 0, 0)):
+      return self.wrap_volume_for_display(vol_3d)
+    vol_u = self.unique_volume(vol_3d)
+    if (vol_u.ndim != 3):
+      return vol_u
+    axes = tuple(d for d in range(3) if (self.pbc[d] and (self._cell_shift_steps[d] != 0)))
+    if axes:
+      shifts = tuple(-int(self._cell_shift_steps[d]) for d in axes)
+      vol_u = np.roll(vol_u, shifts, axis=axes)
+    return self.wrap_volume_for_display(vol_u)
 
   def wrap_volume_for_display(self, vol_3d):
     raw_arr = np.asarray(vol_3d)
@@ -1933,10 +2062,10 @@ class Grid(object):
   def mo(self, n, x=None, y=None, z=None, spin=None, cache=None, precomp=None, callback=None, interrupt=False):
     if (self._volume_provider is None):
       return np.zeros(tuple(self.ngrid), dtype=np.float64)
-    vol = self._volume_provider.read_volume(int(n), interrupt=interrupt)
+    vol = self._read_base_volume(int(n), interrupt=interrupt)
     if interrupt:
       return np.zeros(tuple(self.ngrid), dtype=np.float64)
-    return self.wrap_volume_for_display(vol)
+    return self._shift_and_wrap_volume(vol)
 
   # Read and return multiple 3D volumes (wrapped to closed_shape on periodic grids)
   def mos(self, indices, interrupt=False):
@@ -1945,8 +2074,18 @@ class Grid(object):
       return []
     if (self._volume_provider is None):
       return [np.zeros(tuple(self.ngrid), dtype=np.float64) for _ in indices]
-    vols = self._volume_provider.read_volumes(indices, interrupt=interrupt)
-    return [self.wrap_volume_for_display(v) for v in vols]
+    if self.is_periodic and all((i in self._raw_vol_cache) for i in indices):
+      vols = []
+      for i in indices:
+        self._raw_vol_cache.move_to_end(i)
+        vols.append(self._raw_vol_cache[i])
+    else:
+      vols = self._volume_provider.read_volumes(indices, interrupt=interrupt)
+      if (not bool(interrupt)) and self.is_periodic:
+        for i, v in zip(indices, vols):
+          if isinstance(v, np.ndarray):
+            self._store_raw_vol_cache(i, v)
+    return [self._shift_and_wrap_volume(v) for v in vols]
 
   # Return (r0, step_matrix) in bohr for regular grid coordinates
   def get_grid_geometry(self):
@@ -1990,27 +2129,35 @@ class Grid(object):
     key = (int(src_idx), bool(include_nuc))
     cached = self._esp_grid_cache.get(key)
     if (cached is not None):
-      vol, nelec = cached
+      vol_cached, nelec = cached
       self.total_occup = nelec
-      return vol
+      if self.is_periodic:
+        return self._shift_and_wrap_volume(vol_cached)
+      return vol_cached
+    if self.is_periodic:
+      if (self._volume_provider is None):
+        return np.zeros(tuple(self.ngrid), dtype=np.float64)
+      raw_rho = np.asarray(self._read_base_volume(int(src_idx), interrupt=interrupt), dtype=np.float64)
+      if bool(interrupt):
+        return np.zeros(tuple(self.ngrid), dtype=np.float64)
+      dv = abs(float(np.linalg.det(self.step_matrix)))
+      rho_u = self.unique_volume(raw_rho)
+      nelec = float(np.sum(rho_u)) * dv
+      self.total_occup = nelec
+      vol_u = eval_grid_esp_periodic(
+        rho_u, self._base_origin, self.step_matrix, pbc=self.pbc,
+        centers=self._base_centers, include_nuc=bool(include_nuc),
+      )
+      self._esp_grid_cache[key] = (vol_u, nelec)
+      return self._shift_and_wrap_volume(vol_u)
     rho_3d = np.asarray(self.mo(int(src_idx), None, None, None, interrupt=interrupt), dtype=np.float64)
     if bool(interrupt):
       return np.zeros_like(rho_3d)
     r0, step_matrix = self.get_grid_geometry()
     dv = abs(float(np.linalg.det(step_matrix)))
-    if self.is_periodic:
-      rho_u = self.unique_volume(rho_3d)
-      nelec = float(np.sum(rho_u)) * dv
-      self.total_occup = nelec
-      vol_u = eval_grid_esp_periodic(
-        rho_u, r0, step_matrix, pbc=self.pbc,
-        centers=self.centers, include_nuc=bool(include_nuc),
-      )
-      vol = self.wrap_volume_for_display(vol_u)
-    else:
-      nelec = float(np.sum(rho_3d)) * dv
-      self.total_occup = nelec
-      vol = eval_grid_esp_fft(rho_3d, r0, step_matrix, centers=self.centers, include_nuc=bool(include_nuc))
+    nelec = float(np.sum(rho_3d)) * dv
+    self.total_occup = nelec
+    vol = eval_grid_esp_fft(rho_3d, r0, step_matrix, centers=self.centers, include_nuc=bool(include_nuc))
     self._esp_grid_cache[key] = (vol, nelec)
     return vol
 

@@ -1299,7 +1299,7 @@
          </layout>
         </item>
         <item>
-         <layout class="QHBoxLayout" stretch="0,0,0,0,0,0,0,0,1">
+         <layout class="QHBoxLayout" stretch="0,0,0,0,0,0,0,1,0">
           <property name="spacing">
            <number>10</number>
           </property>
@@ -1497,7 +1497,7 @@
           </item>
           <item>
            <widget class="QFrame" name="cellsGroup">
-            <layout class="QHBoxLayout">
+            <layout class="QHBoxLayout" stretch="0,0,0,0,0,0,0,0,0,1,0,1,0,1,0">
              <property name="spacing">
               <number>4</number>
              </property>
@@ -1595,15 +1595,143 @@
               </widget>
              </item>
              <item>
+              <spacer name="cellsShiftSpacer">
+               <property name="orientation">
+                <enum>Qt::Horizontal</enum>
+               </property>
+               <property name="sizeType">
+                <enum>QSizePolicy::Fixed</enum>
+               </property>
+               <property name="sizeHint" stdset="0">
+                <size>
+                 <width>8</width>
+                 <height>0</height>
+                </size>
+               </property>
+              </spacer>
+             </item>
+             <item>
+              <widget class="QLabel" name="cellShiftLabel">
+               <property name="text">
+                <string>Cell shift:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLabel" name="cellShiftALabel">
+               <property name="text">
+                <string>a:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QSlider" name="cellShiftASlider">
+               <property name="minimumSize">
+                <size>
+                 <width>50</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Shift unit cell along lattice vector a</string>
+               </property>
+               <property name="whatsThis">
+                <string>Shift the periodic unit-cell origin along lattice vector a in exact grid-point steps, wrapping atoms and volumetric data across periodic boundaries.</string>
+               </property>
+               <property name="minimum">
+                <number>-24</number>
+               </property>
+               <property name="maximum">
+                <number>24</number>
+               </property>
+               <property name="value">
+                <number>0</number>
+               </property>
+               <property name="orientation">
+                <enum>Qt::Horizontal</enum>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLabel" name="cellShiftBLabel">
+               <property name="text">
+                <string>b:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QSlider" name="cellShiftBSlider">
+               <property name="minimumSize">
+                <size>
+                 <width>50</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Shift unit cell along lattice vector b</string>
+               </property>
+               <property name="whatsThis">
+                <string>Shift the periodic unit-cell origin along lattice vector b in exact grid-point steps, wrapping atoms and volumetric data across periodic boundaries.</string>
+               </property>
+               <property name="minimum">
+                <number>-24</number>
+               </property>
+               <property name="maximum">
+                <number>24</number>
+               </property>
+               <property name="value">
+                <number>0</number>
+               </property>
+               <property name="orientation">
+                <enum>Qt::Horizontal</enum>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLabel" name="cellShiftCLabel">
+               <property name="text">
+                <string>c:</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QSlider" name="cellShiftCSlider">
+               <property name="minimumSize">
+                <size>
+                 <width>50</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Shift unit cell along lattice vector c</string>
+               </property>
+               <property name="whatsThis">
+                <string>Shift the periodic unit-cell origin along lattice vector c in exact grid-point steps, wrapping atoms and volumetric data across periodic boundaries.</string>
+               </property>
+               <property name="minimum">
+                <number>-24</number>
+               </property>
+               <property name="maximum">
+                <number>24</number>
+               </property>
+               <property name="value">
+                <number>0</number>
+               </property>
+               <property name="orientation">
+                <enum>Qt::Horizontal</enum>
+               </property>
+              </widget>
+             </item>
+             <item>
               <widget class="QToolButton" name="cellsResetButton">
                <property name="enabled">
                 <bool>false</bool>
                </property>
                <property name="toolTip">
-                <string>Reset to 1×1×1 unit cell</string>
+                <string>Reset to 1×1×1 unit cell and (0, 0, 0) cell shift</string>
                </property>
                <property name="whatsThis">
-                <string>Reset periodic repetition counts back to a single 1×1×1 unit cell.</string>
+                <string>Reset periodic repetition counts back to 1×1×1 and cell shifts along a, b, and c back to (0, 0, 0).</string>
                </property>
                <property name="text">
                 <string>↺</string>

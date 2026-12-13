@@ -49,3 +49,14 @@ def test_png(tmp_path, can_render):
             '--size', '120x90', '--points', '15', '--defaults', '-q', sample('formaldehyde.rassi.h5')])
   assert rc == 0
   assert os.path.getsize(fn) > 0
+
+
+def test_periodic_cell_shift_cli(tmp_path):
+  fn0 = str(tmp_path / 'u0.cube')
+  fn1 = str(tmp_path / 'u1.cube')
+  assert run(['--cube', fn0, '--defaults', '-q', sample('CHGCAR.urea')]) == 0
+  assert run(['--cell-shift', '-0.5,0,-0.2', '--cube', fn1, '--defaults', '-q', sample('CHGCAR.urea')]) == 0
+  g0 = read_file(fn0)
+  g1 = read_file(fn1)
+  assert list(g0.raw_ngrid) == list(g1.raw_ngrid)
+  assert not (g0.origin == g1.origin).all()

@@ -64,8 +64,9 @@ are computed on the fly from the basis set, and it is possible to change the
 sampling resolution and shape and size of the sampled volume. Luscus, grid,
 cube, XSF and VASP files contain precomputed volumetric data and only the
 existing data can be displayed; for periodic XSF (`CRYSTAL`, `SLAB`, `POLYMER`)
-and VASP grids, the unit cell can be replicated across Na × Nb × Nc cells
-using referenced VTK clones across the main viewer, mosaic window, and density
+and VASP grids, the unit cell can be shifted along lattice vectors a, b, c (for
+example, to center a molecule broken across cell boundaries) and replicated
+across Na × Nb × Nc cells in the main viewer, mosaic window, and density
 analysis window.
 
 Depending on availability in the input file, the following features and objects
@@ -253,7 +254,7 @@ command line (see `pegamoid --help` for all options):
     pegamoid --set State --root 1 --orbital 25-30 --points 60 --png 'mo_{orbital}.png' uracil.rasscf.h5
     pegamoid --orbital density --color-by esp --isovalue 0.002 --png esp.png --transparent uracil.rasscf.h5
     pegamoid --set "State (SO)" --root 1 --orbital 46 --png bio.png BiO.rassi.h5
-    pegamoid --orbital 1 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea
+    pegamoid --orbital 1 --cell-shift -0.5,0,-0.2 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea
 
 `--orbital` accepts orbital numbers, ranges and lists, `homo`/`lumo` (with
 offsets like `homo-1`), and `density`, `spin`, `difference`, `attachment`,

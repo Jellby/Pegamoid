@@ -73,6 +73,8 @@ def build_parser():
   grd.add_argument('--box', metavar='X,Y,Z', type=lambda t: _floats(t, 3, 'box'), help='box size in bohr')
   grd.add_argument('--clearance', type=float, default=4.0, metavar='BOHR', help='box clearance around the molecule (default: 4)')
   grd.add_argument('--align', action='store_true', help='align the box with the principal axes of the molecule')
+  grd.add_argument('--cell-shift', metavar='A,B,C', type=lambda t: _floats(t, 3, 'cell shift'),
+                   help='fractional shift of the periodic unit cell along a,b,c')
 
   ren = p.add_argument_group('rendering')
   ren.add_argument('--isovalue', type=float, default=0.05, metavar='V', help='isosurface value (default: 0.05)')
@@ -192,10 +194,31 @@ def print_listing(session, out=None):
       o.index, '{0}{1}'.format(o.sym, '' if o.sym == 'z' else ''), o.energy, o.occupation, o.type, cplx, mark), file=out)
 
 
+_SIGNED_VALUE_OPTS = frozenset(('--cell-shift', '--color-range', '--rotate', '--view'))
+
+
+def _normalize_signed_argv(argv):
+  args = list(sys.argv[1:] if (argv is None) else argv)
+  out = []
+  i = 0
+  while (i < len(args)):
+    a = args[i]
+    if (a == '--'):
+      out.extend(args[i:])
+      break
+    if (a in _SIGNED_VALUE_OPTS) and (i + 1 < len(args)) and (not args[i + 1].startswith('--')):
+      out.append('{0}={1}'.format(a, args[i + 1]))
+      i += 2
+    else:
+      out.append(a)
+      i += 1
+  return out
+
+
 def run(argv=None):
   import pegamoid.api as pg
   parser = build_parser()
-  args = parser.parse_args(argv)
+  args = parser.parse_args(_normalize_signed_argv(argv))
   if not (args.list or args.cube or args.png):
     parser.error('one of --list, --cube or --png is required for headless operation')
   use_settings = not args.defaults
@@ -207,6 +230,8 @@ def run(argv=None):
     session = pg.load(*args.files, pair=args.pair, use_settings=use_settings)
     if (args.set is not None) or (args.root is not None) or (args.spin is not None):
       session.select(set=args.set, root=args.root, spin=args.spin)
+    if (args.cell_shift is not None):
+      session.shift_cell(args.cell_shift)
     if args.list:
       print_listing(session)
       if not (args.cube or args.png):

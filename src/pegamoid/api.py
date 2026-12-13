@@ -151,6 +151,29 @@ class Session(object):
     return self.is_grid and bool(getattr(self.data, 'is_periodic', False))
 
   @property
+  def cell_shift(self):
+    """Applied fractional shift ``(a, b, c)`` of a periodic grid cell."""
+    return self.data.cell_shift if self.is_periodic else (0.0, 0.0, 0.0)
+
+  def shift_cell(self, a=0.0, b=0.0, c=0.0):
+    """Shift a periodic grid cell along lattice vectors ``(a, b, c)`` in fractional units.
+
+    Accepts either three numbers ``shift_cell(da, db, dc)`` or a 3-sequence
+    ``shift_cell((da, db, dc))``, snaps to the nearest grid plane, wraps atoms
+    and volumes periodically, and returns the session.
+    """
+    if (not self.is_periodic):
+      raise PegamoidError('Cell shift is only available for periodic grids')
+    if isinstance(a, (tuple, list, np.ndarray)):
+      if (len(a) != 3):
+        raise PegamoidError('Cell shift must have 3 components (a, b, c)')
+      sh = (float(a[0]), float(a[1]), float(a[2]))
+    else:
+      sh = (float(a), float(b), float(c))
+    self.data.set_cell_shift(shift=sh)
+    return self
+
+  @property
   def sets(self):
     """Available orbital sets (labels of the GUI "Set" selector); empty for grid files."""
     if self.is_grid:

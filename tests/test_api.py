@@ -139,6 +139,84 @@ def test_grid_files(tmp_path):
     s.elf()
 
 
+def test_periodic_cell_shift(uracil):
+  from pegamoid.compute import eval_grid_esp_periodic
+  from pegamoid.render import build_molecule_actors, interpolate_volume
+
+  with pytest.raises(pg.PegamoidError):
+    uracil.shift_cell(0.25, 0.0, 0.0)
+
+  s = pg.load(sample('CHGCAR.urea'), use_settings=False)
+  locpot = pg.load(sample('LOCPOT.urea'), use_settings=False).orbital(1)
+  orig0 = s.grid().origin.copy()
+  xyz0 = np.array([c['xyz'] for c in s.centers])
+  v0 = s.orbital(1)
+  esp0 = s.esp()
+  rho_at_atoms0 = interpolate_volume(v0.values, v0.grid, xyz0, pbc=s.data.pbc)
+  esp_at_atoms0 = interpolate_volume(esp0.values, esp0.grid, xyz0, pbc=s.data.pbc)
+  loc_at_atoms0 = interpolate_volume(locpot.values, locpot.grid, xyz0, pbc=locpot.pbc)
+
+  # Unshifted urea has both molecules split across cell faces (< 14 covalent bonds in 1x1x1)
+  mol0, _, _ = build_molecule_actors(s.centers, [True] * len(s.centers), pbc=s.data.pbc, lattice=s.data.lattice)
+  nbonds0 = mol0.GetMapper().GetInput().GetNumberOfBonds()
+  assert nbonds0 < 14
+
+  # Shift (-0.5, 0.0, -0.2) centers the first urea molecule whole inside the 1x1x1 cell
+  s.shift_cell(-0.5, 0.0, -0.2)
+  assert np.allclose(s.cell_shift, (-0.5, 0.0, -0.2))
+  xyz1 = np.array([c['xyz'] for c in s.centers])
+  frac1 = np.linalg.solve(s.data.lattice, (xyz1 - s.grid().origin[None, :]).T).T
+  assert np.all((frac1 >= -1e-12) & (frac1 < 1.0 - 1e-12))
+
+  v1 = s.orbital(1)
+  esp1 = s.esp()
+  assert np.allclose(interpolate_volume(v1.values, v1.grid, xyz1, pbc=s.data.pbc), rho_at_atoms0, atol=1e-12)
+  assert np.allclose(interpolate_volume(esp1.values, esp1.grid, xyz1, pbc=s.data.pbc), esp_at_atoms0, atol=1e-12)
+  assert np.allclose(interpolate_volume(locpot.values, locpot.grid, xyz1, pbc=locpot.pbc), loc_at_atoms0, atol=1e-12)
+
+  # Compare rolled cached ESP against direct Ewald+FFT recomputation on shifted grid
+  esp_direct = eval_grid_esp_periodic(
+    s.data.unique_volume(v1.values), s.grid().origin, s.data.step_matrix,
+    pbc=s.data.pbc, centers=s.centers, include_nuc=True,
+  )
+  assert np.allclose(s.data.unique_volume(esp1.values), esp_direct, atol=1e-11)
+
+  mol1, _, _ = build_molecule_actors(s.centers, [True] * len(s.centers), pbc=s.data.pbc, lattice=s.data.lattice)
+  nbonds1 = mol1.GetMapper().GetInput().GetNumberOfBonds()
+  assert nbonds1 > nbonds0
+
+  # Resetting to (0, 0, 0) restores exact unshifted coordinates and volume
+  s.shift_cell((0.0, 0.0, 0.0))
+  assert s.cell_shift == (0.0, 0.0, 0.0)
+  assert np.allclose(s.grid().origin, orig0)
+  assert np.allclose([c['xyz'] for c in s.centers], xyz0)
+  assert np.array_equal(s.orbital(1).values, v0.values)
+
+  # Closed-endpoint periodic XSF (urea.xsf) and non-orthogonal hexagonal lattice (ELFCAR.graphite)
+  xsf = pg.load(sample('urea.xsf'), use_settings=False)
+  xv0 = xsf.orbital(1)
+  x_at0 = interpolate_volume(xv0.values, xv0.grid, [c['xyz'] for c in xsf.centers], pbc=xsf.data.pbc)
+  xsf.shift_cell(0.25, -0.25, 0.15)
+  xv1 = xsf.orbital(1)
+  assert np.allclose(xv1.values[0, :, :], xv1.values[-1, :, :])
+  assert np.allclose(xv1.values[:, 0, :], xv1.values[:, -1, :])
+  assert np.allclose(xv1.values[:, :, 0], xv1.values[:, :, -1])
+  assert np.allclose(
+    interpolate_volume(xv1.values, xv1.grid, [c['xyz'] for c in xsf.centers], pbc=xsf.data.pbc),
+    x_at0, atol=1e-12,
+  )
+
+  gr = pg.load(sample('ELFCAR.graphite'), use_settings=False)
+  gv0 = gr.orbital(1)
+  g_at0 = interpolate_volume(gv0.values, gv0.grid, [c['xyz'] for c in gr.centers], pbc=gr.data.pbc)
+  gr.shift_cell(1.0 / 3.0, -1.0 / 3.0, 0.25)
+  gv1 = gr.orbital(1)
+  assert np.allclose(
+    interpolate_volume(gv1.values, gv1.grid, [c['xyz'] for c in gr.centers], pbc=gr.data.pbc),
+    g_at0, atol=1e-12,
+  )
+
+
 def test_paired_molden():
   s = pg.load(sample('BiO.dys.molden.SO.1.Re'), use_settings=False)
   assert s.data.has_complex_mos()

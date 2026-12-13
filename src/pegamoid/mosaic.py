@@ -1513,6 +1513,21 @@ class MosaicWindow(QDialog):
     for tile in self.tiles.values():
       tile.set_pixmap(None)
 
+  def on_periodic_shift_changed(self, is_dragging=False):
+    main = self.parent()
+    if (main is not None) and getattr(main, 'isPeriodicGrid', False) and (main.orbitals is not None):
+      n_mos = int(getattr(main.orbitals, 'nMO', len(main.orbitals.MO)))
+      for idx, tile in self.tiles.items():
+        if tile.is_live and (1 <= idx <= n_mos):
+          vol_3d = main.orbitals.mo(idx - 1)
+          tile.update_live_scalars(np.ascontiguousarray(vol_3d.flatten('F')))
+    if (not is_dragging):
+      self.clear_cache()
+      if self.isVisible():
+        self.sync()
+    elif self.isVisible():
+      self.sync(live_only=True)
+
   def get_active_indices(self, all_idx=None):
     mo_list = self.get_primary_mo_list()
     if (mo_list is None):
@@ -2671,8 +2686,13 @@ class MosaicWindow(QDialog):
     eff_comp = data.get('applied_comp') or comp
 
     is_per = bool(getattr(main, 'isPeriodicGrid', False))
+    if (main.mol is not None) and (data['mol'].GetMapper().GetInput() is not main.mol.GetMapper().GetInput()):
+      data['mol'].GetMapper().SetInputData(main.mol.GetMapper().GetInput())
+    if (main.mol_nb is not None) and (data['mol_nb'].GetMapper().GetInput() is not main.mol_nb.GetMapper().GetInput()):
+      data['mol_nb'].GetMapper().SetInputData(main.mol_nb.GetMapper().GetInput())
     counts = main.cell_counts if is_per else (1, 1, 1)
-    cell_sig = (id(main.orbitals), counts) if (is_per and (counts != (1, 1, 1))) else None
+    sh_steps = main.orbitals.cell_shift_steps if is_per else (0, 0, 0)
+    cell_sig = (id(main.orbitals), counts, sh_steps) if (is_per and (counts != (1, 1, 1))) else None
     t_vecs = main.orbitals.cell_translations(counts)[1] if (cell_sig is not None) else None
 
     if (cell_sig != data.get('cell_sig')):
@@ -2681,6 +2701,15 @@ class MosaicWindow(QDialog):
           ren.RemoveActor(old_act)
         data[k_cl] = []
       if (cell_sig is not None):
+        interbond_mappers = []
+        for shift_key, src_ibm in getattr(main, '_mol_interbond_mappers', []):
+          ibm = vtk.vtkMoleculeMapper()
+          ibm.SetInputData(src_ibm.GetInput())
+          ibm.SetRenderAtoms(False)
+          ibm.SetRenderBonds(True)
+          ibm.SetBondRadius(0.075)
+          interbond_mappers.append((shift_key, ibm))
+        data['interbond_mappers'] = interbond_mappers
         for base_k, cl_k in (('surf', 'surf_clones'), ('nodes', 'nodes_clones'), ('mol', 'mol_clones'), ('mol_nb', 'mol_nb_clones'), ('box', 'box_clones')):
           cl_list = clone_translated_actors(data[base_k], t_vecs)
           for act in cl_list:

@@ -60,6 +60,7 @@ and the current selection, with the same meaning as the GUI selectors.
 | `s.homo(offset=0)`, `s.lumo(offset=0)` | Frontier orbital indices (for natural orbitals, by occupation) |
 | `s.resolve_orbital(spec)` | Index from `23`, `'homo'`, `'homo-1'`, `'lumo+2'`, … |
 | `s.density_kinds()` | Density kinds available for the current orbital set |
+| `s.shift_cell(a, b, c)` / `s.cell_shift` | Shift a periodic grid cell along `(a, b, c)` in fractional units (snapped to grid planes) and read the applied shift |
 
 Errors in selections raise `pg.PegamoidError` (a `ValueError`).
 
@@ -157,6 +158,7 @@ s = pg.load('samples/BiO.rassi.h5').select('State (SO)', 1)
 s.orbital(46).render_png('bio_46.png')            # phase-colored complex orbital
 
 u = pg.load('samples/CHGCAR.urea')
+u.shift_cell(0.5, 0.0, 0.2)                        # center a molecule split across cell boundaries
 u.orbital(1).render_png('urea.png', isovalue=0.1, cells=(2, 2, 1))
 
 s = pg.load('samples/uracil.rasscf.h5').select('State', 1)

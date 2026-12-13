@@ -2769,13 +2769,13 @@ def _field_pbc_info(field, box_spec=None):
   pbc = tuple(bool(b) for b in (pbc_raw or (False, False, False)))
   if (not any(pbc)):
     return (False, (False, False, False), None, None, None, None, None)
-  if isinstance(field, SplineGridDensityField):
+  if (box_spec is not None) and ('r0' in box_spec) and ('A' in box_spec) and ('J' in box_spec):
+    r0, A, J = (box_spec['r0'], box_spec['A'], box_spec['J'])
+    ushape = box_spec.get('unique_shape', getattr(field, 'ngrid', box_spec['ngrid']))
+    L = box_spec.get('lattice', getattr(field, 'lattice', None))
+  elif isinstance(field, SplineGridDensityField):
     r0, A, J, ushape = (field.r0, field.A, field.J, field.ngrid)
     L = field.lattice
-  elif (box_spec is not None):
-    r0, A, J = (box_spec['r0'], box_spec['A'], box_spec['J'])
-    ushape = box_spec.get('unique_shape', box_spec['ngrid'])
-    L = box_spec.get('lattice')
   else:
     return (False, (False, False, False), None, None, None, None, None)
   if (L is None):
@@ -2830,7 +2830,12 @@ def _wrap_points_pbc(pts, field, box_spec=None):
   u = np.dot(pts_arr - r0[None, :], J.T)
   for d in range(3):
     if pbc[d]:
-      u[:, d] = np.mod(u[:, d], float(ushape[d]))
+      per = float(ushape[d])
+      fd = u[:, d] / per
+      near = (np.abs(fd - np.rint(fd)) < 1.0e-12)
+      if np.any(near):
+        fd = np.where(near, np.rint(fd), fd)
+      u[:, d] = (fd - np.floor(fd)) * per
   return r0[None, :] + np.dot(u, A.T)
 
 
@@ -3023,6 +3028,82 @@ def _fold_ias_surface_pbc(surf, field, box_spec=None):
     piece['normals'] = _compute_mesh_vertex_normals(V_k, F_kc)
     out_pieces.append(piece)
   return out_pieces
+
+
+def roll_periodic_closed_volume(vol_3d, pbc, unique_shape, dk_steps):
+  if (vol_3d is None):
+    return None
+  arr = np.asarray(vol_3d)
+  if (arr.ndim != 3):
+    return arr
+  pbc_t = tuple(bool(pbc[d]) for d in range(3))
+  if (not any(pbc_t)):
+    return arr
+  ux, uy, uz = (int(unique_shape[0]), int(unique_shape[1]), int(unique_shape[2]))
+  u = arr[:ux, :uy, :uz]
+  axes = tuple(d for d in range(3) if (pbc_t[d] and (int(dk_steps[d]) != 0)))
+  if axes:
+    shifts = tuple(-int(dk_steps[d]) for d in axes)
+    u = np.roll(u, shifts, axis=axes)
+  pad_w = tuple((0, 1 if (pbc_t[d] and (arr.shape[d] == unique_shape[d] + 1)) else 0) for d in range(3))
+  if any(p[1] > 0 for p in pad_w):
+    return np.ascontiguousarray(np.pad(u, pad_w, mode='wrap'), dtype=arr.dtype)
+  return np.ascontiguousarray(u, dtype=arr.dtype)
+
+
+def shift_periodic_qtaim_state(state, box_spec, prev_steps, new_steps, merge_ias=True):
+  if (state is None) or (box_spec is None):
+    return state
+  pbc = tuple(bool(b) for b in (box_spec.get('pbc') or (False, False, False)))
+  if (not any(pbc)):
+    return state
+  ushape = tuple(int(n) for n in box_spec.get('unique_shape', box_spec['ngrid']))
+  base = state.get('_periodic_base')
+  if (base is None):
+    base = {}
+    state['_periodic_base'] = base
+
+  cps = state.get('cps')
+  if (cps is not None):
+    if ('cps_xyz' not in base) or (len(base['cps_xyz']) != len(cps)):
+      base['cps_xyz'] = np.array([c['xyz'] for c in cps], dtype=np.float64)
+    wrapped_xyz = _wrap_points_pbc(base['cps_xyz'], None, box_spec=box_spec)
+    for idx, cp in enumerate(cps):
+      cp['xyz'] = wrapped_xyz[idx].copy()
+
+  for pk in ('bond_paths', 'ring_paths', 'cage_paths'):
+    plist = state.get(pk)
+    if plist:
+      for p in plist:
+        pts = p.get('points')
+        if (pts is not None) and (len(pts) >= 2):
+          p['segments'] = _fold_polyline_pbc(pts, None, box_spec=box_spec)
+
+  for sk in ('basin_surfaces_raw', 'basin_surfaces_merged'):
+    slist = state.get(sk)
+    if (slist is not None):
+      if (sk not in base):
+        base[sk] = [dict(s) for s in slist]
+      refolded = []
+      for s_base in base[sk]:
+        refolded.extend(_fold_ias_surface_pbc(s_base, None, box_spec=box_spec))
+      state[sk] = refolded
+
+  if (state.get('basin_surfaces') is not None):
+    if merge_ias and (state.get('basin_surfaces_merged') is not None):
+      state['basin_surfaces'] = state['basin_surfaces_merged']
+    elif (state.get('basin_surfaces_raw') is not None):
+      state['basin_surfaces'] = state['basin_surfaces_raw']
+
+  if (state.get('grid_att') is not None):
+    if ('grid_att' not in base):
+      base['grid_att'] = (np.array(state['grid_att'], copy=True), tuple(int(k) for k in prev_steps))
+    ga_base, ga_steps = base['grid_att']
+    dk_ga = tuple(int(new_steps[d]) - int(ga_steps[d]) for d in range(3))
+    state['grid_att'] = roll_periodic_closed_volume(ga_base, pbc, ushape, dk_ga)
+
+  state['_shift_steps'] = tuple(int(k) for k in new_steps)
+  return state
 
 
 def _dedup_points(pts, tol):

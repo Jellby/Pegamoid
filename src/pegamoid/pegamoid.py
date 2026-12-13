@@ -576,6 +576,12 @@ class MainWindow(QMainWindow):
     self.cellsBBox.valueChanged.connect(self._on_cells_spin_changed)
     self.cellsCBox.valueChanged.connect(self._on_cells_spin_changed)
     self.cellsResetButton.clicked.connect(self.reset_cells)
+    self.cellShiftASlider.valueChanged.connect(self._on_cell_shift_slider_changed)
+    self.cellShiftBSlider.valueChanged.connect(self._on_cell_shift_slider_changed)
+    self.cellShiftCSlider.valueChanged.connect(self._on_cell_shift_slider_changed)
+    self.cellShiftASlider.sliderReleased.connect(self._on_cell_shift_slider_released)
+    self.cellShiftBSlider.sliderReleased.connect(self._on_cell_shift_slider_released)
+    self.cellShiftCSlider.sliderReleased.connect(self._on_cell_shift_slider_released)
     self.cancelButton.clicked.connect(self.cancel)
 
     self.fitBoxAction.triggered.connect(partial(self.new_box, True))
@@ -760,7 +766,32 @@ class MainWindow(QMainWindow):
       self.cellsABox.blockSignals(False)
       self.cellsBBox.blockSignals(False)
       self.cellsCBox.blockSignals(False)
-      self.cellsResetButton.setEnabled(self._cell_counts != (1, 1, 1))
+      bounds = self.orbitals.shift_step_bounds()
+      steps = self.orbitals.cell_shift_steps
+      fracs = self.orbitals.cell_shift
+      ushape = self.orbitals.unique_shape
+      for idx_d, (ax_name, lbl_w, sld) in enumerate((
+        ('a', self.cellShiftALabel, self.cellShiftASlider),
+        ('b', self.cellShiftBLabel, self.cellShiftBSlider),
+        ('c', self.cellShiftCLabel, self.cellShiftCSlider),
+      )):
+        en = bool(pbc[idx_d])
+        lo, hi = bounds[idx_d]
+        sld.blockSignals(True)
+        sld.setMinimum(int(lo))
+        sld.setMaximum(int(hi))
+        sld.setSingleStep(1)
+        sld.setPageStep(max(1, int(ushape[idx_d]) // 10) if en else 1)
+        sld.setValue(int(steps[idx_d]) if en else 0)
+        sld.setEnabled(en)
+        val_f = float(fracs[idx_d]) if en else 0.0
+        if (abs(val_f) < 5.0e-5):
+          val_f = 0.0
+        fmt_v = '0.000' if (val_f == 0.0) else '{0:+.3f}'.format(val_f)
+        sld.setToolTip('Shift unit cell along lattice vector {0} ({1})'.format(ax_name, fmt_v))
+        sld.blockSignals(False)
+        lbl_w.setEnabled(en)
+      self.cellsResetButton.setEnabled((self._cell_counts != (1, 1, 1)) or (steps != (0, 0, 0)))
       self.cellsGroup.setEnabled(True)
       self.cellsGroup.show()
     else:
@@ -779,7 +810,11 @@ class MainWindow(QMainWindow):
     ))
 
   def reset_cells(self):
+    will_change_cells = self.isPeriodicGrid and (self._cell_counts != (1, 1, 1))
+    self.set_cell_shift(steps=(0, 0, 0), is_dragging=will_change_cells)
     self.set_cell_counts((1, 1, 1))
+    if will_change_cells and (self.qtaimWindow is not None) and hasattr(self.qtaimWindow, 'finalize_periodic_shift'):
+      self.qtaimWindow.finalize_periodic_shift()
 
   def set_cell_counts(self, counts, fit_view=True, sync_qtaim=True):
     if (not self.isPeriodicGrid):
@@ -840,6 +875,141 @@ class MainWindow(QMainWindow):
         self.mosaicWindow.sync()
     if sync_qtaim and (self.qtaimWindow is not None) and hasattr(self.qtaimWindow, 'set_cell_counts'):
       self.qtaimWindow.set_cell_counts(self._cell_counts, fit_view=True, sync_main=False)
+
+  @property
+  def cell_shift(self):
+    return self.orbitals.cell_shift if self.isPeriodicGrid else (0.0, 0.0, 0.0)
+
+  def _is_any_cell_shift_slider_down(self):
+    if (not hasattr(self, 'cellShiftASlider')):
+      return False
+    return (
+      self.cellShiftASlider.isSliderDown()
+      or self.cellShiftBSlider.isSliderDown()
+      or self.cellShiftCSlider.isSliderDown()
+    )
+
+  def _on_cell_shift_slider_changed(self, _val=None):
+    if (not self.isPeriodicGrid):
+      return
+    self.set_cell_shift(
+      steps=(
+        int(self.cellShiftASlider.value()),
+        int(self.cellShiftBSlider.value()),
+        int(self.cellShiftCSlider.value()),
+      ),
+      is_dragging=self._is_any_cell_shift_slider_down(),
+    )
+
+  def _on_cell_shift_slider_released(self):
+    if (not self.isPeriodicGrid):
+      return
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.clear_cache()
+      if self.mosaicWindow.isVisible():
+        self.mosaicWindow.sync()
+    if (self.qtaimWindow is not None) and hasattr(self.qtaimWindow, 'finalize_periodic_shift'):
+      self.qtaimWindow.finalize_periodic_shift()
+
+  def reset_cell_shift(self):
+    self.set_cell_shift(steps=(0, 0, 0), is_dragging=False)
+
+  def set_cell_shift(self, shift=None, steps=None, sync_qtaim=True, is_dragging=False):
+    if (not self.isPeriodicGrid):
+      self._update_periodic_ui_state()
+      return
+    if (self._computeVolumeThread is not None) and self._computeVolumeThread.isRunning():
+      self._computeVolumeThread.wait()
+    old_origin = self.orbitals.origin.copy()
+    old_steps = tuple(self.orbitals.cell_shift_steps)
+    changed = self.orbitals.set_cell_shift(shift=shift, steps=steps)
+    self._update_periodic_ui_state()
+    if (not changed):
+      return
+    new_steps = tuple(self.orbitals.cell_shift_steps)
+    delta_r = self.orbitals.origin - old_origin
+
+    if (self.xyz is not None):
+      tr = self.xyz.GetTransform()
+      tr.SetMatrix(self.orbitals.transform.flatten().tolist())
+      self.xyz.Modified()
+      self.xyz.Update()
+      points = self.xyz.GetInput()
+      raw_data = None
+      if (self.orbital is not None):
+        if (self.orbital <= -7):
+          s_info = self._grid_esp_sources.get(self.orbital)
+          if (s_info is not None):
+            raw_data = self.orbitals.esp(s_info[0], include_nuc=s_info[3])
+        elif (self.orbital >= 1):
+          raw_data = self.orbitals.mo(self.orbital - 1)
+      if isinstance(raw_data, np.ndarray):
+        flat_raw = np.ascontiguousarray(raw_data.flatten('F'))
+        is_cplx = bool(np.iscomplexobj(flat_raw) and np.any(np.abs(flat_raw.imag) > np.finfo(float).eps))
+        if is_cplx:
+          self._complex_volume_data = flat_raw
+          self._complex_phase = common_phase(flat_raw)
+        else:
+          self._complex_volume_data = None
+          self._complex_phase = None
+          if np.iscomplexobj(flat_raw):
+            flat_raw = np.ascontiguousarray(flat_raw.real, dtype=np.float64)
+          else:
+            flat_raw = np.ascontiguousarray(flat_raw, dtype=np.float64)
+        self._apply_volume_scalars(points, flat_raw)
+      if (self.axes is not None) and (self.box is not None):
+        was_axes_vis = bool(self.axes.GetVisibility())
+        self.build_axes()
+        if (self.axes is not None):
+          self.axes.SetVisibility(was_axes_vis)
+
+    if (self.ren is not None) and (float(np.dot(delta_r, delta_r)) > 1.0e-24):
+      cam = self.ren.GetActiveCamera()
+      cam.SetFocalPoint(*(np.asarray(cam.GetFocalPoint(), dtype=np.float64) + delta_r))
+      cam.SetPosition(*(np.asarray(cam.GetPosition(), dtype=np.float64) + delta_r))
+
+    if (self.mol is not None) and (self.mol_nb is not None):
+      self._atom_xyz = np.array([c['xyz'] for c in self.orbitals.centers])
+      has_b_list = (
+        self._atom_has_basis.tolist()
+        if (self._atom_has_basis is not None)
+        else [True] * len(self.orbitals.centers)
+      )
+      new_mol, new_mol_nb, self._mol_interbond_mappers = build_molecule_actors(
+        self.orbitals.centers, has_b_list, pbc=self.orbitals.pbc, lattice=self.orbitals.lattice,
+      )
+      self.mol.GetMapper().SetInputData(new_mol.GetMapper().GetInput())
+      self.mol_nb.GetMapper().SetInputData(new_mol_nb.GetMapper().GetInput())
+      self._remove_actor_list('_mol_interbond_actors')
+      if (self.ren is not None) and (self._cell_counts != (1, 1, 1)):
+        rep = self.moleculeButton.currentIndex()
+        bonds_vis = (rep in (0, 1)) and bool(self.mol.GetVisibility())
+        self._mol_interbond_actors = clone_intercell_bond_actors(
+          self._mol_interbond_mappers,
+          self._cell_counts,
+          self.orbitals.pbc,
+          self.orbitals.lattice,
+          base_property=self.mol.GetProperty(),
+          visible=bonds_vis,
+        )
+        for act in self._mol_interbond_actors:
+          self.ren.AddActor(act)
+
+    if (self._qtaim_mol_data is not None):
+      shifted_qtaim = _get_qtaim_mod().shift_qtaim_representation_data(self._qtaim_mol_data, self.orbitals)
+      self.set_qtaim_representation(shifted_qtaim, preserve_by_cp_idx=True)
+
+    if self.is_esp_colors_active():
+      self._esp_last_probed_mtime = None
+      self._sync_vtk_probed_surface()
+
+    self.update_names()
+
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.on_periodic_shift_changed(is_dragging=is_dragging)
+
+    if sync_qtaim and (self.qtaimWindow is not None) and hasattr(self.qtaimWindow, 'on_periodic_shift_changed'):
+      self.qtaimWindow.on_periodic_shift_changed(old_steps, new_steps, delta_r, is_dragging=is_dragging)
 
   def _is_color_source_cell_periodic(self):
     if (not self.isPeriodicGrid) or (self._cell_counts == (1, 1, 1)):
@@ -3738,7 +3908,7 @@ class MainWindow(QMainWindow):
     self._computeVolumeThread.disable_list = [
       self.setScratchAction, self.setComputeAction, self.densityTypeGroup,
       self.rootGroup, self.irrepGroup, self.orbitalGroup, self.espMapGroup,
-      self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup,
+      self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.cellsGroup,
       self.fitBoxAction, self.transformDock
     ]
     self._computeVolumeThread.status_msg.connect(self.setStatus)
@@ -4217,19 +4387,23 @@ class MainWindow(QMainWindow):
     rho_3d = np.reshape(numpy_support.vtk_to_numpy(scalars).astype(np.float64, copy=True), ngrid, order='F')
     return {'rho_3d': rho_3d, 'r0': r0, 'step_matrix': A}
 
-  def set_qtaim_representation(self, mol_data):
+  def set_qtaim_representation(self, mol_data, preserve_by_cp_idx=False):
     if (mol_data is None):
       return
     self._cancel_qtaim_mol_worker()
 
-    # Preserve existing NNA label visibility at matching positions, else initialize from namesBox
+    # Preserve existing NNA label visibility at matching positions (or cp_idx across periodic shifts), else initialize from namesBox
     prev_nna = []
+    prev_nna_by_id = {}
     prev_cell_nna = dict(self._cell_nna_names)
     if (self._qtaim_mol_data is not None):
       old_show = self._qtaim_mol_data.get('nna_show') or {}
       for attr in (self._qtaim_mol_data.get('attractors') or []):
         if (attr['type'] == 'NNA'):
-          prev_nna.append((int(attr['cp_idx']), attr['xyz'], bool(old_show.get(attr['cp_idx'], False))))
+          ocid = int(attr['cp_idx'])
+          ovis = bool(old_show.get(ocid, False))
+          prev_nna.append((ocid, attr['xyz'], ovis))
+          prev_nna_by_id[ocid] = ovis
     all_checked = (self.namesBox.checkState() == Qt.Checked)
     nna_show = mol_data.get('nna_show')
     if (nna_show is None):
@@ -4245,11 +4419,15 @@ class MainWindow(QMainWindow):
         cid = int(attr['cp_idx'])
         matched_val = None
         matched_old_cid = None
-        for old_cid, p_xyz, p_vis in prev_nna:
-          if (float(np.linalg.norm(attr['xyz'] - p_xyz)) < 0.05):
-            matched_val = p_vis
-            matched_old_cid = old_cid
-            break
+        if preserve_by_cp_idx and (cid in prev_nna_by_id):
+          matched_val = prev_nna_by_id[cid]
+          matched_old_cid = cid
+        else:
+          for old_cid, p_xyz, p_vis in prev_nna:
+            if (float(np.linalg.norm(attr['xyz'] - p_xyz)) < 0.05):
+              matched_val = p_vis
+              matched_old_cid = old_cid
+              break
         nna_show[cid] = matched_val if (matched_val is not None) else all_checked
         for c_key in cells_cur:
           if (c_key == (0, 0, 0)):
@@ -4322,6 +4500,7 @@ class MainWindow(QMainWindow):
       res['cps'],
       visible_cp_types=('NCP', 'NNA', 'BCP'),
       bond_paths=res.get('bond_paths'),
+      shift_steps=(self.orbitals.cell_shift_steps if self.isPeriodicGrid else None),
     )
     self.set_qtaim_representation(mol_data)
     self.setStatus('Ready.', force=True)
@@ -4382,6 +4561,7 @@ class MainWindow(QMainWindow):
         cached_st['cps'],
         visible_cp_types=('NCP', 'NNA', 'BCP'),
         bond_paths=cached_st['bond_paths'],
+        shift_steps=(self.orbitals.cell_shift_steps if self.isPeriodicGrid else None),
       )
       self.set_qtaim_representation(mol_data)
       return
@@ -4396,7 +4576,7 @@ class MainWindow(QMainWindow):
 
     grid_info = self._extract_density_grid_info_if_ready(chosen)
     self._cancel_qtaim_mol_worker()
-    dis_list = [self.loadAction, self.saveMenu, self.clearAction, self.fileButton, self.moleculeGroup]
+    dis_list = [self.loadAction, self.saveMenu, self.clearAction, self.fileButton, self.moleculeGroup, self.cellsGroup]
     self._qtaim_disabled_widgets = [(w, w.isEnabled()) for w in dis_list]
     for w in dis_list:
       w.setEnabled(False)
