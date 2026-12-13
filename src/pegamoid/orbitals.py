@@ -260,6 +260,7 @@ class Orbitals(object):
     self._cond_nto_grid_cache = OrderedDict()
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
+    self._comp_cache = OrderedDict()
     if (centers is not None) and (bf_meta is not None):
       self.set_basis(centers, bf_meta, **basis_kwargs)
 
@@ -373,6 +374,7 @@ class Orbitals(object):
     self._cond_nto_grid_cache = OrderedDict()
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
+    self._comp_cache = OrderedDict()
 
   # Populate wavefunction metadata, base MOs, and optional lazy state provider
   def set_wavefunction(self, base_MO=None, wf='SCF', title=None, energy=None,
@@ -427,6 +429,7 @@ class Orbitals(object):
     self._cond_nto_grid_cache = OrderedDict()
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
+    self._comp_cache = OrderedDict()
     if select_initial:
       self.get_orbitals('State', 0, _ctx=_ctx)
 
@@ -471,6 +474,7 @@ class Orbitals(object):
     self._cond_nto_grid_cache = OrderedDict()
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
+    self._comp_cache = OrderedDict()
     if (filepath is not None):
       self.source.filepath = filepath
     if (format_id is not None):
@@ -1304,6 +1308,249 @@ class Orbitals(object):
       return bool(self.unpaired_density_mos(_ctx=_ctx)[2] > tol)
     return False
 
+  # Compute and cache per-orbital Löwdin (atom, l-shell) composition weights for mo_list
+  def compute_mo_compositions(self, mo_list=None, _ctx=None):
+    if (mo_list is None):
+      mo_list = self.MO
+    n_mo = len(mo_list)
+    n_atoms = len(self.centers)
+    tot_bas = int(sum(self.N_bas))
+
+    coeff_ids = tuple(id(o.get('coeff')) for o in mo_list)
+    ckey = (id(mo_list), n_mo, coeff_ids)
+    cached = self._comp_cache.get(ckey)
+    if (cached is not None):
+      self._comp_cache.move_to_end(ckey)
+      return cached
+
+    raw_atom_labels = self._disambiguated_center_labels([c.get('name', '') for c in self.centers])
+    base_names = [nm.split(':', 1)[0].strip() for nm in raw_atom_labels]
+    base_counts = {}
+    for bn in base_names:
+      base_counts[bn] = base_counts.get(bn, 0) + 1
+    atom_labels = [
+      (base_names[i] if (raw_atom_labels[i].endswith(':E') and (base_counts[base_names[i]] == 1)) else raw_atom_labels[i])
+      for i in range(n_atoms)
+    ]
+    elem_labels = []
+    for i, c in enumerate(self.centers):
+      zv = int(c.get('Z', 0))
+      sym = _Z_TO_SYMBOL.get(zv, '')
+      if (not sym):
+        sym = re.sub(r'[^A-Za-z]+', '', clean_center_label(c.get('name', '')).split(':', 1)[0]) or atom_labels[i]
+      elem_labels.append(sym)
+
+    if (tot_bas == 0) or (n_atoms == 0) or (not self.bf_meta):
+      empty_data = {
+        'atom_l': np.zeros((n_mo, n_atoms, 0), dtype=np.float64),
+        'atom': np.zeros((n_mo, n_atoms), dtype=np.float64),
+        'l': np.zeros((n_mo, 0), dtype=np.float64),
+        'norms': np.zeros(n_mo, dtype=np.float64),
+        'atom_labels': atom_labels,
+        'elem_labels': elem_labels,
+        'l_labels': [],
+        'summaries': [''] * n_mo,
+        'tooltips': [''] * n_mo,
+      }
+      self._comp_cache[ckey] = empty_data
+      return empty_data
+
+    c_of_bf = np.array([int(m[0]) - 1 for m in self.bf_meta], dtype=np.int32)
+    l_of_bf = np.array([int(m[2]) for m in self.bf_meta], dtype=np.int32)
+    valid_bf = (c_of_bf >= 0) & (c_of_bf < n_atoms) & (l_of_bf >= 0)
+    n_l = (int(np.max(l_of_bf[valid_bf])) + 1) if np.any(valid_bf) else 0
+    l_labels = [_ang_letter(l) for l in range(n_l)]
+
+    if (n_mo == 0) or (n_l == 0):
+      empty_data = {
+        'atom_l': np.zeros((n_mo, n_atoms, n_l), dtype=np.float64),
+        'atom': np.zeros((n_mo, n_atoms), dtype=np.float64),
+        'l': np.zeros((n_mo, n_l), dtype=np.float64),
+        'norms': np.zeros(n_mo, dtype=np.float64),
+        'atom_labels': atom_labels,
+        'elem_labels': elem_labels,
+        'l_labels': l_labels,
+        'summaries': [''] * n_mo,
+        'tooltips': [''] * n_mo,
+      }
+      self._comp_cache[ckey] = empty_data
+      return empty_data
+
+    c_rows = [o['coeff'] for o in mo_list]
+    is_cplx = any(np.iscomplexobj(c) for c in c_rows)
+    C_mat = np.asarray(c_rows, dtype=(np.complex128 if is_cplx else np.float64))
+    f_vec = self.fact if (self.fact is not None) else np.ones(tot_bas, dtype=np.float64)
+    S_half = self._get_desym_sqrt_overlap(_ctx=_ctx)
+    Q = np.dot(S_half, (C_mat / f_vec[np.newaxis, :]).T)
+    if np.iscomplexobj(Q):
+      W_bf = np.ascontiguousarray((Q.real * Q.real + Q.imag * Q.imag).T, dtype=np.float64)
+    else:
+      W_bf = np.ascontiguousarray((Q * Q).T, dtype=np.float64)
+
+    if (not np.all(valid_bf)):
+      W_bf[:, ~valid_bf] = 0.0
+    norms = np.sum(W_bf, axis=1)
+    inv_norms = np.where(norms > 1e-12, 1.0 / np.maximum(norms, 1e-12), 0.0)
+    W_bf *= inv_norms[:, np.newaxis]
+
+    # Fast sparse bucket projection into (n_mo, n_atoms, n_l)
+    valid_idx = np.flatnonzero(valid_bf)
+    flat_bins = c_of_bf[valid_idx] * n_l + l_of_bf[valid_idx]
+    uniq_bins, inv_bins = np.unique(flat_bins, return_inverse=True)
+    P_mat = np.zeros((valid_idx.size, uniq_bins.size), dtype=np.float64)
+    P_mat[np.arange(valid_idx.size), inv_bins] = 1.0
+    W_uniq = np.dot(W_bf[:, valid_idx], P_mat) if (valid_idx.size < tot_bas) else np.dot(W_bf, P_mat)
+
+    W_flat = np.zeros((n_mo, n_atoms * n_l), dtype=np.float64)
+    W_flat[:, uniq_bins] = W_uniq
+    W_atom_l = W_flat.reshape((n_mo, n_atoms, n_l))
+    W_atom = np.sum(W_atom_l, axis=2)
+    W_l = np.sum(W_atom_l, axis=1)
+
+    # Group atoms by element symbol for smart concise summaries
+    uniq_elems = []
+    elem_atom_map = {}
+    for a_i, esym in enumerate(elem_labels):
+      if (esym not in elem_atom_map):
+        uniq_elems.append(esym)
+        elem_atom_map[esym] = []
+      elem_atom_map[esym].append(a_i)
+    elem_groups = [(esym, np.array(elem_atom_map[esym], dtype=np.int32)) for esym in uniq_elems]
+
+    summaries = []
+    tooltips = []
+    for m_i in range(n_mo):
+      if (norms[m_i] <= 1e-12):
+        summaries.append('')
+        tooltips.append('')
+        continue
+      mat_al = W_atom_l[m_i]
+
+      # Concise summary: keep individual atom label when single-atom or >=75% localized,
+      # otherwise aggregate across atoms of the same element
+      cand_items = []
+      for esym, a_idxs in elem_groups:
+        if (a_idxs.size == 1):
+          a0 = int(a_idxs[0])
+          for l_i in range(n_l):
+            w_val = float(mat_al[a0, l_i])
+            if (w_val >= 0.045):
+              cand_items.append((w_val, '{0} {1}'.format(atom_labels[a0], l_labels[l_i])))
+        else:
+          sub = mat_al[a_idxs, :]
+          tot_el = np.sum(sub, axis=0)
+          max_el = np.max(sub, axis=0)
+          for l_i in range(n_l):
+            tw = float(tot_el[l_i])
+            if (tw < 0.045):
+              continue
+            if (float(max_el[l_i]) >= 0.75 * tw):
+              for k_loc in range(a_idxs.size):
+                w_a = float(sub[k_loc, l_i])
+                if (w_a >= 0.045):
+                  cand_items.append((w_a, '{0} {1}'.format(atom_labels[int(a_idxs[k_loc])], l_labels[l_i])))
+            else:
+              cand_items.append((tw, '{0} {1}'.format(esym, l_labels[l_i])))
+      cand_items.sort(key=lambda x: (-x[0], x[1]))
+      if (not cand_items):
+        best_flat = int(np.argmax(mat_al))
+        ba, bl = divmod(best_flat, n_l)
+        bw = float(mat_al[ba, bl])
+        if (bw > 0.0):
+          cand_items.append((bw, '{0} {1}'.format(atom_labels[ba], l_labels[bl])))
+      top_parts = [
+        '{0} {1:.0f}%'.format(lbl, 100.0 * wv) if (wv >= 0.095) else '{0} {1:.1f}%'.format(lbl, 100.0 * wv)
+        for wv, lbl in cand_items[:4]
+      ]
+      summaries.append(', '.join(top_parts))
+
+      # Detailed multi-line tooltip breakdown
+      al_pairs = [
+        (float(mat_al[a_i, l_i]), atom_labels[a_i], l_labels[l_i])
+        for a_i in range(n_atoms) for l_i in range(n_l)
+        if (mat_al[a_i, l_i] >= 0.01)
+      ]
+      al_pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
+      at_pairs = [
+        (float(W_atom[m_i, a_i]), atom_labels[a_i])
+        for a_i in range(n_atoms) if (W_atom[m_i, a_i] >= 0.01)
+      ]
+      at_pairs.sort(key=lambda x: (-x[0], x[1]))
+      l_pairs = [
+        (float(W_l[m_i, l_i]), l_labels[l_i])
+        for l_i in range(n_l) if (W_l[m_i, l_i] >= 0.01)
+      ]
+      l_pairs.sort(key=lambda x: (-x[0], x[1]))
+
+      lines = [u'Löwdin composition:']
+      if al_pairs:
+        al_str = ', '.join('{0} {1} {2:.1f}%'.format(a_nm, l_nm, 100.0 * wv) for wv, a_nm, l_nm in al_pairs[:10])
+        if (len(al_pairs) > 10):
+          al_str += ', ...'
+        lines.append('  Atom/shell: ' + al_str)
+      if at_pairs:
+        at_str = ', '.join('{0} {1:.1f}%'.format(a_nm, 100.0 * wv) for wv, a_nm in at_pairs[:8])
+        if (len(at_pairs) > 8):
+          at_str += ', ...'
+        lines.append('  By atom: ' + at_str)
+      if l_pairs:
+        lines.append('  By l-shell: ' + ', '.join('{0} {1:.1f}%'.format(l_nm, 100.0 * wv) for wv, l_nm in l_pairs))
+      tooltips.append('\n'.join(lines))
+
+    data = {
+      'atom_l': W_atom_l,
+      'atom': W_atom,
+      'l': W_l,
+      'norms': norms,
+      'atom_labels': atom_labels,
+      'elem_labels': elem_labels,
+      'l_labels': l_labels,
+      'summaries': summaries,
+      'tooltips': tooltips,
+    }
+    self._comp_cache[ckey] = data
+    while (len(self._comp_cache) > 4):
+      self._comp_cache.popitem(last=False)
+    return data
+
+  # Evaluate a composition filter query on mo_list; returns (matched_bool_array, first_clause_weights)
+  def evaluate_composition_filter(self, spec, min_weight=0.20, mo_list=None, _ctx=None):
+    if (mo_list is None):
+      mo_list = self.MO
+    n_mo = len(mo_list)
+    if (spec is None) or (not str(spec).strip()):
+      return (np.ones(n_mo, dtype=bool), np.ones(n_mo, dtype=np.float64))
+    comp = self.compute_mo_compositions(mo_list=mo_list, _ctx=_ctx)
+    W_atom_l = comp['atom_l']
+    n_l = W_atom_l.shape[2]
+    clauses = parse_composition_filter(self.centers, n_l, spec, default_min=min_weight)
+    if (n_mo == 0):
+      return (np.zeros(0, dtype=bool), np.zeros(0, dtype=np.float64))
+    matched = np.ones(n_mo, dtype=bool)
+    first_w = None
+    for mask_2d, op_str, thr in clauses:
+      if (n_l == 0) or (not np.any(mask_2d)):
+        w_vec = np.zeros(n_mo, dtype=np.float64)
+      else:
+        a_idx, l_idx = np.nonzero(mask_2d)
+        w_vec = np.sum(W_atom_l[:, a_idx, l_idx], axis=1)
+      if (first_w is None):
+        first_w = w_vec
+      if (op_str == '>='):
+        ok = (w_vec >= thr - 1e-12)
+      elif (op_str == '>'):
+        ok = (w_vec > thr + 1e-12)
+      elif (op_str == '<='):
+        ok = (w_vec <= thr + 1e-12)
+      elif (op_str == '<'):
+        ok = (w_vec < thr - 1e-12)
+      else:
+        ok = np.isclose(w_vec, thr, atol=5e-3)
+      matched &= (ok & (comp['norms'] > 1e-12))
+    if (first_w is None):
+      first_w = np.ones(n_mo, dtype=np.float64)
+    return (matched, first_w)
+
   # Construct raw AO or Löwdin-orthonormalized AO orbital entries
   def _build_ao_orbitals(self, lowdin=False, sym_adapted=True, _ctx=None):
     has_sym = (len(self.N_bas) > 1)
@@ -1388,6 +1635,7 @@ class Orbitals(object):
     self._cond_nto_grid_cache.clear()
     self._cond_nto_grid_bytes = 0
     self._unpaired_cache = None
+    self._comp_cache.clear()
     if (canon_density in ('AO', 'Löwdin AO')):
       if ((self.current_orbs is not None) and (self.current_orbs[0] not in ('AO', 'Löwdin AO'))):
         self._saved_non_ao = (self.current_orbs, self.MO, self.MO_a, self.MO_b)
@@ -2911,3 +3159,187 @@ def parse_atom_selection(centers, spec):
         raise ValueError('Invalid atom specification item: {0!r}'.format(item))
 
   return tuple(sorted(selected))
+
+
+_SHELL_LETTER_TO_L = {ch: idx for idx, ch in enumerate(_ANG_LETTERS[:12])}
+_CONCAT_SHELL_CHARS = frozenset('spdfghik')
+_CMP_TAIL_RE = re.compile(r'^(.*?)\s*(>=|<=|>|<|=)\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*(%?)\s*$')
+_PAREN_SHELL_RE = re.compile(r'^(.*?)\(\s*([^()]+?)\s*\)\s*$')
+
+
+def _try_parse_shell_list(txt):
+  s = str(txt or '').strip()
+  if (not s):
+    return None
+  explicit_l = s.lower().startswith('l=')
+  if explicit_l:
+    s = s[2:].strip()
+  parts = [p for p in re.split(r'[,/\s]+', s) if p]
+  if (not parts):
+    return None
+  l_set = set()
+  for p in parts:
+    pl = p.lower()
+    if explicit_l and pl.isdigit():
+      l_set.add(int(pl))
+    elif re.match(r'^\d+[a-z]$', pl) and (pl[-1] in _SHELL_LETTER_TO_L):
+      l_set.add(_SHELL_LETTER_TO_L[pl[-1]])
+    elif (len(pl) == 1) and (pl in _SHELL_LETTER_TO_L):
+      l_set.add(_SHELL_LETTER_TO_L[pl])
+    elif (2 <= len(pl) <= 4) and (len(set(pl)) == len(pl)) and all((ch in _CONCAT_SHELL_CHARS) for ch in pl):
+      for ch in pl:
+        l_set.add(_SHELL_LETTER_TO_L[ch])
+    elif re.match(r'^[a-z]-[a-z]$', pl) and (pl[0] in _SHELL_LETTER_TO_L) and (pl[2] in _SHELL_LETTER_TO_L):
+      l0 = _SHELL_LETTER_TO_L[pl[0]]
+      l1 = _SHELL_LETTER_TO_L[pl[2]]
+      if (l0 > l1):
+        return None
+      l_set.update(range(l0, l1 + 1))
+    else:
+      return None
+  return tuple(sorted(l_set)) if l_set else None
+
+
+# Parse a Löwdin orbital composition filter specification into a list of
+# (mask_2d, op_str, threshold_fraction) clauses combined with logical AND.
+# Inline thresholds are percentages (e.g. '>= 30%' or '>= 30' -> 0.30);
+# default_min is a fraction in [0, 1] (values > 1 are treated as percentages).
+def parse_composition_filter(centers, n_l, spec, default_min=0.20):
+  n_atoms = len(centers)
+  n_l = max(0, int(n_l))
+  d_min = float(default_min)
+  if (d_min > 1.0):
+    d_min /= 100.0
+  if not (0.0 <= d_min <= 1.0):
+    raise ValueError('Minimum composition weight must be between 0 and 100% (got {0})'.format(default_min))
+
+  txt = str(spec or '').strip()
+  if (not txt):
+    return []
+
+  # Split top-level AND clauses on ';', '&', or ',' when followed by another comparison clause
+  semi_parts = [p.strip() for p in re.split(r'[;&]+', txt) if p.strip()]
+  raw_clauses = []
+  for sp in semi_parts:
+    if (',' in sp) and (_CMP_TAIL_RE.match(sp) is not None):
+      # Split on commas that separate complete comparison clauses (e.g. "Ni d >= 20%, C p >= 10%")
+      sub_chunks = sp.split(',')
+      acc = sub_chunks[0]
+      for nxt in sub_chunks[1:]:
+        if (_CMP_TAIL_RE.match(acc) is not None):
+          raw_clauses.append(acc.strip())
+          acc = nxt
+        else:
+          acc = acc + ',' + nxt
+      if acc.strip():
+        raw_clauses.append(acc.strip())
+    else:
+      raw_clauses.append(sp)
+
+  if (not raw_clauses):
+    raise ValueError('Empty orbital composition filter')
+
+  clauses = []
+  for cl in raw_clauses:
+    m_cmp = _CMP_TAIL_RE.match(cl)
+    if (m_cmp is not None):
+      expr = m_cmp.group(1).strip()
+      op_str = m_cmp.group(2)
+      val_num = float(m_cmp.group(3))
+      thr = val_num / 100.0
+      if not (0.0 <= thr <= 1.0):
+        raise ValueError('Composition threshold must be between 0% and 100% (got {0}%)'.format(val_num))
+    else:
+      expr = cl
+      op_str = '>='
+      thr = d_min
+
+    if (not expr):
+      raise ValueError("Missing atom/shell target in filter clause '{0}'".format(cl))
+
+    mask_2d = np.zeros((n_atoms, max(1, n_l)), dtype=bool)
+    terms = [t.strip() for t in expr.split('+')]
+    if any((not t) for t in terms):
+      raise ValueError("Empty additive term in filter '{0}'".format(cl))
+
+    for term in terms:
+      atom_indices = None
+      l_indices = None
+
+      # 1) Parenthesized shell syntax: "Ni1(d)", "O(s,p)", "C1-C4(p)", "*(d,f)"
+      m_par = _PAREN_SHELL_RE.match(term)
+      if (m_par is not None):
+        sh_cand = _try_parse_shell_list(m_par.group(2))
+        if (sh_cand is not None):
+          lhs_at = m_par.group(1).strip()
+          l_indices = sh_cand
+          if lhs_at and (lhs_at != '*'):
+            atom_indices = parse_atom_selection(centers, lhs_at)
+          else:
+            atom_indices = tuple(range(n_atoms))
+
+      # 2) Explicit "l=..." or "* d" wildcard atom syntax
+      if (atom_indices is None) and (l_indices is None):
+        if term.lower().startswith('l='):
+          sh_cand = _try_parse_shell_list(term)
+          if (sh_cand is None):
+            raise ValueError("Invalid l-shell specification '{0}'".format(term))
+          atom_indices = tuple(range(n_atoms))
+          l_indices = sh_cand
+        elif term.startswith('*'):
+          rest = term[1:].strip()
+          if (not rest):
+            atom_indices = tuple(range(n_atoms))
+            l_indices = tuple(range(max(1, n_l)))
+          else:
+            sh_cand = _try_parse_shell_list(rest)
+            if (sh_cand is None):
+              raise ValueError("Invalid l-shell specification '{0}'".format(rest))
+            atom_indices = tuple(range(n_atoms))
+            l_indices = sh_cand
+
+      # 3) Multi-token "<atoms> <shells>" (e.g. "Ni d", "F p", "C1-C4 p,d", "1, 2 s")
+      if (atom_indices is None) and (l_indices is None):
+        m_ws = re.match(r'^(.*\S)\s+(\S+)$', term)
+        if (m_ws is not None):
+          lhs_part, rhs_part = m_ws.group(1).strip(), m_ws.group(2).strip()
+          sh_cand = _try_parse_shell_list(rhs_part)
+          if (sh_cand is not None):
+            # Ensure lhs_part is a valid atom selection (if rhs_part was actually an atom like "C1, F", fall through)
+            is_upper_elem_after_comma = lhs_part.endswith(',') and rhs_part[0].isupper()
+            if (not is_upper_elem_after_comma):
+              try:
+                atom_indices = parse_atom_selection(centers, lhs_part.rstrip(',').strip())
+                l_indices = sh_cand
+              except ValueError:
+                atom_indices = None
+                l_indices = None
+
+      # 4) Single-target token: distinguish lowercase shell letters ('s', 'p', 'd', 'f', 'd,f')
+      #    from uppercase element symbols ('S', 'P', 'F', 'H', 'I', 'K', 'Ni', 'C1-C4', '1-4')
+      if (atom_indices is None) and (l_indices is None):
+        has_upper = any(ch.isupper() for ch in term)
+        sh_cand = _try_parse_shell_list(term)
+        if (sh_cand is not None) and (not has_upper):
+          atom_indices = tuple(range(n_atoms))
+          l_indices = sh_cand
+        else:
+          try:
+            atom_indices = parse_atom_selection(centers, term)
+            l_indices = tuple(range(max(1, n_l)))
+          except ValueError as err_at:
+            if (sh_cand is not None):
+              atom_indices = tuple(range(n_atoms))
+              l_indices = sh_cand
+            else:
+              raise err_at
+
+      if (not atom_indices):
+        raise ValueError("No atoms matched '{0}'".format(term))
+      valid_ls = [l_i for l_i in l_indices if (0 <= l_i < max(1, n_l))]
+      if valid_ls and (n_l > 0):
+        mask_2d[np.ix_(atom_indices, valid_ls)] = True
+
+    clauses.append((mask_2d[:, :n_l] if (n_l > 0) else np.zeros((n_atoms, 0), dtype=bool), op_str, thr))
+
+  return clauses

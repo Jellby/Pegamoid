@@ -59,6 +59,8 @@ and the current selection, with the same meaning as the GUI selectors.
 | `s.orbitals` | List of `OrbitalInfo(index, label, sym, sym_index, energy, occupation, type, is_complex)` for the visible orbitals |
 | `s.homo(offset=0)`, `s.lumo(offset=0)` | Frontier orbital indices (for natural orbitals, by occupation) |
 | `s.resolve_orbital(spec)` | Index from `23`, `'homo'`, `'homo-1'`, `'lumo+2'`, … |
+| `s.orbital_composition(index=None)` | `OrbitalComposition(index, summary, by_atom, by_l, atom_l, atom_labels, l_labels, norm)` for one orbital (`index` or `'homo'`, …) or all `s.orbitals` (`index=None`) |
+| `s.filter_orbitals(spec, min_weight=0.20)` | Subset of `s.orbitals` matching a Löwdin atomic/*l*-shell query (e.g. `'Ni d >= 30%'`, `'C1-C4 p'`, `'O'`, `'Bi p + O p >= 60%'`, `'Ni d >= 20%; O p <= 25%'`) |
 | `s.density_kinds()` | Density kinds available for the current orbital set |
 | `s.shift_cell(a, b, c)` / `s.cell_shift` | Shift a periodic grid cell along `(a, b, c)` in fractional units (snapped to grid planes) and read the applied shift |
 
@@ -71,6 +73,11 @@ print(s.roots('Difference'))
 s.select('Transition', (1, 2), spin='hole')
 for o in s.orbitals:
   print(o.index, o.sym, o.occupation)
+
+ni = pg.load('samples/NiCO4.scf.h5')
+print(ni.orbital_composition('homo').summary)
+for o in ni.filter_orbitals('Ni d >= 50%'):
+  print(o.index, o.energy, ni.orbital_composition(o.index).by_l)
 ```
 
 ## Grids
@@ -185,7 +192,7 @@ settings (or the defaults). Its attributes can be changed before rendering:
   `representation` (0 points, 1 wireframe, 2 surface), `size`.
 - Scene: `background_colors` (by orbital type), `background_by_type`, `lights`
   (list of `(position, intensity)`), `molecule`, `names`, `opacity`, `nodes`,
-  `box`, `antialias`, `orthographic`.
+  `box`, `lowdin`, `antialias`, `orthographic`.
 
 ```python
 app = pg.get_appearance(use_settings=False)

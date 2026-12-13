@@ -223,3 +223,57 @@ def test_wayland_wslg_and_opengl_guard(tmp_path, monkeypatch):
       assert 'OpenGL 3.2+' in res.stderr
       assert 'libstdcxx-ng' in res.stderr
       assert 'WSL' in res.stderr
+
+
+def test_filter_and_composition_cli(tmp_path, capsys):
+  import pytest
+  import pegamoid.api as pg
+
+  # Verify --help formats cleanly (including %% in --filter help text)
+  with pytest.raises(SystemExit) as exc:
+    run(['--help'])
+  assert exc.value.code == 0
+  assert '--filter' in capsys.readouterr().out
+
+  h5 = sample('NiCO4.scf.h5')
+  s_ref = pg.load(h5, use_settings=False)
+  exp_d50 = [o.index for o in s_ref.filter_orbitals('Ni d >= 50%')]
+  assert len(exp_d50) >= 2
+
+  # --list shows Löwdin column and summaries; --list --filter restricts output
+  assert run(['--list', '--defaults', '-q', h5]) == 0
+  out_all = capsys.readouterr().out
+  assert u'Löwdin' in out_all and 'NI d' in out_all
+
+  assert run(['--list', '--filter', 'Ni d >= 50%', '--defaults', '-q', h5]) == 0
+  out_flt = capsys.readouterr().out
+  assert "Orbitals matching 'Ni d >= 50%' ({0} of {1}):".format(len(exp_d50), len(s_ref.orbitals)) in out_flt
+
+  # Batch --filter without --orbital exports all matching orbitals
+  out_dir1 = tmp_path / 'batch_all'
+  out_dir1.mkdir()
+  assert run([
+    '--filter', 'Ni d >= 50%', '--points', '10',
+    '--cube', str(out_dir1 / 'mo_{orbital}.cube'), '--defaults', '-q', h5,
+  ]) == 0
+  got_files1 = sorted(os.listdir(str(out_dir1)))
+  assert got_files1 == sorted('mo_{0}.cube'.format(i) for i in exp_d50)
+
+  # Combining --orbital range with --filter intersects both selections
+  sub_hi = exp_d50[0]
+  out_dir2 = tmp_path / 'batch_sub'
+  out_dir2.mkdir()
+  assert run([
+    '--orbital', '1-{0}'.format(sub_hi), '--filter', 'Ni d >= 50%', '--points', '10',
+    '--cube', str(out_dir2 / 'mo_{orbital}.cube'), '--defaults', '-q', h5,
+  ]) == 0
+  assert sorted(os.listdir(str(out_dir2))) == ['mo_{0}.cube'.format(sub_hi)]
+
+  # Clean errors on 0 matches, density + --filter, and grid files + --filter
+  fn_err = str(tmp_path / 'err.cube')
+  assert run(['--filter', 'Ni f >= 99%', '--cube', fn_err, '--defaults', '-q', h5]) == 1
+  assert 'No orbitals matched' in capsys.readouterr().err
+  assert run(['--orbital', 'density', '--filter', 'Ni d', '--cube', fn_err, '--defaults', '-q', h5]) == 1
+  assert 'not densities' in capsys.readouterr().err
+  assert run(['--filter', 'O p', '--list', '--defaults', '-q', sample('CHGCAR.urea')]) == 1
+  assert 'grid file' in capsys.readouterr().err

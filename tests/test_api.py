@@ -755,3 +755,108 @@ def test_camera_parse_format_and_render(tmp_path, can_render):
 
   with pytest.raises(pg.PegamoidError):
     v.render_png(str(fn_z), camera='pos=0,0,0:focal=0,0,0', use_settings=False)
+
+
+def test_orbital_composition_and_filter():
+  # 1) Partition of unity across real symmetry-adapted, C1, UHF, NTO, and complex SO orbitals
+  cases = [
+    ('NiCO4.scf.h5', 'State', 0, None),
+    ('CF3I.fchk', 'State', 0, None),
+    ('4-cyano-tempo.fchk', 'State', 0, 'alpha'),
+    ('4-cyano-tempo.fchk', 'State', 0, 'beta'),
+    ('formaldehyde.rassi.h5', 'Transition', (1, 2), 'hole'),
+    ('formaldehyde.rassi.h5', 'Transition', (1, 2), 'particle'),
+    ('BiO.rassi.h5', 'State (SO)', 1, None),
+  ]
+  for fn, set_name, root, spin in cases:
+    s = pg.load(sample(fn), use_settings=False)
+    s.select(set_name, root, spin=spin)
+    comps = s.orbital_composition()
+    assert len(comps) == len(s.orbitals) > 0
+    for c in comps:
+      assert c.atom_l.shape == (len(c.atom_labels), len(c.l_labels))
+      assert np.all(c.atom_l >= -1e-15)
+      assert abs(float(np.sum(c.atom_l)) - 1.0) < 1e-12
+      assert abs(sum(c.by_atom.values()) - 1.0) < 1e-12
+      assert abs(sum(c.by_l.values()) - 1.0) < 1e-12
+      assert np.allclose(np.sum(c.atom_l, axis=1), [c.by_atom[a] for a in c.atom_labels], atol=1e-14)
+      assert np.allclose(np.sum(c.atom_l, axis=0), [c.by_l[l] for l in c.l_labels], atol=1e-14)
+      assert bool(c.summary)
+
+  # Direct full-AO S_desym^(1/2) reference check on complex spin-orbit MO (#46 of BiO.rassi.h5)
+  s_bio = pg.load(sample('BiO.rassi.h5'), use_settings=False)
+  s_bio.select('State (SO)', 1)
+  c46 = s_bio.orbital_composition(46)
+  orb_bio = s_bio.data
+  _, S_desym = orb_bio._get_overlap_matrices()
+  w_s, v_s = np.linalg.eigh(0.5 * (S_desym + S_desym.T))
+  thr = 1e-10 * float(np.max(w_s))
+  S_half_ref = np.dot(v_s * np.where(w_s > thr, np.sqrt(np.maximum(w_s, 0.0)), 0.0)[np.newaxis, :], v_s.T)
+  f_vec = orb_bio.fact if (orb_bio.fact is not None) else np.ones(len(orb_bio.bf_meta))
+  q46 = np.dot(S_half_ref, np.asarray(orb_bio.MO[45]['coeff'], dtype=np.complex128) / f_vec)
+  w_bf = (np.abs(q46) ** 2) / float(np.sum(np.abs(q46) ** 2))
+  ref_al = np.zeros_like(c46.atom_l)
+  for mu, (c_1, _, l_val, _, _, _) in enumerate(orb_bio.bf_meta):
+    ref_al[c_1 - 1, l_val] += w_bf[mu]
+  assert np.allclose(c46.atom_l, ref_al, atol=1e-12)
+
+  # 2) Atom-centered Löwdin AOs each have 100% weight on a single (atom, l-shell) bucket
+  s_ni = pg.load(sample('NiCO4.scf.h5'), use_settings=False)
+  s_ni.select(u'Löwdin AO', 'atom')
+  for c_ao in s_ni.orbital_composition():
+    assert float(np.max(c_ao.atom_l)) > 1.0 - 1e-12
+    assert abs(float(np.sum(c_ao.atom_l)) - 1.0) < 1e-12
+
+  # 3) Filter syntax, additive '+' clauses, AND ';'/',', and element vs l-shell case disambiguation
+  s_ni.select('State', 0)
+  homo_c = s_ni.orbital_composition('homo')
+  assert homo_c.index == s_ni.homo()
+  v_homo = s_ni.orbital('homo', s_ni.grid(points=10))
+  assert u'Löwdin:' not in v_homo.description
+
+  all_ni = {c.index: c for c in s_ni.orbital_composition()}
+  ni_idx = all_ni[1].atom_labels.index('NI')
+  d_idx = all_ni[1].l_labels.index('d')
+  p_idx = all_ni[1].l_labels.index('p')
+  co_atoms = [i for i, a in enumerate(all_ni[1].atom_labels) if a.startswith(('C', 'O'))]
+  o_atoms = [i for i, a in enumerate(all_ni[1].atom_labels) if a.startswith('O')]
+
+  exp_d50 = [o.index for o in s_ni.orbitals if (all_ni[o.index].atom_l[ni_idx, d_idx] >= 0.50 - 1e-12)]
+  assert len(exp_d50) > 0
+  assert [o.index for o in s_ni.filter_orbitals('Ni d >= 50%')] == exp_d50
+  assert [o.index for o in s_ni.filter_orbitals('Ni d', min_weight=0.50)] == exp_d50
+  assert [o.index for o in s_ni.filter_orbitals('NI(d)', min_weight=50)] == exp_d50
+
+  exp_co_p = [
+    o.index for o in s_ni.orbitals
+    if (sum(all_ni[o.index].atom_l[a_i, p_idx] for a_i in co_atoms) >= 0.65 - 1e-12)
+  ]
+  assert len(exp_co_p) > 0
+  assert [o.index for o in s_ni.filter_orbitals('C p + O p >= 65%')] == exp_co_p
+
+  exp_and = [
+    o.index for o in s_ni.orbitals
+    if (all_ni[o.index].atom_l[ni_idx, d_idx] >= 0.20 - 1e-12)
+    and (sum(all_ni[o.index].atom_l[a_i, p_idx] for a_i in o_atoms) <= 0.25 + 1e-12)
+  ]
+  assert len(exp_and) > 0
+  assert [o.index for o in s_ni.filter_orbitals('Ni d >= 20%; O p <= 25%')] == exp_and
+  assert [o.index for o in s_ni.filter_orbitals('Ni d >= 20%, O p <= 25%')] == exp_and
+
+  # Case-aware disambiguation: uppercase 'F' (Fluorine) vs lowercase 'f' (l=3 shell)
+  s_cf3i = pg.load(sample('CF3I.fchk'), use_settings=False)
+  f_elem = s_cf3i.filter_orbitals('F >= 50%')
+  f_shell = s_cf3i.filter_orbitals('f >= 50%')
+  fp_both = s_cf3i.filter_orbitals('F p >= 50%')
+  assert len(f_elem) >= len(fp_both) > 0
+  assert len(f_shell) == 0
+
+  # Error handling on grid files and invalid filter expressions
+  s_grid = pg.load(sample('CHGCAR.urea'), use_settings=False)
+  with pytest.raises(pg.PegamoidError):
+    s_grid.orbital_composition()
+  with pytest.raises(pg.PegamoidError):
+    s_grid.filter_orbitals('O p')
+  for bad_spec in ('Ni zzz', 'Ni d >= 150%', '>= 20%', 'Ni d +', 'Xe d'):
+    with pytest.raises(pg.PegamoidError):
+      s_ni.filter_orbitals(bad_spec)

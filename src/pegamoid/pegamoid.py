@@ -20,7 +20,7 @@ import numpy as np
 
 from pegamoid import __appname__, __author__, __copyright__, __version__
 from pegamoid.importqt import (
-  Qt, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap,
+  Qt, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap, QColor, QPalette,
   QApplication, QMainWindow, QDialog, QDockWidget, QAction, QShortcut, QWhatsThis,
   QLabel, QPushButton, QCheckBox, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QStyle,
   QtVersion, uic, exec_qt, qt_to_qsize,
@@ -297,6 +297,7 @@ class MainWindow(QMainWindow):
     self._saved_mo_notes = None
     self._ao_notes_cache = {}
     self._saved_sorted_checked = None
+    self._show_lowdin = False
     self._grid_esp_sources = {}
     self._grid_dens_map = {}
     self._grid_esp_vtk_cache = {}
@@ -359,6 +360,14 @@ class MainWindow(QMainWindow):
     self.type_setEnabled(False)
     self.espMapGroup.setEnabled(False)
     self.condGroup.setEnabled(False)
+    self._comp_filter_text = ''
+    self._comp_filter_min_pct = 20
+    self._comp_filter_error = None
+    self._show_lowdin = False
+    self.lowdinBox.setChecked(False)
+    self.listDock.lowdinBox.setChecked(False)
+    self.filterGroup.setEnabled(False)
+    self.filterGroup.hide()
     self._refresh_color_source_combo(select_mode='none')
     self._set_active_esp_range(-0.05, 0.05, update_boxes=True, rebuild_lut=False)
     self.surfaceBox.setChecked(True)
@@ -402,6 +411,9 @@ class MainWindow(QMainWindow):
     self.boxSizeBox.setButton('⇔')
     self.boxSizeBox.button.setToolTip('Fit the box size to the molecule')
     self.boxSizeBox.button.setWhatsThis('Set an automatic box size to fit the molecule, considering the current transformation and some extra spacing.')
+
+    self.filterBox.setButton(u'×')
+    self.filterBox.button.setToolTip('Clear orbital composition filter')
 
     try:
       self.espSourceButton.view().setTextElideMode(Qt.ElideRight)
@@ -557,6 +569,10 @@ class MainWindow(QMainWindow):
     self.orbitalButton.currentIndexChanged.connect(self.orbitalButton_changed)
     self.spinButton.currentIndexChanged.connect(self.spinButton_changed)
     self.sortedBox.stateChanged.connect(self.populate_orbitals)
+    self.lowdinBox.toggled.connect(self.set_show_lowdin)
+    self.filterBox.editingFinished.connect(self.on_comp_filter_edited)
+    self.filterBox.button.clicked.connect(self.clear_comp_filter)
+    self.filterMinSpin.valueChanged.connect(self.on_comp_filter_min_changed)
     self.listButton.clicked.connect(self.show_list)
     self.mosaicButton.clicked.connect(self.show_mosaic)
     self.qtaimButton.clicked.connect(self.show_qtaim)
@@ -2260,6 +2276,14 @@ class MainWindow(QMainWindow):
     else:
       self.densityTypeGroup.setEnabled(False)
       self.densityTypeGroup.hide()
+    self._reset_comp_filter_silent()
+    if enabled and isinstance(new, Orbitals):
+      self.filterGroup.setEnabled(True)
+      self.filterGroup.show()
+    else:
+      self.filterGroup.setEnabled(False)
+      self.filterGroup.hide()
+    self.listDock.update_filter_enabled(bool(enabled and isinstance(new, Orbitals)))
     if (not enabled):
       self._update_ao_ui_state()
       self._update_periodic_ui_state()
@@ -2933,6 +2957,7 @@ class MainWindow(QMainWindow):
     self.settings.setValue('box', self.boxBox.isChecked())
     self.settings.setValue('grid_points', str(self.gridPoints))
     self.settings.setValue('sorted', self.sortedBox.isChecked())
+    self.settings.setValue('lowdin', self.lowdinBox.isChecked())
     self.settings.setValue('numerical_laplacian', self.num_laplacian)
     self.settings.beginGroup('Texture')
     self.settings.setValue('ambient', self.textureDock.ambient)
@@ -3027,6 +3052,7 @@ class MainWindow(QMainWindow):
     self.gridPointsBox.setText(qt_to_py(self.settings.value('grid_points', '30'), str))
     self.gridPointsBox.editingFinished.emit()
     self.sortedBox.setChecked(qt_to_bool(self.settings.value('sorted', 'false')))
+    self.set_show_lowdin(qt_to_bool(self.settings.value('lowdin', 'false')))
     self.num_laplacian = bool(os.environ.get('PEGAMOID_NUMERICAL_LAPLACIAN', '')) or qt_to_bool(self.settings.value('numerical_laplacian', 'false'))
     self.settings.beginGroup('Texture')
     self.textureDock.ambient = qt_to_py(self.settings.value('ambient', '0.0'), float)
@@ -3484,10 +3510,26 @@ class MainWindow(QMainWindow):
       orbidx = {} if is_sorted else None
       irrep_sel = self.irrep
       all_irrep = (irrep_sel == 'All')
+      comp_mask = None
+      filter_txt = str(getattr(self, '_comp_filter_text', '') or '').strip()
+      if ((not self.isGrid) and (self.orbitals is not None) and bool(filter_txt)):
+        try:
+          comp_mask, _ = self.orbitals.evaluate_composition_filter(
+            filter_txt, min_weight=float(self._comp_filter_min_pct) / 100.0, mo_list=self.MO,
+          )
+          self._comp_filter_error = None
+        except ValueError as err_f:
+          self._comp_filter_error = str(err_f)
+          comp_mask = np.zeros(len(self.MO), dtype=bool)
+      else:
+        self._comp_filter_error = None
+
       for i, o in enumerate(self.MO):
         if o.get('hide'):
           continue
         if (not all_irrep) and (o['sym'] != irrep_sel):
+          continue
+        if (comp_mask is not None) and (not bool(comp_mask[i])):
           continue
         k = i + 1
         orblist[k] = self.orb_to_list(k, o, sym_num=o.get('_sym_num'))
@@ -3500,6 +3542,9 @@ class MainWindow(QMainWindow):
             orbidx[k] = (-snap(occ), ene_k, sgn_k)
           else:
             orbidx[k] = (-snap(occ), ene_k, sgn_k, o['sym'])
+
+      self._update_comp_filter_feedback(filter_txt, len(orblist), len(self.MO))
+
       if self.isGrid and (self.orbitals is not None):
         srcs = self.orbitals.list_esp_density_sources()
         self._grid_dens_map = {s[0]: s for s in srcs}
@@ -3512,7 +3557,7 @@ class MainWindow(QMainWindow):
             else:
               esp_lbl = 'Electrostatic potential' if (len(srcs) == 1) else 'Electrostatic potential ({0})'.format(s_info[1])
             orblist[key_esp] = esp_lbl
-      if all_irrep:
+      if all_irrep and (comp_mask is None):
         if ((not self.isGrid) and any((o['occup'] != 0.0) for o in self.MO)):
           base_dens, is_so = parse_density_label(self.dens)
           is_it_spin = (base_dens == 'State') and (not is_so) and (not bool(self.orbitals.MO_b)) and any((o['occup'] < -1e-4) for o in self.MO)
@@ -3555,43 +3600,48 @@ class MainWindow(QMainWindow):
       add_item = self.orbitalButton.addItem
       for k in orbsort:
         add_item(orblist[k], k)
-      was_orb = (prev is None) or (prev > 0)
-      if (prev is None):
-        prev = 1
-      new = self.orbitalButton.findData(prev)
-      if ((new < 0) and ('hole' in self.spinlist)):
-        swap_map = {-7: -5, -5: -7, -6: -4, -4: -6}
-        if (prev in swap_map):
-          prev = swap_map[prev]
-          new = self.orbitalButton.findData(prev)
-      if (new < 0) and (prev <= _ESP_ORB_BASE):
-        for cand in (-1, -3, 0, 1):
-          new = self.orbitalButton.findData(cand)
-          if (new >= 0):
-            break
-      if (new < 0):
-        if was_orb:
-          new = self.orbitalButton.findData(1)
-          if (new < 0):
-            for idx_cb in range(self.orbitalButton.count()):
-              d_cb = self.orbitalButton.itemData(idx_cb)
-              try:
-                d_cb = int(d_cb.toPyObject() if hasattr(d_cb, 'toPyObject') else d_cb)
-              except Exception:
-                d_cb = None
-              if (d_cb is not None) and (d_cb > 0):
-                new = idx_cb
-                break
-        else:
-          for cand in (0, -3, -1):
+      if (len(orbsort) == 0):
+        self.orbitalButton.setEnabled(False)
+        new = -1
+      else:
+        self.orbitalButton.setEnabled(True)
+        was_orb = (prev is None) or (prev > 0)
+        if (prev is None):
+          prev = 1
+        new = self.orbitalButton.findData(prev)
+        if ((new < 0) and ('hole' in self.spinlist)):
+          swap_map = {-7: -5, -5: -7, -6: -4, -4: -6}
+          if (prev in swap_map):
+            prev = swap_map[prev]
+            new = self.orbitalButton.findData(prev)
+        if (new < 0) and (prev <= _ESP_ORB_BASE):
+          for cand in (-1, -3, 0, 1):
             new = self.orbitalButton.findData(cand)
             if (new >= 0):
               break
-      if (new < 0):
-        new = 0
-      self.orbitalButton.setCurrentIndex(new)
-      self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
-      self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        if (new < 0):
+          if was_orb:
+            new = self.orbitalButton.findData(1)
+            if (new < 0):
+              for idx_cb in range(self.orbitalButton.count()):
+                d_cb = self.orbitalButton.itemData(idx_cb)
+                try:
+                  d_cb = int(d_cb.toPyObject() if hasattr(d_cb, 'toPyObject') else d_cb)
+                except Exception:
+                  d_cb = None
+                if (d_cb is not None) and (d_cb > 0):
+                  new = idx_cb
+                  break
+          else:
+            for cand in (0, -3, -1):
+              new = self.orbitalButton.findData(cand)
+              if (new >= 0):
+                break
+        if (new < 0):
+          new = 0
+        self.orbitalButton.setCurrentIndex(new)
+        self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
+        self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     finally:
       if was_updates:
         self.orbitalButton.setUpdatesEnabled(True)
@@ -4373,6 +4423,100 @@ class MainWindow(QMainWindow):
   def irrepButton_changed(self, value):
     if (value >= 0):
       self.irrep = self.irrepButton.currentText()
+
+  @property
+  def show_lowdin(self):
+    return bool(self._show_lowdin)
+
+  def set_show_lowdin(self, checked):
+    val = bool(checked)
+    if (val == self._show_lowdin) and (self.lowdinBox.isChecked() == val) and (self.listDock.lowdinBox.isChecked() == val):
+      return
+    self._show_lowdin = val
+    for cb in (self.lowdinBox, self.listDock.lowdinBox):
+      if (cb.isChecked() != val):
+        cb.blockSignals(True)
+        cb.setChecked(val)
+        cb.blockSignals(False)
+    self.listDock.update_comp_visibility()
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.refresh_tile_tooltips()
+    if (self.orbitals is not None) and (self.MO is not None):
+      self.set_panel()
+      self.vtk_update()
+
+  def _set_filter_widget_visual(self, box, has_error, tip_msg):
+    pal = QPalette(box.palette())
+    if has_error:
+      pal.setColor(QPalette.Text, QColor('#b00020'))
+    else:
+      pal.setColor(QPalette.Text, self.style().standardPalette().color(QPalette.Text))
+    box.setPalette(pal)
+    box.setToolTip(tip_msg)
+
+  def _reset_comp_filter_silent(self):
+    self._comp_filter_text = ''
+    self._comp_filter_error = None
+    default_tip = 'Filter orbitals by Löwdin atomic/l-shell composition (e.g. "Ni d", "C1-C4 p", "O >= 30%")'
+    for box in (self.filterBox, self.listDock.filterBox):
+      box.blockSignals(True)
+      box.setText('')
+      box.blockSignals(False)
+      self._set_filter_widget_visual(box, False, default_tip)
+
+  def _update_comp_filter_feedback(self, filter_txt, n_matched, n_total):
+    default_tip = 'Filter orbitals by Löwdin atomic/l-shell composition (e.g. "Ni d", "C1-C4 p", "O >= 30%")'
+    if (not filter_txt):
+      has_err = False
+      tip = default_tip
+    elif (self._comp_filter_error is not None):
+      has_err = True
+      tip = 'Filter error: {0}'.format(self._comp_filter_error)
+    elif (n_matched == 0):
+      has_err = True
+      tip = 'No orbitals match filter "{0}" (0/{1})'.format(filter_txt, n_total)
+    else:
+      has_err = False
+      tip = 'Matched {0} of {1} orbitals'.format(n_matched, n_total)
+    for box in (self.filterBox, self.listDock.filterBox):
+      self._set_filter_widget_visual(box, has_err, tip)
+
+  def set_composition_filter(self, text=None, min_pct=None):
+    new_txt = self._comp_filter_text if (text is None) else str(text).strip()
+    new_pct = self._comp_filter_min_pct if (min_pct is None) else int(min_pct)
+    if (new_txt == self._comp_filter_text) and (new_pct == self._comp_filter_min_pct):
+      return
+    self._comp_filter_text = new_txt
+    self._comp_filter_min_pct = new_pct
+    for box, spn in ((self.filterBox, self.filterMinSpin), (self.listDock.filterBox, self.listDock.filterMinSpin)):
+      if (box.text().strip() != new_txt):
+        box.blockSignals(True)
+        box.setText(new_txt)
+        box.blockSignals(False)
+      if (spn.value() != new_pct):
+        spn.blockSignals(True)
+        spn.setValue(new_pct)
+        spn.blockSignals(False)
+    self.populate_orbitals()
+    self.listDock.apply_filter()
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.apply_main_composition_filter()
+    if (self._comp_filter_error is not None):
+      self.setStatus('Filter error: {0}'.format(self._comp_filter_error), force=True)
+    elif new_txt:
+      matched_cnt = self.orbitalButton.count() if self.orbitalButton.isEnabled() else 0
+      self.setStatus('Filter "{0}": {1} orbital(s) matched.'.format(new_txt, matched_cnt), force=True)
+
+  def on_comp_filter_edited(self):
+    self.set_composition_filter(text=self.filterBox.text())
+
+  def on_comp_filter_min_changed(self, val):
+    self.set_composition_filter(min_pct=int(val))
+
+  def clear_comp_filter(self):
+    if self.filterBox.text() or self._comp_filter_text:
+      self.set_composition_filter(text='')
+      self.setStatus('Ready.', force=True)
 
   def orbitalButton_changed(self, value):
     if (value < 0):
@@ -5302,6 +5446,12 @@ class MainWindow(QMainWindow):
               m = sum(1 for o in self.MO[:self.orbital] if (o['sym'] == orb['sym']))
             sym = ' [{0}, {1}]'.format(orb['sym'], m)
           text += '#{0}{1}   E: {2:.6f}   occ: {3:.4f}   {4}{5}'.format(self.orbital, sym, orb['ene'], orb['occup'], tp, cells_sfx)
+        if (self.show_lowdin and (not self.isGrid) and (not self.is_ao_view())):
+          comp_info = self.orbitals.compute_mo_compositions(mo_list=self.MO)
+          if (0 <= self.orbital - 1 < len(comp_info['summaries'])):
+            comp_sum = comp_info['summaries'][self.orbital - 1]
+            if comp_sum:
+              text += u'\nLöwdin: {0}'.format(comp_sum)
     # Update the counts
     irrep = [i for i in self.orbitals.irrep if (i != 'z')]
     nsym = len(irrep)

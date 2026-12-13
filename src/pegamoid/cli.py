@@ -69,6 +69,10 @@ def build_parser():
   sel.add_argument('--atoms', metavar='ATOMS', default=None,
                    help='reference atoms for conditional-hole / conditional-particle densities, '
                         'e.g. "1-4,7", "C1,O2" or "C"')
+  sel.add_argument('--filter', metavar='SPEC', default=None,
+                   help='filter orbitals by Löwdin atomic/l-shell composition, '
+                        'e.g. "Ni d >= 30%%", "C1-C4 p", "O", "Bi p + O p >= 60%%" '
+                        '(default threshold when omitted: 20%%)')
   sel.add_argument('--component', choices=('auto', 'abs', 're', 'im'), default='auto',
                    help='part of complex volumes to write/draw (default: auto)')
   sel.add_argument('--pair', choices=('auto', 'never'), default='auto',
@@ -172,8 +176,11 @@ def _fmt_name(template, session, item, vol, multi):
   return name
 
 
-def print_listing(session, out=None):
+def print_listing(session, out=None, filter_spec=None):
   out = sys.stdout if (out is None) else out
+  has_filter = (filter_spec is not None) and bool(str(filter_spec).strip())
+  if session.is_grid and has_filter:
+    session.filter_orbitals(filter_spec)
   print('Source: {0}'.format(session.source), file=out)
   if session.is_grid:
     print('Grid: {0} points{1}'.format('x'.join(str(n) for n in session.data.ngrid),
@@ -182,6 +189,9 @@ def print_listing(session, out=None):
     for o in session.orbitals:
       print('  {0:4d}  {1}'.format(o.index, o.label), file=out)
     return
+  shown_orbs = session.filter_orbitals(filter_spec) if has_filter else session.orbitals
+  comp = session.data.compute_mo_compositions(mo_list=session._mo)
+  summaries = comp['summaries']
   print('Sets:', file=out)
   for d in session.sets:
     print('  {0}'.format(d), file=out)
@@ -195,17 +205,23 @@ def print_listing(session, out=None):
   kinds = session.density_kinds()
   if kinds:
     print('Density kinds: {0}'.format(', '.join(kinds)), file=out)
-  print('Orbitals ({0}):'.format(len(session.orbitals)), file=out)
-  print('  {0:>4}  {1:>5}  {2:>14}  {3:>10}  {4:4}  {5}'.format('#', 'sym', 'energy', 'occup', 'type', ''), file=out)
+  if has_filter:
+    print('Orbitals matching {0!r} ({1} of {2}):'.format(
+      str(filter_spec).strip(), len(shown_orbs), len(session.orbitals)), file=out)
+  else:
+    print('Orbitals ({0}):'.format(len(shown_orbs)), file=out)
+  print(u'  {0:>4}  {1:>5}  {2:>14}  {3:>10}  {4:4}  {5}'.format('#', 'sym', 'energy', 'occup', 'type', u'Löwdin'), file=out)
   try:
     homo = session.homo()
   except Exception:
     homo = None
-  for o in session.orbitals:
+  for o in shown_orbs:
     mark = ' <- HOMO' if (o.index == homo) else ''
     cplx = ' (complex)' if o.is_complex else ''
-    print('  {0:4d}  {1:>5}  {2:14.6f}  {3:10.6f}  {4:4}{5}{6}'.format(
-      o.index, '{0}{1}'.format(o.sym, '' if o.sym == 'z' else ''), o.energy, o.occupation, o.type, cplx, mark), file=out)
+    low_str = summaries[o.index - 1] if (0 <= o.index - 1 < len(summaries)) else ''
+    low_s = ('  ' + low_str) if low_str else ''
+    print('  {0:4d}  {1:>5}  {2:14.6f}  {3:10.6f}  {4:4}{5}{6}{7}'.format(
+      o.index, o.sym, o.energy, o.occupation, o.type, low_s, cplx, mark), file=out)
 
 
 _SIGNED_VALUE_OPTS = frozenset(('--camera', '--cell-shift', '--color-range', '--rotate', '--view'))
@@ -248,15 +264,29 @@ def run(argv=None):
     if (args.cell_shift is not None):
       session.shift_cell(args.cell_shift)
     if args.list:
-      print_listing(session)
+      print_listing(session, filter_spec=args.filter)
       if not (args.cube or args.png):
         return 0
+    has_filter = (args.filter is not None) and bool(str(args.filter).strip())
+    if has_filter:
+      matched_infos = session.filter_orbitals(args.filter)
+      if (args.orbital is None):
+        items = [('orbital', o.index) for o in matched_infos]
+      else:
+        raw_items = expand_spec(session, args.orbital)
+        if any((k != 'orbital') for k, _ in raw_items):
+          raise pg.PegamoidError('--filter can only be used with orbital selections, not densities or fields')
+        matched_set = {o.index for o in matched_infos}
+        items = [it for it in raw_items if (it[1] in matched_set)]
+      if (not items):
+        raise pg.PegamoidError('No orbitals matched filter {0!r}'.format(args.filter))
+    else:
+      items = expand_spec(session, args.orbital)
+    if (args.atoms is not None) and (not any((k == 'density') and (w in ('conditional_hole', 'conditional_particle')) for k, w in items)):
+      raise pg.PegamoidError('--atoms can only be used with --orbital conditional-hole or conditional-particle')
     grid = None if session.is_grid else session.grid(points=args.points, box=args.box, clearance=args.clearance, align=args.align)
     if (grid is not None):
       log('Grid: {0} points'.format('x'.join(str(n) for n in grid.shape)))
-    items = expand_spec(session, args.orbital)
-    if (args.atoms is not None) and (not any((k == 'density') and (w in ('conditional_hole', 'conditional_particle')) for k, w in items)):
-      raise pg.PegamoidError('--atoms can only be used with --orbital conditional-hole or conditional-particle')
     multi = (len(items) > 1)
     color = None
     if args.color_by and (args.color_by.lower() == 'esp'):

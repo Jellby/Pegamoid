@@ -327,6 +327,9 @@ class MosaicTile(QFrame):
     self.setStyleSheet('#MosaicTile {{ background-color: {0}; border: none; }}'.format(outer_bg))
     self.tileBody.setStyleSheet('#MosaicTileBody {{ background-color: rgb({0}, {1}, {2}); border: {3}; }}'.format(rgb[0], rgb[1], rgb[2], inner_border))
     self.textLabel.setText(label_text)
+    tip_text = self.mosaic.format_tile_tooltip(self.idx, label_text)
+    self.setToolTip(tip_text)
+    self.tileBody.setToolTip(tip_text)
     self.liveButton.is_active = self.is_live
     self.liveButton.update()
     if (self.is_live):
@@ -946,6 +949,26 @@ class OrbitalSelectionDialog(QDialog):
     self.bgroup.setId(self.rbAll, 5)
     self.option_map[5] = ('all', self.all_idx)
 
+    main_win = mosaic.parent()
+    self.has_comp = (main_win is not None) and (not main_win.isGrid) and (main_win.orbitals is not None)
+    self.comp_id = -1
+    if self.has_comp:
+      self.comp_id = 6
+      self.bgroup.setId(self.rbComp, self.comp_id)
+      self.compBox.setButton(u'×')
+      self.compBox.button.setToolTip('Clear composition query')
+      init_ftxt = str(getattr(main_win, '_comp_filter_text', '') or '').strip()
+      init_fpct = int(getattr(main_win, '_comp_filter_min_pct', 20))
+      self.compBox.setText(init_ftxt)
+      self.compMinSpin.setValue(init_fpct)
+      self.compBox.button.clicked.connect(lambda: self.compBox.setText(''))
+      if init_ftxt:
+        default_btn = self.rbComp
+    else:
+      self.bgroup.removeButton(self.rbComp)
+      self.rbComp.hide()
+      self.compWidget.hide()
+
     if (not allow_cancel):
       self.bbox.setStandardButtons(QDialogButtonBox.Ok)
     self.ok_btn = self.bbox.button(QDialogButtonBox.Ok)
@@ -959,11 +982,22 @@ class OrbitalSelectionDialog(QDialog):
     if (not self.all_zero_ene):
       self.minBox.textChanged.connect(lambda _: self.update_range_ui())
       self.maxBox.textChanged.connect(lambda _: self.update_range_ui())
+    if self.has_comp:
+      self.compBox.textChanged.connect(lambda _: self.update_range_ui())
+      self.compMinSpin.valueChanged.connect(lambda _: self.update_range_ui())
     self.update_range_ui()
 
     self.bbox.accepted.connect(self.accept)
     if (allow_cancel):
       self.bbox.rejected.connect(self.reject)
+
+  def get_comp_indices(self):
+    if (not self.has_comp):
+      return None
+    qtxt = str(self.compBox.text() or '').strip()
+    if (not qtxt):
+      return None
+    return self.mosaic.get_comp_filtered_indices(qtxt, int(self.compMinSpin.value()), self.all_idx)
 
   def get_range_indices(self):
     if self.all_zero_ene:
@@ -979,17 +1013,39 @@ class OrbitalSelectionDialog(QDialog):
             if (np.isfinite(self.mo_list[i - 1].get('ene', np.nan)) and (emin <= self.mo_list[i - 1]['ene'] <= emax))]
 
   def update_range_ui(self):
-    if self.all_zero_ene:
-      self.ok_btn.setEnabled(True)
-      return
-    r_idx = self.get_range_indices()
-    cnt = len(r_idx) if (r_idx is not None) else 0
-    self.rbRange.setText('Display orbitals in energy range ({0} orbitals):'.format(cnt))
-    is_range = (self.bgroup.checkedId() == self.range_id)
-    self.minBox.setEnabled(is_range)
-    self.maxBox.setEnabled(is_range)
-    if (is_range):
-      self.ok_btn.setEnabled((r_idx is not None) and (cnt > 0))
+    cid = self.bgroup.checkedId()
+    r_idx = None
+    cnt_r = 0
+    if (not self.all_zero_ene):
+      r_idx = self.get_range_indices()
+      cnt_r = len(r_idx) if (r_idx is not None) else 0
+      self.rbRange.setText('Display orbitals in energy range ({0} orbitals):'.format(cnt_r))
+      is_range = (cid == self.range_id)
+      self.minBox.setEnabled(is_range)
+      self.maxBox.setEnabled(is_range)
+    else:
+      is_range = False
+
+    c_idx = None
+    cnt_c = 0
+    if self.has_comp:
+      is_comp = (cid == self.comp_id)
+      self.compBox.setEnabled(is_comp)
+      self.compMinSpin.setEnabled(is_comp)
+      c_idx = self.get_comp_indices()
+      cnt_c = len(c_idx) if (c_idx is not None) else 0
+      qtxt = str(self.compBox.text() or '').strip()
+      if qtxt:
+        self.rbComp.setText(u'Display orbitals matching Löwdin composition ({0} orbitals):'.format(cnt_c))
+      else:
+        self.rbComp.setText(u'Display orbitals matching Löwdin composition:')
+    else:
+      is_comp = False
+
+    if is_range:
+      self.ok_btn.setEnabled((r_idx is not None) and (cnt_r > 0))
+    elif is_comp:
+      self.ok_btn.setEnabled((c_idx is not None) and (cnt_c > 0))
     else:
       self.ok_btn.setEnabled(True)
 
@@ -1026,6 +1082,8 @@ class OrbitalSelectionDialog(QDialog):
     cid = self.bgroup.checkedId()
     if ((self.range_id >= 0) and (cid == self.range_id)):
       return set(self.get_range_indices() or [])
+    if ((self.comp_id >= 0) and (cid == self.comp_id)):
+      return set(self.get_comp_indices() or [])
     return set(self.option_map.get(cid, ('all', self.all_idx))[1])
 
 
@@ -1626,12 +1684,80 @@ class MosaicWindow(QDialog):
     self.selected_n_orbitals = int(dialog.nSpin.value())
     chosen = dialog.chosen_indices()
     return set(all_idx) - chosen
+  def get_comp_filtered_indices(self, spec, min_pct=20, all_idx=None):
+    main = self.parent()
+    if (main is None) or main.isGrid or (main.orbitals is None):
+      return None
+    qtxt = str(spec or '').strip()
+    if (not qtxt):
+      return None
+    if (all_idx is None):
+      all_idx = self.get_eligible_indices()
+    min_w = float(min_pct) / 100.0
+    try:
+      if self.is_transition():
+        mb, _ = main.orbitals.evaluate_composition_filter(qtxt, min_weight=min_w, mo_list=main.orbitals.MO_b)
+        ma, _ = main.orbitals.evaluate_composition_filter(qtxt, min_weight=min_w, mo_list=main.orbitals.MO_a)
+        return [
+          i for i in all_idx
+          if ((i - 1 < len(mb) and bool(mb[i - 1])) or (i - 1 < len(ma) and bool(ma[i - 1])))
+        ]
+      mo_list = self.get_primary_mo_list()
+      if (mo_list is None):
+        return None
+      mm, _ = main.orbitals.evaluate_composition_filter(qtxt, min_weight=min_w, mo_list=mo_list)
+      return [i for i in all_idx if ((i - 1 < len(mm)) and bool(mm[i - 1]))]
+    except ValueError:
+      return None
+
+  def apply_main_composition_filter(self):
+    main = self.parent()
+    if (main is None) or main.isGrid or (main.orbitals is None) or (not self.tiles):
+      return
+    ftxt = str(getattr(main, '_comp_filter_text', '') or '').strip()
+    fpct = int(getattr(main, '_comp_filter_min_pct', 20))
+    all_idx = self.get_eligible_indices()
+    if (not ftxt):
+      if (len(all_idx) <= self.max_initial_orbitals):
+        self.hidden_orbs = set()
+      else:
+        return
+    else:
+      matched = self.get_comp_filtered_indices(ftxt, fpct, all_idx)
+      chosen = set(matched) if (matched is not None) else set()
+      self.hidden_orbs = set(all_idx) - chosen
+    self._auto_generate = True
+    for idx in self.hidden_orbs:
+      self.selected_orbs.discard(idx)
+      if (idx in self.tiles):
+        self.tiles[idx].set_selected(False)
+        if self.tiles[idx].is_live:
+          self.tiles[idx].liveButton.setChecked(False)
+    if self.isVisible():
+      self.update_selected_actions()
+      self.update_add_combo()
+      self.update_layout(force=True)
+      main.qApp.processEvents()
+      missing = [
+        idx for idx in self.get_display_indices()
+        if ((idx not in self.hidden_orbs) and (not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static()))
+      ]
+      if missing:
+        self.generate_snapshots(missing)
+
   def prepare_to_open(self):
     main = self.parent()
     mo_list = self.get_primary_mo_list()
     if ((main.orbitals is None) or (mo_list is None)):
       return True
     all_idx = self.get_eligible_indices()
+    ftxt = str(getattr(main, '_comp_filter_text', '') or '').strip() if (not main.isGrid) else ''
+    if ftxt:
+      matched = self.get_comp_filtered_indices(ftxt, int(getattr(main, '_comp_filter_min_pct', 20)), all_idx)
+      if (matched is not None) and (0 < len(matched) <= self.max_initial_orbitals):
+        self._prompted_mo_id = id(mo_list)
+        self._pending_hidden_orbs = set(all_idx) - set(matched)
+        return True
     prompt_key = id(mo_list)
     if ((len(all_idx) > self.max_initial_orbitals) and (self._prompted_mo_id != prompt_key)):
       hidden = self.prompt_orbital_selection(allow_cancel=True)
@@ -2000,6 +2126,37 @@ class MosaicWindow(QDialog):
       else:
         main.setStatus('Ready.', force=True)
       self._computing = False
+
+  def refresh_tile_tooltips(self):
+    for idx, tile in self.tiles.items():
+      tip_text = self.format_tile_tooltip(idx, tile.textLabel.text())
+      tile.setToolTip(tip_text)
+      tile.tileBody.setToolTip(tip_text)
+
+  def format_tile_tooltip(self, idx, label_text=''):
+    main = self.parent()
+    hdr = str(label_text or self.format_label(idx)).strip()
+    if (main is None) or main.isGrid or (main.orbitals is None) or (not bool(getattr(main, 'show_lowdin', False))):
+      return hdr
+    if self.is_transition():
+      if (idx < 1) or (idx > len(main.orbitals.MO_b)) or (idx > len(main.orbitals.MO_a)):
+        return hdr
+      cb = main.orbitals.compute_mo_compositions(mo_list=main.orbitals.MO_b)
+      ca = main.orbitals.compute_mo_compositions(mo_list=main.orbitals.MO_a)
+      th = cb['tooltips'][idx - 1] if (idx - 1 < len(cb['tooltips'])) else ''
+      tp = ca['tooltips'][idx - 1] if (idx - 1 < len(ca['tooltips'])) else ''
+      parts = [hdr]
+      if th:
+        parts.append('Hole — ' + th)
+      if tp:
+        parts.append('Particle — ' + tp)
+      return '\n'.join(parts)
+    mo_list = self.get_primary_mo_list()
+    if (mo_list is None) or (idx < 1) or (idx > len(mo_list)):
+      return hdr
+    comp = main.orbitals.compute_mo_compositions(mo_list=mo_list)
+    tip = comp['tooltips'][idx - 1] if (idx - 1 < len(comp['tooltips'])) else ''
+    return '{0}\n{1}'.format(hdr, tip) if tip else hdr
 
   def format_label(self, idx, orb=None):
     main = self.parent()
@@ -2588,9 +2745,14 @@ class MosaicWindow(QDialog):
 
       all_idx = self.get_eligible_indices()
       prompt_key = id(mo_list)
+      ftxt_main = str(getattr(main, '_comp_filter_text', '') or '').strip() if (not main.isGrid) else ''
       if (self._pending_hidden_orbs is not None):
         initial_hidden = set(self._pending_hidden_orbs)
         self._pending_hidden_orbs = None
+      elif ftxt_main:
+        matched = self.get_comp_filtered_indices(ftxt_main, int(getattr(main, '_comp_filter_min_pct', 20)), all_idx)
+        initial_hidden = (set(all_idx) - set(matched)) if (matched is not None) else set(all_idx)
+        self._prompted_mo_id = prompt_key
       elif ((len(all_idx) > self.max_initial_orbitals) and (self._prompted_mo_id != prompt_key)):
         hidden = self.prompt_orbital_selection(allow_cancel=False)
         initial_hidden = set(hidden) if (hidden is not None) else set()

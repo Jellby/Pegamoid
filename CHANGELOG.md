@@ -1,6 +1,8 @@
 **3.0.0** (xxxx-xx-xx)
 * Reorganized as a modular Python 3 package (`pyproject.toml`, separate modules and `.ui` files), with file format readers/writers decoupled into `pegamoid.fileio`
 * Executable command `pegamoid` in addition to `pegamoid.py`
+* Command-line export of cube files and PNG images without the GUI (`--cube`, `--png`, `--list`)
+* Qt-free Python API (`pegamoid.api`) for loading files, computing orbitals, densities, etc. from scripts
 * Improved compatibility with PyQt6, PySide6, PySide2, and NumPy 2
 
 New features:
@@ -11,6 +13,7 @@ New features:
 * Complex-valued orbitals and spin-orbit wavefunctions: constant-magnitude (|ϕ|) isosurfaces colored continuously by phase, paired real/imaginary file loading (Molden, InpOrb on `.h5`, Cube/Grid), complex TREXIO, spin-orbit state/difference/transition natural orbitals from OpenMolcas `rassi.h5`, and gauge-invariant Current-ELF
 * Conditional hole and particle densities (Löwdin partitioning) for transition and WFA NTO sets, with interactive 3D atom selection/highlighting
 * Non-linear Head-Gordon unpaired-electron ("radicalloid") density for open-shell, diradicaloid, multireference, and spin-orbit state densities
+* Per-orbital Löwdin atomic and l-shell composition breakdown and query filtering
 * View basis functions (AO) and Löwdin-orthonormalized basis functions (Löwdin AO), both symmetry-adapted and atom-centered
 * Orbital mosaic window for quick overview
 * Multithreaded CPU (NumPy / Numba) and GPU (CuPy / PyTorch) orbital and density evaluation
@@ -18,8 +21,6 @@ New features:
 * Axis orientation widget (Shift+X to toggle)
 * Copy and paste camera views via clipboard, `--camera` CLI option, and `camera` argument in `render_png`
 * Specify image size when saving as PNG
-* Command-line export of cube files and PNG images without the GUI (`--cube`, `--png`, `--list`)
-* Qt-free Python API (`pegamoid.api`) for loading files, computing orbitals, densities, ESP, Laplacian, ELF, LOL and QTAIM data, and writing cube files and PNG images from scripts
 
 Bug fixes:
 * Detect Wayland/WSLg via `WAYLAND_DISPLAY` and exit cleanly with diagnostic hints instead of crashing when VTK cannot initialize an OpenGL 3.2+ context

@@ -31,22 +31,171 @@ class ListDock(QDockWidget):
     self.modified = False
     self._list_dirty = False
     self.orbLabels = []
+    self.orbCompLabels = []
     self.orbCheckBoxes = []
     self.orbNotes = []
+    self._row_mo_refs = []
+    self._row_tips = []
+    self._comp_populated = False
+
+    self.headComp.setVisible(False)
+    self.lowdinBox.toggled.connect(self._on_lowdin_toggled)
+    self.filterBox.setButton(u'×')
+    self.filterBox.button.setToolTip('Clear orbital composition filter')
+    self.filterBox.editingFinished.connect(self._on_filter_edited)
+    self.filterBox.button.clicked.connect(self._on_filter_cleared)
+    self.filterMinSpin.valueChanged.connect(self._on_filter_min_changed)
 
     self.allButton.clicked.connect(self.select_all)
     self.activeButton.clicked.connect(self.select_active)
+    self.filteredButton.clicked.connect(self.select_filtered)
     self.noneButton.clicked.connect(self.select_none)
+
+  def _on_lowdin_toggled(self, checked):
+    p = self.parent()
+    if (p is not None) and hasattr(p, 'set_show_lowdin'):
+      p.set_show_lowdin(bool(checked))
+
+  def _on_filter_edited(self):
+    p = self.parent()
+    if (p is not None) and hasattr(p, 'set_composition_filter'):
+      p.set_composition_filter(text=self.filterBox.text())
+
+  def _on_filter_cleared(self):
+    p = self.parent()
+    if (p is not None) and hasattr(p, 'clear_comp_filter'):
+      p.clear_comp_filter()
+
+  def _on_filter_min_changed(self, val):
+    p = self.parent()
+    if (p is not None) and hasattr(p, 'set_composition_filter'):
+      p.set_composition_filter(min_pct=int(val))
+
+  def update_filter_enabled(self, enabled):
+    p = self.parent()
+    show_low = bool(enabled) and (p is not None) and bool(getattr(p, 'show_lowdin', False))
+    self.filterRow.setEnabled(bool(enabled))
+    self.filterRow.setVisible(bool(enabled))
+    self.headComp.setVisible(show_low)
+    if (not enabled):
+      self.filteredButton.setEnabled(False)
 
   def _clear_list_widgets(self):
     self.grid.removeWidget(self.spacer)
-    for w in self.orbLabels + self.orbCheckBoxes + self.orbNotes:
+    for w in self.orbLabels + self.orbCompLabels + self.orbCheckBoxes + self.orbNotes:
       self.grid.removeWidget(w)
       w.hide()
       w.deleteLater()
     self.orbLabels = []
+    self.orbCompLabels = []
     self.orbCheckBoxes = []
     self.orbNotes = []
+    self._row_mo_refs = []
+    self._row_tips = []
+    self._comp_populated = False
+
+  def _ensure_comp_populated(self):
+    if self._comp_populated or (not self.orbLabels):
+      return
+    p = self.parent()
+    if (p is None) or p.isGrid or (p.orbitals is None):
+      return
+    alphaMO = p.orbitals.MO_a if p.orbitals.MO_b else p.orbitals.MO
+    comp_a = p.orbitals.compute_mo_compositions(mo_list=alphaMO)
+    comp_b = p.orbitals.compute_mo_compositions(mo_list=p.orbitals.MO_b) if p.orbitals.MO_b else None
+    tips = []
+    for i in range(len(self.orbLabels)):
+      sum_txt = ''
+      tip_txt = ''
+      if (i < len(self._row_mo_refs)):
+        ch, idx0 = self._row_mo_refs[i]
+        src_c = comp_b if (ch == 'b') else comp_a
+        if (src_c is not None) and (idx0 < len(src_c['summaries'])):
+          sum_txt = src_c['summaries'][idx0]
+          tip_txt = src_c['tooltips'][idx0]
+      self.orbCompLabels[i].setText(sum_txt)
+      self.orbCompLabels[i].setToolTip(tip_txt)
+      tips.append(tip_txt)
+    self._row_tips = tips
+    self._comp_populated = True
+
+  def update_comp_visibility(self):
+    p = self.parent()
+    show_comp = (p is not None) and (not p.isGrid) and (p.orbitals is not None) and bool(getattr(p, 'show_lowdin', False))
+    self.headComp.setVisible(show_comp)
+    if self._list_dirty or (not self.orbLabels):
+      return
+    if show_comp and (not self._comp_populated):
+      self._ensure_comp_populated()
+    container = self.widget() or self
+    was_en = container.updatesEnabled()
+    if was_en:
+      container.setUpdatesEnabled(False)
+    try:
+      for i in range(len(self.orbLabels)):
+        row_vis = not self.orbLabels[i].isHidden()
+        self.orbCompLabels[i].setVisible(row_vis and show_comp)
+        tip = (self._row_tips[i] if (i < len(self._row_tips)) else '') if show_comp else ''
+        self.orbLabels[i].setToolTip(tip)
+    finally:
+      if was_en:
+        container.setUpdatesEnabled(True)
+
+  def _compute_row_filter_matches(self):
+    p = self.parent()
+    n_rows = len(self._row_mo_refs)
+    if (p is None) or p.isGrid or (p.orbitals is None) or (n_rows == 0):
+      return (None, False)
+    ftxt = str(getattr(p, '_comp_filter_text', '') or '').strip()
+    if (not ftxt):
+      return (None, False)
+    min_w = float(getattr(p, '_comp_filter_min_pct', 20)) / 100.0
+    alphaMO = p.orbitals.MO_a if p.orbitals.MO_b else p.orbitals.MO
+    try:
+      mask_a, _ = p.orbitals.evaluate_composition_filter(ftxt, min_weight=min_w, mo_list=alphaMO)
+      mask_b = p.orbitals.evaluate_composition_filter(ftxt, min_weight=min_w, mo_list=p.orbitals.MO_b)[0] if p.orbitals.MO_b else None
+    except ValueError:
+      return ([False] * n_rows, True)
+    out = []
+    for ch, idx0 in self._row_mo_refs:
+      if (ch == 'b') and (mask_b is not None) and (idx0 < len(mask_b)):
+        out.append(bool(mask_b[idx0]))
+      elif (idx0 < len(mask_a)):
+        out.append(bool(mask_a[idx0]))
+      else:
+        out.append(False)
+    return (out, True)
+
+  def apply_filter(self):
+    p = self.parent()
+    is_ao = (p is not None) and hasattr(p, 'is_ao_view') and p.is_ao_view()
+    disable_dens = (p is None) or p.isGrid or is_ao
+    ftxt = str(getattr(p, '_comp_filter_text', '') or '').strip() if (p is not None) else ''
+    has_err = (getattr(p, '_comp_filter_error', None) is not None) if (p is not None) else False
+    self.filteredButton.setEnabled((not disable_dens) and bool(ftxt) and (not has_err))
+    if self._list_dirty or (not self.orbLabels):
+      return
+    matches, active = self._compute_row_filter_matches()
+    show_comp = (p is not None) and (not p.isGrid) and (p.orbitals is not None) and bool(getattr(p, 'show_lowdin', False))
+    if show_comp and (not self._comp_populated):
+      self._ensure_comp_populated()
+    self.headComp.setVisible(show_comp)
+    container = self.widget() or self
+    was_en = container.updatesEnabled()
+    if was_en:
+      container.setUpdatesEnabled(False)
+    try:
+      for i in range(len(self.orbLabels)):
+        vis = True if (not active) else bool(matches[i])
+        self.orbLabels[i].setVisible(vis)
+        self.orbCompLabels[i].setVisible(vis and show_comp)
+        tip = (self._row_tips[i] if (i < len(self._row_tips)) else '') if show_comp else ''
+        self.orbLabels[i].setToolTip(tip)
+        self.orbCheckBoxes[i].setVisible(vis)
+        self.orbNotes[i].setVisible(vis)
+    finally:
+      if was_en:
+        container.setUpdatesEnabled(True)
 
   def _populate_list_widgets(self):
     self._list_dirty = False
@@ -56,17 +205,44 @@ class ListDock(QDockWidget):
       container.setUpdatesEnabled(False)
     try:
       self._clear_list_widgets()
-      notes = self.parent().notes
+      p = self.parent()
+      notes = p.notes
+      has_comp = (not p.isGrid) and (p.orbitals is not None)
+      self.update_filter_enabled(has_comp)
       if (notes is not None):
-        is_ao = hasattr(self.parent(), 'is_ao_view') and self.parent().is_ao_view()
-        disable_dens = self.parent().isGrid or is_ao
+        is_ao = hasattr(p, 'is_ao_view') and p.is_ao_view()
+        disable_dens = p.isGrid or is_ao
         self.allButton.setEnabled(not disable_dens)
         self.activeButton.setEnabled(not disable_dens)
         self.noneButton.setEnabled(not disable_dens)
+
+        row_refs = []
+        if has_comp:
+          alphaMO = p.orbitals.MO_a if p.orbitals.MO_b else p.orbitals.MO
+          if p.orbitals.MO_b:
+            n_max = max(len(alphaMO), len(p.orbitals.MO_b))
+            for k in range(n_max):
+              if (k < len(alphaMO)):
+                row_refs.append(('a', k))
+              if (k < len(p.orbitals.MO_b)):
+                row_refs.append(('b', k))
+          else:
+            row_refs = [('a', k) for k in range(len(alphaMO))]
+        else:
+          row_refs = [('n', k) for k in range(len(notes))]
+        self._row_mo_refs = row_refs[:len(notes)]
+
+        show_comp = has_comp and bool(getattr(p, 'show_lowdin', False))
         align_center = Qt.AlignCenter
         for i, orb in enumerate(notes):
           l = QLabel(orb['name'])
           self.orbLabels.append(l)
+
+          lc = QLabel('')
+          lc.setStyleSheet('color: #444444; padding-left: 4px; padding-right: 4px;')
+          lc.setVisible(show_comp)
+          self.orbCompLabels.append(lc)
+
           c = QCheckBox()
           c.setChecked(orb['density'] and (not is_ao))
           c.stateChanged.connect(partial(self.density, i))
@@ -83,9 +259,11 @@ class ListDock(QDockWidget):
           self.orbNotes.append(e)
           row = i + 1
           self.grid.addWidget(l, row, 0)
-          self.grid.addWidget(c, row, 1, align_center)
-          self.grid.addWidget(e, row, 2)
+          self.grid.addWidget(lc, row, 1)
+          self.grid.addWidget(c, row, 2, align_center)
+          self.grid.addWidget(e, row, 3)
       self.grid.addWidget(self.spacer, len(self.orbLabels) + 1, 0)
+      self.apply_filter()
     finally:
       if was_en:
         container.setUpdatesEnabled(True)
@@ -141,6 +319,21 @@ class ListDock(QDockWidget):
     if (self.modified):
       self.redraw()
 
+  def select_filtered(self):
+    if self._list_dirty:
+      self._populate_list_widgets()
+    matches, active = self._compute_row_filter_matches()
+    if (not active) or (matches is None):
+      return
+    self.modified = False
+    self.ready = False
+    for cb, ok in zip(self.orbCheckBoxes, matches):
+      if cb.isEnabled():
+        cb.setChecked(bool(ok))
+    self.ready = True
+    if self.modified:
+      self.redraw()
+
   def select_none(self):
     if self._list_dirty:
       self._populate_list_widgets()
@@ -154,7 +347,7 @@ class ListDock(QDockWidget):
       self.redraw()
 
   def redraw(self):
-    if (self.parent().orbital < 1):
+    if (self.parent().orbital is not None) and (self.parent().orbital < 1):
       self.parent().build_surface()
     if ((getattr(self.parent(), 'qtaimWindow', None) is not None) and self.parent().qtaimWindow.isVisible()):
       self.parent().qtaimWindow.sync()

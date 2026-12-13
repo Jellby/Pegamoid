@@ -39,7 +39,7 @@ from pegamoid.compute import set_compute_options, normalize_backend_name, parse_
 from pegamoid.render import Appearance, render_scene, parse_camera, format_camera
 
 __all__ = [
-  'load', 'Session', 'Volume', 'GridSpec', 'OrbitalInfo', 'Appearance',
+  'load', 'Session', 'Volume', 'GridSpec', 'OrbitalInfo', 'OrbitalComposition', 'Appearance',
   'set_compute', 'get_appearance', 'render_png', 'parse_camera', 'format_camera', 'PegamoidError',
 ]
 
@@ -54,6 +54,16 @@ OrbitalInfo = namedtuple('OrbitalInfo', [
 OrbitalInfo.__doc__ = """Description of an orbital (or grid volume) in the current selection.
 
 ``index`` is the 1-based number used by the GUI and accepted by :meth:`Session.orbital`.
+"""
+
+OrbitalComposition = namedtuple('OrbitalComposition', [
+  'index', 'summary', 'by_atom', 'by_l', 'atom_l', 'atom_labels', 'l_labels', 'norm',
+])
+OrbitalComposition.__doc__ = """Per-orbital Löwdin atomic and *l*-shell composition.
+
+``by_atom`` and ``by_l`` map atom labels and *l*-shell letters (``'s'``, ``'p'``,
+``'d'``, ...) to fractional Löwdin weights summing to 1; ``atom_l`` is the 2D
+``(n_atoms, n_l)`` weight array aligned with ``atom_labels`` and ``l_labels``.
 """
 
 _SETTINGS_APPEARANCE = None
@@ -432,6 +442,57 @@ class Session(object):
     except ValueError:
       raise PegamoidError('Invalid orbital specification {0!r}'.format(spec))
 
+  def orbital_composition(self, index=None):
+    """Return :class:`OrbitalComposition` for one orbital (or all :attr:`orbitals` if ``index=None``).
+
+    ``index`` accepts a 1-based orbital index or ``'homo'``, ``'lumo+1'``, ``'homo-2'``, etc.
+    Weights are symmetric global Löwdin projections onto atom and *l*-shell subspaces.
+    """
+    if self.is_grid:
+      raise PegamoidError('Orbital composition requires basis-set orbitals, not a grid file')
+    mo = self._mo
+    comp = self.data.compute_mo_compositions(mo_list=mo)
+    a_lbls = tuple(comp['atom_labels'])
+    l_lbls = tuple(comp['l_labels'])
+
+    def _one(n):
+      if not (1 <= n <= len(mo)):
+        raise PegamoidError('Orbital {0} not available (1-{1})'.format(n, len(mo)))
+      k = n - 1
+      return OrbitalComposition(
+        index=n,
+        summary=comp['summaries'][k],
+        by_atom={a_lbls[i]: float(comp['atom'][k, i]) for i in range(len(a_lbls))},
+        by_l={l_lbls[j]: float(comp['l'][k, j]) for j in range(len(l_lbls))},
+        atom_l=comp['atom_l'][k].copy(),
+        atom_labels=a_lbls,
+        l_labels=l_lbls,
+        norm=float(comp['norms'][k]),
+      )
+
+    if (index is not None):
+      return _one(self.resolve_orbital(index))
+    return [_one(o.index) for o in self.orbitals]
+
+  def filter_orbitals(self, spec, min_weight=0.20):
+    """Filter :attr:`orbitals` by Löwdin atomic / *l*-shell composition.
+
+    ``spec`` uses the same query syntax as the GUI ``Filter:`` box and CLI
+    ``--filter`` option, e.g. ``'Ni d'``, ``'Ni d >= 30%'``, ``'C1-C4 p'``,
+    ``'1-3 d,f'``, ``'O'``, ``'d'``, ``'Bi p + O p >= 60%'``, or multi-clause
+    AND queries ``'Ni d >= 25%; C p <= 15%'``. Clauses without an inline
+    threshold use ``min_weight`` (fraction in ``0..1``, or percentage if ``> 1``,
+    default ``0.20`` = 20%). Returns matching :class:`OrbitalInfo` entries.
+    """
+    if self.is_grid:
+      raise PegamoidError('Orbital composition filtering requires basis-set orbitals, not a grid file')
+    mo = self._mo
+    try:
+      matched, _ = self.data.evaluate_composition_filter(spec, min_weight=min_weight, mo_list=mo)
+    except ValueError as e:
+      raise PegamoidError(str(e))
+    return [o for o in self.orbitals if bool(matched[o.index - 1])]
+
   # ----------------------------------------------------------------------------
   # Grids
 
@@ -532,6 +593,10 @@ class Session(object):
         irreps = set(m.get('sym', 'z') for m in mo)
         sym = '' if (len(irreps) <= 1) else ' [{0}, {1}]'.format(o['sym'], sum(1 for m in mo[:n] if (m['sym'] == o['sym'])))
         lbl = '#{0}{1}   E: {2:.6f}   occ: {3:.4f}   {4}'.format(n, sym, o['ene'], o['occup'], o.get('newtype', o['type']))
+      if get_appearance(self.use_settings).lowdin and (self._set not in ('AO', u'Löwdin AO')):
+        comp_info = self.data.compute_mo_compositions(mo_list=mo)
+        if (0 <= n - 1 < len(comp_info['summaries'])) and comp_info['summaries'][n - 1]:
+          lbl = u'{0}\nLöwdin: {1}'.format(lbl, comp_info['summaries'][n - 1])
       signed = True
       tp = o.get('newtype', o.get('type', '?'))
     v = self._volume(vals, grid, info_lbl, 'orbital', signed=signed, orb_type=tp, extra=lbl)
@@ -907,7 +972,7 @@ class Volume(object):
     if (self.native_shape is not None):
       rx, ry, rz = self.native_shape
       vol = vol[:rx, :ry, :rz]
-    lines = [l for l in self.description.splitlines() if l.strip()]
+    lines = [l for l in self.description.splitlines() if l.strip() and (not l.startswith(u'Löwdin:'))]
     comment2 = '{0}{1}'.format(lines[-1] if lines else self.label, self.component_tag(component))
     return VolumePayload(
       centers=self.centers,

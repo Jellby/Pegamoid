@@ -407,6 +407,7 @@ class Appearance(object):
     self.opacity = 1.0
     self.nodes = False
     self.box = False
+    self.lowdin = False
     self.antialias = False
     self.orthographic = False
     self.grid_points = 30
@@ -466,6 +467,7 @@ class Appearance(object):
       app.opacity = qt_to_py(_val('opacity', '1.0'), float)
       app.nodes = qt_to_bool(_val('nodal_surface', 'false'))
       app.box = qt_to_bool(_val('box', 'false'))
+      app.lowdin = qt_to_bool(_val('lowdin', 'false'))
       app.antialias = qt_to_bool(_val('antialiasing', 'false'))
       app.orthographic = qt_to_bool(_val('orthographic', 'false'))
       app.grid_points = qt_to_py(_val('grid_points', '30'), int)

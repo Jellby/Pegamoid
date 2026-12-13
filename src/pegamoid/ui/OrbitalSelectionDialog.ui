@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ui version="4.0">
+ <customwidgets>
+  <customwidget>
+   <class>LineEditWithButton</class>
+   <extends>QLineEdit</extends>
+   <header>pegamoid.widgets</header>
+  </customwidget>
+ </customwidgets>
  <class>OrbitalSelectionDialog</class>
  <widget class="QDialog" name="_orbitalselectiondialog">
   <property name="windowTitle">
@@ -171,6 +178,88 @@
           <width>90</width>
           <height>16777215</height>
          </size>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <spacer>
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+        <property name="sizeHint" stdset="0">
+         <size>
+          <width>0</width>
+          <height>0</height>
+         </size>
+        </property>
+       </spacer>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QRadioButton" name="rbComp">
+     <property name="text">
+      <string>Display orbitals matching Löwdin composition:</string>
+     </property>
+     <attribute name="buttonGroup">
+      <string notr="true">bgroup</string>
+     </attribute>
+    </widget>
+   </item>
+   <item>
+    <widget class="QWidget" name="compWidget" native="true">
+     <layout class="QHBoxLayout">
+      <property name="leftMargin">
+       <number>24</number>
+      </property>
+      <property name="topMargin">
+       <number>0</number>
+      </property>
+      <property name="rightMargin">
+       <number>0</number>
+      </property>
+      <property name="bottomMargin">
+       <number>0</number>
+      </property>
+      <item>
+       <widget class="LineEditWithButton" name="compBox">
+        <property name="minimumSize">
+         <size>
+          <width>160</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="toolTip">
+         <string>Löwdin atomic/l-shell query (e.g. &quot;Ni d&quot;, &quot;C1-C4 p&quot;, &quot;O &gt;= 30%&quot;)</string>
+        </property>
+        <property name="placeholderText">
+         <string>e.g. Ni d, C1-4 p</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QSpinBox" name="compMinSpin">
+        <property name="toolTip">
+         <string>Default minimum Löwdin composition percentage</string>
+        </property>
+        <property name="suffix">
+         <string>%</string>
+        </property>
+        <property name="prefix">
+         <string>≥ </string>
+        </property>
+        <property name="minimum">
+         <number>0</number>
+        </property>
+        <property name="maximum">
+         <number>100</number>
+        </property>
+        <property name="singleStep">
+         <number>5</number>
+        </property>
+        <property name="value">
+         <number>20</number>
         </property>
        </widget>
       </item>

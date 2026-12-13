@@ -81,6 +81,8 @@ are supported:
 
 * Selection of symmetry irrep.
 
+* Per-orbital Löwdin atomic and l-shell composition display.
+
 * Natural average or state-specific orbitals.
 
 * Basis functions (atomic orbitals, AOs) and Löwdin-orthonormalized AOs.
@@ -266,6 +268,7 @@ command line (see `pegamoid --help` for all options):
     pegamoid --orbital density --color-by esp --isovalue 0.002 --png esp.png --transparent uracil.rasscf.h5
     pegamoid --set "State (SO)" --root 1 --orbital 46 --png bio.png BiO.rassi.h5
     pegamoid --set Transition --root 1,2 --orbital conditional-particle --atoms 1,2 --cube cond_p.cube formaldehyde.rassi.h5
+    pegamoid --filter "Ni d >= 30%" --png 'mo_{orbital}.png' NiCO4.scf.h5
     pegamoid --orbital 1 --cell-shift -0.5,0,-0.2 --cells 2,2,1 --isovalue 0.1 --png urea.png CHGCAR.urea
     pegamoid --camera pos=12,-8,10:focal=0,0,0:up=0,0,1:scale=5:angle=30:proj=persp --png view.png uracil.rasscf.h5
 
@@ -273,7 +276,9 @@ command line (see `pegamoid --help` for all options):
 offsets like `homo-1`), and `density`, `unpaired`, `spin`, `difference`,
 `attachment`, `detachment`, `transition`, `hole`, `particle`, `unrelaxed`,
 `conditional-hole`, `conditional-particle` (with `--atoms`), `esp`,
-`laplacian`, `elf` or `lol`. Images are rendered offscreen (no display server
+`laplacian`, `elf` or `lol`; `--filter` restricts `--list` or batch orbital
+exports by Löwdin atomic/*l*-shell weight (e.g. `"Ni d >= 30%"`, `"C1-C4 p"`,
+`"O"`). Images are rendered offscreen (no display server
 is needed when VTK supports EGL or OSMesa) and use the colors, materials and
 lights saved in the GUI settings, unless `--defaults` is given; these settings
 are never modified.
