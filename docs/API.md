@@ -7,7 +7,8 @@ only used, if installed, to *read* the appearance and computation settings
 saved by the GUI; they are never modified).
 
 The same operations are available on the command line with `pegamoid --cube`,
-`pegamoid --png` and `pegamoid --list` (see `pegamoid --help`).
+`pegamoid --png`, `pegamoid --mosaic`, `pegamoid --qtaim-csv` and
+`pegamoid --list` (see `pegamoid --help`).
 
 ```python
 import pegamoid.api as pg
@@ -59,6 +60,7 @@ and the current selection, with the same meaning as the GUI selectors.
 | `s.orbitals` | List of `OrbitalInfo(index, label, sym, sym_index, energy, occupation, type, is_complex)` for the visible orbitals |
 | `s.homo(offset=0)`, `s.lumo(offset=0)` | Frontier orbital indices (for natural orbitals, by occupation) |
 | `s.resolve_orbital(spec)` | Index from `23`, `'homo'`, `'homo-1'`, `'lumo+2'`, … |
+| `s.mosaic_orbitals(subset=None, max_orbitals=24, sorted=False, paired=None)` | 1-based orbital indices for a mosaic (`subset`: `None`/`'auto'`, `'all'`, `'active'`, `'occupied'`, `'frontier'`, `'25-30'`, or a sequence of specs / `OrbitalInfo`) |
 | `s.orbital_composition(index=None)` | `OrbitalComposition(index, summary, by_atom, by_l, atom_l, atom_labels, l_labels, norm)` for one orbital (`index` or `'homo'`, …) or all `s.orbitals` (`index=None`) |
 | `s.filter_orbitals(spec, min_weight=0.20)` | Subset of `s.orbitals` matching a Löwdin atomic/*l*-shell query (e.g. `'Ni d >= 30%'`, `'C1-C4 p'`, `'O'`, `'Bi p + O p >= 60%'`, `'Ni d >= 20%; O p <= 25%'`) |
 | `s.dipole_modes()` | Tuple of dipole modes available for the current selection (subset of `('file', 'computed')`) |
@@ -163,7 +165,7 @@ or OSMesa support), with the same look as the GUI.
 | `rotate` | `None` | `(azimuth, elevation)` rotation in degrees after `view` (or `camera`) |
 | `zoom` | `1.0` | Zoom factor |
 | `camera` | `None` | Full camera pose overriding `view` (string as copied by `View > Copy camera`, dict, or 9–12 numbers; parsed/formatted via `pg.parse_camera` and `pg.format_camera`) |
-| `molecule` | settings | `'balls'`, `'sticks'`, `'nuclei'` or `'none'` |
+| `molecule` | settings | `'balls'`, `'sticks'`, `'qtaim'` (or a `QTAIMResult`), `'nuclei'` or `'none'` |
 | `names`, `box`, `nodes`, `dipole` | settings | Atom names, grid outline, nodal surface, 3D dipole / transition dipole vector (`'file'`, `'computed'`, `'auto'`/`True`, `'none'`/`False`, or a `DipoleInfo`/dict) |
 | `opacity` | settings | Surface opacity |
 | `color_by` | `None` | Color the surface by another `Volume` (e.g. `s.esp(g)` or `s.sign_lambda2_rho(g)`), a callable `fn(pts)`, a grid file path, or `'none'`/`False` for flat uniform coloring (NCI and IRI volumes default to `sign(lambda_2)*rho` on `'Blue-Green-Red'` `(-0.05, 0.05)` a.u.) |
@@ -189,6 +191,36 @@ s.iri(g).render_png('iri.png')                     # IRI = 1.0 colored by sign(l
 s.orbital('homo', g).render_png('cam.png', camera='pos=12,-8,10:focal=0,0,0:up=0,0,1:scale=5:angle=30:proj=persp')
 ```
 
+### Mosaic images
+
+`s.render_mosaic(path, orbitals=None, ...)` or `pg.render_mosaic(target, path, ...)`
+renders multiple orbitals (or a sequence of `Volume` / `(hole_vol, particle_vol)`
+objects) on a shared camera into a single multi-tile PNG image without Qt. For
+`Transition` orbital sets, `hole → particle` NTO pairs are shown side-by-side by
+default (`paired=False` or an explicit `spin='hole'`/`'particle'` selection
+draws single tiles).
+
+Additional options beyond `render_png` (`isovalue`, `sign`, `component`,
+`transparent`, `view`, `rotate`, `zoom`, `camera`, `molecule`, `names`, `box`,
+`nodes`, `opacity`, `cells`, `panel` for per-tile labels, `appearance`,
+`use_settings`):
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `orbitals` | `None` (`'auto'`) | Any subset accepted by `s.mosaic_orbitals(...)` (`'active'`, `'occupied'`, `'frontier'`, `'all'`, `'25-30'`, list of specs / `OrbitalInfo`, or list of `Volume`s) |
+| `columns` | `None` | Number of tile columns (default: balanced square grid) |
+| `tile_size` | `220` (or settings) | Height of each tile in pixels |
+| `paired` | `None` | Side-by-side `hole → particle` NTO tiles (auto-enabled on `Transition` sets) |
+| `sorted` | settings (`False`) | Sort tiles by occupation and energy |
+
+```python
+na = pg.load('samples/naphthalene.rassi.h5').select('Transition', (1, 5))
+na.render_mosaic('nto_mosaic.png', sorted=True, panel=True, tile_size=240)
+
+ur = pg.load('samples/uracil.rasscf.h5')
+ur.render_mosaic('active_mosaic.png', orbitals='active', columns=5, panel=True)
+```
+
 ### Appearance
 
 `pg.get_appearance(use_settings=True)` returns an `Appearance` with the GUI
@@ -202,7 +234,8 @@ settings (or the defaults). Its attributes can be changed before rendering:
   `representation` (0 points, 1 wireframe, 2 surface), `size`.
 - Scene: `background_colors` (by orbital type), `background_by_type`, `lights`
   (list of `(position, intensity)`), `molecule`, `names`, `opacity`, `nodes`,
-  `box`, `lowdin`, `dipole`, `antialias`, `orthographic`.
+  `box`, `lowdin`, `dipole`, `sorted`, `mosaic_tile_size`, `antialias`,
+  `orthographic`.
 
 ```python
 app = pg.get_appearance(use_settings=False)
@@ -212,13 +245,34 @@ app.background_colors['?'] = (1.0, 1.0, 1.0)
 v.render_png('mo.png', appearance=app)
 ```
 
-## QTAIM analysis
+## QTAIM analysis and rendering
 
-`s.qtaim(grid=None, accuracy='Medium', paths=True)` analyzes the selected
-state density and returns a dict with `critical_points` (each with `type`,
-`label`, `position`, `rho`, `laplacian`, `ellipticity`, and `electrons` for
-attractor basins), `bond_paths`, `counts`, `poincare_hopf` and `total_electrons`
-(`raw` contains the complete result of `pegamoid.analysis.run_qtaim_stages`).
+`s.qtaim(grid=None, accuracy='Medium', paths=True, ring_paths=False, cage_paths=False, basins=False, merge_basins=True)`
+analyzes the selected state density and returns a `QTAIMResult` (a `dict`
+subclass) with `critical_points` (each with `index`, `type`, `label`,
+`position`, `rho`, `laplacian`, `ellipticity`, and `electrons` for attractor
+basins), `bond_paths`, `ring_paths`, `cage_paths`, `counts`, `poincare_hopf`,
+`total_electrons` and `raw`.
+
+- `q.write_csv(path)` exports the 24-column critical-point and basin-population
+  CSV table.
+- `q.render_png(path, ...)` (or `s.render_qtaim(path, ...)` /
+  `pg.render_qtaim(q, path, ...)`) renders the 3D QTAIM scene offscreen
+  (lazily computing ring/cage paths or zero-flux IAS basin surfaces if
+  requested): `cps` (`True`, `'all'`, `'none'`, or e.g. `'ncp,bcp'`), `paths`
+  (`True`, `'all'`, `'none'`, or `'bond,ring'`), `basins` (`False`/`True`),
+  `clip_basins` (`'isosurface'` or `'box'`), `basin_opacity` (`0.40`),
+  `highlight_basin` (1-based CP `#` or attractor label such as `'O8'` or
+  `'C3'`, highlighting both bounding IAS sheets and the outer density patch),
+  `cp_labels` (`False`/`True`), `glyph_scale` (`1.0`), `surface` (`True`),
+  `isovalue` (`0.05`), `opacity` (`0.40`), `gradient` (`False`, `'both'`,
+  `'down'`, `'up'`), plus standard camera/image options (`size`, `transparent`,
+  `view`, `rotate`, `zoom`, `camera`, `box`, `cells`, `panel`, `appearance`,
+  `use_settings`).
+- Passing `molecule='qtaim'` or `molecule=q` to `v.render_png(...)` or
+  `s.render_mosaic(...)` draws the QTAIM topological representation in place of
+  balls and sticks.
+
 The lower-level analysis functions are in the Qt-free `pegamoid.analysis`
 module.
 
@@ -228,6 +282,8 @@ q = s.qtaim(s.grid(points=40), accuracy='Low')
 for cp in q['critical_points']:
   if cp['type'] == 'NCP':
     print(cp['label'], cp['electrons'])
+q.write_csv('uracil_cps.csv')
+q.render_png('uracil_qtaim.png', paths='all', basins=True, highlight_basin='O8', cp_labels=True, panel=True)
 ```
 
 ## Writing orbitals

@@ -25,8 +25,8 @@ from pegamoid.vtk_tools import (
 )
 
 # Molecule representations (indices as in the GUI combo box)
-MOLECULE_REPRESENTATIONS = {'balls': 0, 'sticks': 1, 'nuclei': 3, 'none': 4}
-_MOLECULE_LABELS = {0: 'Balls&Sticks', 1: 'Sticks', 3: 'Nuclei', 4: 'None'}
+MOLECULE_REPRESENTATIONS = {'balls': 0, 'sticks': 1, 'qtaim': 2, 'nuclei': 3, 'none': 4}
+_MOLECULE_LABELS = {0: 'Balls&Sticks', 1: 'Sticks', 2: 'QTAIM', 3: 'Nuclei', 4: 'None'}
 
 COLOR_PRESETS = {
   'GBS': {
@@ -519,6 +519,8 @@ class Appearance(object):
     self.dipole = 'none'
     self.antialias = False
     self.orthographic = False
+    self.sorted = False
+    self.mosaic_tile_size = 220
     self.grid_points = 30
     self.backend = None
     self.threads = None
@@ -570,13 +572,15 @@ class Appearance(object):
     try:
       mol = qt_to_py(_val('molecule_type', ''), str)
       for idx, lbl in _MOLECULE_LABELS.items():
-        if (mol == lbl):
+        if (mol == lbl) and (idx != 2):
           app.molecule = idx
       app.names = qt_to_bool(_val('names', 'false'))
       app.opacity = qt_to_py(_val('opacity', '1.0'), float)
       app.nodes = qt_to_bool(_val('nodal_surface', 'false'))
       app.box = qt_to_bool(_val('box', 'false'))
       app.lowdin = qt_to_bool(_val('lowdin', 'false'))
+      app.sorted = qt_to_bool(_val('sorted', 'false'))
+      app.mosaic_tile_size = max(32, qt_to_py(_val('Screenshots/mosaic_tile_height', '220'), int))
       app.antialias = qt_to_bool(_val('antialiasing', 'false'))
       app.orthographic = qt_to_bool(_val('orthographic', 'false'))
       app.grid_points = qt_to_py(_val('grid_points', '30'), int)
@@ -1379,7 +1383,7 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
                  camera=None, molecule=None, names=None, box=None, nodes=None, opacity=None, color_by=None,
                  color_range=None, palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1),
                  pbc=(False, False, False), lattice=None, unique_shape=None, orb_type='?', panel=None,
-                 has_basis=None, dipole=None, invert_normals=False):
+                 has_basis=None, dipole=None, invert_normals=False, qtaim_mol_data=None):
   """Render an isosurface of `values` (3D array on `grid`) with the molecule to a PNG file.
 
   See :func:`pegamoid.api.render_png` for the meaning of the parameters.
@@ -1514,27 +1518,43 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
   # Molecule
   rep = app.molecule if (molecule is None) else molecule
   if isinstance(rep, str):
-    rep = MOLECULE_REPRESENTATIONS[rep]
+    rep = MOLECULE_REPRESENTATIONS[rep.strip().lower()]
   if has_basis is None:
     has_basis = [True] * len(centers)
-  if centers and (rep != 4):
+  if (rep == 2) and (qtaim_mol_data is not None):
+    from pegamoid.qtaim_vtk import make_qtaim_representation_actors
+    for act in make_qtaim_representation_actors(qtaim_mol_data):
+      ren.AddActor(act)
+      for cl in clone_translated_actors(act, t_vecs):
+        ren.AddActor(cl)
+  elif centers and (rep != 4):
+    eff_rep = 0 if (rep == 2) else rep
     mol, mol_nb, interbond = build_molecule_actors(centers, has_basis, pbc=pbc, lattice=lattice)
-    set_molecule_mappers(mol, mol_nb, rep)
+    set_molecule_mappers(mol, mol_nb, eff_rep)
     for act in [mol, mol_nb]:
       ren.AddActor(act)
       for cl in clone_translated_actors(act, t_vecs):
         ren.AddActor(cl)
-    if (rep in (0, 1)) and interbond:
+    if (eff_rep in (0, 1)) and interbond:
       for act in clone_intercell_bond_actors(interbond, counts, pbc, lattice, base_property=mol.GetProperty(), visible=True):
         ren.AddActor(act)
-  if (names if (names is not None) else app.names) and centers:
+  if (names if (names is not None) else app.names):
     pts = []
     lbls = []
-    for v in [np.zeros(3)] + list(t_vecs):
-      for c in centers:
-        pts.append(np.asarray(c['xyz']) + v)
-        lbls.append(c['name'])
-    ren.AddActor2D(make_labels_actor(pts, lbls, fonts[1]))
+    if (rep == 2) and (qtaim_mol_data is not None) and qtaim_mol_data.get('attractors'):
+      for v in [np.zeros(3)] + list(t_vecs):
+        for att in qtaim_mol_data['attractors']:
+          a_idx = att.get('atom_idx')
+          nm = centers[a_idx]['name'] if ((a_idx is not None) and (0 <= a_idx < len(centers))) else att.get('label', '')
+          pts.append(np.asarray(att['xyz']) + v)
+          lbls.append(nm)
+    elif centers:
+      for v in [np.zeros(3)] + list(t_vecs):
+        for c in centers:
+          pts.append(np.asarray(c['xyz']) + v)
+          lbls.append(c['name'])
+    if pts:
+      ren.AddViewProp(make_labels_actor(pts, lbls, fonts[1]))
   if (box if (box is not None) else app.box):
     o = vtk.vtkImageDataOutlineFilter() if hasattr(vtk, 'vtkImageDataOutlineFilter') else vtk.vtkOutlineFilter()
     o.SetInputData(img)
@@ -1548,6 +1568,8 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
     ba.GetProperty().SetColor(1, 1, 1)
     set_opacity_wrapper(ba, 0.5)
     ren.AddActor(ba)
+    for cl in clone_translated_actors(ba, t_vecs):
+      ren.AddActor(cl)
   if (dipole is not None):
     dip_act = dipole if isinstance(dipole, vtk.vtkActor) else build_dipole_actor(dipole)
     if (dip_act is not None):
@@ -1556,7 +1578,7 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
   width, height = int(size[0]), int(size[1])
   scale = min(width, height) / 600.0
   if panel:
-    ren.AddActor2D(make_panel_actor(panel, fonts[2], scale=scale))
+    ren.AddViewProp(make_panel_actor(panel, fonts[2], scale=scale))
 
   # Camera
   cam = ren.GetActiveCamera()
@@ -1620,4 +1642,417 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
   writer.SetInputData(image)
   writer.Write()
   rw.Finalize()
+  return filename
+
+
+def _rasterize_vtk_string_rgba(text, font_file, font_size, rgb_u8=(0, 0, 0), bold=False):
+  if (not text):
+    return np.zeros((0, 0, 4), dtype=np.uint8)
+  tr = vtk.vtkTextRenderer.GetInstance()
+  if (tr is None):
+    return np.zeros((0, 0, 4), dtype=np.uint8)
+  tp = vtk.vtkTextProperty()
+  if font_file:
+    tp.SetFontFamily(vtk.VTK_FONT_FILE)
+    tp.SetFontFile(font_file)
+  tp.SetFontSize(max(5, int(font_size)))
+  tp.SetColor(rgb_u8[0] / 255.0, rgb_u8[1] / 255.0, rgb_u8[2] / 255.0)
+  tp.ItalicOff()
+  if bold:
+    tp.BoldOn()
+  else:
+    tp.BoldOff()
+  out_img = vtk.vtkImageData()
+  dims = [0, 0]
+  txt = sanitize_vtk_text_for_prop(tp, text)
+  if (not tr.RenderString(tp, txt, out_img, dims, 72)) or (dims[0] <= 0) or (dims[1] <= 0):
+    return np.zeros((0, 0, 4), dtype=np.uint8)
+  iw, ih, _ = out_img.GetDimensions()
+  buf = numpy_support.vtk_to_numpy(out_img.GetPointData().GetScalars()).reshape(ih, iw, 4)
+  return buf[:dims[1], :dims[0], :].copy()
+
+
+def _alpha_blit_rgba(dst, src, x0, y0_bottom, max_w=None):
+  if (src is None) or (src.size == 0):
+    return
+  sh, sw = src.shape[0], src.shape[1]
+  if (max_w is not None) and (sw > int(max_w)):
+    sw = max(0, int(max_w))
+    src = src[:, :sw, :]
+  if (sh <= 0) or (sw <= 0):
+    return
+  ix0, iy0 = int(x0), int(y0_bottom)
+  dx0 = max(0, ix0)
+  dy0 = max(0, iy0)
+  dx1 = min(dst.shape[1], ix0 + sw)
+  dy1 = min(dst.shape[0], iy0 + sh)
+  if (dx1 <= dx0) or (dy1 <= dy0):
+    return
+  s_sub = src[(dy0 - iy0):(dy1 - iy0), (dx0 - ix0):(dx1 - ix0)].astype(np.float32)
+  d_sub = dst[dy0:dy1, dx0:dx1].astype(np.float32)
+  a_s = s_sub[:, :, 3:4] / 255.0
+  a_d = d_sub[:, :, 3:4] / 255.0
+  a_out = a_s + a_d * (1.0 - a_s)
+  safe_a = np.where(a_out > 1e-6, a_out, 1.0)
+  rgb_out = (s_sub[:, :, :3] * a_s + d_sub[:, :, :3] * a_d * (1.0 - a_s)) / safe_a
+  out = np.empty_like(d_sub)
+  out[:, :, :3] = np.where(a_out > 1e-6, rgb_out, 0.0)
+  out[:, :, 3:4] = a_out * 255.0
+  dst[dy0:dy1, dx0:dx1] = np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=None, paired=False,
+                        isovalue=0.05, sign='both', component='auto', appearance=None,
+                        transparent=False, view='z', rotate=None, zoom=1.0, camera=None,
+                        molecule=None, qtaim_mol_data=None, names=None, box=None, nodes=None,
+                        opacity=None, cells=(1, 1, 1), pbc=(False, False, False), lattice=None,
+                        unique_shape=None, panel=False, has_basis=None):
+  """Render a multi-orbital / multi-volume mosaic PNG image offscreen (Qt-free)."""
+  tiles = list(tiles or ())
+  if (not tiles):
+    raise ValueError('No orbitals or volumes to render in mosaic')
+  app = appearance if (appearance is not None) else Appearance()
+  fonts = resolve_fonts()
+
+  s = int(tile_size if (tile_size is not None) else getattr(app, 'mosaic_tile_size', 220))
+  if (s < 16):
+    raise ValueError('Mosaic tile_size must be at least 16 pixels (got {0})'.format(s))
+  is_paired = bool(paired) or any((t.get('values2') is not None) for t in tiles)
+  n_tiles = len(tiles)
+  if (columns is None):
+    cols = max(1, min(n_tiles, int(math.ceil(math.sqrt(0.5 * n_tiles))) if is_paired else int(math.ceil(math.sqrt(n_tiles)))))
+  else:
+    if (int(columns) < 1):
+      raise ValueError('Mosaic columns must be >= 1 (got {0})'.format(columns))
+    cols = max(1, min(n_tiles, int(columns)))
+  rows = (n_tiles + cols - 1) // cols
+
+  scale = float(s) / 220.0
+  arrow_w = int(round(24.0 * scale)) if is_paired else 0
+  tile_w = (2 * s + arrow_w) if is_paired else s
+  tile_h = s
+  img_w = cols * tile_w
+  img_h = rows * tile_h
+
+  img, tr = _image_from_grid(np.zeros(grid.shape, dtype=np.float64), grid)
+
+  t_vecs = []
+  if any(pbc) and (lattice is not None):
+    counts = tuple(max(1, int(c)) if pbc[d] else 1 for d, c in enumerate(cells))
+    L = np.asarray(lattice, dtype=np.float64)
+    for ia in range(counts[0]):
+      for ib in range(counts[1]):
+        for ic in range(counts[2]):
+          if (ia, ib, ic) != (0, 0, 0):
+            t_vecs.append(ia * L[:, 0] + ib * L[:, 1] + ic * L[:, 2])
+  else:
+    counts = (1, 1, 1)
+
+  ren = vtk.vtkRenderer()
+  ren.UseDepthPeelingOn()
+  ren.SetMaximumNumberOfPeels(20)
+  set_renderer_lights(ren, make_lights(app.lights))
+  ren.SetUseFXAA(bool(app.antialias))
+
+  # Shared molecule, labels, and optional box outline
+  rep = app.molecule if (molecule is None) else molecule
+  if isinstance(rep, str):
+    rep = MOLECULE_REPRESENTATIONS[rep.strip().lower()]
+  if has_basis is None:
+    has_basis = [True] * len(centers)
+  if (rep == 2) and (qtaim_mol_data is not None):
+    from pegamoid.qtaim_vtk import make_qtaim_representation_actors
+    for act in make_qtaim_representation_actors(qtaim_mol_data):
+      ren.AddActor(act)
+      for cl in clone_translated_actors(act, t_vecs):
+        ren.AddActor(cl)
+  elif centers and (rep != 4):
+    eff_rep = 0 if (rep == 2) else rep
+    mol, mol_nb, interbond = build_molecule_actors(centers, has_basis, pbc=pbc, lattice=lattice)
+    set_molecule_mappers(mol, mol_nb, eff_rep)
+    for act in [mol, mol_nb]:
+      ren.AddActor(act)
+      for cl in clone_translated_actors(act, t_vecs):
+        ren.AddActor(cl)
+    if (eff_rep in (0, 1)) and interbond:
+      for act in clone_intercell_bond_actors(interbond, counts, pbc, lattice, base_property=mol.GetProperty(), visible=True):
+        ren.AddActor(act)
+
+  if (names if (names is not None) else app.names):
+    pts = []
+    lbls = []
+    if (rep == 2) and (qtaim_mol_data is not None) and qtaim_mol_data.get('attractors'):
+      for v in [np.zeros(3)] + list(t_vecs):
+        for att in qtaim_mol_data['attractors']:
+          a_idx = att.get('atom_idx')
+          nm = centers[a_idx]['name'] if ((a_idx is not None) and (0 <= a_idx < len(centers))) else att.get('label', '')
+          pts.append(np.asarray(att['xyz']) + v)
+          lbls.append(nm)
+    elif centers:
+      for v in [np.zeros(3)] + list(t_vecs):
+        for c in centers:
+          pts.append(np.asarray(c['xyz']) + v)
+          lbls.append(c['name'])
+    if pts:
+      lbl_act = make_labels_actor(pts, lbls, fonts[1])
+      lbl_act.GetMapper().GetLabelTextProperty().SetFontSize(max(6, int(round(12.0 * scale))))
+      ren.AddViewProp(lbl_act)
+
+  o_box = vtk.vtkImageDataOutlineFilter() if hasattr(vtk, 'vtkImageDataOutlineFilter') else vtk.vtkOutlineFilter()
+  o_box.SetInputData(img)
+  to_box = vtk.vtkTransformPolyDataFilter()
+  to_box.SetTransform(tr)
+  to_box.SetInputConnection(o_box.GetOutputPort())
+  to_box.Update()
+  base_b = list(to_box.GetOutput().GetBounds())
+  scene_bounds = list(base_b)
+  for v_off in t_vecs:
+    for ax in range(3):
+      sh = float(v_off[ax])
+      scene_bounds[2 * ax] = min(scene_bounds[2 * ax], base_b[2 * ax] + sh)
+      scene_bounds[2 * ax + 1] = max(scene_bounds[2 * ax + 1], base_b[2 * ax + 1] + sh)
+  act_col = ren.GetActors()
+  act_col.InitTraversal()
+  for _ in range(act_col.GetNumberOfItems()):
+    ab = act_col.GetNextActor().GetBounds()
+    if (ab is not None) and (ab[0] <= ab[1]):
+      for idx_b in range(0, 6, 2):
+        scene_bounds[idx_b] = min(scene_bounds[idx_b], ab[idx_b])
+        scene_bounds[idx_b + 1] = max(scene_bounds[idx_b + 1], ab[idx_b + 1])
+
+  if (box if (box is not None) else app.box):
+    bm = vtk.vtkPolyDataMapper()
+    bm.SetInputConnection(to_box.GetOutputPort())
+    ba = vtk.vtkActor()
+    ba.SetMapper(bm)
+    ba.GetProperty().SetColor(1, 1, 1)
+    ba.GetProperty().SetLineWidth(max(1.0, float(app.size) * scale))
+    set_opacity_wrapper(ba, 0.5)
+    ren.AddActor(ba)
+    for cl in clone_translated_actors(ba, t_vecs):
+      ren.AddActor(cl)
+
+  # Configure shared camera across all tiles
+  cam = ren.GetActiveCamera()
+  if (camera is not None):
+    apply_camera_to_vtk(cam, camera, default_orthographic=app.orthographic)
+    if rotate:
+      cam.Azimuth(float(rotate[0]))
+      cam.Elevation(float(rotate[1]))
+      cam.OrthogonalizeViewUp()
+    if (zoom is not None) and (float(zoom) != 1.0):
+      cam.Zoom(float(zoom))
+  else:
+    direction, up = _VIEWS.get(str(view), _VIEWS['z'])
+    cam.SetFocalPoint(0, 0, 0)
+    cam.SetPosition(*direction)
+    cam.SetViewUp(*up)
+    ren.ResetCamera(*scene_bounds)
+    if rotate:
+      cam.Azimuth(float(rotate[0]))
+      cam.Elevation(float(rotate[1]))
+      cam.OrthogonalizeViewUp()
+      ren.ResetCamera(*scene_bounds)
+    if app.orthographic:
+      cam.ParallelProjectionOn()
+      ren.ResetCamera(*scene_bounds)
+    if (zoom is not None) and (float(zoom) != 1.0):
+      cam.Zoom(float(zoom))
+
+  # Reusable isosurface pipeline and actors
+  op = app.opacity if (opacity is None) else float(opacity)
+  want_nodes = bool(nodes if (nodes is not None) else app.nodes)
+  sign_lut = make_sign_lut(app.negcolor, app.zerocolor, app.poscolor)
+  imag_lut = make_sign_lut(app.negicolor, app.zerocolor, app.posicolor)
+  phase_lut = make_phase_lut(app)
+
+  pipe = IsosurfacePipeline(img, tr, invert_normals=False)
+  pipe.configure_periodic(img, pbc, unique_shape)
+  surf = make_surface_actor(pipe.output_port, app, sign_lut, op)
+  surf.GetProperty().SetLineWidth(max(1.0, float(app.size) * scale))
+  surf.GetProperty().SetPointSize(max(1.0, float(app.size) * scale))
+  m = surf.GetMapper()
+  ren.AddActor(surf)
+  surf_clones = clone_translated_actors(surf, t_vecs)
+  for cl in surf_clones:
+    ren.AddActor(cl)
+
+  nd_act = None
+  nd_clones = []
+  if want_nodes:
+    nd_act = make_nodes_actor(pipe.nodes_port)
+    ren.AddActor(nd_act)
+    nd_clones = clone_translated_actors(nd_act, t_vecs)
+    for cl in nd_clones:
+      ren.AddActor(cl)
+
+  rw = _offscreen_render_window()
+  rw.SetOffScreenRendering(1)
+  rw.SetAlphaBitPlanes(1)
+  rw.SetMultiSamples(0)
+  rw.SetSize(s, s)
+  rw.AddRenderer(ren)
+
+  def _grab_img():
+    rw.Render()
+    w = vtk.vtkWindowToImageFilter()
+    w.SetInput(rw)
+    w.SetInputBufferTypeToRGB()
+    w.ReadFrontBufferOff()
+    w.Update()
+    out = vtk.vtkImageData()
+    out.DeepCopy(w.GetOutput())
+    return out
+
+  def _render_subtile(arr_vals, t_signed, t_iso, bg_f):
+    vol_arr = np.asarray(arr_vals)
+    if (vol_arr.shape != tuple(grid.shape)):
+      vol_arr = np.reshape(vol_arr, grid.shape, order='F')
+    flat = vol_arr.ravel(order='F')
+    img.GetPointData().RemoveArray('ComplexReIm')
+
+    is_cplx = bool(np.iscomplexobj(flat) and np.any(np.abs(flat.imag) > np.finfo(float).eps))
+    theta = None
+    comp = 'real'
+    if is_cplx:
+      comp = str(component or 'auto').lower()
+      if (comp in ('auto', 'abs', 'abs_phase', 'phase')):
+        theta = common_phase(flat) if (comp == 'auto') else None
+        comp = classify_common_phase(theta) or 'abs_phase'
+      if (comp == 'abs_phase'):
+        _set_scalars(img, np.abs(flat))
+        re_im = np.empty((flat.size, 2), dtype=np.float32)
+        re_im[:, 0] = flat.real
+        re_im[:, 1] = flat.imag
+        ri = numpy_support.numpy_to_vtk(re_im, deep=1, array_type=vtk.VTK_FLOAT)
+        ri.SetName('ComplexReIm')
+        img.GetPointData().AddArray(ri)
+      elif (comp == 'rot'):
+        _set_scalars(img, flat.real * np.cos(theta) + flat.imag * np.sin(theta))
+      elif (comp == 'im'):
+        _set_scalars(img, flat.imag)
+      else:
+        comp = 're'
+        _set_scalars(img, flat.real)
+    else:
+      _set_scalars(img, np.real(flat))
+
+    eff_iso = float(isovalue if (t_iso is None) else t_iso)
+    if (not t_signed) or (comp == 'abs_phase'):
+      vals = [eff_iso]
+    else:
+      s_str = str(sign)
+      vals = []
+      if (s_str in ('both', '+', 'pos', '+-', '+&-')):
+        vals.append(eff_iso)
+      if (s_str in ('both', '-', 'neg', '+-', '+&-')):
+        vals.append(-eff_iso)
+    pipe.set_values(vals)
+
+    if (comp == 'abs_phase'):
+      m.SetLookupTable(phase_lut)
+      m.SetScalarModeToUsePointFieldData()
+      m.SelectColorArray('Phase')
+    elif (comp == 'rot'):
+      m.SetLookupTable(build_phase_sign_lut(vtk.vtkLookupTable(), phase_lut, theta, app.zerocolor))
+      m.SetScalarModeToDefault()
+    elif (comp == 'im'):
+      m.SetLookupTable(imag_lut)
+      m.SetScalarModeToDefault()
+    else:
+      m.SetLookupTable(sign_lut)
+      m.SetScalarModeToDefault()
+    m.InterpolateScalarsBeforeMappingOff()
+    m.SetScalarVisibility(bool(t_signed))
+
+    if (nd_act is not None):
+      vis_n = bool(want_nodes and t_signed and (comp != 'abs_phase'))
+      nd_act.SetVisibility(vis_n)
+      for cl in nd_clones:
+        cl.SetVisibility(vis_n)
+
+    ren.ResetCameraClippingRange(*scene_bounds)
+    if transparent:
+      ren.SetBackground(0, 0, 0)
+      black = _grab_img()
+      ren.SetBackground(1, 1, 1)
+      white = _grab_img()
+      rgba_img = transparent_image(white, black)
+      return numpy_support.vtk_to_numpy(rgba_img.GetPointData().GetScalars()).reshape(s, s, 4).copy()
+    ren.SetBackground(*bg_f)
+    rgb_img = _grab_img()
+    rgb = numpy_support.vtk_to_numpy(rgb_img.GetPointData().GetScalars()).reshape(s, s, 3)
+    out = np.empty((s, s, 4), dtype=np.uint8)
+    out[:, :, :3] = rgb
+    out[:, :, 3] = 255
+    return out
+
+  bg_def = app.background('?')
+  bg_def_u8 = [int(round(max(0.0, min(1.0, c)) * 255.0)) for c in bg_def]
+  if transparent:
+    canvas = np.zeros((img_h, img_w, 4), dtype=np.uint8)
+  else:
+    canvas = np.full((img_h, img_w, 4), bg_def_u8 + [255], dtype=np.uint8)
+
+  show_labels = bool(panel)
+  arrow_cache = {}
+  lbl_font_sz = max(7, int(round(11.0 * scale)))
+  arrow_font_sz = max(8, int(round(16.0 * scale)))
+  pad_x = max(2, int(round(4.0 * scale)))
+  pad_y = max(3, int(round(5.0 * scale)))
+
+  try:
+    for k, t in enumerate(tiles):
+      r = k // cols
+      c = k % cols
+      x0 = c * tile_w
+      y0 = (rows - 1 - r) * tile_h
+      t_orb_type = str(t.get('orb_type') or '?')
+      bg_f = app.background(t_orb_type)
+      bg_u8 = [int(round(max(0.0, min(1.0, ch)) * 255.0)) for ch in bg_f]
+      if (not transparent):
+        canvas[y0:(y0 + tile_h), x0:(x0 + tile_w), :3] = bg_u8
+        canvas[y0:(y0 + tile_h), x0:(x0 + tile_w), 3] = 255
+
+      t_signed = bool(t.get('signed', True))
+      t_iso = t.get('isovalue')
+      sub1 = _render_subtile(t['values'], t_signed, t_iso, bg_f)
+      canvas[y0:(y0 + s), x0:(x0 + s), :] = sub1
+
+      dark_bg = (not transparent) and ((0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2]) < 0.25)
+      fg_rgb = (240, 240, 240) if dark_bg else (0, 0, 0)
+
+      if (t.get('values2') is not None):
+        sub2 = _render_subtile(t['values2'], t_signed, t_iso, bg_f)
+        canvas[y0:(y0 + s), (x0 + s + arrow_w):(x0 + 2 * s + arrow_w), :] = sub2
+        if (fg_rgb not in arrow_cache):
+          arrow_cache[fg_rgb] = _rasterize_vtk_string_rgba(u'→', fonts[1], arrow_font_sz, rgb_u8=fg_rgb, bold=True)
+        arr_buf = arrow_cache[fg_rgb]
+        if (arr_buf.size > 0):
+          ah, aw = arr_buf.shape[0], arr_buf.shape[1]
+          ax = x0 + s + max(0, (arrow_w - aw) // 2)
+          ay = y0 + max(0, (s - ah) // 2)
+          _alpha_blit_rgba(canvas, arr_buf, ax, ay)
+
+      if show_labels:
+        lbl_txt = str(t.get('label') or '').strip()
+        if lbl_txt:
+          lbl_buf = _rasterize_vtk_string_rgba(lbl_txt, fonts[2], lbl_font_sz, rgb_u8=fg_rgb, bold=False)
+          _alpha_blit_rgba(canvas, lbl_buf, x0 + pad_x, y0 + pad_y, max_w=(tile_w - 2 * pad_x))
+  finally:
+    rw.Finalize()
+
+  out_vtk = vtk.vtkImageData()
+  out_vtk.SetDimensions(img_w, img_h, 1)
+  if transparent:
+    flat_out = np.ascontiguousarray(canvas.reshape(-1, 4))
+  else:
+    flat_out = np.ascontiguousarray(canvas[:, :, :3].reshape(-1, 3))
+  sc = numpy_support.numpy_to_vtk(flat_out, deep=1, array_type=vtk.VTK_UNSIGNED_CHAR)
+  out_vtk.GetPointData().SetScalars(sc)
+  writer = vtk.vtkPNGWriter()
+  writer.SetFileName(str(filename))
+  writer.SetCompressionLevel(9)
+  writer.SetInputData(out_vtk)
+  writer.Write()
   return filename

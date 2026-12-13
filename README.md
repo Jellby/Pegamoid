@@ -271,13 +271,18 @@ for a Qt binding if none is installed):
 Command-line export
 -------------------
 
-Volumes can be computed and saved as cube files or PNG images without opening
-the graphical interface, by adding `--cube`, `--png` or `--list` to the
-command line (see `pegamoid --help` for all options):
+Volumes, orbital mosaics, and QTAIM topology scenes/tables can be computed and
+saved without opening the graphical interface, by adding `--cube`, `--png`,
+`--mosaic`, `--qtaim-csv` or `--list` to the command line (see
+`pegamoid --help` for all options):
 
     pegamoid --list uracil.rasscf.h5
     pegamoid --orbital homo --cube homo.cube --png homo.png uracil.rasscf.h5
     pegamoid --set State --root 1 --orbital 25-30 --points 60 --png 'mo_{orbital}.png' uracil.rasscf.h5
+    pegamoid --orbital active --columns 5 --panel --mosaic active_mosaic.png uracil.rasscf.h5
+    pegamoid --set Transition --root 1,5 --sorted --panel --mosaic nto_mosaic.png naphthalene.rassi.h5
+    pegamoid --set State --root 1 --qtaim --qtaim-basins --qtaim-highlight O8 --panel --png qtaim.png uracil.rasscf.h5
+    pegamoid --set State --root 1 --qtaim-csv cps.csv uracil.rasscf.h5
     pegamoid --orbital density --color-by esp --isovalue 0.002 --png esp.png --transparent uracil.rasscf.h5
     pegamoid --set State --root 1 --orbital nci --points 60 --png nci.png uracil.rasscf.h5
     pegamoid --orbital iri --cells 2,2,1 --png urea_iri.png CHGCAR.urea
@@ -289,16 +294,18 @@ command line (see `pegamoid --help` for all options):
     pegamoid --camera pos=12,-8,10:focal=0,0,0:up=0,0,1:scale=5:angle=30:proj=persp --png view.png uracil.rasscf.h5
 
 `--orbital` accepts orbital numbers, ranges and lists, `homo`/`lumo` (with
-offsets like `homo-1`), and `density`, `unpaired`, `spin`, `difference`,
+offsets like `homo-1`), subset keywords `all`, `active`, `occupied` or
+`frontier`, and `density`, `unpaired`, `spin`, `difference`,
 `attachment`, `detachment`, `transition`, `hole`, `particle`, `unrelaxed`,
 `conditional-hole`, `conditional-particle` (with `--atoms`), `esp`,
 `laplacian`, `elf`, `lol`, `nci` (or `rdg`, with optional `--nci-cutoff`),
-`iri` or `sign-lambda2-rho`; `--filter` restricts `--list` or batch orbital
-exports by Löwdin atomic/*l*-shell weight (e.g. `"Ni d >= 30%"`, `"C1-C4 p"`,
-`"O"`). Images are rendered offscreen (no display server
-is needed when VTK supports EGL or OSMesa) and use the colors, materials and
-lights saved in the GUI settings, unless `--defaults` is given; these settings
-are never modified.
+`iri`, `sign-lambda2-rho` or `qtaim`; `--filter` restricts `--list`,
+`--mosaic` or batch orbital exports by Löwdin atomic/*l*-shell weight (e.g.
+`"Ni d >= 30%"`, `"C1-C4 p"`, `"O"`), and `--molecule qtaim` draws the QTAIM
+molecular graph in place of balls and sticks. Images are rendered offscreen
+(no display server is needed when VTK supports EGL or OSMesa) and use the
+colors, materials and lights saved in the GUI settings, unless `--defaults` is
+given; these settings are never modified.
 
 Python API
 ----------

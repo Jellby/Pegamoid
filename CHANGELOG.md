@@ -1,8 +1,8 @@
 **3.0.0** (xxxx-xx-xx)
 * Reorganized as a modular Python 3 package (`pyproject.toml`, separate modules and `.ui` files), with file format readers/writers decoupled into `pegamoid.fileio`
 * Executable command `pegamoid` in addition to `pegamoid.py`
-* Command-line export of cube files and PNG images without the GUI (`--cube`, `--png`, `--list`)
-* Qt-free Python API (`pegamoid.api`) for loading files, computing orbitals, densities, etc. from scripts
+* Command-line export of cube files, single/mosaic/QTAIM PNG images, and QTAIM CSV tables without the GUI (`--cube`, `--png`, `--mosaic`, `--qtaim`, `--qtaim-csv`, `--list`)
+* Qt-free Python API (`pegamoid.api`) for loading files, computing orbitals, densities, QTAIM topologies, and rendering single, mosaic, and QTAIM images from scripts
 * Improved compatibility with PyQt6, PySide6, PySide2, and NumPy 2
 
 New features:

@@ -29,7 +29,7 @@ from itertools import zip_longest
 import numpy as np
 
 from pegamoid import __appname__
-from pegamoid.functions import common_phase, classify_common_phase, isEmpty
+from pegamoid.functions import common_phase, classify_common_phase, isEmpty, snap
 from pegamoid.orbitals import (
   Grid, available_densities, parse_density_label, normalize_density_label, is_complex_orbital,
   parse_atom_selection, format_atom_selection, format_dipole_summary, normalize_dipole_mode,
@@ -37,11 +37,12 @@ from pegamoid.orbitals import (
 from pegamoid.fileio import load_files, write_file, get_writer, VolumePayload, WriterContext, format_paired_display_path
 from pegamoid.gridspec import GridSpec, default_box, align_transform
 from pegamoid.compute import set_compute_options, normalize_backend_name, parse_threads, default_threads, compute_summary
-from pegamoid.render import Appearance, render_scene, parse_camera, format_camera
+from pegamoid.render import Appearance, render_scene, render_mosaic_scene, parse_camera, format_camera
 
 __all__ = [
-  'load', 'Session', 'Volume', 'GridSpec', 'OrbitalInfo', 'OrbitalComposition', 'DipoleInfo', 'Appearance',
-  'set_compute', 'get_appearance', 'render_png', 'parse_camera', 'format_camera', 'PegamoidError',
+  'load', 'Session', 'Volume', 'QTAIMResult', 'GridSpec', 'OrbitalInfo', 'OrbitalComposition', 'DipoleInfo',
+  'Appearance', 'set_compute', 'get_appearance', 'render_png', 'render_mosaic', 'render_qtaim',
+  'parse_camera', 'format_camera', 'PegamoidError',
 ]
 
 
@@ -157,6 +158,8 @@ class Session(object):
     self._set = None
     self._root = None
     self._spin = None
+    self._spin_explicit = False
+    self._qtaim_mol_cache = {}
     if (not self.is_grid):
       self.select()
 
@@ -318,8 +321,11 @@ class Session(object):
       spin = str(spin).lower()
       if (spin not in spins):
         raise PegamoidError('Spin {0!r} not available (choose from {1})'.format(spin, spins or 'none'))
-    elif normalize_density_label(density).startswith('Transition') or (not self.data.MO):
-      spin = spins[0] if spins else None
+      self._spin_explicit = True
+    else:
+      self._spin_explicit = False
+      if normalize_density_label(density).startswith('Transition') or (not self.data.MO):
+        spin = spins[0] if spins else None
     self._spin = spin
     return self
 
@@ -661,6 +667,9 @@ class Session(object):
       return d
 
     v._dipole_resolver = _resolve_dip
+    v._qtaim_mol_resolver = lambda accuracy='Medium', _s=self, _orbs=cur_orbs: _s._resolve_qtaim_mol_data(
+      accuracy=accuracy, saved_orbs=_orbs,
+    )
     return v
 
   def _describe(self):
@@ -995,58 +1004,456 @@ class Session(object):
       extra='sign(lambda2)*rho of {0}'.format(field.label),
     )
 
-  def qtaim(self, grid=None, accuracy='Medium', paths=True):
-    """QTAIM analysis of the selected state density (data only).
+  def _field_for_molecule_graph(self):
+    from pegamoid.analysis import AnalyticalDensityField, SplineGridDensityField, list_state_densities
+    if self.is_grid:
+      choices = list_state_densities(self.data, is_grid=True)
+      if (not choices):
+        raise PegamoidError('No electron density volume found in this grid file for QTAIM representation')
+      return SplineGridDensityField.from_grid_object(self.data, selected_idx=int(choices[0][1]))
+    try:
+      return self._field()
+    except PegamoidError:
+      pass
+    choices = list_state_densities(self.data, is_grid=False)
+    if (not choices):
+      raise PegamoidError('No state electron density available for QTAIM representation')
+    base, is_so = parse_density_label(self._set or '')
+    want_mode = 'State (SO)' if is_so else 'State'
+    cand_root = self._root[0] if isinstance(self._root, tuple) and self._root else self._root
+    for m, key, lbl in choices:
+      if (m == want_mode) and (key == cand_root):
+        return AnalyticalDensityField.from_state_choice(self.data, m, key, label=lbl)
+    m0, k0, lbl0 = choices[0]
+    return AnalyticalDensityField.from_state_choice(self.data, m0, k0, label=lbl0)
 
-    Returns a dict with ``critical_points`` (list of dicts: ``type``, ``label``,
-    ``position``, ``rho``, ``laplacian``, ``ellipticity`` and ``electrons`` for
-    attractor basins), ``bond_paths`` (list of ``(cp_index, polyline)``), ``counts``,
-    ``poincare_hopf`` and ``total_electrons``. ``accuracy``: 'Low', 'Medium',
-    'High' or 'Ultra'."""
+  def _resolve_qtaim_mol_data(self, accuracy='Medium', saved_orbs=None):
+    from pegamoid.analysis import compute_molecular_graph
+    from pegamoid.qtaim_vtk import build_qtaim_representation_data
+    prev_orbs = getattr(self.data, 'current_orbs', None)
+    try:
+      if (not self.is_grid) and (saved_orbs is not None) and (prev_orbs != saved_orbs):
+        self.data.get_orbitals(saved_orbs[0], saved_orbs[1])
+      field = self._field_for_molecule_graph()
+      sh_steps = tuple(int(k) for k in self.data.cell_shift_steps) if self.is_periodic else None
+      cache_key = (field.label, str(accuracy), sh_steps)
+      if (cache_key in self._qtaim_mol_cache):
+        return self._qtaim_mol_cache[cache_key]
+      if self.is_grid:
+        rho_3d = field.closed_volume()
+        grid_info = {'rho_3d': rho_3d, 'r0': field.r0, 'step_matrix': field.A}
+      else:
+        g_tmp = self.grid(points=30)
+        pts = np.column_stack(g_tmp.points())
+        rho_3d = np.reshape(field.evaluate_rho_only(pts), g_tmp.shape, order='F')
+        grid_info = {'rho_3d': rho_3d, 'r0': g_tmp.origin, 'step_matrix': g_tmp.axes}
+      mg = compute_molecular_graph(field, grid_info=grid_info, accuracy=accuracy)
+      rep = build_qtaim_representation_data(
+        mg['cps'],
+        visible_cp_types=('NCP', 'NNA', 'BCP'),
+        bond_paths=mg['bond_paths'],
+      )
+      self._qtaim_mol_cache[cache_key] = rep
+      return rep
+    finally:
+      if (not self.is_grid) and (saved_orbs is not None) and (prev_orbs is not None) and (self.data.current_orbs != prev_orbs):
+        self.data.get_orbitals(prev_orbs[0], prev_orbs[1])
+
+  def qtaim(self, grid=None, accuracy='Medium', paths=True, ring_paths=False, cage_paths=False,
+            basins=False, merge_basins=True):
+    """QTAIM topological analysis of the selected state density.
+
+    Returns a :class:`QTAIMResult` (a ``dict`` subclass with :meth:`QTAIMResult.render_png`
+    and :meth:`QTAIMResult.write_csv`) containing ``critical_points`` (list of dicts:
+    ``index``, ``type``, ``label``, ``position``, ``rho``, ``laplacian``,
+    ``ellipticity``, and ``electrons`` for attractor basins), ``bond_paths``,
+    ``ring_paths``, ``cage_paths``, ``counts``, ``poincare_hopf``,
+    ``total_electrons``, and ``raw``.
+
+    - ``accuracy``: ``'Low'``, ``'Medium'``, ``'High'``, or ``'Ultra'``.
+    - ``paths``: ``True`` (bond paths, default), ``'all'`` (bond + ring + cage
+      paths), ``False``/``'none'``, or a subset like ``'bond,ring'``.
+    - ``ring_paths``, ``cage_paths``, ``basins``: explicitly enable ring paths,
+      cage paths, or zero-flux interatomic basin boundary surfaces (IAS).
+    """
     from pegamoid.analysis import run_qtaim_stages, build_electron_quadrature
+    from pegamoid.qtaim_vtk import normalize_qtaim_path_types
     field = self._field()
     if self.is_grid:
+      grid_obj = self.grid()
       rho_3d = field.closed_volume()
       nx, ny, nz = rho_3d.shape
       box_spec = {'r0': field.r0, 'A': field.A, 'J': field.J, 'ngrid': (nx, ny, nz),
                   'unique_shape': field.ngrid, 'pbc': field.pbc, 'lattice': field.lattice}
+      grid_for_render = GridSpec(field.r0, field.A, (nx, ny, nz))
+      pbc = tuple(bool(p) for p in self.data.pbc)
+      lattice = self.data.lattice
+      unique_shape = self.data.unique_shape
     else:
-      grid = self._check_grid(grid)
-      pts = np.column_stack(grid.points())
-      rho_3d = np.reshape(field.evaluate_rho_only(pts), grid.shape, order='F')
-      box_spec = {'r0': grid.origin, 'A': grid.axes, 'J': np.linalg.inv(grid.axes), 'ngrid': grid.shape}
+      grid_obj = self._check_grid(grid)
+      pts = np.column_stack(grid_obj.points())
+      rho_3d = np.reshape(field.evaluate_rho_only(pts), grid_obj.shape, order='F')
+      box_spec = {'r0': grid_obj.origin, 'A': grid_obj.axes, 'J': np.linalg.inv(grid_obj.axes), 'ngrid': grid_obj.shape}
+      grid_for_render = grid_obj
+      pbc = (False, False, False)
+      lattice = None
+      unique_shape = None
+    if (paths is True):
+      want_bp = True
+      want_rp = bool(ring_paths)
+      want_cp = bool(cage_paths)
+    elif (paths is False) or (paths is None):
+      want_bp = False
+      want_rp = bool(ring_paths)
+      want_cp = bool(cage_paths)
+    else:
+      try:
+        ptypes = normalize_qtaim_path_types(paths)
+      except ValueError as e:
+        raise PegamoidError(str(e))
+      want_bp = ('bond' in ptypes)
+      want_rp = ('ring' in ptypes) or bool(ring_paths)
+      want_cp = ('cage' in ptypes) or bool(cage_paths)
     grid_info = {'rho_3d': rho_3d, 'r0': box_spec['r0'], 'step_matrix': box_spec['A']}
     quad = build_electron_quadrature(field, rho_3d, box_spec)
-    res = run_qtaim_stages(field, need_cps=True, need_bond_paths=bool(paths), grid_info=grid_info,
-                           box_spec=box_spec, quad_data=quad, accuracy=accuracy)
-    cps = []
-    b_elec = res.get('basin_electrons') or {}
-    for i, cp in enumerate(res.get('cps') or []):
-      item = {
-        'type': cp.get('type'),
-        'label': cp.get('label'),
-        'position': np.asarray(cp.get('xyz'), dtype=np.float64),
-        'rho': float(cp['rho']) if (cp.get('rho') is not None) else None,
-        'laplacian': float(cp['laplacian']) if (cp.get('laplacian') is not None) else None,
-        'ellipticity': float(cp['ellipticity']) if (cp.get('ellipticity') is not None) else None,
+    res = run_qtaim_stages(
+      field, need_cps=True, need_bond_paths=want_bp, need_ring_paths=want_rp,
+      need_cage_paths=want_cp, need_basins=bool(basins), merge_ias=bool(merge_basins),
+      grid_info=grid_info, box_spec=box_spec, quad_data=quad, accuracy=accuracy,
+    )
+    return QTAIMResult._from_stages(
+      res, field=field, rho_3d=rho_3d, grid=grid_for_render, centers=self.data.centers,
+      box_spec=box_spec, quad_data=quad, accuracy=accuracy, merge_basins=bool(merge_basins),
+      computed_basins=bool(basins), pbc=pbc, lattice=lattice, unique_shape=unique_shape,
+    )
+
+  def render_qtaim(self, filepath, grid=None, accuracy='Medium', cps=True, paths='all',
+                   basins=False, merge_basins=True, **kwargs):
+    """Compute QTAIM topology of the selected state density and render a 3D PNG image."""
+    need_b = bool(basins) or (kwargs.get('highlight_basin') is not None)
+    q = self.qtaim(grid=grid, accuracy=accuracy, paths=paths, basins=need_b, merge_basins=merge_basins)
+    return q.render_png(filepath, cps=cps, paths=paths, basins=need_b, merge_basins=merge_basins, **kwargs)
+
+  # ----------------------------------------------------------------------------
+  # Mosaic
+
+  def _is_transition_paired(self, paired=None):
+    can_pair = (
+      (not self.is_grid)
+      and ('hole' in self.spins)
+      and (len(self.data.MO_a) > 0)
+      and (len(self.data.MO_b) == len(self.data.MO_a))
+    )
+    if (paired is True):
+      if (not can_pair):
+        raise PegamoidError('Paired hole -> particle mosaic tiles require a Transition orbital set')
+      return True
+    if (paired is False):
+      return False
+    return bool(can_pair and (not self._spin_explicit))
+
+  def _eligible_mosaic_indices(self, is_paired=False):
+    if self.is_grid:
+      return [o.index for o in self.orbitals]
+    if is_paired:
+      mo_h, mo_p = self.data.MO_b, self.data.MO_a
+      return [
+        i + 1 for i in range(min(len(mo_h), len(mo_p)))
+        if (not mo_h[i].get('hide')) and (not mo_p[i].get('hide'))
+        and ((abs(mo_h[i].get('occup', 0.0)) >= 1e-6) or (abs(mo_p[i].get('occup', 0.0)) >= 1e-6))
+      ]
+    mo = self._mo
+    base = normalize_density_label(self._set or '')
+    root_lbl = str(dict(self.roots()).get(self._root, ''))
+    is_dt = (base in ('Difference', 'Transition')) or ((self._set == 'WFA') and (('_NDO' in root_lbl) or ('_NTO' in root_lbl)))
+    out = []
+    for i, o in enumerate(mo):
+      if o.get('hide'):
+        continue
+      if is_dt and (abs(o.get('occup', 0.0)) < 1e-6):
+        continue
+      out.append(i + 1)
+    return out
+
+  def mosaic_orbitals(self, subset=None, max_orbitals=24, sorted=False, paired=None):
+    """Return 1-based orbital indices for a mosaic, matching ``MosaicWindow``'s subsets.
+
+    ``subset`` may be ``None``/``'auto'`` (all eligible if ``<= max_orbitals``, else
+    active orbitals if present, else occupied or ``max_orbitals`` frontier orbitals),
+    ``'all'``, ``'active'``, ``'occupied'``, ``'frontier'``/``'around_zero'``, a
+    range/comma string like ``'25-30'`` or ``'homo-2,homo-1,homo,lumo'``, or an
+    iterable of orbital specs / :class:`OrbitalInfo`.
+    """
+    is_paired = self._is_transition_paired(paired=paired)
+    mo_list = self.data.MO_b if is_paired else self._mo
+    all_idx = self._eligible_mosaic_indices(is_paired=is_paired)
+    if (not all_idx):
+      return []
+
+    def _sort_indices(idxs):
+      if (not sorted) or self.is_grid:
+        return list(idxs)
+      keys = {
+        idx: [
+          -snap(mo_list[idx - 1].get('occup', 0.0)),
+          -np.inf if np.isnan(mo_list[idx - 1].get('ene', np.nan)) else float(mo_list[idx - 1]['ene']),
+          np.copysign(1.0, mo_list[idx - 1].get('occup', 0.0)),
+        ]
+        for idx in idxs
       }
-      if isinstance(b_elec, dict) and (i in b_elec):
-        item['electrons'] = float(b_elec[i])
-      elif isinstance(b_elec, (list, np.ndarray)) and (i < len(b_elec)) and (b_elec[i] is not None):
-        try:
-          item['electrons'] = float(b_elec[i])
-        except (TypeError, ValueError):
-          pass
-      cps.append(item)
-    return {
-      'label': res.get('field_label'),
-      'critical_points': cps,
-      'bond_paths': res.get('bond_paths'),
-      'counts': res.get('counts'),
-      'poincare_hopf': res.get('poincare_hopf'),
-      'total_electrons': res.get('total_electrons'),
-      'raw': res,
-    }
+      return [k for k in builtins_sorted(keys.keys(), key=lambda k: keys[k])]
+
+    builtins_sorted = __builtins__['sorted'] if isinstance(__builtins__, dict) else __builtins__.sorted
+
+    if isinstance(subset, (list, tuple, np.ndarray)):
+      out = []
+      for item in subset:
+        if isinstance(item, OrbitalInfo):
+          out.append(int(item.index))
+        else:
+          out.append(self.resolve_orbital(item))
+      return _sort_indices(out)
+
+    sub_str = 'auto' if (subset is None) else str(subset).strip().lower()
+    if self.is_grid:
+      if (sub_str in ('auto', 'all', 'active', 'occupied', 'frontier', 'around_zero')):
+        return list(all_idx)
+
+    # Compute standard MosaicWindow subsets
+    n_lim = max(1, int(max_orbitals))
+    active_idx = []
+    for i in all_idx:
+      o_i = mo_list[i - 1]
+      tp_i = o_i.get('type', '?')
+      ntp_i = o_i.get('newtype', tp_i)
+      occ_i = float(o_i.get('occup', 0.0))
+      if (tp_i in ('1', '2', '3')) or (ntp_i in ('1', '2', '3')) or (
+        (tp_i == '?') and (ntp_i == '?') and (1e-6 < occ_i < (2.0 - 1e-6))
+      ):
+        active_idx.append(i)
+    occup_idx = [i for i in all_idx if (abs(mo_list[i - 1].get('occup', 0.0)) > 1e-6)]
+    valid_enes = [float(mo_list[i - 1]['ene']) for i in all_idx if np.isfinite(mo_list[i - 1].get('ene', np.nan))]
+    all_zero_ene = (len(valid_enes) == 0) or all((abs(e) <= 1e-6) for e in valid_enes)
+    sorted_by_ene = builtins_sorted(
+      all_idx,
+      key=lambda i: (-np.inf if (not np.isfinite(mo_list[i - 1].get('ene', np.nan))) else float(mo_list[i - 1]['ene']), i),
+    )
+    sorted_by_occ = builtins_sorted(all_idx, key=lambda i: (-float(mo_list[i - 1].get('occup', 0.0)), i))
+    if all_zero_ene:
+      lowest_n = sorted_by_occ[:min(n_lim, len(sorted_by_occ))]
+      below = [i for i in sorted_by_occ if (mo_list[i - 1].get('occup', 0.0) >= 1.0)]
+      above = [i for i in sorted_by_occ if (mo_list[i - 1].get('occup', 0.0) < 1.0)]
+    else:
+      lowest_n = sorted_by_ene[:min(n_lim, len(sorted_by_ene))]
+      below = [i for i in sorted_by_ene if np.isfinite(mo_list[i - 1].get('ene', np.nan)) and (mo_list[i - 1]['ene'] <= 0.0)]
+      above = [i for i in sorted_by_ene if np.isfinite(mo_list[i - 1].get('ene', np.nan)) and (mo_list[i - 1]['ene'] > 0.0)]
+    if (len(below) + len(above) > 0):
+      target = min(n_lim, len(below) + len(above))
+      hb = target // 2
+      ha = target - hb
+      if (len(below) < hb):
+        tb, ta = len(below), min(len(above), target - len(below))
+      elif (len(above) < ha):
+        ta, tb = len(above), min(len(below), target - len(above))
+      else:
+        tb, ta = hb, ha
+      around_zero = (below[-tb:] if (tb > 0) else []) + (above[:ta] if (ta > 0) else [])
+    else:
+      around_zero = list(lowest_n)
+
+    if (sub_str == 'all'):
+      chosen = all_idx
+    elif (sub_str == 'active'):
+      if (not active_idx):
+        raise PegamoidError('No active orbitals found in the current selection')
+      chosen = active_idx
+    elif (sub_str == 'occupied'):
+      if (not occup_idx):
+        raise PegamoidError('No occupied orbitals found in the current selection')
+      chosen = occup_idx
+    elif (sub_str in ('frontier', 'around_zero', 'around-zero')):
+      chosen = around_zero
+    elif (sub_str == 'auto'):
+      if (len(all_idx) <= n_lim):
+        chosen = all_idx
+      elif active_idx:
+        chosen = active_idx
+      elif (0 < len(occup_idx) < n_lim):
+        chosen = occup_idx
+      elif all_zero_ene and (len(occup_idx) == 0):
+        chosen = lowest_n
+      else:
+        chosen = around_zero
+    else:
+      out = []
+      for part in str(subset).split(','):
+        p = part.strip().lower()
+        if (not p):
+          continue
+        if ('-' in p) and (not p.startswith(('homo', 'lumo', '-'))):
+          a_s, b_s = p.split('-', 1)
+          try:
+            lo, hi = int(a_s), int(b_s)
+          except ValueError:
+            raise PegamoidError('Invalid orbital range {0!r}'.format(part))
+          out.extend(range(lo, hi + 1))
+        else:
+          out.append(self.resolve_orbital(p))
+      return _sort_indices(out)
+    return _sort_indices(chosen)
+
+  def _format_mosaic_tile_label(self, idx, is_paired=False):
+    if self.is_grid:
+      mo = self._mo
+      if (1 <= idx <= len(mo)):
+        return str(mo[idx - 1].get('label', 'Volume {0}'.format(idx)))
+      return '#{0}'.format(idx)
+    if is_paired:
+      irreps = set(o.get('sym', 'z') for o in (self.data.MO_b + self.data.MO_a))
+    else:
+      irreps = set(o.get('sym', 'z') for o in self._mo)
+    nosym = (len(irreps) <= 1)
+    if is_paired:
+      oh = self.data.MO_b[idx - 1]
+      op = self.data.MO_a[idx - 1]
+      if nosym:
+        sym = ''
+      else:
+        mh = [o['sym'] for o in self.data.MO_b[:idx]].count(oh['sym'])
+        mp = [o['sym'] for o in self.data.MO_a[:idx]].count(op['sym'])
+        sym = u' [{0}, {1} → {2}, {3}]'.format(oh['sym'], mh, op['sym'], mp)
+      tph = oh.get('newtype', oh['type'])
+      tpp = op.get('newtype', op['type'])
+      if (tph == '?') and (tpp == '?'):
+        tp_str = ''
+      elif (tph == tpp):
+        tp_str = ' {0}'.format(tph)
+      else:
+        tp_str = u' {0}→{1}'.format(tph, tpp)
+      return u'#{0}{1} ({2:.4f}){3}'.format(idx, sym, oh['occup'], tp_str)
+    mo = self._mo
+    orb = mo[idx - 1]
+    if ('label' in orb):
+      return str(orb['label'])
+    tp = orb['type']
+    if ('newtype' in orb) and (orb['newtype'] != tp):
+      tp += u'→' + orb['newtype']
+    if nosym:
+      sym = ''
+    else:
+      m = orb.get('num') or [o['sym'] for o in mo[:idx]].count(orb['sym'])
+      sym = ' [{0}, {1}]'.format(orb['sym'], m)
+    return u'#{0}{1} ({2:.4f}) {3}'.format(idx, sym, orb['occup'], tp)
+
+  def render_mosaic(self, filepath, orbitals=None, grid=None, columns=None, tile_size=None,
+                    paired=None, sorted=None, isovalue=0.05, sign='both', component='auto',
+                    transparent=False, view='z', rotate=None, zoom=1.0, camera=None,
+                    molecule=None, names=None, box=None, nodes=None, opacity=None,
+                    cells=(1, 1, 1), panel=False, appearance=None, use_settings=True):
+    """Render a grid of orbital (or volume) tiles to a single mosaic PNG file (offscreen).
+
+    For ``Transition`` orbital sets, each tile shows the ``hole → particle`` NTO
+    pair side-by-side by default (pass ``paired=False`` or explicitly select
+    ``spin='hole'``/``'particle'`` for single-orbital tiles). ``orbitals`` accepts
+    anything accepted by :meth:`mosaic_orbitals`, or a sequence of :class:`Volume`
+    objects / ``(hole_vol, particle_vol)`` pairs.
+    """
+    app = appearance if (appearance is not None) else get_appearance(use_settings)
+    cam_parsed = None
+    if (camera is not None):
+      try:
+        cam_parsed = parse_camera(camera)
+      except ValueError as e:
+        raise PegamoidError(str(e))
+    eff_sorted = bool(app.sorted if (sorted is None) else sorted)
+
+    # Check if caller passed precomputed Volume objects directly
+    if isinstance(orbitals, (list, tuple)) and orbitals and (
+      isinstance(orbitals[0], Volume)
+      or (isinstance(orbitals[0], (list, tuple)) and (len(orbitals[0]) == 2) and isinstance(orbitals[0][0], Volume))
+    ):
+      return render_mosaic(
+        orbitals, filepath, columns=columns, tile_size=tile_size, isovalue=isovalue, sign=sign,
+        component=component, transparent=transparent, view=view, rotate=rotate, zoom=zoom,
+        camera=cam_parsed, molecule=molecule, names=names, box=box, nodes=nodes, opacity=opacity,
+        cells=cells, panel=panel, appearance=app, use_settings=use_settings,
+      )
+
+    is_paired = self._is_transition_paired(paired=paired)
+    indices = self.mosaic_orbitals(orbitals, sorted=eff_sorted, paired=paired)
+    if (not indices):
+      raise PegamoidError('No orbitals available to display in the mosaic')
+    mo_list = self.data.MO_b if is_paired else self._mo
+    n_max = min(len(self.data.MO_b), len(self.data.MO_a)) if is_paired else len(mo_list)
+    for idx in indices:
+      if not (1 <= int(idx) <= n_max):
+        raise PegamoidError('Orbital {0} not available (1-{1})'.format(idx, n_max))
+
+    grid_obj = self._check_grid(grid)
+    tiles = []
+    if self.is_grid:
+      vols = self.data.mos([int(idx) - 1 for idx in indices])
+      for m_i, idx in enumerate(indices):
+        tiles.append({
+          'values': np.reshape(vols[m_i], grid_obj.shape, order='F'),
+          'values2': None,
+          'signed': True,
+          'orb_type': '?',
+          'label': self._format_mosaic_tile_label(int(idx), is_paired=False),
+        })
+    else:
+      x, y, z = grid_obj.points()
+      bf_sort = self.data.bf_sort
+      if is_paired:
+        c_h = np.array([self.data.MO_b[int(idx) - 1]['coeff'][bf_sort] for idx in indices])
+        c_p = np.array([self.data.MO_a[int(idx) - 1]['coeff'][bf_sort] for idx in indices])
+        all_vals = self.data.mo_coeffs(np.vstack([c_h, c_p]), x, y, z)
+        if (all_vals.ndim == 1):
+          all_vals = all_vals[np.newaxis, :]
+        k_cnt = len(indices)
+        for m_i, idx in enumerate(indices):
+          oh = self.data.MO_b[int(idx) - 1]
+          tiles.append({
+            'values': np.reshape(all_vals[m_i], grid_obj.shape, order='F'),
+            'values2': np.reshape(all_vals[k_cnt + m_i], grid_obj.shape, order='F'),
+            'signed': True,
+            'orb_type': oh.get('newtype', oh.get('type', '?')),
+            'label': self._format_mosaic_tile_label(int(idx), is_paired=True),
+          })
+      else:
+        c_mat = np.array([mo_list[int(idx) - 1]['coeff'][bf_sort] for idx in indices])
+        all_vals = self.data.mo_coeffs(c_mat, x, y, z)
+        if (all_vals.ndim == 1):
+          all_vals = all_vals[np.newaxis, :]
+        for m_i, idx in enumerate(indices):
+          orb = mo_list[int(idx) - 1]
+          tiles.append({
+            'values': np.reshape(all_vals[m_i], grid_obj.shape, order='F'),
+            'values2': None,
+            'signed': True,
+            'orb_type': orb.get('newtype', orb.get('type', '?')),
+            'label': self._format_mosaic_tile_label(int(idx), is_paired=False),
+          })
+
+    eff_mol, qtaim_mol_data = _resolve_molecule_arg(
+      molecule, app, resolver=lambda: self._resolve_qtaim_mol_data(saved_orbs=getattr(self.data, 'current_orbs', None)),
+      isovalue=isovalue,
+    )
+    has_basis = [not isEmpty(c.get('basis', [0])) for c in self.data.centers]
+    pbc = tuple(bool(p) for p in self.data.pbc) if self.is_grid else (False, False, False)
+    lattice = self.data.lattice if self.is_grid else None
+    unique_shape = self.data.unique_shape if self.is_grid else None
+    try:
+      return render_mosaic_scene(
+        tiles, grid_obj, self.data.centers, str(filepath), columns=columns, tile_size=tile_size,
+        paired=is_paired, isovalue=float(0.05 if (isovalue is None) else isovalue), sign=sign,
+        component=component, appearance=app, transparent=transparent, view=view, rotate=rotate,
+        zoom=zoom, camera=cam_parsed, molecule=eff_mol, qtaim_mol_data=qtaim_mol_data,
+        names=names, box=box, nodes=nodes, opacity=opacity, cells=cells, pbc=pbc,
+        lattice=lattice, unique_shape=unique_shape, panel=panel, has_basis=has_basis,
+      )
+    except ValueError as e:
+      raise PegamoidError(str(e))
 
   # ----------------------------------------------------------------------------
   # Writing
@@ -1098,6 +1505,7 @@ class Volume(object):
     self._default_color_range = None
     self._default_palette = None
     self._dipole_resolver = None
+    self._qtaim_mol_resolver = None
 
   def __repr__(self):
     return '<pegamoid Volume {0!r} {1} {2}>'.format(self.label, self.grid.shape, 'complex' if self.is_complex else 'real')
@@ -1139,6 +1547,7 @@ class Volume(object):
     new._default_color_range = self._default_color_range
     new._default_palette = self._default_palette
     new._dipole_resolver = self._dipole_resolver
+    new._qtaim_mol_resolver = self._qtaim_mol_resolver
     return new
 
   def _resolve_component(self, which):
@@ -1295,13 +1704,287 @@ def render_png(volume, filepath, isovalue=None, sign='both', component='auto', s
     panel_txt = str(panel)
   else:
     panel_txt = None
+  eff_mol, qtaim_mol_data = _resolve_molecule_arg(
+    molecule, app, resolver=getattr(volume, '_qtaim_mol_resolver', None), isovalue=eff_iso,
+  )
   return render_scene(
     volume.values, volume.grid, volume.centers, str(filepath), isovalue=eff_iso, sign=sign,
     signed=volume.signed, component=component, appearance=app, size=size, transparent=transparent,
-    view=view, rotate=rotate, zoom=zoom, camera=cam_parsed, molecule=molecule, names=names,
+    view=view, rotate=rotate, zoom=zoom, camera=cam_parsed, molecule=eff_mol, names=names,
     box=box, nodes=nodes, opacity=opacity, color_by=cb, color_range=color_range, palette=eff_palette,
     invert_palette=invert_palette, cells=cells, pbc=volume.pbc, lattice=volume.lattice,
     unique_shape=volume.unique_shape, orb_type=volume.orb_type, panel=panel_txt,
     has_basis=volume.has_basis, dipole=dip_dict,
     invert_normals=bool(getattr(volume, 'invert_normals', False)),
+    qtaim_mol_data=qtaim_mol_data,
   )
+
+
+class QTAIMResult(dict):
+  """Result of :meth:`Session.qtaim` (``dict`` subclass with 3D PNG and CSV export).
+
+  Keys: ``label``, ``critical_points``, ``bond_paths``, ``ring_paths``,
+  ``cage_paths``, ``counts``, ``poincare_hopf``, ``total_electrons``, and ``raw``.
+  """
+
+  @classmethod
+  def _from_stages(cls, res, field, rho_3d, grid, centers, box_spec, quad_data,
+                   accuracy='Medium', merge_basins=True, computed_basins=False,
+                   pbc=(False, False, False), lattice=None, unique_shape=None):
+    cps = []
+    b_elec = res.get('basin_electrons') or {}
+    for i, cp in enumerate(res.get('cps') or []):
+      item = {
+        'index': int(cp.get('index', i + 1)),
+        'type': cp.get('type'),
+        'label': cp.get('label'),
+        'position': np.asarray(cp.get('xyz'), dtype=np.float64),
+        'rho': float(cp['rho']) if (cp.get('rho') is not None) else None,
+        'laplacian': float(cp['laplacian']) if (cp.get('laplacian') is not None) else None,
+        'ellipticity': float(cp['ellipticity']) if (cp.get('ellipticity') is not None) else None,
+      }
+      if isinstance(b_elec, dict) and (i in b_elec):
+        item['electrons'] = float(b_elec[i])
+      elif isinstance(b_elec, (list, np.ndarray)) and (i < len(b_elec)) and (b_elec[i] is not None):
+        try:
+          item['electrons'] = float(b_elec[i])
+        except (TypeError, ValueError):
+          pass
+      cps.append(item)
+    obj = cls({
+      'label': res.get('field_label'),
+      'critical_points': cps,
+      'bond_paths': res.get('bond_paths'),
+      'ring_paths': res.get('ring_paths'),
+      'cage_paths': res.get('cage_paths'),
+      'counts': res.get('counts'),
+      'poincare_hopf': res.get('poincare_hopf'),
+      'total_electrons': res.get('total_electrons'),
+      'raw': res,
+    })
+    obj._field = field
+    obj._rho_3d = rho_3d
+    obj._grid = grid
+    obj._centers = centers
+    obj._box_spec = box_spec
+    obj._quad_data = quad_data
+    obj._accuracy = accuracy
+    obj._merge_basins = bool(merge_basins)
+    obj._computed_basins = bool(computed_basins)
+    obj._pbc = tuple(bool(p) for p in pbc)
+    obj._lattice = lattice
+    obj._unique_shape = unique_shape
+    return obj
+
+  def _ensure_stages(self, need_bond_paths=False, need_ring_paths=False, need_cage_paths=False,
+                     need_basins=False, merge_basins=None):
+    from pegamoid.analysis import run_qtaim_stages
+    raw = self.get('raw') or {}
+    eff_merge = self._merge_basins if (merge_basins is None) else bool(merge_basins)
+    missing_bp = bool(need_bond_paths) and (raw.get('bond_paths') is None)
+    missing_rp = bool(need_ring_paths) and (raw.get('ring_paths') is None)
+    missing_cp = bool(need_cage_paths) and (raw.get('cage_paths') is None)
+    missing_bs = bool(need_basins) and (
+      (raw.get('basin_surfaces') is None)
+      or (eff_merge and (raw.get('basin_surfaces_merged') is None))
+      or ((not eff_merge) and (raw.get('basin_surfaces_raw') is None))
+    )
+    if (not (missing_bp or missing_rp or missing_cp or missing_bs)) or (getattr(self, '_field', None) is None):
+      return
+    grid_info = {'rho_3d': self._rho_3d, 'r0': self._box_spec['r0'], 'step_matrix': self._box_spec['A']}
+    updated = run_qtaim_stages(
+      self._field, state=raw, need_cps=True,
+      need_bond_paths=(bool(need_bond_paths) or (raw.get('bond_paths') is not None)),
+      need_ring_paths=(bool(need_ring_paths) or (raw.get('ring_paths') is not None)),
+      need_cage_paths=(bool(need_cage_paths) or (raw.get('cage_paths') is not None)),
+      need_basins=(bool(need_basins) or (raw.get('basin_surfaces') is not None)),
+      merge_ias=eff_merge, grid_info=grid_info, box_spec=self._box_spec,
+      quad_data=self._quad_data, accuracy=self._accuracy,
+    )
+    self['raw'] = updated
+    self['bond_paths'] = updated.get('bond_paths')
+    self['ring_paths'] = updated.get('ring_paths')
+    self['cage_paths'] = updated.get('cage_paths')
+    if need_basins:
+      self._computed_basins = True
+    self._merge_basins = eff_merge
+
+  def _to_representation_data(self, cps=True, paths=True, basins=None, clip_basins=True,
+                              isovalue=0.05, basin_opacity=0.40, glyph_scale=1.0):
+    from pegamoid.qtaim_vtk import (
+      build_qtaim_representation_data, normalize_qtaim_cp_types, normalize_qtaim_path_types,
+    )
+    vis_cps = normalize_qtaim_cp_types(cps)
+    vis_paths = normalize_qtaim_path_types(paths)
+    show_basins = bool(self._computed_basins if (basins is None) else basins)
+    self._ensure_stages(
+      need_bond_paths=('bond' in vis_paths),
+      need_ring_paths=('ring' in vis_paths),
+      need_cage_paths=('cage' in vis_paths),
+      need_basins=show_basins,
+    )
+    raw = self['raw']
+    return build_qtaim_representation_data(
+      raw.get('cps'),
+      visible_cp_types=vis_cps,
+      bond_paths=(raw.get('bond_paths') if ('bond' in vis_paths) else None),
+      ring_paths=(raw.get('ring_paths') if ('ring' in vis_paths) else None),
+      cage_paths=(raw.get('cage_paths') if ('cage' in vis_paths) else None),
+      basin_surfaces=(raw.get('basin_surfaces') if show_basins else None),
+      glyph_scale=float(glyph_scale),
+      clip_ias_to_iso=bool(clip_basins),
+      ias_isovalue=float(isovalue),
+      basin_opacity=float(basin_opacity),
+      grid_rho_3d=getattr(self, '_rho_3d', None),
+      box_spec=getattr(self, '_box_spec', None),
+    )
+
+  def write_csv(self, filepath):
+    """Export critical points and attractor basin populations to a CSV file."""
+    from pegamoid.qtaim_vtk import write_qtaim_csv
+    raw = self.get('raw') or {}
+    return write_qtaim_csv(filepath, raw.get('cps') or (), raw.get('basin_electrons'))
+
+  def render_png(self, filepath, cps=True, paths=True, basins=None, clip_basins=True,
+                 basin_opacity=0.40, merge_basins=None, highlight_basin=None,
+                 cp_labels=False, glyph_scale=1.0, surface=True, isovalue=0.05,
+                 opacity=0.40, gradient=False, size=(800, 600), transparent=False,
+                 view='z', rotate=None, zoom=1.0, camera=None, box=None,
+                 cells=(1, 1, 1), panel=False, appearance=None, use_settings=True):
+    """Render the 3D QTAIM topology and density/basin surfaces to a PNG file (offscreen)."""
+    from pegamoid.qtaim_vtk import render_qtaim_scene, normalize_qtaim_cp_types, normalize_qtaim_path_types
+    try:
+      vis_cps = normalize_qtaim_cp_types(cps)
+      vis_paths = normalize_qtaim_path_types(paths)
+      cam_parsed = parse_camera(camera) if (camera is not None) else None
+    except ValueError as e:
+      raise PegamoidError(str(e))
+    show_basins = bool((self._computed_basins if (basins is None) else basins) or (highlight_basin is not None))
+    self._ensure_stages(
+      need_bond_paths=('bond' in vis_paths),
+      need_ring_paths=('ring' in vis_paths),
+      need_cage_paths=('cage' in vis_paths),
+      need_basins=show_basins,
+      merge_basins=merge_basins,
+    )
+    app = appearance if (appearance is not None) else get_appearance(use_settings)
+    try:
+      return render_qtaim_scene(
+        self['raw'], self._rho_3d, self._grid, self._centers, str(filepath),
+        field=self._field, box_spec=self._box_spec, quad_data=self._quad_data,
+        accuracy=self._accuracy, cps=vis_cps, paths=vis_paths, basins=show_basins,
+        clip_basins=clip_basins, basin_opacity=basin_opacity,
+        highlight_basin=highlight_basin, cp_labels=cp_labels, glyph_scale=glyph_scale,
+        surface=surface, isovalue=isovalue, opacity=opacity, gradient=gradient,
+        appearance=app, size=size, transparent=transparent, view=view, rotate=rotate,
+        zoom=zoom, camera=cam_parsed, box=box, cells=cells, pbc=self._pbc,
+        lattice=self._lattice, unique_shape=self._unique_shape, panel=panel,
+      )
+    except ValueError as e:
+      raise PegamoidError(str(e))
+
+
+def _resolve_molecule_arg(molecule, app, resolver=None, isovalue=0.05):
+  if isinstance(molecule, QTAIMResult):
+    return ('qtaim', molecule._to_representation_data(isovalue=isovalue))
+  if isinstance(molecule, dict) and ('cps_pd' in molecule):
+    return ('qtaim', molecule)
+  eff = app.molecule if (molecule is None) else molecule
+  if (eff == 2) or (isinstance(eff, str) and (eff.strip().lower() == 'qtaim')):
+    if (resolver is None):
+      raise PegamoidError('molecule="qtaim" requires a volume from a Session with a state electron density, or pass molecule=session.qtaim()')
+    return ('qtaim', resolver())
+  if isinstance(eff, str) and (eff.strip().lower() not in ('balls', 'sticks', 'qtaim', 'nuclei', 'none')):
+    raise PegamoidError('Unknown molecule representation {0!r} (choose from balls, sticks, qtaim, nuclei, none)'.format(molecule))
+  return (molecule, None)
+
+
+def render_qtaim(target, filepath, **kwargs):
+  """Render a :class:`QTAIMResult` or :class:`Session` QTAIM scene to a PNG file (offscreen)."""
+  if isinstance(target, QTAIMResult):
+    return target.render_png(filepath, **kwargs)
+  if isinstance(target, Session):
+    return target.render_qtaim(filepath, **kwargs)
+  raise PegamoidError('render_qtaim expects a QTAIMResult or Session')
+
+
+def render_mosaic(target, filepath, orbitals=None, grid=None, columns=None, tile_size=None,
+                  paired=None, sorted=None, isovalue=0.05, sign='both', component='auto',
+                  transparent=False, view='z', rotate=None, zoom=1.0, camera=None,
+                  molecule=None, names=None, box=None, nodes=None, opacity=None,
+                  cells=(1, 1, 1), panel=False, appearance=None, use_settings=True):
+  """Render a mosaic PNG image from a :class:`Session` or a sequence of :class:`Volume` tiles."""
+  if isinstance(target, Session):
+    return target.render_mosaic(
+      filepath, orbitals=orbitals, grid=grid, columns=columns, tile_size=tile_size,
+      paired=paired, sorted=sorted, isovalue=isovalue, sign=sign, component=component,
+      transparent=transparent, view=view, rotate=rotate, zoom=zoom, camera=camera,
+      molecule=molecule, names=names, box=box, nodes=nodes, opacity=opacity,
+      cells=cells, panel=panel, appearance=appearance, use_settings=use_settings,
+    )
+
+  seq = list(target or ())
+  if (not seq):
+    raise PegamoidError('No volumes provided for mosaic rendering')
+  app = appearance if (appearance is not None) else get_appearance(use_settings)
+  cam_parsed = None
+  if (camera is not None) and (not isinstance(camera, dict)):
+    try:
+      cam_parsed = parse_camera(camera)
+    except ValueError as e:
+      raise PegamoidError(str(e))
+  else:
+    cam_parsed = camera
+
+  first_v = seq[0][0] if isinstance(seq[0], (list, tuple)) else seq[0]
+  if (not isinstance(first_v, Volume)):
+    raise PegamoidError('render_mosaic expects a Session or a sequence of Volume / (Volume, Volume) items')
+  ref_grid = first_v.grid
+  tiles = []
+  is_paired = False
+  for item in seq:
+    if isinstance(item, (list, tuple)):
+      if (len(item) != 2) or (not isinstance(item[0], Volume)) or (not isinstance(item[1], Volume)):
+        raise PegamoidError('Paired mosaic items must be (hole_volume, particle_volume) 2-tuples')
+      v1, v2 = item
+      if (v1.grid.shape != ref_grid.shape) or (v2.grid.shape != ref_grid.shape):
+        raise PegamoidError('All mosaic volumes must share the same grid shape')
+      is_paired = True
+      tiles.append({
+        'values': v1.values,
+        'values2': v2.values,
+        'signed': bool(v1.signed),
+        'orb_type': v1.orb_type,
+        'label': '{0} -> {1}'.format(v1.label, v2.label) if (v1.label != v2.label) else v1.label,
+        'isovalue': (v1.default_isovalue if (isovalue is None) else isovalue),
+      })
+    elif isinstance(item, Volume):
+      if (item.grid.shape != ref_grid.shape):
+        raise PegamoidError('All mosaic volumes must share the same grid shape')
+      tiles.append({
+        'values': item.values,
+        'values2': None,
+        'signed': bool(item.signed),
+        'orb_type': item.orb_type,
+        'label': item.label,
+        'isovalue': (item.default_isovalue if (isovalue is None) else isovalue),
+      })
+    else:
+      raise PegamoidError('Mosaic items must be Volume instances or (Volume, Volume) pairs')
+
+  eff_mol, qtaim_mol_data = _resolve_molecule_arg(
+    molecule, app, resolver=getattr(first_v, '_qtaim_mol_resolver', None),
+    isovalue=float(0.05 if (isovalue is None) else isovalue),
+  )
+  try:
+    return render_mosaic_scene(
+      tiles, ref_grid, first_v.centers, str(filepath), columns=columns, tile_size=tile_size,
+      paired=(bool(paired) or is_paired), isovalue=float(0.05 if (isovalue is None) else isovalue),
+      sign=sign, component=component, appearance=app, transparent=transparent, view=view,
+      rotate=rotate, zoom=zoom, camera=cam_parsed, molecule=eff_mol, qtaim_mol_data=qtaim_mol_data,
+      names=names, box=box, nodes=nodes, opacity=opacity, cells=cells, pbc=first_v.pbc,
+      lattice=first_v.lattice, unique_shape=first_v.unique_shape, panel=panel,
+      has_basis=first_v.has_basis,
+    )
+  except ValueError as e:
+    raise PegamoidError(str(e))

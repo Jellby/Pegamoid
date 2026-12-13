@@ -11,7 +11,7 @@ import sys
 
 from pegamoid import __appname__, __version__
 
-_EXPORT_OPTIONS = ('--cube', '--png', '--list')
+_EXPORT_OPTIONS = ('--cube', '--png', '--mosaic', '--qtaim-csv', '--list')
 
 _DENSITY_SPECS = {
   'density': 'total', 'unpaired': 'unpaired', 'spin': 'spin', 'difference': 'difference',
@@ -54,8 +54,9 @@ def _floats(txt, n, name):
 def build_parser():
   p = argparse.ArgumentParser(
     prog='pegamoid',
-    description='{0} {1}: orbital viewer. Without --cube, --png or --list, the graphical interface is opened '
-                'with the given files. With any of these options, volumes are computed and saved without the GUI.'.format(__appname__, __version__),
+    description='{0} {1}: orbital viewer. Without --cube, --png, --mosaic, --qtaim-csv or --list, the graphical '
+                'interface is opened with the given files. With any of these options, data and images are '
+                'computed and saved without the GUI.'.format(__appname__, __version__),
     epilog='Output file names can contain the placeholders {orbital}, {set}, {root}, {spin} and {sym}, '
            'e.g. --orbital 20-25 --png "mo_{orbital}.png".',
   )
@@ -65,7 +66,9 @@ def build_parser():
   out = p.add_argument_group('output')
   out.add_argument('--list', action='store_true', help='list available orbital sets, roots and orbitals and exit')
   out.add_argument('--cube', metavar='OUT', help='write a cube file')
-  out.add_argument('--png', metavar='OUT', help='render an isosurface to a PNG file')
+  out.add_argument('--png', metavar='OUT', help='render an isosurface (or QTAIM scene) to a PNG file')
+  out.add_argument('--mosaic', metavar='OUT', help='render a multi-orbital mosaic to a PNG file (or combine --mosaic with --png OUT)')
+  out.add_argument('--qtaim-csv', metavar='OUT', help='write QTAIM critical points and basin populations to a CSV file')
 
   sel = p.add_argument_group('selection')
   sel.add_argument('--set', metavar='SET', help='orbital set as in the GUI "Set" selector, e.g. "State", "Difference (SO)" (default: State)')
@@ -73,10 +76,11 @@ def build_parser():
   sel.add_argument('--spin', choices=('alpha', 'beta', 'hole', 'particle'), help='spin (or transition) orbital set')
   sel.add_argument('--orbital', metavar='SPEC', default=None,
                    help='what to compute: orbital index, range "10-15", list "3,7", homo, lumo, homo-1, lumo+2, '
+                        'all, active, occupied, frontier, '
                         'or one of: density, unpaired, spin, difference, attachment, detachment, transition, hole, '
                         'particle, unrelaxed, conditional-hole, conditional-particle, esp, laplacian, elf, lol, '
-                        'nci (or rdg), iri, sign-lambda2-rho '
-                        '(default: HOMO, or the first volume of grid files)')
+                        'nci (or rdg), iri, sign-lambda2-rho, qtaim '
+                        '(default: HOMO, the first volume of grid files, or automatic subset for --mosaic)')
   sel.add_argument('--nci-cutoff', type=float, default=0.05, metavar='RHO',
                    help='high-density cutoff in a.u. for nci/rdg (default: 0.05; <= 0 disables cutoff)')
   sel.add_argument('--atoms', metavar='ATOMS', default=None,
@@ -86,6 +90,8 @@ def build_parser():
                    help='filter orbitals by Löwdin atomic/l-shell composition, '
                         'e.g. "Ni d >= 30%%", "C1-C4 p", "O", "Bi p + O p >= 60%%" '
                         '(default threshold when omitted: 20%%)')
+  sel.add_argument('--sorted', action='store_true', default=None,
+                   help='sort orbitals by occupation and energy (as in the GUI Sort checkbox)')
   sel.add_argument('--component', choices=('auto', 'abs', 're', 'im'), default='auto',
                    help='part of complex volumes to write/draw (default: auto)')
   sel.add_argument('--pair', choices=('auto', 'never'), default='auto',
@@ -104,8 +110,12 @@ def build_parser():
                    help='isosurface value (default: 0.5 for nci, 1.0 for iri, 0.05 otherwise)')
   ren.add_argument('--sign', choices=('both', '+', '-'), default='both', help='surfaces to draw for signed volumes')
   ren.add_argument('--opacity', type=float, metavar='O', help='surface opacity (0-1)')
-  ren.add_argument('--size', metavar='WxH', type=lambda t: [int(v) for v in _floats(t, 2, 'size')], default=[800, 600],
+  ren.add_argument('--size', metavar='WxH', type=lambda t: [int(v) for v in _floats(t, 2, 'size')], default=None,
                    help='image size in pixels (default: 800x600)')
+  ren.add_argument('--tile-size', type=int, default=None, metavar='PX',
+                   help='tile height in pixels for --mosaic (default: GUI setting, 220)')
+  ren.add_argument('--columns', type=int, default=None, metavar='N',
+                   help='number of tile columns for --mosaic (default: automatic)')
   ren.add_argument('--transparent', action='store_true', help='transparent background')
   ren.add_argument('--view', choices=('x', 'y', 'z', '-x', '-y', '-z'), default='z', help='viewing direction (default: z)')
   ren.add_argument('--rotate', metavar='AZ,EL', type=lambda t: _floats(t, 2, 'rotate'), help='rotate the view (degrees)')
@@ -113,7 +123,8 @@ def build_parser():
   ren.add_argument('--camera', metavar='SPEC',
                    help='camera pose overriding --view, e.g. as copied by "View > Copy camera" '
                         '(pos=X,Y,Z:focal=X,Y,Z:up=X,Y,Z:scale=S:angle=A:proj=persp|ortho)')
-  ren.add_argument('--molecule', choices=('balls', 'sticks', 'nuclei', 'none'), help='molecule representation')
+  ren.add_argument('--molecule', choices=('balls', 'sticks', 'qtaim', 'nuclei', 'none'),
+                   help='molecule representation (qtaim draws critical points and bond paths)')
   ren.add_argument('--names', action='store_true', default=None, help='show atom names')
   ren.add_argument('--dipole', nargs='?', const='auto', default=None,
                    choices=('auto', 'file', 'computed', 'none'), metavar='MODE',
@@ -122,7 +133,7 @@ def build_parser():
                         'default when --dipole is given without argument), or none')
   ren.add_argument('--box-outline', action='store_true', default=None, help='show the grid box')
   ren.add_argument('--nodes', action='store_true', default=None, help='show the nodal surface')
-  ren.add_argument('--panel', action='store_true', help='show the description panel')
+  ren.add_argument('--panel', action='store_true', help='show the description panel (or orbital labels on --mosaic tiles)')
   ren.add_argument('--color-by', metavar='esp|sign-lambda2-rho|none|FILE',
                    help='color the surface by esp, sign-lambda2-rho, none (flat color), or a grid file '
                         '(nci and iri are colored by sign-lambda2-rho by default)')
@@ -132,6 +143,31 @@ def build_parser():
   ren.add_argument('--cells', metavar='A,B,C', type=lambda t: [int(v) for v in _floats(t, 3, 'cells')], default=[1, 1, 1],
                    help='number of periodic cells to draw')
 
+  qtm = p.add_argument_group('QTAIM')
+  qtm.add_argument('--qtaim', action='store_true',
+                   help='compute QTAIM electron-density topology (render with --png, list with --list, or export with --qtaim-csv)')
+  qtm.add_argument('--accuracy', choices=('Low', 'Medium', 'High', 'Ultra'), default='Medium',
+                   help='QTAIM accuracy preset (default: Medium)')
+  qtm.add_argument('--qtaim-cps', metavar='TYPES', default='all',
+                   help='critical point types to draw: comma-separated ncp,bcp,rcp,ccp, all, or none (default: all)')
+  qtm.add_argument('--qtaim-paths', metavar='PATHS', default='all',
+                   help='critical paths to draw: comma-separated bond,ring,cage, all, or none (default: all)')
+  qtm.add_argument('--qtaim-basins', action='store_true',
+                   help='compute and draw zero-flux interatomic basin boundary surfaces (IAS)')
+  qtm.add_argument('--qtaim-clip', choices=('isosurface', 'box'), default='isosurface',
+                   help='clip IAS basin surfaces to the density isosurface or grid box (default: isosurface)')
+  qtm.add_argument('--basin-opacity', type=float, default=0.40, metavar='O',
+                   help='opacity of IAS basin boundary surfaces (default: 0.4)')
+  qtm.add_argument('--qtaim-highlight', metavar='TARGET', default=None,
+                   help='highlight attractor basin by 1-based CP index or label, e.g. "C3", "10" or "NNA1"')
+  qtm.add_argument('--qtaim-labels', action='store_true', help='show critical point labels in QTAIM rendering')
+  qtm.add_argument('--qtaim-scale', type=float, default=1.0, metavar='S',
+                   help='critical point and path size scale factor (default: 1.0)')
+  qtm.add_argument('--no-surface', action='store_true', help='hide the outer electron-density isosurface in QTAIM rendering')
+  qtm.add_argument('--gradient', nargs='?', const='both', default=None,
+                   choices=('down', 'both', 'up', 'none'), metavar='DIR',
+                   help='draw electron-density gradient stream lines in QTAIM rendering (down, both, up)')
+
   misc = p.add_argument_group('miscellaneous')
   misc.add_argument('--backend', choices=('auto', 'numpy', 'numba', 'cupy', 'torch', 'cpu', 'gpu'), help='computation backend')
   misc.add_argument('--threads', type=int, metavar='N', help='number of threads')
@@ -140,10 +176,16 @@ def build_parser():
   return p
 
 
-# Expand an orbital specification into a list of items: ('orbital', index) or ('density', kind) or ('field', name)
-def expand_spec(session, spec):
+_SUBSET_SPECS = frozenset(('all', 'active', 'occupied', 'frontier', 'around_zero', 'around-zero'))
+
+
+# Expand an orbital specification into a list of items:
+# ('orbital', index) or ('density', kind) or ('field', name) or ('qtaim', 'qtaim')
+def expand_spec(session, spec, default_mosaic=False, sorted_orbs=False):
   items = []
   if (spec is None):
+    if default_mosaic:
+      return [('orbital', idx) for idx in session.mosaic_orbitals(None, sorted=sorted_orbs)]
     if session.is_grid:
       return [('orbital', 1)]
     try:
@@ -154,7 +196,11 @@ def expand_spec(session, spec):
     part = part.strip().lower()
     if (not part):
       continue
-    if (part in _DENSITY_SPECS):
+    if (part == 'qtaim'):
+      items.append(('qtaim', 'qtaim'))
+    elif (part in _SUBSET_SPECS):
+      items.extend(('orbital', idx) for idx in session.mosaic_orbitals(part, sorted=sorted_orbs))
+    elif (part in _DENSITY_SPECS):
       items.append(('density', _DENSITY_SPECS[part]))
     elif (part in _FIELD_SPECS):
       items.append(('field', _FIELD_SPECS[part]))
@@ -274,10 +320,38 @@ def print_listing(session, out=None, filter_spec=None, dipole_mode=None):
 
 _SIGNED_VALUE_OPTS = frozenset(('--camera', '--cell-shift', '--color-range', '--nci-cutoff', '--rotate', '--view'))
 _DIPOLE_CLI_MODES = frozenset(('auto', 'file', 'computed', 'none'))
+_GRADIENT_CLI_DIRS = frozenset(('down', 'both', 'up', 'none'))
+_MOSAIC_USE_PNG = '__PNG__'
+
+
+def print_qtaim_listing(qtaim_res, out=None):
+  out = sys.stdout if (out is None) else out
+  counts = qtaim_res.get('counts') or {}
+  print(
+    'QTAIM ({0}): NCP={1} NNA={2} BCP={3} RCP={4} CCP={5}  PH={6}  electrons={7:.4f}'.format(
+      qtaim_res.get('label', ''),
+      counts.get('NCP', 0), counts.get('NNA', 0), counts.get('BCP', 0),
+      counts.get('RCP', 0), counts.get('CCP', 0),
+      qtaim_res.get('poincare_hopf', 0),
+      float(qtaim_res.get('total_electrons') or 0.0),
+    ),
+    file=out,
+  )
+  cps = qtaim_res.get('critical_points') or ()
+  if cps:
+    print(u'  {0:>4}  {1:4}  {2:<16}  {3:>12}  {4:>14}  {5:>10}  {6:>10}'.format(
+      '#', 'type', 'label', 'rho', 'laplacian', 'ellipt.', 'N(Omega)'), file=out)
+    for cp in cps:
+      el_s = '{0:10.4f}'.format(cp['ellipticity']) if (cp.get('ellipticity') is not None) else '         -'
+      ne_s = '{0:10.4f}'.format(cp['electrons']) if (cp.get('electrons') is not None) else '         -'
+      print('  {0:4d}  {1:4}  {2:<16}  {3:12.5e}  {4:14.5e}  {5}  {6}'.format(
+        int(cp.get('index', 0)), cp['type'], str(cp.get('label', ''))[:16],
+        float(cp['rho']), float(cp['laplacian']), el_s, ne_s), file=out)
 
 
 def _normalize_signed_argv(argv):
   args = list(sys.argv[1:] if (argv is None) else argv)
+  has_png_opt = any((x == '--png') or x.startswith('--png=') for x in args)
   out = []
   i = 0
   while (i < len(args)):
@@ -298,6 +372,31 @@ def _normalize_signed_argv(argv):
         out.append('--dipole=auto')
         i += 1
       continue
+    if (a == '--gradient'):
+      if (
+        (i + 1 < len(args))
+        and (not args[i + 1].startswith('-'))
+        and (args[i + 1].strip().lower() in _GRADIENT_CLI_DIRS)
+        and (not os.path.exists(args[i + 1]))
+      ):
+        out.append('--gradient={0}'.format(args[i + 1].strip().lower()))
+        i += 2
+      else:
+        out.append('--gradient=both')
+        i += 1
+      continue
+    if (a == '--mosaic'):
+      nxt = args[i + 1] if (i + 1 < len(args)) else None
+      if (nxt is None) or nxt.startswith('-'):
+        out.append('--mosaic={0}'.format(_MOSAIC_USE_PNG))
+        i += 1
+      elif has_png_opt and os.path.exists(nxt) and (not nxt.lower().endswith('.png')):
+        out.append('--mosaic={0}'.format(_MOSAIC_USE_PNG))
+        i += 1
+      else:
+        out.append('--mosaic={0}'.format(nxt))
+        i += 2
+      continue
     if (a in _SIGNED_VALUE_OPTS) and (i + 1 < len(args)) and (not args[i + 1].startswith('--')):
       out.append('{0}={1}'.format(a, args[i + 1]))
       i += 2
@@ -311,8 +410,16 @@ def run(argv=None):
   import pegamoid.api as pg
   parser = build_parser()
   args = parser.parse_args(_normalize_signed_argv(argv))
-  if not (args.list or args.cube or args.png):
-    parser.error('one of --list, --cube or --png is required for headless operation')
+  if not (args.list or args.cube or args.png or args.mosaic or args.qtaim_csv):
+    parser.error('one of --list, --cube, --png, --mosaic or --qtaim-csv is required for headless operation')
+  mosaic_via_png = (args.mosaic == _MOSAIC_USE_PNG)
+  if mosaic_via_png and (not args.png):
+    parser.error('--mosaic without an output filename requires --png OUT')
+  mosaic_out = args.png if mosaic_via_png else args.mosaic
+  indiv_png = None if mosaic_via_png else args.png
+  eff_size = args.size if (args.size is not None) else [800, 600]
+  eff_tile_size = args.tile_size if (args.tile_size is not None) else (args.size[1] if (args.size is not None) else None)
+
   use_settings = not args.defaults
   log = (lambda *a: None) if args.quiet else (lambda *a: print(*a, file=sys.stderr))
   try:
@@ -325,30 +432,102 @@ def run(argv=None):
       session.select(set=args.set, root=args.root, spin=args.spin)
     if (args.cell_shift is not None):
       session.shift_cell(args.cell_shift)
+
+    want_qtaim_flag = bool(
+      args.qtaim or args.qtaim_csv or args.qtaim_basins or (args.qtaim_highlight is not None)
+    )
+    grid = None if session.is_grid else session.grid(points=args.points, box=args.box, clearance=args.clearance, align=args.align)
+
+    qtaim_res = None
+    def _get_qtaim(for_render=False):
+      nonlocal qtaim_res
+      need_b = bool(args.qtaim_basins or (args.qtaim_highlight is not None))
+      p_spec = args.qtaim_paths if (for_render or (args.qtaim_paths != 'all')) else True
+      if (qtaim_res is None):
+        if (grid is not None):
+          log('Grid: {0} points'.format('x'.join(str(n) for n in grid.shape)))
+        log('Computing QTAIM topology (accuracy={0})...'.format(args.accuracy))
+        qtaim_res = session.qtaim(
+          grid=grid, accuracy=args.accuracy, paths=p_spec, basins=need_b,
+        )
+      return qtaim_res
+
     if args.list:
       print_listing(session, filter_spec=args.filter, dipole_mode=args.dipole)
-      if not (args.cube or args.png):
+      if want_qtaim_flag or (str(args.orbital or '').strip().lower() == 'qtaim'):
+        print_qtaim_listing(_get_qtaim(for_render=False))
+      if not (args.cube or indiv_png or mosaic_out or args.qtaim_csv):
         return 0
-    has_filter = (args.filter is not None) and bool(str(args.filter).strip())
-    if has_filter:
-      matched_infos = session.filter_orbitals(args.filter)
-      if (args.orbital is None):
-        items = [('orbital', o.index) for o in matched_infos]
-      else:
-        raw_items = expand_spec(session, args.orbital)
-        if any((k != 'orbital') for k, _ in raw_items):
-          raise pg.PegamoidError('--filter can only be used with orbital selections, not densities or fields')
-        matched_set = {o.index for o in matched_infos}
-        items = [it for it in raw_items if (it[1] in matched_set)]
-      if (not items):
-        raise pg.PegamoidError('No orbitals matched filter {0!r}'.format(args.filter))
+
+    if args.qtaim_csv:
+      q = _get_qtaim(for_render=False)
+      q.write_csv(args.qtaim_csv)
+      log('Wrote {0}'.format(args.qtaim_csv))
+      if not (args.cube or indiv_png or mosaic_out):
+        return 0
+
+    # Pure `--qtaim --png OUT` without `--orbital` renders the QTAIM scene directly
+    if want_qtaim_flag and (args.orbital is None) and indiv_png and (not args.cube) and (not mosaic_out):
+      items = [('qtaim', 'qtaim')]
     else:
-      items = expand_spec(session, args.orbital)
+      eff_sorted = bool(args.sorted) if (args.sorted is not None) else bool(pg.get_appearance(use_settings).sorted)
+      has_filter = (args.filter is not None) and bool(str(args.filter).strip())
+      if has_filter:
+        matched_infos = session.filter_orbitals(args.filter)
+        if (args.orbital is None):
+          items = [('orbital', o.index) for o in matched_infos]
+        else:
+          raw_items = expand_spec(session, args.orbital, default_mosaic=bool(mosaic_out), sorted_orbs=eff_sorted)
+          if any((k != 'orbital') for k, _ in raw_items):
+            raise pg.PegamoidError('--filter can only be used with orbital selections, not densities or fields')
+          matched_set = {o.index for o in matched_infos}
+          items = [it for it in raw_items if (it[1] in matched_set)]
+        if (not items):
+          raise pg.PegamoidError('No orbitals matched filter {0!r}'.format(args.filter))
+      else:
+        items = expand_spec(
+          session, args.orbital,
+          default_mosaic=bool(mosaic_out and (not args.cube) and (not indiv_png)),
+          sorted_orbs=eff_sorted,
+        )
+
     if (args.atoms is not None) and (not any((k == 'density') and (w in ('conditional_hole', 'conditional_particle')) for k, w in items)):
       raise pg.PegamoidError('--atoms can only be used with --orbital conditional-hole or conditional-particle')
-    grid = None if session.is_grid else session.grid(points=args.points, box=args.box, clearance=args.clearance, align=args.align)
-    if (grid is not None):
+    if (grid is not None) and (qtaim_res is None):
       log('Grid: {0} points'.format('x'.join(str(n) for n in grid.shape)))
+
+    # Handle mosaic rendering when requested
+    if mosaic_out:
+      if any((k == 'qtaim') for k, _ in items):
+        raise pg.PegamoidError('--mosaic cannot be combined with --orbital qtaim (use --molecule qtaim to draw QTAIM bonds inside mosaic tiles)')
+      eff_sorted = bool(args.sorted) if (args.sorted is not None) else None
+      all_orbs = all((k == 'orbital') for k, _ in items)
+      if all_orbs:
+        orb_indices = [w for _, w in items] if ((args.orbital is not None) or bool(args.filter)) else None
+        log('Rendering mosaic to {0}...'.format(mosaic_out))
+        session.render_mosaic(
+          mosaic_out, orbitals=orb_indices, grid=grid, columns=args.columns, tile_size=eff_tile_size,
+          sorted=eff_sorted, isovalue=(0.05 if (args.isovalue is None) else args.isovalue),
+          sign=args.sign, component=args.component, transparent=args.transparent, view=args.view,
+          rotate=args.rotate, zoom=args.zoom, camera=cam_parsed, molecule=args.molecule,
+          names=args.names, box=args.box_outline, nodes=args.nodes, opacity=args.opacity,
+          cells=args.cells, panel=args.panel, use_settings=use_settings,
+        )
+      else:
+        m_vols = [_compute(session, it, grid, atoms=args.atoms, nci_cutoff=args.nci_cutoff) for it in items]
+        log('Rendering mosaic ({0} tiles) to {1}...'.format(len(m_vols), mosaic_out))
+        pg.render_mosaic(
+          m_vols, mosaic_out, columns=args.columns, tile_size=eff_tile_size,
+          isovalue=args.isovalue, sign=args.sign, component=args.component,
+          transparent=args.transparent, view=args.view, rotate=args.rotate, zoom=args.zoom,
+          camera=cam_parsed, molecule=args.molecule, names=args.names, box=args.box_outline,
+          nodes=args.nodes, opacity=args.opacity, cells=args.cells, panel=args.panel,
+          use_settings=use_settings,
+        )
+      log('Wrote {0}'.format(mosaic_out))
+      if not (args.cube or indiv_png):
+        return 0
+
     multi = (len(items) > 1)
     color = None
     eff_palette = args.palette
@@ -366,16 +545,38 @@ def run(argv=None):
       else:
         color = args.color_by
     for item in items:
+      if (item[0] == 'qtaim'):
+        if args.cube:
+          raise pg.PegamoidError('QTAIM topology is not a volumetric scalar field and cannot be saved with --cube (use --png or --qtaim-csv)')
+        if indiv_png:
+          q = _get_qtaim(for_render=True)
+          fn = _fmt_name(indiv_png, session, item, type('_Dummy', (), {'index': 'qtaim', 'sym': ''})(), multi)
+          q.render_png(
+            fn, cps=args.qtaim_cps, paths=args.qtaim_paths,
+            basins=bool(args.qtaim_basins or (args.qtaim_highlight is not None)),
+            clip_basins=args.qtaim_clip, basin_opacity=args.basin_opacity,
+            highlight_basin=args.qtaim_highlight, cp_labels=args.qtaim_labels,
+            glyph_scale=args.qtaim_scale, surface=(not args.no_surface),
+            isovalue=(0.05 if (args.isovalue is None) else args.isovalue),
+            opacity=(0.40 if (args.opacity is None) else args.opacity),
+            gradient=(False if (args.gradient in (None, 'none')) else args.gradient),
+            size=eff_size, transparent=args.transparent, view=args.view,
+            rotate=args.rotate, zoom=args.zoom, camera=cam_parsed,
+            box=args.box_outline, cells=args.cells, panel=args.panel,
+            use_settings=use_settings,
+          )
+          log('Wrote {0}'.format(fn))
+        continue
       log('Computing {0} {1}...'.format(*item))
       vol = _compute(session, item, grid, atoms=args.atoms, nci_cutoff=args.nci_cutoff)
       if args.cube:
         fn = _fmt_name(args.cube, session, item, vol, multi)
         vol.write_cube(fn, component=args.component)
         log('Wrote {0}'.format(fn))
-      if args.png:
-        fn = _fmt_name(args.png, session, item, vol, multi)
+      if indiv_png:
+        fn = _fmt_name(indiv_png, session, item, vol, multi)
         vol.render_png(
-          fn, isovalue=args.isovalue, sign=args.sign, component=args.component, size=args.size,
+          fn, isovalue=args.isovalue, sign=args.sign, component=args.component, size=eff_size,
           transparent=args.transparent, view=args.view, rotate=args.rotate, zoom=args.zoom,
           camera=cam_parsed, molecule=args.molecule, names=args.names, box=args.box_outline,
           nodes=args.nodes, dipole=args.dipole, opacity=args.opacity, color_by=color,

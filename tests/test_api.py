@@ -1385,3 +1385,97 @@ def test_scalar_bar_unicode_and_locale(can_render):
   assert xs.size > 200
   assert int(xs.max()) <= (rw_w - 6)
   assert int(ys.min()) >= 5
+
+
+def _read_png_dims_and_channels(path):
+  import struct
+  data = path.read_bytes()
+  assert data.startswith(b'\x89PNG\r\n\x1a\n')
+  w, h, bit_depth, color_type = struct.unpack('>IIBB', data[16:26])
+  channels = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
+  return (int(w), int(h), int(channels), int(bit_depth))
+
+
+def test_mosaic_and_qtaim_render_api(tmp_path, can_render):
+  import csv
+
+  # 1) Mosaic orbital subset selection (matching MosaicWindow)
+  s_ur = pg.load(sample('uracil.rasscf.h5'), use_settings=False)
+  act = s_ur.mosaic_orbitals('active')
+  assert act == list(range(23, 33))
+  assert s_ur.mosaic_orbitals() == act
+  assert len(s_ur.mosaic_orbitals('frontier', max_orbitals=6)) == 6
+  assert s_ur.mosaic_orbitals('28-30') == [28, 29, 30]
+
+  s_na = pg.load(sample('naphthalene.rassi.h5'), use_settings=False)
+  s_na.select('Transition', (1, 5))
+  nto_sorted = s_na.mosaic_orbitals(sorted=True)
+  assert len(nto_sorted) >= 6
+  assert nto_sorted[0] == 133
+
+  # 2) Paired Transition NTO mosaic vs single-orbital mosaic dimensions and RGBA/RGB channels
+  p_nto = tmp_path / 'nto_mosaic.png'
+  p_nto_single = tmp_path / 'nto_single.png'
+  g_na = s_na.grid(points=16)
+  s_na.render_mosaic(p_nto, orbitals=nto_sorted[:4], grid=g_na, columns=2, tile_size=96,
+                     panel=True, use_settings=False)
+  s_na.render_mosaic(p_nto_single, orbitals=nto_sorted[:4], grid=g_na, columns=2, tile_size=96,
+                     paired=False, transparent=True, use_settings=False)
+  w_p, h_p, ch_p, _ = _read_png_dims_and_channels(p_nto)
+  w_s, h_s, ch_s, _ = _read_png_dims_and_channels(p_nto_single)
+  arrow_w = int(round(24.0 * (96.0 / 220.0)))
+  assert (w_p, h_p, ch_p) == (2 * (2 * 96 + arrow_w), 2 * 96, 3)
+  assert (w_s, h_s, ch_s) == (2 * 96, 2 * 96, 4)
+
+  # Active-space mosaic with molecule='qtaim', complex SO mosaic, and custom Volume mosaic
+  p_act_lbl = tmp_path / 'ur_act_lbl.png'
+  p_act_nolbl = tmp_path / 'ur_act_nolbl.png'
+  g_ur = s_ur.grid(points=16)
+  s_ur.render_mosaic(p_act_lbl, orbitals=[28, 29, 30], grid=g_ur, columns=3, tile_size=88,
+                     molecule='qtaim', panel=True, use_settings=False)
+  s_ur.render_mosaic(p_act_nolbl, orbitals=[28, 29, 30], grid=g_ur, columns=3, tile_size=88,
+                     molecule='qtaim', panel=False, use_settings=False)
+  assert _read_png_dims_and_channels(p_act_lbl)[:3] == (3 * 88, 88, 3)
+  assert p_act_lbl.read_bytes() != p_act_nolbl.read_bytes()
+
+  s_bio = pg.load(sample('BiO.rassi.h5'), use_settings=False).select('State (SO)', 1)
+  p_bio = tmp_path / 'bio_mosaic.png'
+  s_bio.render_mosaic(p_bio, orbitals=[45, 46], grid=s_bio.grid(points=14), tile_size=80, use_settings=False)
+  assert _read_png_dims_and_channels(p_bio)[:3] == (2 * 80, 80, 3)
+
+  s_ur.select('State', 1)
+  p_custom = tmp_path / 'custom_vols.png'
+  pg.render_mosaic([s_ur.orbital('homo', g_ur), s_ur.density(g_ur)], p_custom,
+                   tile_size=80, panel=True, use_settings=False)
+  assert _read_png_dims_and_channels(p_custom)[:3] == (2 * 80, 80, 3)
+
+  # 3) QTAIMResult: dict compatibility, CSV export, lazy stage escalation, basin highlight & molecule=q
+  s_o2 = pg.load(sample('O2.scf.h5'), use_settings=False)
+  q_o2 = s_o2.qtaim(s_o2.grid(points=22), accuracy='Low')
+  assert isinstance(q_o2, dict) and isinstance(q_o2, pg.QTAIMResult)
+  assert q_o2['counts']['NCP'] == 2 and q_o2['counts']['BCP'] == 1
+
+  csv_path = tmp_path / 'o2_cps.csv'
+  q_o2.write_csv(csv_path)
+  with open(str(csv_path), 'r', newline='') as f:
+    rows = list(csv.reader(f))
+  assert rows[0][0] == 'Index' and ('N_Omega_e' in rows[0]) and (len(rows) == 4)
+
+  p_q_base = tmp_path / 'o2_qtaim.png'
+  p_q_hl = tmp_path / 'o2_qtaim_hl.png'
+  q_o2.render_png(p_q_base, size=(160, 120), cp_labels=True, panel=True, use_settings=False)
+  # Highlighting an attractor lazily computes IAS basin surfaces and splits the density surface
+  assert q_o2['raw'].get('basin_surfaces') is None
+  pg.render_qtaim(q_o2, p_q_hl, size=(160, 120), highlight_basin=1, gradient='both', use_settings=False)
+  assert q_o2['raw'].get('basin_surfaces') is not None
+  assert p_q_base.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+  assert p_q_hl.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+  assert p_q_base.read_bytes() != p_q_hl.read_bytes()
+
+  # Transfer custom QTAIMResult (with IAS basins) as molecule=q into Volume.render_png
+  p_mol_balls = tmp_path / 'o2_balls.png'
+  p_mol_q = tmp_path / 'o2_mol_q.png'
+  v_homo = s_o2.orbital('homo', s_o2.grid(points=16))
+  v_homo.render_png(p_mol_balls, size=(140, 100), molecule='balls', use_settings=False)
+  v_homo.render_png(p_mol_q, size=(140, 100), molecule=q_o2, use_settings=False)
+  assert p_mol_balls.read_bytes() != p_mol_q.read_bytes()

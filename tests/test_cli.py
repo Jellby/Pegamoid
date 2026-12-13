@@ -404,3 +404,56 @@ def test_nci_and_iri_cli(tmp_path, can_render):
     b1, b2, b3 = f1.read(), f2.read(), f3.read()
     assert b1.startswith(b'\x89PNG\r\n\x1a\n') and b2.startswith(b'\x89PNG\r\n\x1a\n') and b3.startswith(b'\x89PNG\r\n\x1a\n')
     assert b1 != b2
+
+
+def test_mosaic_and_qtaim_cli(tmp_path, can_render, capsys):
+  import struct
+  from pegamoid.cli import is_headless
+
+  assert is_headless(['--mosaic', 'out.png', 'a.h5'])
+  assert is_headless(['--qtaim-csv', 'cps.csv', 'a.h5'])
+
+  o2 = sample('O2.scf.h5')
+  na = sample('naphthalene.rassi.h5')
+  ur = sample('uracil.rasscf.h5')
+
+  # 1) --qtaim --list and --qtaim-csv
+  csv_out = str(tmp_path / 'o2.csv')
+  assert run(['--qtaim', '--accuracy', 'Low', '--points', '20', '--list',
+              '--qtaim-csv', csv_out, '--defaults', '-q', o2]) == 0
+  out_txt = capsys.readouterr().out
+  assert 'QTAIM (' in out_txt and 'NCP=2' in out_txt and 'BCP=1' in out_txt
+  assert os.path.isfile(csv_out) and ('N_Omega_e' in open(csv_out).read())
+
+  # 2) --mosaic OUT.png and --mosaic --png OUT.png (including paired Transition NTOs and --molecule qtaim)
+  m_nto = str(tmp_path / 'nto_mosaic.png')
+  m_via_png = str(tmp_path / 'o2_mosaic.png')
+  assert run(['--set', 'Transition', '--root', '1,5', '--orbital', '133,170',
+              '--points', '16', '--tile-size', '80', '--columns', '1', '--panel',
+              '--mosaic', m_nto, '--defaults', '-q', na]) == 0
+  assert run(['--orbital', '7-8', '--points', '16', '--tile-size', '72',
+              '--molecule', 'qtaim', '--transparent', '--mosaic', '--png', m_via_png,
+              '--defaults', '-q', o2]) == 0
+  d_nto = open(m_nto, 'rb').read()
+  d_o2 = open(m_via_png, 'rb').read()
+  assert d_nto.startswith(b'\x89PNG\r\n\x1a\n') and d_o2.startswith(b'\x89PNG\r\n\x1a\n')
+  w_nto, h_nto = struct.unpack('>II', d_nto[16:24])
+  w_o2, h_o2 = struct.unpack('>II', d_o2[16:24])
+  assert w_nto > 2 * 80 and h_nto == 2 * 80
+  assert (w_o2, h_o2) == (2 * 72, 72)
+
+  # 3) --qtaim --png and --orbital qtaim --png (with IAS basins, highlight, labels, gradient)
+  q_png1 = str(tmp_path / 'qtaim1.png')
+  q_png2 = str(tmp_path / 'qtaim2.png')
+  assert run(['--qtaim', '--accuracy', 'Low', '--points', '20', '--qtaim-basins',
+              '--qtaim-highlight', '1', '--qtaim-labels', '--gradient', 'down',
+              '--size', '140x100', '--panel', '--png', q_png1, '--defaults', '-q', o2]) == 0
+  assert run(['--root', '1', '--orbital', 'qtaim', '--accuracy', 'Low', '--points', '18',
+              '--qtaim-cps', 'ncp,bcp', '--qtaim-paths', 'bond', '--no-surface',
+              '--size', '140x100', '--png', q_png2, '--defaults', '-q', ur]) == 0
+  assert open(q_png1, 'rb').read().startswith(b'\x89PNG\r\n\x1a\n')
+  assert open(q_png2, 'rb').read().startswith(b'\x89PNG\r\n\x1a\n')
+
+  # 4) Validation error when combining --orbital qtaim with --cube
+  assert run(['--orbital', 'qtaim', '--cube', str(tmp_path / 'bad.cube'), '--defaults', '-q', o2]) == 1
+  assert 'cannot be saved with --cube' in capsys.readouterr().err
