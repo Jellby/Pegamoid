@@ -87,9 +87,7 @@ Some of the features to pay attention to:
 
 * ``nitroethene.tddft.chk``:
   PySCF HDF5 checkpoint file (PBE0/def2-SVP RKS + TDDFT) with canonical
-  Kohn–Sham orbitals, excited-state difference densities, natural transition
-  orbitals, and conditional electron–hole densities between the vinyl and nitro
-  groups.
+  Kohn-Sham orbitals, excited-state difference densities, and transition densities.
 
 * ``NO.rasscf.h5``:
   SA-CASSCF spin densities, with symmetry.

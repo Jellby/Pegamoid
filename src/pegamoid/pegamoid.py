@@ -1230,7 +1230,7 @@ class MainWindow(QMainWindow):
     if self.isGrid or (self.orbitals is None) or (self.orbital is None):
       return False
     return (self.orbital < 0) and (
-      self._orbital_item_text(self.orbital) in ('Conditional hole density', 'Conditional particle density')
+      self._orbital_item_text(self.orbital) in ('Hole density', 'Particle density')
     )
 
   def _sync_cond_atoms_box(self):
@@ -1329,6 +1329,8 @@ class MainWindow(QMainWindow):
     self._cond_atoms = new_set
     self._sync_cond_atoms_box()
     self._update_cond_highlight()
+    if ((not getattr(self, '_syncing_omega', False)) and (self.omegaWindow is not None) and self.omegaWindow.isVisible()):
+      self.omegaWindow.sync_selection_from_main()
     if self.is_conditional_density_mode():
       self.build_surface()
     else:
@@ -1408,7 +1410,7 @@ class MainWindow(QMainWindow):
       return
     is_cp = (kind == 'conditional_particle')
     target_spin = 'particle' if is_cp else 'hole'
-    target_orb = -4 if is_cp else -6
+    target_orb = -5 if is_cp else -7
 
     new_set = set(int(i) for i in atoms if (0 <= int(i) < len(self.orbitals.centers)))
     atoms_changed = (new_set != self._cond_atoms)
@@ -1429,45 +1431,50 @@ class MainWindow(QMainWindow):
       self._irrep = 'All'
       need_repop = True
 
-    if (dens is not None) and ((self.dens != dens) or ((root is not None) and (self.root != root))):
-      self._prev_spin = target_spin
-      self._orbital = target_orb
-      self._tainted = True
-      self.select_transition_from_omega(dens, root)
+    was_sync = bool(getattr(self, '_syncing_omega', False))
+    self._syncing_omega = True
+    try:
+      if (dens is not None) and ((self.dens != dens) or ((root is not None) and (self.root != root))):
+        self._prev_spin = target_spin
+        self._orbital = target_orb
+        self._tainted = True
+        self.select_transition_from_omega(dens, root)
+        if ('hole' not in (self.spinlist or ())):
+          return
+        if (self.spin == target_spin) and (self.orbital == target_orb):
+          self._update_esp_ui_visibility()
+          return
+
       if ('hole' not in (self.spinlist or ())):
         return
-      if (self.spin == target_spin) and (self.orbital == target_orb):
-        self._update_esp_ui_visibility()
+
+      if (self.spin != target_spin):
+        self._orbital = target_orb
+        self._tainted = True
+        idx_s = self.spinButton.findText(target_spin)
+        if (idx_s >= 0):
+          self.spinButton.setCurrentIndex(idx_s)
         return
 
-    if ('hole' not in (self.spinlist or ())):
-      return
+      if need_repop:
+        self._orbital = target_orb
+        self._tainted = True
+        self.populate_orbitals()
+        return
 
-    if (self.spin != target_spin):
-      self._orbital = target_orb
-      self._tainted = True
-      idx_s = self.spinButton.findText(target_spin)
-      if (idx_s >= 0):
-        self.spinButton.setCurrentIndex(idx_s)
-      return
+      if (self.orbital != target_orb):
+        idx_o = self.orbitalButton.findData(target_orb)
+        if (idx_o >= 0):
+          self.orbitalButton.setCurrentIndex(idx_o)
+        return
 
-    if need_repop:
-      self._orbital = target_orb
-      self._tainted = True
-      self.populate_orbitals()
-      return
-
-    if (self.orbital != target_orb):
-      idx_o = self.orbitalButton.findData(target_orb)
-      if (idx_o >= 0):
-        self.orbitalButton.setCurrentIndex(idx_o)
-      return
-
-    self._update_esp_ui_visibility()
-    if atoms_changed:
-      self.build_surface()
-    else:
-      self.vtk_update()
+      self._update_esp_ui_visibility()
+      if atoms_changed:
+        self.build_surface()
+      else:
+        self.vtk_update()
+    finally:
+      self._syncing_omega = was_sync
 
   def _set_sign_combo_mode(self, is_complex):
     if (not hasattr(self, 'signButton')):
@@ -1680,10 +1687,10 @@ class MainWindow(QMainWindow):
       self.espMapGroup.hide()
       self.condGroup.show()
       self.condGroup.setEnabled(self.orbitals is not None)
-      is_cp = (self._orbital_item_text(self.orbital) == 'Conditional particle density')
+      is_cp = (self._orbital_item_text(self.orbital) == 'Particle density')
       partner = 'hole' if is_cp else 'particle'
       self.condAtomsBox.setToolTip(
-        'Reference atoms where the {0} is restricted (e.g. 1-4, 7 or C1, O2 or C)'.format(partner)
+        'Reference atoms where the {0} is restricted (empty = unconditional; e.g. 1-4, 7 or C1, O2 or C)'.format(partner)
       )
       self._sync_cond_atoms_box()
     elif self.is_esp_colorable_density():
@@ -2465,6 +2472,8 @@ class MainWindow(QMainWindow):
     self._update_esp_ui_visibility()
     if self.isGrid and (self.orbitals is not None):
       self.update_dipole(render=False)
+    if ((not getattr(self, '_syncing_omega', False)) and (self.omegaWindow is not None) and self.omegaWindow.isVisible()):
+      self.omegaWindow.sync_selection_from_main()
     if (new == old):
       if ((new is not None) and (not self._tainted)):
         return
@@ -3708,10 +3717,8 @@ class MainWindow(QMainWindow):
             orblist[-8] = 'Transition density'
             if (self.spin == 'hole'):
               orblist[-7] = 'Hole density'
-              orblist[-6] = 'Conditional hole density'
             elif (self.spin == 'particle'):
               orblist[-5] = 'Particle density'
-              orblist[-4] = 'Conditional particle density'
             orblist[-3] = 'Unrelaxed diff. density'
           elif ((self.dens == 'WFA') and ('_NO' in self.rootButton.currentText())):
             orblist[0] = 'Density'
@@ -3738,7 +3745,7 @@ class MainWindow(QMainWindow):
           prev = 1
         new = self.orbitalButton.findData(prev)
         if ((new < 0) and ('hole' in self.spinlist)):
-          swap_map = {-7: -5, -5: -7, -6: -4, -4: -6}
+          swap_map = {-7: -5, -5: -7}
           if (prev in swap_map):
             prev = swap_map[prev]
             new = self.orbitalButton.findData(prev)
@@ -4279,13 +4286,9 @@ class MainWindow(QMainWindow):
     elif (dt == 'Unrelaxed diff. density'):
       dens_type = 'unrelaxed'
     elif (dt == 'Hole density'):
-      dens_type = 'hole'
+      dens_type = 'conditional_hole' if self._cond_atoms else 'hole'
     elif (dt == 'Particle density'):
-      dens_type = 'particle'
-    elif (dt == 'Conditional hole density'):
-      dens_type = 'conditional_hole'
-    elif (dt == 'Conditional particle density'):
-      dens_type = 'conditional_particle'
+      dens_type = 'conditional_particle' if self._cond_atoms else 'particle'
     elif (dt == 'Attachment density'):
       dens_type = 'attachment'
     elif (dt == 'Detachment density'):
@@ -4497,8 +4500,6 @@ class MainWindow(QMainWindow):
     if (self.interrupt):
       self.interrupt.put(False)
       self.setStatus('Interrupted.', force=True)
-    elif self.is_conditional_density_mode() and (not self._cond_atoms):
-      self.setStatus('Select reference atoms by clicking on the molecule or entering them in Atoms.', force=True)
     else:
       self.setStatus('Ready.', force=True)
     if ((self.qtaimWindow is not None) and self.qtaimWindow.isVisible()):
@@ -5674,9 +5675,9 @@ class MainWindow(QMainWindow):
       pass
     elif ((self.orbital <= 0) and (len(self.MO) > 0)):
       lbl_cur = self.orbitalButton.currentText()
-      if self.is_conditional_density_mode():
+      if self.is_conditional_density_mode() and self._cond_atoms:
         frag_str = format_atom_selection(self._cond_atoms)
-        lbl_cur = '{0} [atoms: {1}]'.format(lbl_cur, frag_str) if frag_str else '{0} [no atoms selected]'.format(lbl_cur)
+        lbl_cur = '{0} [atoms: {1}]'.format(lbl_cur, frag_str)
       elif (self.orbital <= _ESP_ORB_BASE) and (not self.is_difference_density_mode()) and (not self._current_esp_include_nuc()):
         lbl_cur = '{0}, electronic only'.format(lbl_cur)
       text += '{0} ({1:.4f} electrons){2}{3}'.format(lbl_cur, self.orbitals.total_occup, self._panel_color_by_suffix(), cells_sfx)
@@ -5850,9 +5851,9 @@ class MainWindow(QMainWindow):
         comp_tag = ' [Re(exp(-i*{0:.6f})*phi)]'.format(self._complex_phase)
       else:
         comp_tag = {'abs_phase': ' [|phi|]', 're': ' [Re]', 'im': ' [Im]'}.get(comp_eff, '')
-    elif self.is_conditional_density_mode():
+    elif self.is_conditional_density_mode() and self._cond_atoms:
       frag_str = format_atom_selection(self._cond_atoms)
-      comp_tag = ' [atoms: {0}]'.format(frag_str) if frag_str else ' [no atoms selected]'
+      comp_tag = ' [atoms: {0}]'.format(frag_str)
     vol = numpy_support.vtk_to_numpy(data.GetPointData().GetScalars()).reshape(ngrid[::-1]).T
     if self.isPeriodicGrid:
       vol = self.orbitals.native_volume(vol)

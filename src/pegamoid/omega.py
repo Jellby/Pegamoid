@@ -11,17 +11,17 @@ import numpy as np
 
 from pegamoid.importqt import (
   Qt, QtCore, QRectF, QSize, QColor, QCursor, QFont, QFontMetricsF, QImage, QPixmap,
-  QKeySequence, QLinearGradient, QPainter, QPalette, QPen, QBrush,
-  QApplication, QWidget, QFrame, QLabel, QPushButton, QCheckBox, QComboBox,
-  QDialog, QFileDialog, QShortcut, QHBoxLayout, QVBoxLayout, QSizePolicy,
+  QKeySequence, QLinearGradient, QPainter, QPalette, QPen, QBrush, QAction,
+  QApplication, QMainWindow, QWidget, QFrame, QLabel, QCheckBox, QComboBox,
+  QFileDialog, QShortcut, QWhatsThis, QHBoxLayout, QVBoxLayout, QSizePolicy,
   QStyle, QToolTip, qt_to_qsize,
 )
 from pegamoid.functions import qt_to_py, qt_to_bool, list_pad
 from pegamoid.orbitals import (
   OMEGA_PALETTES, omega_palette_rgb, write_omega_csv, format_ct_summary,
-  list_transition_choices,
+  list_transition_choices, format_atom_selection,
 )
-from pegamoid.widgets import LineEditWithButton, ScrollMessageBox
+from pegamoid.widgets import LineEditWithButton, MenuTT, ScrollMessageBox
 
 
 def _fmt_minus(txt):
@@ -98,9 +98,9 @@ and the bottom bars show marginal particle populations <b>q<sub>p</sub>(B) = &su
 or element symbols (e.g. <code>Ring = 1-6; Carbonyl = O7, O8</code>). Any unassigned basis-bearing atoms are grouped into <b>Rest</b>.</p>
 
 <p><b>3D Conditional-Density Preview &amp; Shortcuts</b><br>
-&nbsp;&nbsp;<b>Click Hole row A</b> (or <b>q<sub>h</sub></b> bar): Preview <b>Conditional particle density</b> in 3D (hole restricted to A)<br>
-&nbsp;&nbsp;<b>Click Particle column B</b> (or <b>q<sub>p</sub></b> bar): Preview <b>Conditional hole density</b> in 3D (particle restricted to B)<br>
-&nbsp;&nbsp;<b>Click cell (A, B)</b>: Preview the carrier chosen in <b>Cell click</b> (<b>Particle</b> restricts hole to A; <b>Hole</b> restricts particle to B; <b>Shift+Click</b> previews the opposite carrier)<br>
+&nbsp;&nbsp;<b>Click Hole row A</b> (or <b>q<sub>h</sub></b> bar): Preview <b>Particle density</b> in 3D with hole restricted to A<br>
+&nbsp;&nbsp;<b>Click Particle column B</b> (or <b>q<sub>p</sub></b> bar): Preview <b>Hole density</b> in 3D with particle restricted to B<br>
+&nbsp;&nbsp;<b>Ctrl+Click</b> / <b>Shift+Click</b>: Toggle or range-select multiple rows or columns (synchronized with atom selection in the 3D window); click empty space or clear all to return to unconditional density<br>
 &nbsp;&nbsp;<b>Shift+PgUp</b> / <b>Shift+PgDown</b>: Switch to previous / next transition (<b>Root</b>)<br>
 &nbsp;&nbsp;<b>Alt+PgUp</b> / <b>Alt+PgDown</b>: Switch to previous / next transition <b>Set</b> (when multiple sets are available)</p>
 '''
@@ -115,7 +115,9 @@ class OmegaCanvas(QWidget):
     self.normalized = True
     self.palette_name = 'Blue'
     self.show_values = True
-    self.selected = None  # ('cell', r, c) | ('hole_row', r, -1) | ('particle_col', -1, c)
+    self.selected_kind = None  # 'hole_row' | 'particle_col' | None
+    self.selected_indices = set()
+    self._selection_anchor = None
     self.hovered = None
     self._layout_cache = None
     self._base_pixmap_cache = None
@@ -128,12 +130,17 @@ class OmegaCanvas(QWidget):
     self.ct_data = ct_data
     new_n = len(ct_data['labels']) if (ct_data is not None) else 0
     if (new_n != prev_n):
-      self.selected = None
+      self.selected_kind = None
+      self.selected_indices = set()
+      self._selection_anchor = None
       self.hovered = None
-    elif (self.selected is not None):
-      _, sr, sc = self.selected
-      if (sr >= new_n) or (sc >= new_n):
-        self.selected = None
+    elif self.selected_indices:
+      self.selected_indices = {i for i in self.selected_indices if (0 <= i < new_n)}
+      if (not self.selected_indices):
+        self.selected_kind = None
+        self._selection_anchor = None
+      elif (self._selection_anchor not in self.selected_indices):
+        self._selection_anchor = min(self.selected_indices)
     self.update()
 
   def _compute_layout(self, width, height, top_extra=0.0):
@@ -210,7 +217,7 @@ class OmegaCanvas(QWidget):
     step_lbl = 1 if (cell >= 11.0) else max(1, int(math.ceil(11.0 / max(cell, 1.0))))
     for r in range(0, n, step_lbl):
       ry = y0 + r * cell
-      is_sel_r = interactive_overlays and (self.selected is not None) and (self.selected[0] in ('hole_row', 'cell')) and (self.selected[1] == r)
+      is_sel_r = interactive_overlays and (self.selected_kind == 'hole_row') and (r in self.selected_indices)
       is_hov_r = interactive_overlays and (self.hovered is not None) and (self.hovered[1] == r)
       f_cur = QFont(lay['font_lbl'])
       f_cur.setBold(bool(is_sel_r or is_hov_r))
@@ -222,7 +229,7 @@ class OmegaCanvas(QWidget):
 
     for c in range(0, n, step_lbl):
       cx = x0 + c * cell
-      is_sel_c = interactive_overlays and (self.selected is not None) and (self.selected[0] in ('particle_col', 'cell')) and (self.selected[2] == c)
+      is_sel_c = interactive_overlays and (self.selected_kind == 'particle_col') and (c in self.selected_indices)
       is_hov_c = interactive_overlays and (self.hovered is not None) and (self.hovered[2] == c)
       f_cur = QFont(lay['font_lbl'])
       f_cur.setBold(bool(is_sel_c or is_hov_c))
@@ -253,17 +260,18 @@ class OmegaCanvas(QWidget):
       elif (hk == 'particle_col') and (0 <= hc < n):
         painter.drawRect(QRectF(x0 + hc * cell + 0.8, y0 + 0.8, cell - 1.6, side - 1.6))
 
-    if interactive_overlays and (self.selected is not None):
-      sk, sr, sc = self.selected
+    if interactive_overlays and self.selected_indices:
       painter.setBrush(Qt.NoBrush)
       sel_pen = QPen(QColor(235, 145, 0), 2.5)
       painter.setPen(sel_pen)
-      if (sk == 'cell') and (0 <= sr < n) and (0 <= sc < n):
-        painter.drawRect(QRectF(x0 + sc * cell + 1.0, y0 + sr * cell + 1.0, cell - 2.0, cell - 2.0))
-      elif (sk == 'hole_row') and (0 <= sr < n):
-        painter.drawRect(QRectF(x0 + 1.0, y0 + sr * cell + 1.0, side - 2.0, cell - 2.0))
-      elif (sk == 'particle_col') and (0 <= sc < n):
-        painter.drawRect(QRectF(x0 + sc * cell + 1.0, y0 + 1.0, cell - 2.0, side - 2.0))
+      if (self.selected_kind == 'hole_row'):
+        for sr in sorted(self.selected_indices):
+          if (0 <= sr < n):
+            painter.drawRect(QRectF(x0 + 1.0, y0 + sr * cell + 1.0, side - 2.0, cell - 2.0))
+      elif (self.selected_kind == 'particle_col'):
+        for sc in sorted(self.selected_indices):
+          if (0 <= sc < n):
+            painter.drawRect(QRectF(x0 + sc * cell + 1.0, y0 + 1.0, cell - 2.0, side - 2.0))
 
   def _draw_into_painter(self, painter, width, height, title_text=None, subtitle_text=None,
                          interactive_overlays=True, skip_labels_and_overlays=False):
@@ -558,11 +566,27 @@ class OmegaCanvas(QWidget):
       )
     return ''
 
+  def set_selection(self, kind, indices, anchor=None):
+    new_idx = set(int(i) for i in (indices or ()))
+    new_kind = kind if (new_idx and (kind in ('hole_row', 'particle_col'))) else None
+    if (new_kind is None):
+      new_idx = set()
+      new_anchor = None
+    else:
+      new_anchor = anchor if (anchor in new_idx) else min(new_idx)
+    if (self.selected_kind == new_kind) and (self.selected_indices == new_idx) and (self._selection_anchor == new_anchor):
+      return
+    self.selected_kind = new_kind
+    self.selected_indices = new_idx
+    self._selection_anchor = new_anchor
+    self.update()
+
   def mouseMoveEvent(self, event):
     hit = self.hit_test(event.pos())
     if (hit != self.hovered):
       self.hovered = hit
-      self.setCursor(Qt.PointingHandCursor if (hit is not None) else Qt.ArrowCursor)
+      clickable = (hit is not None) and (hit[0] in ('hole_row', 'particle_col'))
+      self.setCursor(Qt.PointingHandCursor if clickable else Qt.ArrowCursor)
       self.update()
     if (hit is not None):
       QToolTip.showText(event.globalPos(), self._tooltip_for_hit(hit), self)
@@ -580,28 +604,67 @@ class OmegaCanvas(QWidget):
   def mousePressEvent(self, event):
     if (event.button() == Qt.LeftButton):
       hit = self.hit_test(event.pos())
-      if (hit is not None):
-        shift = bool(event.modifiers() & Qt.ShiftModifier)
-        self.click_hit(hit[0], hit[1], hit[2], shift=shift)
+      if (hit is None):
+        if self.selected_indices:
+          self.click_hit(None, -1, -1)
         return
+      if (hit[0] in ('hole_row', 'particle_col')):
+        ctrl = bool(event.modifiers() & Qt.ControlModifier)
+        shift = bool(event.modifiers() & Qt.ShiftModifier)
+        self.click_hit(hit[0], hit[1], hit[2], ctrl=ctrl, shift=shift)
+      return
     super().mousePressEvent(event)
 
-  def click_hit(self, kind, row, col, shift=False):
+  def click_hit(self, kind, row, col, ctrl=False, shift=False):
     if (self.ct_data is None):
       return
     n = len(self.ct_data['labels'])
-    if (kind == 'cell') and not ((0 <= row < n) and (0 <= col < n)):
+    if (kind is None):
+      if (not self.selected_indices):
+        return
+      self.selected_kind = None
+      self.selected_indices = set()
+      self._selection_anchor = None
+      self.update()
+      self.omega_win.handle_matrix_selection(None, set())
       return
-    if (kind == 'hole_row') and not (0 <= row < n):
+    if (kind == 'hole_row'):
+      if (not (0 <= row < n)):
+        return
+      idx = int(row)
+    elif (kind == 'particle_col'):
+      if (not (0 <= col < n)):
+        return
+      idx = int(col)
+    else:
       return
-    if (kind == 'particle_col') and not (0 <= col < n):
-      return
-    self.selected = (kind, int(row), int(col))
+
+    if shift and (self.selected_kind == kind) and (self._selection_anchor is not None):
+      lo = min(self._selection_anchor, idx)
+      hi = max(self._selection_anchor, idx)
+      rng = set(range(lo, hi + 1))
+      new_idx = (set(self.selected_indices) | rng) if ctrl else rng
+      new_anchor = self._selection_anchor
+    elif ctrl and (self.selected_kind == kind):
+      new_idx = set(self.selected_indices)
+      if (idx in new_idx):
+        new_idx.remove(idx)
+        new_anchor = min(new_idx) if new_idx else None
+      else:
+        new_idx.add(idx)
+        new_anchor = idx
+    else:
+      new_idx = {idx}
+      new_anchor = idx
+
+    self.selected_kind = kind if new_idx else None
+    self.selected_indices = new_idx
+    self._selection_anchor = new_anchor
     self.update()
-    self.omega_win.handle_matrix_click(kind, int(row), int(col), shift=bool(shift))
+    self.omega_win.handle_matrix_selection(self.selected_kind, self.selected_indices)
 
 
-class OmegaWindow(QDialog):
+class OmegaWindow(QMainWindow):
 
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
@@ -620,12 +683,39 @@ class OmegaWindow(QDialog):
   def init_UI(self):
     self.setObjectName('PegamoidOmegaWindow')
     self.setWindowRole('omega')
-    self.setWindowFlags(Qt.Window)
+    self.setWindowFlags((self.windowFlags() | Qt.Window | Qt.WindowMinMaxButtonsHint) & ~Qt.WindowContextHelpButtonHint)
     self.setWindowTitle(u'Pegamoid – Ω_AB Charge-Transfer Matrix')
     self.resize(680, 650)
 
-    main_layout = QVBoxLayout(self)
-    main_layout.setContentsMargins(8, 8, 8, 6)
+    main_menu = self.menuBar()
+    main_menu.setNativeMenuBar(False)
+    self.fileMenu = MenuTT('&File', main_menu)
+    self.exportCsvAction = QAction('Export &CSV...', self)
+    self.exportCsvAction.setToolTip(u'Export Ω_AB matrix to CSV')
+    self.screenshotAction = QAction('&Save PNG image...', self)
+    self.screenshotAction.setShortcut(QKeySequence('Ctrl+S'))
+    self.screenshotAction.setToolTip(u'Save Ω_AB plot as PNG')
+    self.closeAction = QAction('&Close', self)
+    self.closeAction.setShortcut(QKeySequence('Shift+C'))
+    self.fileMenu.addAction(self.exportCsvAction)
+    self.fileMenu.addAction(self.screenshotAction)
+    self.fileMenu.addSeparator()
+    self.fileMenu.addAction(self.closeAction)
+    main_menu.addMenu(self.fileMenu)
+
+    self.helpMenu = MenuTT('&Help', main_menu)
+    self.helpAction = QAction(u'Ω_AB &Help', self)
+    self.helpAction.setShortcut(QKeySequence(QKeySequence.HelpContents))
+    self.widgetHelpAction = QAction("&What's This?", self)
+    self.widgetHelpAction.setShortcut(QKeySequence('Shift+F1'))
+    self.helpMenu.addAction(self.helpAction)
+    self.helpMenu.addAction(self.widgetHelpAction)
+    main_menu.addMenu(self.helpMenu)
+
+    central = QWidget(self)
+    self.setCentralWidget(central)
+    main_layout = QVBoxLayout(central)
+    main_layout.setContentsMargins(8, 6, 8, 4)
     main_layout.setSpacing(5)
 
     # Top row 1: [Set (only if >1)] [Root] <stretch> [Scale] [Palette]
@@ -719,44 +809,10 @@ class OmegaWindow(QDialog):
     self.canvas = OmegaCanvas(self, self)
     main_layout.addWidget(self.canvas, 1)
 
-    # Bottom action bar
-    bot_row = QHBoxLayout()
-    bot_row.setSpacing(6)
-
-    bot_row.addWidget(QLabel('Cell click:', self))
-    self.cellActionCombo = QComboBox(self)
-    self.cellActionCombo.addItem('Particle', 'conditional_particle')
-    self.cellActionCombo.addItem('Hole', 'conditional_hole')
-    self.cellActionCombo.addItem('Select only', 'none')
-    self.cellActionCombo.setToolTip('3D preview on cell click (Shift+Click for opposite)')
-    bot_row.addWidget(self.cellActionCombo)
-
-    bot_row.addStretch(1)
-
-    self.csvButton = QPushButton('CSV...', self)
-    self.csvButton.setAutoDefault(False)
-    self.csvButton.setDefault(False)
-    self.csvButton.setToolTip(u'Export Ω_AB matrix to CSV')
-    bot_row.addWidget(self.csvButton)
-
-    self.pngButton = QPushButton('PNG...', self)
-    self.pngButton.setAutoDefault(False)
-    self.pngButton.setDefault(False)
-    self.pngButton.setToolTip(u'Save Ω_AB plot as PNG')
-    bot_row.addWidget(self.pngButton)
-
-    self.helpButton = QPushButton('Help', self)
-    self.helpButton.setAutoDefault(False)
-    self.helpButton.setDefault(False)
-    self.helpButton.setToolTip('Show help and descriptor legend')
-    bot_row.addWidget(self.helpButton)
-
-    main_layout.addLayout(bot_row)
-
-    # Dedicated eliding status line so long messages never force window width or clip mid-glyph
-    self.selectionLabel = _ElidedLabel('Click a row, column, or cell to preview its 3D conditional density.', self)
+    # Dedicated eliding status line in the status bar so long messages never force window width
+    self.selectionLabel = _ElidedLabel('Click a Hole row or Particle column to preview its 3D density (Ctrl/Shift+click for multiple).', self)
     self.selectionLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
-    main_layout.addWidget(self.selectionLabel)
+    self.statusBar().addWidget(self.selectionLabel, 1)
 
     # Shortcuts matching MainWindow for stepping roots / sets
     self.prevRootShortcut = QShortcut(QKeySequence('Shift+PgUp'), self)
@@ -767,8 +823,6 @@ class OmegaWindow(QDialog):
     self.prevSetShortcut.activated.connect(lambda: self._step_combo(self.setCombo, -1))
     self.nextSetShortcut = QShortcut(QKeySequence('Alt+PgDown'), self)
     self.nextSetShortcut.activated.connect(lambda: self._step_combo(self.setCombo, +1))
-    self.helpShortcut = QShortcut(QKeySequence.HelpContents, self)
-    self.helpShortcut.activated.connect(self.show_help)
 
     # Restore saved preferences
     p = self.parent()
@@ -792,10 +846,6 @@ class OmegaWindow(QDialog):
       saved_vals = qt_to_bool(p.settings.value('Omega/show_values', 'true'))
       self.valuesBox.setChecked(saved_vals)
       self.canvas.show_values = saved_vals
-      saved_act = qt_to_py(p.settings.value('Omega/cell_action', 'conditional_particle'), str)
-      idx_a = self.cellActionCombo.findData(saved_act)
-      if (idx_a >= 0):
-        self.cellActionCombo.setCurrentIndex(idx_a)
 
     self.setCombo.currentIndexChanged.connect(self._on_set_combo_changed)
     self.rootCombo.currentIndexChanged.connect(self._on_root_combo_changed)
@@ -805,9 +855,11 @@ class OmegaWindow(QDialog):
     self.scaleCombo.currentIndexChanged.connect(self._on_scale_changed)
     self.paletteCombo.currentIndexChanged.connect(self._on_palette_changed)
     self.valuesBox.toggled.connect(self._on_values_toggled)
-    self.csvButton.clicked.connect(self.export_csv)
-    self.pngButton.clicked.connect(self.save_png)
-    self.helpButton.clicked.connect(self.show_help)
+    self.exportCsvAction.triggered.connect(self.export_csv)
+    self.screenshotAction.triggered.connect(self.save_png)
+    self.closeAction.triggered.connect(self.close)
+    self.helpAction.triggered.connect(self.show_help)
+    self.widgetHelpAction.triggered.connect(QWhatsThis.enterWhatsThisMode)
 
   @staticmethod
   def _step_combo(combo, delta):
@@ -867,7 +919,6 @@ class OmegaWindow(QDialog):
     p.settings.setValue('Omega/normalized', bool(self.canvas.normalized))
     p.settings.setValue('Omega/palette', str(self.canvas.palette_name))
     p.settings.setValue('Omega/show_values', bool(self.canvas.show_values))
-    p.settings.setValue('Omega/cell_action', str(self.cell_click_mode()))
 
   def resizeEvent(self, event):
     super().resizeEvent(event)
@@ -896,10 +947,6 @@ class OmegaWindow(QDialog):
   def current_grouping_mode(self):
     d = self.groupingCombo.currentData()
     return str(d) if (d is not None) else 'atoms'
-
-  def cell_click_mode(self):
-    d = self.cellActionCombo.currentData()
-    return str(d) if (d is not None) else 'conditional_particle'
 
   def _combo_item_data(self, combo, idx):
     if (idx < 0) or (idx >= combo.count()):
@@ -1102,8 +1149,8 @@ class OmegaWindow(QDialog):
       self.ct_data = None
       self.canvas.set_data(None)
       self.summaryLabel.setText('No paired hole/particle transition orbitals available.')
-      self.csvButton.setEnabled(False)
-      self.pngButton.setEnabled(False)
+      self.exportCsvAction.setEnabled(False)
+      self.screenshotAction.setEnabled(False)
       return
     self._recompute_current_ct()
 
@@ -1151,70 +1198,108 @@ class OmegaWindow(QDialog):
     )
     self.summaryLabel.setText(_wrap_friendly_summary(format_ct_descriptors_summary(ct)))
     self.canvas.set_data(ct)
-    self.csvButton.setEnabled(True)
-    self.pngButton.setEnabled(True)
+    self.sync_selection_from_main()
+    self.exportCsvAction.setEnabled(True)
+    self.screenshotAction.setEnabled(True)
 
-  def handle_matrix_click(self, kind, row, col, shift=False):
+  def _update_selection_label_for(self, kind, sel_idx, atoms_override=None):
+    ct = self.ct_data
+    if (ct is None) or (not sel_idx):
+      return
+    labels = ct['labels']
+    frags = ct['fragments']
+    sorted_idx = sorted(sel_idx)
+    if (len(sorted_idx) <= 6):
+      frag_lbls = ', '.join(labels[i] for i in sorted_idx)
+    else:
+      frag_lbls = ', '.join(labels[i] for i in sorted_idx[:6]) + ', ...'
+    atom_set = set(atoms_override) if (atoms_override is not None) else {a for i in sorted_idx for a in frags[i]['atoms']}
+    spec_txt = format_atom_selection(atom_set)
+    if (kind == 'hole_row'):
+      q_sum = sum(float(ct['hole_populations'][i]) for i in sorted_idx)
+      pct_sum = 100.0 * sum(float(ct['hole_fractions'][i]) for i in sorted_idx)
+      self.selectionLabel.setText(
+        u'Hole {0} (atoms {1}): q_h = {2:.4f} ({3:.1f}%) → Particle density'.format(
+          frag_lbls, spec_txt, q_sum, pct_sum,
+        )
+      )
+    elif (kind == 'particle_col'):
+      q_sum = sum(float(ct['particle_populations'][i]) for i in sorted_idx)
+      pct_sum = 100.0 * sum(float(ct['particle_fractions'][i]) for i in sorted_idx)
+      self.selectionLabel.setText(
+        u'Particle {0} (atoms {1}): q_p = {2:.4f} ({3:.1f}%) → Hole density'.format(
+          frag_lbls, spec_txt, q_sum, pct_sum,
+        )
+      )
+
+  def sync_selection_from_main(self):
+    p = self.parent()
+    ct = self.ct_data
+    if (p is None) or p.isGrid or (ct is None):
+      self.canvas.set_selection(None, (), anchor=None)
+      return
+    same_as_main = (getattr(p, 'dens', None) == self._selected_dens) and (getattr(p, 'root', None) == self._selected_root)
+    if (not same_as_main) or (not p.is_conditional_density_mode()):
+      self.canvas.set_selection(None, (), anchor=None)
+      self.selectionLabel.setText('Click a Hole row or Particle column to preview its 3D density (Ctrl/Shift+click for multiple).')
+      return
+
+    dt = p._orbital_item_text(p.orbital)
+    if (dt == 'Particle density'):
+      kind = 'hole_row'
+      partner_lbl = 'hole'
+    elif (dt == 'Hole density'):
+      kind = 'particle_col'
+      partner_lbl = 'particle'
+    else:
+      self.canvas.set_selection(None, (), anchor=None)
+      return
+
+    cond_atoms = set(getattr(p, '_cond_atoms', ()))
+    if (not cond_atoms):
+      self.canvas.set_selection(None, (), anchor=None)
+      self.selectionLabel.setText(u'No {0} fragments selected → Unconditional {1}.'.format(partner_lbl, dt))
+      return
+
+    frags = ct['fragments']
+    sel_idx = {
+      i for i, fd in enumerate(frags)
+      if fd['atoms'] and bool(set(fd['atoms']) & cond_atoms)
+    }
+    if (not sel_idx):
+      self.canvas.set_selection(None, (), anchor=None)
+      self.selectionLabel.setText('Click a Hole row or Particle column to preview its 3D density (Ctrl/Shift+click for multiple).')
+      return
+
+    cur_anchor = self.canvas._selection_anchor if ((self.canvas.selected_kind == kind) and (self.canvas._selection_anchor in sel_idx)) else min(sel_idx)
+    self.canvas.set_selection(kind, sel_idx, anchor=cur_anchor)
+    self._update_selection_label_for(kind, sel_idx, atoms_override=cond_atoms)
+
+  def handle_matrix_selection(self, kind, sel_idx):
     ct = self.ct_data
     p = self.parent()
     if (ct is None) or (p is None):
       return
-    labels = ct['labels']
     frags = ct['fragments']
     sel_d = self._selected_dens
     sel_r = self._selected_root
 
-    if (kind == 'hole_row'):
-      qh_v = float(ct['hole_populations'][row])
-      pct_v = 100.0 * float(ct['hole_fractions'][row])
-      self.selectionLabel.setText(
-        u'Hole {0} (atoms {1}): q_h = {2:.4f} ({3:.1f}%) → Conditional particle'.format(
-          labels[row], frags[row]['spec'], qh_v, pct_v,
-        )
-      )
-      p.preview_conditional_density('conditional_particle', frags[row]['atoms'], dens=sel_d, root=sel_r)
-      return
-
-    if (kind == 'particle_col'):
-      qp_v = float(ct['particle_populations'][col])
-      pct_v = 100.0 * float(ct['particle_fractions'][col])
-      self.selectionLabel.setText(
-        u'Particle {0} (atoms {1}): q_p = {2:.4f} ({3:.1f}%) → Conditional hole'.format(
-          labels[col], frags[col]['spec'], qp_v, pct_v,
-        )
-      )
-      p.preview_conditional_density('conditional_hole', frags[col]['atoms'], dens=sel_d, root=sel_r)
-      return
-
-    if (kind == 'cell'):
-      om_v = float(ct['matrix'][row, col])
-      pct_v = 100.0 * float(ct['normalized'][row, col])
-      act = self.cell_click_mode()
-      if shift:
-        if (act == 'conditional_particle'):
-          act = 'conditional_hole'
-        elif (act == 'conditional_hole'):
-          act = 'conditional_particle'
-      if (act == 'conditional_particle'):
-        self.selectionLabel.setText(
-          u'{0} → {1}: Ω_AB = {2:.4f} ({3:.1f}%) → Conditional particle (hole on {0})'.format(
-            labels[row], labels[col], om_v, pct_v,
-          )
-        )
-        p.preview_conditional_density('conditional_particle', frags[row]['atoms'], dens=sel_d, root=sel_r)
-      elif (act == 'conditional_hole'):
-        self.selectionLabel.setText(
-          u'{0} → {1}: Ω_AB = {2:.4f} ({3:.1f}%) → Conditional hole (particle on {1})'.format(
-            labels[row], labels[col], om_v, pct_v,
-          )
-        )
-        p.preview_conditional_density('conditional_hole', frags[col]['atoms'], dens=sel_d, root=sel_r)
+    if (kind not in ('hole_row', 'particle_col')) or (not sel_idx):
+      if p.is_conditional_density_mode():
+        cur_dt = p._orbital_item_text(p.orbital)
+        cond_kind = 'conditional_particle' if (cur_dt == 'Particle density') else 'conditional_hole'
+        partner_lbl = 'hole' if (cur_dt == 'Particle density') else 'particle'
+        self.selectionLabel.setText(u'No {0} fragments selected → Unconditional {1}.'.format(partner_lbl, cur_dt))
+        p.preview_conditional_density(cond_kind, (), dens=sel_d, root=sel_r)
       else:
-        self.selectionLabel.setText(
-          u'Selected {0} → {1}: Ω_AB = {2:.4f} ({3:.1f}% of Ω)'.format(
-            labels[row], labels[col], om_v, pct_v,
-          )
-        )
+        self.selectionLabel.setText('Click a Hole row or Particle column to preview its 3D density (Ctrl/Shift+click for multiple).')
+      return
+
+    sorted_idx = sorted(sel_idx)
+    atoms = sorted({int(a) for i in sorted_idx for a in frags[i]['atoms']})
+    self._update_selection_label_for(kind, sel_idx, atoms_override=atoms)
+    cond_kind = 'conditional_particle' if (kind == 'hole_row') else 'conditional_hole'
+    p.preview_conditional_density(cond_kind, atoms, dens=sel_d, root=sel_r)
 
   def export_csv(self, filename=None):
     if (self.ct_data is None):
