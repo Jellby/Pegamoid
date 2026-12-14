@@ -115,6 +115,20 @@ def normalize_coeff_dtype(coeff, eps=0.0):
   return np.ascontiguousarray(arr, dtype=np.float64)
 
 
+def _normalize_coeff_rows(mat, eps=0.0):
+  arr = np.asarray(mat)
+  n_rows = arr.shape[0]
+  if (n_rows == 0):
+    return []
+  if np.iscomplexobj(arr):
+    has_im = (np.max(np.abs(arr.imag), axis=1) > float(eps)) if (arr.shape[1] > 0) else np.zeros(n_rows, dtype=bool)
+    c_mat = np.ascontiguousarray(arr, dtype=np.complex128) if np.any(has_im) else None
+    r_mat = np.ascontiguousarray(arr.real, dtype=np.float64) if (not np.all(has_im)) else None
+    return [(c_mat[i].copy() if has_im[i] else r_mat[i].copy()) for i in range(n_rows)]
+  r_mat = np.ascontiguousarray(arr, dtype=np.float64)
+  return [r_mat[i].copy() for i in range(n_rows)]
+
+
 def is_complex_orbital(orb_entry, eps=0.0):
   if (not isinstance(orb_entry, dict)):
     return False
@@ -432,6 +446,8 @@ class Orbitals(object):
     self.current_orbs = None
     self.state_provider = None
     self._file_dipole = None
+    self._atom_groups_cache = None
+    self._qm_bf_views_cache = None
     self._overlap_cache = None
     self._ao_dipole_cache = None
     self._dipole_cache = {}
@@ -535,6 +551,8 @@ class Orbitals(object):
     else:
       self.geomcenter = np.zeros(3, dtype=np.float64)
 
+    self._atom_groups_cache = None
+    self._qm_bf_views_cache = None
     self._overlap_cache = None
     self._ao_dipole_cache = None
     self._dipole_cache = {}
@@ -702,6 +720,8 @@ class Orbitals(object):
     return out
 
   def _build_analytical_atom_groups(self):
+    if (self._atom_groups_cache is not None):
+      return self._atom_groups_cache
     atom_groups = []
     f = 0
     for c in self.centers:
@@ -818,6 +838,7 @@ class Orbitals(object):
           'max_deg': max(g['deg'] for g in subs),
           'subs': subs,
         })
+    self._atom_groups_cache = atom_groups
     return atom_groups
 
   # Compute exact closed-form 3D Gaussian overlap matrix in internal AO basis order
@@ -877,14 +898,15 @@ class Orbitals(object):
               nsB = gB['ns']
               nmonoB = gB['nmono']
               I1_ab = I1_a if gB['full_exp'] else I1_a[:, gB['e_idx']]
+              nmonoAB = nmonoA * nmonoB
               I_mono = (
                 I1_ab[:, :, ax_c, gB['mx'][np.newaxis, :]]
                 * I1_ab[:, :, ay_c, gB['my'][np.newaxis, :]]
                 * I1_ab[:, :, az_c, gB['mz'][np.newaxis, :]]
-              ).reshape(CA.shape[1], gB['C'].shape[1], nmonoA * nmonoB)
-              T1 = np.tensordot(CA, I_mono, axes=([1], [0]))
-              T2 = np.tensordot(T1, gB['C'], axes=([1], [1])).reshape(nsA, nmonoA, nmonoB, nsB)
-              G_2d = np.ascontiguousarray(np.transpose(T2, (0, 1, 3, 2))).reshape(nsA * nmonoA, nsB * nmonoB)
+              ).reshape(CA.shape[1], gB['C'].shape[1] * nmonoAB)
+              T1 = np.dot(CA, I_mono).reshape(nsA, gB['C'].shape[1], nmonoAB)
+              T2 = np.matmul(gB['C'], T1).reshape(nsA, nsB, nmonoA, nmonoB)
+              G_2d = np.ascontiguousarray(np.swapaxes(T2, 1, 2)).reshape(nsA * nmonoA, nsB * nmonoB)
               S_blk = np.dot(np.dot(gA['T_bf'], G_2d), gB['T_bf'].T)
               f0B, f1B = gB['f0'], gB['f1']
               S_sorted[f0A:f1A, f0B:f1B] = S_blk
@@ -970,13 +992,14 @@ class Orbitals(object):
               n_exp_grid = CA.shape[1] * CB.shape[1]
               if (nsA * nsB > 4) and (P_sub >= max(8, n_exp_grid // 3)):
                 if dense_grid:
-                  J_3d = I_mono.reshape(CA.shape[1], CB.shape[1], nmonoAB)
+                  J_2d = I_mono.reshape(CA.shape[1], CB.shape[1] * nmonoAB)
                 else:
                   J_3d = np.zeros((CA.shape[1], CB.shape[1], nmonoAB), dtype=np.float64)
                   J_3d[la, lb] = I_mono
-                T1 = np.tensordot(CA, J_3d, axes=([1], [0]))
-                T2 = np.tensordot(T1, CB, axes=([1], [1])).reshape(nsA, nmonoA, nmonoB, nsB)
-                G_2d = np.ascontiguousarray(np.transpose(T2, (0, 1, 3, 2))).reshape(nsA * nmonoA, nsB * nmonoB)
+                  J_2d = J_3d.reshape(CA.shape[1], CB.shape[1] * nmonoAB)
+                T1 = np.dot(CA, J_2d).reshape(nsA, CB.shape[1], nmonoAB)
+                T2 = np.matmul(CB, T1).reshape(nsA, nsB, nmonoA, nmonoB)
+                G_2d = np.ascontiguousarray(np.swapaxes(T2, 1, 2)).reshape(nsA * nmonoA, nsB * nmonoB)
               else:
                 W_sh = (CA[:, la][:, np.newaxis, :] * CB[:, lb][np.newaxis, :, :]).reshape(nsA * nsB, P_sub)
                 G_sm = np.dot(W_sh, I_mono).reshape(nsA, nsB, nmonoA, nmonoB)
@@ -1062,22 +1085,25 @@ class Orbitals(object):
               iz1 = I1_ab[:, :, az_c, bz_r + 1]
               yz0 = iy0 * iz0
               nmonoAB = nmonoA * nmonoB
-              I_4 = np.stack([ix0 * yz0, ix1 * yz0, (ix0 * iy1) * iz0, (ix0 * iz1) * iy0], axis=2).reshape(
-                CA.shape[1], CB.shape[1], 4 * nmonoAB
-              )
-              T1 = np.tensordot(CA, I_4, axes=([1], [0]))
-              T2 = np.tensordot(T1, CB, axes=([1], [1])).reshape(nsA, 4, nmonoA, nmonoB, nsB)
-              G_4 = np.ascontiguousarray(np.transpose(T2, (1, 0, 2, 4, 3))).reshape(4, nsA * nmonoA, nsB * nmonoB)
-              S_blk = np.dot(np.dot(TA, G_4[0]), TB_T)
+              mA = nsA * nmonoA
+              mB = nsB * nmonoB
               f0B, f1B = gB['f0'], gB['f1']
+              fB = f1B - f0B
+              I_4 = np.stack([ix0 * yz0, ix1 * yz0, (ix0 * iy1) * iz0, (ix0 * iz1) * iy0], axis=2).reshape(
+                CA.shape[1], CB.shape[1] * 4 * nmonoAB
+              )
+              T1 = np.dot(CA, I_4).reshape(nsA, CB.shape[1], 4 * nmonoAB)
+              T2 = np.matmul(CB, T1).reshape(nsA, nsB, 4, nmonoA, nmonoB)
+              G_4 = np.ascontiguousarray(np.transpose(T2, (2, 0, 3, 1, 4))).reshape(4 * mA, mB)
+              GT = np.dot(G_4, TB_T).reshape(4, mA, fB)
+              All_4 = np.matmul(TA, GT)
+              S_blk = All_4[0]
+              D_blk = All_4[1:] + B[:, np.newaxis, np.newaxis] * S_blk[np.newaxis, :, :]
               S_sorted[f0A:f1A, f0B:f1B] = S_blk
+              D_sorted[:, f0A:f1A, f0B:f1B] = D_blk
               if (not same_atom_entry) or (idx_sa < idx_sb):
                 S_sorted[f0B:f1B, f0A:f1A] = S_blk.T
-              for d_ax in range(3):
-                D_blk = np.dot(np.dot(TA, G_4[d_ax + 1]), TB_T) + B[d_ax] * S_blk
-                D_sorted[d_ax, f0A:f1A, f0B:f1B] = D_blk
-                if (not same_atom_entry) or (idx_sa < idx_sb):
-                  D_sorted[d_ax, f0B:f1B, f0A:f1A] = D_blk.T
+                D_sorted[:, f0B:f1B, f0A:f1A] = np.swapaxes(D_blk, 1, 2)
         else:
           zeta_all = zeta_2d.ravel()
           mu_ab2 = ((eA[:, np.newaxis] * eB[np.newaxis, :]).ravel() / zeta_all) * AB2
@@ -1164,29 +1190,34 @@ class Orbitals(object):
                 * p_sub[:, np.newaxis]
               )
 
+              mA = nsA * nmonoA
+              mB = nsB * nmonoB
+              f0B, f1B = gB['f0'], gB['f1']
+              fB = f1B - f0B
               n_exp_grid = CA.shape[1] * CB.shape[1]
               if (nsA * nsB > 4) and (P_sub >= max(8, n_exp_grid // 3)):
                 if dense_grid:
-                  J_3d = I_4.reshape(CA.shape[1], CB.shape[1], 4 * nmonoAB)
+                  J_2d = I_4.reshape(CA.shape[1], CB.shape[1] * 4 * nmonoAB)
                 else:
                   J_3d = np.zeros((CA.shape[1], CB.shape[1], 4 * nmonoAB), dtype=np.float64)
                   J_3d[la, lb] = I_4
-                T1 = np.tensordot(CA, J_3d, axes=([1], [0]))
-                T2 = np.tensordot(T1, CB, axes=([1], [1])).reshape(nsA, 4, nmonoA, nmonoB, nsB)
-                G_4 = np.ascontiguousarray(np.transpose(T2, (1, 0, 2, 4, 3))).reshape(4, nsA * nmonoA, nsB * nmonoB)
+                  J_2d = J_3d.reshape(CA.shape[1], CB.shape[1] * 4 * nmonoAB)
+                T1 = np.dot(CA, J_2d).reshape(nsA, CB.shape[1], 4 * nmonoAB)
+                T2 = np.matmul(CB, T1).reshape(nsA, nsB, 4, nmonoA, nmonoB)
+                G_4 = np.ascontiguousarray(np.transpose(T2, (2, 0, 3, 1, 4))).reshape(4 * mA, mB)
               else:
                 W_sh = (CA[:, la][:, np.newaxis, :] * CB[:, lb][np.newaxis, :, :]).reshape(nsA * nsB, P_sub)
                 G_sm = np.dot(W_sh, I_4).reshape(nsA, nsB, 4, nmonoA, nmonoB)
-                G_4 = np.ascontiguousarray(np.transpose(G_sm, (2, 0, 3, 1, 4))).reshape(4, nsA * nmonoA, nsB * nmonoB)
+                G_4 = np.ascontiguousarray(np.transpose(G_sm, (2, 0, 3, 1, 4))).reshape(4 * mA, mB)
 
-              S_blk = np.dot(np.dot(TA, G_4[0]), TB_T)
-              f0B, f1B = gB['f0'], gB['f1']
+              GT = np.dot(G_4, TB_T).reshape(4, mA, fB)
+              All_4 = np.matmul(TA, GT)
+              S_blk = All_4[0]
+              D_blk = All_4[1:] + B[:, np.newaxis, np.newaxis] * S_blk[np.newaxis, :, :]
               S_sorted[f0A:f1A, f0B:f1B] = S_blk
               S_sorted[f0B:f1B, f0A:f1A] = S_blk.T
-              for d_ax in range(3):
-                D_blk = np.dot(np.dot(TA, G_4[d_ax + 1]), TB_T) + B[d_ax] * S_blk
-                D_sorted[d_ax, f0A:f1A, f0B:f1B] = D_blk
-                D_sorted[d_ax, f0B:f1B, f0A:f1A] = D_blk.T
+              D_sorted[:, f0A:f1A, f0B:f1B] = D_blk
+              D_sorted[:, f0B:f1B, f0A:f1A] = np.swapaxes(D_blk, 1, 2)
 
     S_int = np.empty((nbas, nbas), dtype=np.float64)
     S_int[np.ix_(self.bf_sort, self.bf_sort)] = S_sorted
@@ -1431,7 +1462,7 @@ class Orbitals(object):
       else:
         S_desym = S_sym_blocks[0].copy()
     else:
-      S_int = self._compute_analytical_overlap()
+      S_int = self._ao_dipole_cache[0] if (self._ao_dipole_cache is not None) else self._compute_analytical_overlap()
       if (self.fact is not None) and (not np.all(self.fact == 1.0)):
         f_vec = self.fact
         S_desym = (f_vec[:, np.newaxis] * S_int) * f_vec[np.newaxis, :]
@@ -1701,6 +1732,28 @@ class Orbitals(object):
       elem_labels.append(sym)
     return (atom_labels, elem_labels)
 
+  def _get_qm_bf_views(self, qm_atoms):
+    tot_bas = int(sum(self.N_bas))
+    key = tuple(qm_atoms)
+    if (self._qm_bf_views_cache is not None) and (self._qm_bf_views_cache[0] == key):
+      return self._qm_bf_views_cache[1:]
+    views = []
+    P_qm = np.zeros((len(qm_atoms), tot_bas), dtype=np.float64)
+    for slot, a_idx in enumerate(qm_atoms):
+      bfs = self.centers[a_idx]['bf_ids']
+      if bfs:
+        b0, b1 = int(bfs[0]), int(bfs[-1]) + 1
+        if (len(bfs) == (b1 - b0)) and (bfs == list(range(b0, b1))):
+          sl = slice(b0, b1)
+        else:
+          sl = np.asarray(bfs, dtype=np.intp)
+        views.append(sl)
+        P_qm[slot, sl] = 1.0
+      else:
+        views.append(slice(0, 0))
+    self._qm_bf_views_cache = (key, views, P_qm)
+    return (views, P_qm)
+
   def _ensure_pdata_omega_atom(self, pdata, _ctx=None):
     qm_atoms = list(pdata.get('qm_atoms') or [i for i, c in enumerate(self.centers) if c.get('bf_ids')])
     if (not qm_atoms):
@@ -1713,30 +1766,38 @@ class Orbitals(object):
     omega_atom = pdata.get('omega_atom')
     if (omega_atom is None):
       tot_bas = int(sum(self.N_bas))
-      f_vec = self.fact if (self.fact is not None) else np.ones(tot_bas, dtype=np.float64)
+      has_fact = (self.fact is not None) and (not np.all(self.fact == 1.0))
       S_half = self._get_desym_sqrt_overlap(_ctx=_ctx)
       s_vals = pdata['s_vals']
       Q_hole = pdata['Q_hole']
       if (Q_hole is None):
-        Q_hole = np.dot(S_half, (pdata['C_hole'] / f_vec[np.newaxis, :]).T) * s_vals[np.newaxis, :]
+        ch_in = (pdata['C_hole'] / self.fact[np.newaxis, :]) if has_fact else pdata['C_hole']
+        Q_hole = np.dot(S_half, ch_in.T) * s_vals[np.newaxis, :]
         pdata['Q_hole'] = Q_hole
-      U_part = np.dot(S_half, (pdata['C_part'] / f_vec[np.newaxis, :]).T)
+      cp_in = (pdata['C_part'] / self.fact[np.newaxis, :]) if has_fact else pdata['C_part']
+      U_part = np.dot(S_half, cp_in.T)
       if (pdata['Q_part'] is None):
         pdata['Q_part'] = U_part * s_vals[np.newaxis, :]
 
+      bf_views, P_qm = self._get_qm_bf_views(qm_atoms)
       dt_item = np.dtype(pdata['dt']).itemsize
       can_cache_g = (n_qm * M * M * dt_item <= 32 * (2 ** 20))
-      if (M <= tot_bas) and can_cache_g:
+      prefer_t_lowdin = (pdata['G_hole'] is None) and (
+        (M > tot_bas)
+        or (not can_cache_g)
+        or ((2 * tot_bas + n_qm * n_qm) * M * M > tot_bas * tot_bas * (M + n_qm))
+      )
+      if (not prefer_t_lowdin) and (M <= tot_bas) and can_cache_g:
         G_hole = pdata['G_hole']
         if (G_hole is None):
           G_hole = np.empty((n_qm, M, M), dtype=pdata['dt'])
-          for slot, a_idx in enumerate(qm_atoms):
-            Qa = Q_hole[self.centers[a_idx]['bf_ids'], :]
+          for slot, sl in enumerate(bf_views):
+            Qa = Q_hole[sl, :]
             G_hole[slot] = np.dot(Qa.T, Qa.conj())
           pdata['G_hole'] = G_hole
         P_part = np.empty((n_qm, M, M), dtype=pdata['dt'])
-        for slot, b_idx in enumerate(qm_atoms):
-          Ub = U_part[self.centers[b_idx]['bf_ids'], :]
+        for slot, sl in enumerate(bf_views):
+          Ub = U_part[sl, :]
           P_part[slot] = np.dot(Ub.T, Ub.conj())
         if (pdata['G_part'] is None):
           pdata['G_part'] = P_part * (s_vals[:, np.newaxis] * s_vals[np.newaxis, :])
@@ -1749,12 +1810,7 @@ class Orbitals(object):
           T2 = T_lowdin.real * T_lowdin.real + T_lowdin.imag * T_lowdin.imag
         else:
           T2 = T_lowdin * T_lowdin
-        row_agg = np.empty((n_qm, tot_bas), dtype=np.float64)
-        for slot, a_idx in enumerate(qm_atoms):
-          row_agg[slot] = np.sum(T2[self.centers[a_idx]['bf_ids'], :], axis=0)
-        omega_atom = np.empty((n_qm, n_qm), dtype=np.float64)
-        for slot_b, b_idx in enumerate(qm_atoms):
-          omega_atom[:, slot_b] = np.sum(row_agg[:, self.centers[b_idx]['bf_ids']], axis=1)
+        omega_atom = np.ascontiguousarray(np.dot(P_qm, np.dot(T2, P_qm.T)), dtype=np.float64)
       np.maximum(omega_atom, 0.0, out=omega_atom)
       pdata['omega_atom'] = omega_atom
     return (qm_atoms, omega_atom, w_vals)
@@ -2246,13 +2302,14 @@ class Orbitals(object):
     c_rows = [o['coeff'] for o in mo_list]
     is_cplx = any(np.iscomplexobj(c) for c in c_rows)
     C_mat = np.asarray(c_rows, dtype=(np.complex128 if is_cplx else np.float64))
-    f_vec = self.fact if (self.fact is not None) else np.ones(tot_bas, dtype=np.float64)
+    has_fact = (self.fact is not None) and (not np.all(self.fact == 1.0))
+    C_in = (C_mat / self.fact[np.newaxis, :]) if has_fact else C_mat
     S_half = self._get_desym_sqrt_overlap(_ctx=_ctx)
-    Q = np.dot(S_half, (C_mat / f_vec[np.newaxis, :]).T)
-    if np.iscomplexobj(Q):
-      W_bf = np.ascontiguousarray((Q.real * Q.real + Q.imag * Q.imag).T, dtype=np.float64)
+    Q_row = np.dot(C_in, S_half)
+    if np.iscomplexobj(Q_row):
+      W_bf = np.ascontiguousarray(Q_row.real * Q_row.real + Q_row.imag * Q_row.imag, dtype=np.float64)
     else:
-      W_bf = np.ascontiguousarray((Q * Q).T, dtype=np.float64)
+      W_bf = np.ascontiguousarray(Q_row * Q_row, dtype=np.float64)
 
     if (not np.all(valid_bf)):
       W_bf[:, ~valid_bf] = 0.0
@@ -2274,7 +2331,7 @@ class Orbitals(object):
     W_atom = np.sum(W_atom_l, axis=2)
     W_l = np.sum(W_atom_l, axis=1)
 
-    # Group atoms by element symbol for smart concise summaries
+    # Group atoms by element symbol and precompute vectorized group totals/maxima across all MOs
     uniq_elems = []
     elem_atom_map = {}
     for a_i, esym in enumerate(elem_labels):
@@ -2282,49 +2339,68 @@ class Orbitals(object):
         uniq_elems.append(esym)
         elem_atom_map[esym] = []
       elem_atom_map[esym].append(a_i)
-    elem_groups = [(esym, np.array(elem_atom_map[esym], dtype=np.int32)) for esym in uniq_elems]
+
+    al_lbl_grid = [['{0} {1}'.format(atom_labels[a_i], l_labels[l_i]) for l_i in range(n_l)] for a_i in range(n_atoms)]
+    elem_group_plans = []
+    for esym in uniq_elems:
+      a_list = elem_atom_map[esym]
+      if (len(a_list) == 1):
+        a0 = int(a_list[0])
+        elem_group_plans.append((True, a0, al_lbl_grid[a0], None, None, None))
+      else:
+        a_idxs = np.array(a_list, dtype=np.int32)
+        sub_all = W_atom_l[:, a_idxs, :]
+        tot_all = np.sum(sub_all, axis=1).tolist()
+        max_all = np.max(sub_all, axis=1).tolist()
+        es_lbls = ['{0} {1}'.format(esym, l_labels[l_i]) for l_i in range(n_l)]
+        elem_group_plans.append((False, tuple(int(x) for x in a_list), es_lbls, sub_all.tolist(), tot_all, max_all))
+
+    W_al_list = W_atom_l.tolist()
+    W_at_list = W_atom.tolist()
+    W_l_list = W_l.tolist()
+    norms_list = norms.tolist()
+    best_flat_all = np.argmax(W_flat, axis=1).tolist()
 
     summaries = []
     tooltips = []
     for m_i in range(n_mo):
-      if (norms[m_i] <= 1e-12):
+      if (norms_list[m_i] <= 1e-12):
         summaries.append('')
         tooltips.append('')
         continue
-      mat_al = W_atom_l[m_i]
+      mat_al = W_al_list[m_i]
 
       # Concise summary: keep individual atom label when single-atom or >=75% localized,
       # otherwise aggregate across atoms of the same element
       cand_items = []
-      for esym, a_idxs in elem_groups:
-        if (a_idxs.size == 1):
-          a0 = int(a_idxs[0])
+      for is_single, a_info, grp_lbls, sub_m, tot_m, max_m in elem_group_plans:
+        if is_single:
+          row_a0 = mat_al[a_info]
           for l_i in range(n_l):
-            w_val = float(mat_al[a0, l_i])
+            w_val = row_a0[l_i]
             if (w_val >= 0.045):
-              cand_items.append((w_val, '{0} {1}'.format(atom_labels[a0], l_labels[l_i])))
+              cand_items.append((w_val, grp_lbls[l_i]))
         else:
-          sub = mat_al[a_idxs, :]
-          tot_el = np.sum(sub, axis=0)
-          max_el = np.max(sub, axis=0)
+          tot_el = tot_m[m_i]
+          max_el = max_m[m_i]
+          sub_el = sub_m[m_i]
           for l_i in range(n_l):
-            tw = float(tot_el[l_i])
+            tw = tot_el[l_i]
             if (tw < 0.045):
               continue
-            if (float(max_el[l_i]) >= 0.75 * tw):
-              for k_loc in range(a_idxs.size):
-                w_a = float(sub[k_loc, l_i])
+            if (max_el[l_i] >= 0.75 * tw):
+              for k_loc, a_idx_k in enumerate(a_info):
+                w_a = sub_el[k_loc][l_i]
                 if (w_a >= 0.045):
-                  cand_items.append((w_a, '{0} {1}'.format(atom_labels[int(a_idxs[k_loc])], l_labels[l_i])))
+                  cand_items.append((w_a, al_lbl_grid[a_idx_k][l_i]))
             else:
-              cand_items.append((tw, '{0} {1}'.format(esym, l_labels[l_i])))
+              cand_items.append((tw, grp_lbls[l_i]))
       cand_items.sort(key=lambda x: (-x[0], x[1]))
       if (not cand_items):
-        best_flat = int(np.argmax(mat_al))
-        ba, bl = divmod(best_flat, n_l)
-        bw = float(mat_al[ba, bl])
+        ba, bl = divmod(best_flat_all[m_i], n_l)
+        bw = mat_al[ba][bl]
         if (bw > 0.0):
-          cand_items.append((bw, '{0} {1}'.format(atom_labels[ba], l_labels[bl])))
+          cand_items.append((bw, al_lbl_grid[ba][bl]))
       top_parts = [
         '{0} {1:.0f}%'.format(lbl, 100.0 * wv) if (wv >= 0.095) else '{0} {1:.1f}%'.format(lbl, 100.0 * wv)
         for wv, lbl in cand_items[:4]
@@ -2333,19 +2409,21 @@ class Orbitals(object):
 
       # Detailed multi-line tooltip breakdown
       al_pairs = [
-        (float(mat_al[a_i, l_i]), atom_labels[a_i], l_labels[l_i])
+        (mat_al[a_i][l_i], atom_labels[a_i], l_labels[l_i])
         for a_i in range(n_atoms) for l_i in range(n_l)
-        if (mat_al[a_i, l_i] >= 0.01)
+        if (mat_al[a_i][l_i] >= 0.01)
       ]
       al_pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
+      row_at = W_at_list[m_i]
       at_pairs = [
-        (float(W_atom[m_i, a_i]), atom_labels[a_i])
-        for a_i in range(n_atoms) if (W_atom[m_i, a_i] >= 0.01)
+        (row_at[a_i], atom_labels[a_i])
+        for a_i in range(n_atoms) if (row_at[a_i] >= 0.01)
       ]
       at_pairs.sort(key=lambda x: (-x[0], x[1]))
+      row_l = W_l_list[m_i]
       l_pairs = [
-        (float(W_l[m_i, l_i]), l_labels[l_i])
-        for l_i in range(n_l) if (W_l[m_i, l_i] >= 0.01)
+        (row_l[l_i], l_labels[l_i])
+        for l_i in range(n_l) if (row_l[l_i] >= 0.01)
       ]
       l_pairs.sort(key=lambda x: (-x[0], x[1]))
 
@@ -2633,20 +2711,47 @@ class Orbitals(object):
     # Obtain MOs from the density matrix
     mix_threshold = 1.0 - 1e-4
 
-    def _assign_irrep_from_vec(vec_col, act_list):
-      unique_syms = []
-      for o_item in act_list:
-        s_lbl = o_item['sym']
-        if (s_lbl not in unique_syms):
-          unique_syms.append(s_lbl)
-      if (len(unique_syms) <= 1):
-        return unique_syms[0] if unique_syms else 'z'
-      w2 = np.abs(vec_col) ** 2
-      for s_lbl in unique_syms:
-        w_sum = float(sum(w2[n_i] for n_i, o_item in enumerate(act_list) if (o_item['sym'] == s_lbl)))
-        if (w_sum > mix_threshold):
-          return s_lbl
-      return 'z'
+    def _classify_types_and_syms(vec_2d, act_list, assign_irrep):
+      n_cols = vec_2d.shape[1]
+      if (n_cols == 0):
+        return ([], [])
+      w2 = None
+      act_types = [o['type'] for o in act_list]
+      cand_types = [a for a in dict.fromkeys(tp_act) if (a in act_types)]
+      if (not cand_types):
+        mix_out = ['?'] * n_cols
+      elif (len(cand_types) == 1) and all((t == cand_types[0]) for t in act_types):
+        w2 = (vec_2d.real * vec_2d.real + vec_2d.imag * vec_2d.imag) if np.iscomplexobj(vec_2d) else (vec_2d * vec_2d)
+        t0 = cand_types[0]
+        s0 = np.sum(w2, axis=0)
+        mix_out = [t0 if (float(s0[i]) > mix_threshold) else '?' for i in range(n_cols)]
+      else:
+        w2 = (vec_2d.real * vec_2d.real + vec_2d.imag * vec_2d.imag) if np.iscomplexobj(vec_2d) else (vec_2d * vec_2d)
+        t_arr = np.array(act_types)
+        t_hits = np.array([np.sum(w2[t_arr == a, :], axis=0) > mix_threshold for a in cand_types], dtype=bool)
+        counts = np.sum(t_hits, axis=0)
+        first_idx = np.argmax(t_hits, axis=0)
+        mix_out = [cand_types[int(first_idx[i])] if (counts[i] == 1) else '?' for i in range(n_cols)]
+
+      if (not assign_irrep):
+        syms_out = [act_list[i]['sym'] for i in range(n_cols)]
+      else:
+        unique_syms = list(dict.fromkeys(o['sym'] for o in act_list))
+        if (len(unique_syms) <= 1):
+          syms_out = [unique_syms[0] if unique_syms else 'z'] * n_cols
+        else:
+          if (w2 is None):
+            w2 = (vec_2d.real * vec_2d.real + vec_2d.imag * vec_2d.imag) if np.iscomplexobj(vec_2d) else (vec_2d * vec_2d)
+          s_arr = np.array([o['sym'] for o in act_list])
+          syms_out = ['z'] * n_cols
+          assigned = np.zeros(n_cols, dtype=bool)
+          for s_lbl in unique_syms:
+            hit_s = (~assigned) & (np.sum(w2[s_arr == s_lbl, :], axis=0) > mix_threshold)
+            if np.any(hit_s):
+              for idx_c in np.flatnonzero(hit_s):
+                syms_out[int(idx_c)] = s_lbl
+              assigned |= hit_s
+      return (mix_out, syms_out)
 
     # As eigenvectors
     if ('eig' in algo):
@@ -2721,12 +2826,16 @@ class Orbitals(object):
             idx = occ.argsort()[::-1]
             occ = occ[idx]
             vec = vec[:, idx]
-            for i in range(vec.shape[1]):
-              p_max = int(np.argmax(np.abs(vec[:, i])))
-              v_ref = vec[p_max, i]
-              v_abs = abs(v_ref)
-              if (v_abs > 0.0):
-                vec[:, i] *= np.conj(v_ref) / v_abs
+            n_vc = vec.shape[1]
+            if (n_vc > 0):
+              p_max = np.argmax(np.abs(vec), axis=0)
+              v_ref = vec[p_max, np.arange(n_vc)]
+              v_abs = np.abs(v_ref)
+              nz_ph = (v_abs > 0.0)
+              if np.any(nz_ph):
+                ph = np.ones(n_vc, dtype=vec.dtype)
+                ph[nz_ph] = np.conj(v_ref[nz_ph]) / v_abs[nz_ph]
+                vec = vec * ph[np.newaxis, :]
           else:
             freevec = [1 for _ in symidx]
             idx = [-1 for _ in symidx]
@@ -2740,28 +2849,17 @@ class Orbitals(object):
             occ = occ[idx]
             vec = vec[:, idx]
           # Mark mixed-subspace orbitals as '?'
-          mix = []
-          out_syms = []
-          for i in range(vec.shape[1]):
-            types = []
-            w2_col = np.abs(vec[:, i]) ** 2
-            for a in tp_act:
-              if (sum(w2_col[n] for n in range(len(symact)) if (symact[n]['type'] == a)) > mix_threshold):
-                types.append(a)
-            mix.append(types[0] if (len(types) == 1) else '?')
-            if use_full_space:
-              out_syms.append(_assign_irrep_from_vec(vec[:, i], symact))
-            else:
-              out_syms.append(symact[i]['sym'])
+          mix, out_syms = _classify_types_and_syms(vec, symact, use_full_space)
           # Since gamma_{mu,nu} = sum_k n_k C_{k,mu}^* C_{k,nu} and eigh gives gamma = V diag(n) V^H, C = V^H @ base
           base_coeffs = X_ao[symidx] if AO else np.array([o['coeff'] for o in symact])
           new_coeff = np.dot(vec.conj().T, base_coeffs)
           if AO:
             occ[np.abs(occ) < 10 * self.eps] = 0.0
-          for o, n, c, t, s_out in zip(symact, occ, new_coeff, mix, out_syms):
+          norm_rows = _normalize_coeff_rows(new_coeff, self.eps)
+          for o, n, c, t, s_out in zip(symact, occ, norm_rows, mix, out_syms):
             o['hide'] = False
             o['occup'] = float(n)
-            o['coeff'] = normalize_coeff_dtype(c, self.eps)
+            o['coeff'] = c
             o['type'] = t
             o['sym'] = s_out
             o['ene'] = 0.0
@@ -2833,37 +2931,20 @@ class Orbitals(object):
         symact_l = [act_l[i] for i in symidx1]
         symact_r = [act_r[i] for i in symidx2]
         if (not np.allclose(symdm, 0)):
-          vec_l, occ, vec_r_h = np.linalg.svd(symdm)
-          n_pairs = min(vec_l.shape[1], vec_r_h.shape[0], len(occ))
-          for i in range(n_pairs):
-            p_max = int(np.argmax(np.abs(vec_l[:, i])))
-            v_ref = vec_l[p_max, i]
-            v_abs = abs(v_ref)
-            if (v_abs > 0.0):
-              ph = np.conj(v_ref) / v_abs
-              vec_l[:, i] *= ph
-              vec_r_h[i, :] *= np.conj(ph)
-          vec_r = vec_r_h.T
-          mix_l = []
-          mix_r = []
-          syms_l = []
-          syms_r = []
-          for i in range(vec_l.shape[1]):
-            types = []
-            w2_l = np.abs(vec_l[:, i]) ** 2
-            for a in tp_act:
-              if (sum(w2_l[n] for n in range(len(symact_l)) if (symact_l[n]['type'] == a)) > mix_threshold):
-                types.append(a)
-            mix_l.append(types[0] if (len(types) == 1) else '?')
-            syms_l.append(_assign_irrep_from_vec(vec_l[:, i], symact_l) if use_full_svd else symact_l[i]['sym'])
-          for i in range(vec_r.shape[1]):
-            types = []
-            w2_r = np.abs(vec_r[:, i]) ** 2
-            for a in tp_act:
-              if (sum(w2_r[n] for n in range(len(symact_r)) if (symact_r[n]['type'] == a)) > mix_threshold):
-                types.append(a)
-            mix_r.append(types[0] if (len(types) == 1) else '?')
-            syms_r.append(_assign_irrep_from_vec(vec_r[:, i], symact_r) if use_full_svd else symact_r[i]['sym'])
+          vec_l, occ, vec_r_h = np.linalg.svd(symdm, full_matrices=False)
+          n_pairs = len(occ)
+          if (n_pairs > 0):
+            p_max = np.argmax(np.abs(vec_l), axis=0)
+            v_ref = vec_l[p_max, np.arange(n_pairs)]
+            v_abs = np.abs(v_ref)
+            nz_ph = (v_abs > 0.0)
+            if np.any(nz_ph):
+              ph = np.ones(n_pairs, dtype=vec_l.dtype)
+              ph[nz_ph] = np.conj(v_ref[nz_ph]) / v_abs[nz_ph]
+              vec_l = vec_l * ph[np.newaxis, :]
+              vec_r_h = vec_r_h * np.conj(ph)[:, np.newaxis]
+          mix_l, syms_l = _classify_types_and_syms(vec_l, symact_l, use_full_svd)
+          mix_r, syms_r = _classify_types_and_syms(vec_r_h.T, symact_r, use_full_svd)
           # Since gamma_{mu,nu} = sum_k sigma_k C_hole_{k,mu}^* C_part_{k,nu} = (U Sigma V^H)_{mu,nu}:
           # C_hole = U^H @ base_l, C_part = V^H @ base_r
           base_l = X_ao[symidx1] if AO else np.array([o['coeff'] for o in symact_l])
@@ -2876,15 +2957,17 @@ class Orbitals(object):
           continue
         if AO:
           occ[np.abs(occ) < 10 * self.eps] = 0.0
-        for o_l, o_r, n, cl, cr, tl, tr, sl, sr in zip(symact_l, symact_r, occ, new_coeff_l, new_coeff_r, mix_l, mix_r, syms_l, syms_r):
+        norm_l = _normalize_coeff_rows(new_coeff_l, self.eps)
+        norm_r = _normalize_coeff_rows(new_coeff_r, self.eps)
+        for o_l, o_r, n, cl, cr, tl, tr, sl, sr in zip(symact_l, symact_r, occ, norm_l, norm_r, mix_l, mix_r, syms_l, syms_r):
           o_l['hide'] = False
           o_l['occup'] = float(n ** 2 / 2)
-          o_l['coeff'] = normalize_coeff_dtype(cl, self.eps)
+          o_l['coeff'] = cl
           o_l['type'] = tl
           o_l['sym'] = sl
           o_r['hide'] = False
           o_r['occup'] = float(n ** 2 / 2)
-          o_r['coeff'] = normalize_coeff_dtype(cr, self.eps)
+          o_r['coeff'] = cr
           o_r['type'] = tr
           o_r['sym'] = sr
         for o in symact_l + symact_r:
@@ -2907,6 +2990,7 @@ class Orbitals(object):
   # Scale the primitive coefficients to normalize the radial part
   # Note that the coefficients refer to normalized primitives
   def normalize_rad(self):
+    self._atom_groups_cache = None
     for c in self.centers:
       for l, ll in enumerate(c['basis']):
         for s in ll:

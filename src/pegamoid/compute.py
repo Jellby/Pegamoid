@@ -1568,8 +1568,789 @@ def _ao_nb_contract_mo_slice(coeffs_2d, nz_idx, ao_0, p0, p1, out_mos):
             out_mos[imo, p] += cval * ao_0[bf, p]
 
 
+def _ao_nb_contract_qtaim_slice(ao_sub, s0, s1, out_off, coeffs_nz, occups, need_hess, rho_out, grad_out, hess_out, g_out):
+  nmo = coeffs_nz.shape[0]
+  nnz = coeffs_nz.shape[1]
+  for p in range(s0, s1):
+    op = out_off + (p - s0)
+    r_acc = 0.0
+    gx_acc = 0.0
+    gy_acc = 0.0
+    gz_acc = 0.0
+    if need_hess:
+      hxx_acc = 0.0
+      hxy_acc = 0.0
+      hxz_acc = 0.0
+      hyy_acc = 0.0
+      hyz_acc = 0.0
+      hzz_acc = 0.0
+      gk_acc = 0.0
+      for imo in range(nmo):
+        m0 = 0.0
+        mx = 0.0
+        my = 0.0
+        mz = 0.0
+        mxx = 0.0
+        mxy = 0.0
+        mxz = 0.0
+        myy = 0.0
+        myz = 0.0
+        mzz = 0.0
+        for k in range(nnz):
+          cv = coeffs_nz[imo, k]
+          if (cv != 0.0):
+            m0 += cv * ao_sub[0, k, p]
+            mx += cv * ao_sub[1, k, p]
+            my += cv * ao_sub[2, k, p]
+            mz += cv * ao_sub[3, k, p]
+            mxx += cv * ao_sub[4, k, p]
+            mxy += cv * ao_sub[5, k, p]
+            mxz += cv * ao_sub[6, k, p]
+            myy += cv * ao_sub[7, k, p]
+            myz += cv * ao_sub[8, k, p]
+            mzz += cv * ao_sub[9, k, p]
+        w = occups[imo]
+        w2 = 2.0 * w
+        wm0 = w2 * m0
+        r_acc += w * m0 * m0
+        gx_acc += wm0 * mx
+        gy_acc += wm0 * my
+        gz_acc += wm0 * mz
+        hxx_acc += w2 * mx * mx + wm0 * mxx
+        hxy_acc += w2 * mx * my + wm0 * mxy
+        hxz_acc += w2 * mx * mz + wm0 * mxz
+        hyy_acc += w2 * my * my + wm0 * myy
+        hyz_acc += w2 * my * mz + wm0 * myz
+        hzz_acc += w2 * mz * mz + wm0 * mzz
+        gk_acc += 0.5 * w * (mx * mx + my * my + mz * mz)
+      hess_out[op, 0, 0] = hxx_acc
+      hess_out[op, 0, 1] = hxy_acc
+      hess_out[op, 1, 0] = hxy_acc
+      hess_out[op, 0, 2] = hxz_acc
+      hess_out[op, 2, 0] = hxz_acc
+      hess_out[op, 1, 1] = hyy_acc
+      hess_out[op, 1, 2] = hyz_acc
+      hess_out[op, 2, 1] = hyz_acc
+      hess_out[op, 2, 2] = hzz_acc
+      g_out[op] = gk_acc
+    else:
+      for imo in range(nmo):
+        m0 = 0.0
+        mx = 0.0
+        my = 0.0
+        mz = 0.0
+        for k in range(nnz):
+          cv = coeffs_nz[imo, k]
+          if (cv != 0.0):
+            m0 += cv * ao_sub[0, k, p]
+            mx += cv * ao_sub[1, k, p]
+            my += cv * ao_sub[2, k, p]
+            mz += cv * ao_sub[3, k, p]
+        w = occups[imo]
+        wm0 = 2.0 * w * m0
+        r_acc += w * m0 * m0
+        gx_acc += wm0 * mx
+        gy_acc += wm0 * my
+        gz_acc += wm0 * mz
+    rho_out[op] = r_acc
+    grad_out[op, 0] = gx_acc
+    grad_out[op, 1] = gy_acc
+    grad_out[op, 2] = gz_acc
+
+
+def _ao_nb_eval_rho_grad_pt(
+  px, py, pz, center_active, cl_active, compact_bf_map,
+  centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+  cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+  prim_exp, prim_rcut2,
+  sh_p, sh_c_start, sh_c0, sh_c1,
+  ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+  ang_sh_bf, coeffs_nz, occups,
+  xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+):
+  nc = centers_xyz.shape[0]
+  n_hit = 0
+  for ic in range(nc):
+    if (not center_active[ic]):
+      continue
+    vx = px - centers_xyz[ic, 0]
+    vy = py - centers_xyz[ic, 1]
+    vz = pz - centers_xyz[ic, 2]
+    vr2 = vx * vx + vy * vy + vz * vz
+    if (vr2 > center_rcut2[ic]):
+      continue
+    cl0 = center_cl_start[ic]
+    cl1 = center_cl_end[ic]
+    max_lc = 0
+    any_cl = False
+    for cl in range(cl0, cl1):
+      if (cl_active[cl] and (vr2 <= cl_rcut2[cl])):
+        any_cl = True
+        if (cl_l[cl] > max_lc):
+          max_lc = cl_l[cl]
+    if (not any_cl):
+      continue
+    if (max_lc >= 1):
+      xp[1] = vx
+      yp[1] = vy
+      zp[1] = vz
+      for k in range(2, max_lc + 1):
+        xp[k] = xp[k - 1] * vx
+        yp[k] = yp[k - 1] * vy
+        zp[k] = zp[k - 1] * vz
+
+    for cl in range(cl0, cl1):
+      if ((not cl_active[cl]) or (vr2 > cl_rcut2[cl])):
+        continue
+      sh0 = cl_sh_start[cl]
+      sh1 = cl_sh_end[cl]
+      ns = sh1 - sh0
+      pr0 = cl_prim_start[cl]
+      pr1 = cl_prim_end[cl]
+      nprim = pr1 - pr0
+      for s in range(ns):
+        rad0[s] = 0.0
+        rad1[s] = 0.0
+      for kp in range(nprim):
+        gp_idx = pr0 + kp
+        if (vr2 > prim_rcut2[gp_idx]):
+          continue
+        gv = math.exp(-prim_exp[gp_idx] * vr2)
+        for s in range(ns):
+          cs_idx = sh_c_start[sh0 + s] + kp
+          c0 = sh_c0[cs_idx]
+          c1 = sh_c1[cs_idx]
+          if ((c0 != 0.0) or (c1 != 0.0)):
+            rad0[s] += c0 * gv
+            rad1[s] += c1 * gv
+      for s in range(ns):
+        p_pow = sh_p[sh0 + s]
+        if (p_pow > 0):
+          prad = 1.0
+          for _ in range(p_pow):
+            prad *= vr2
+          prad1 = float(p_pow)
+          for _ in range(p_pow - 1):
+            prad1 *= vr2
+          r0v = rad0[s]
+          rad1[s] = prad1 * r0v + prad * rad1[s]
+          rad0[s] = prad * r0v
+        rad1[s] *= 2.0
+
+      a0_idx = cl_ang_start[cl]
+      a1_idx = cl_ang_end[cl]
+      for ia in range(a0_idx, a1_idx):
+        any_ia = False
+        for s in range(ns):
+          bf_raw = ang_sh_bf[ia, s]
+          if ((bf_raw >= 0) and (compact_bf_map[bf_raw] >= 0)):
+            any_ia = True
+            break
+        if (not any_ia):
+          continue
+        a0v = 0.0
+        adxv = 0.0
+        adyv = 0.0
+        adzv = 0.0
+        for t in range(ang_t_start[ia], ang_t_end[ia]):
+          tc = term_c[t]
+          lx = term_lx[t]
+          ly = term_ly[t]
+          lz = term_lz[t]
+          yz = yp[ly] * zp[lz]
+          a0v += (tc * xp[lx]) * yz
+          if (lx > 0):
+            adxv += (tc * lx * xp[lx - 1]) * yz
+          if (ly > 0):
+            adyv += (tc * ly * xp[lx]) * (yp[ly - 1] * zp[lz])
+          if (lz > 0):
+            adzv += (tc * lz * xp[lx]) * (yp[ly] * zp[lz - 1])
+        for s in range(ns):
+          bf_raw = ang_sh_bf[ia, s]
+          if (bf_raw < 0):
+            continue
+          bf = compact_bf_map[bf_raw]
+          if (bf >= 0):
+            r0v = rad0[s]
+            ar1v = a0v * rad1[s]
+            ao0[bf] = a0v * r0v
+            aox[bf] = adxv * r0v + vx * ar1v
+            aoy[bf] = adyv * r0v + vy * ar1v
+            aoz[bf] = adzv * r0v + vz * ar1v
+            hit_bfs[n_hit] = bf
+            n_hit += 1
+
+  if (n_hit == 0):
+    return (0.0, 0.0, 0.0, 0.0)
+
+  nmo = coeffs_nz.shape[0]
+  nnz = coeffs_nz.shape[1]
+  rho = 0.0
+  gx = 0.0
+  gy = 0.0
+  gz = 0.0
+  if (n_hit == nnz):
+    for imo in range(nmo):
+      m0 = 0.0
+      mx = 0.0
+      my = 0.0
+      mz = 0.0
+      for bf in range(nnz):
+        cv = coeffs_nz[imo, bf]
+        m0 += cv * ao0[bf]
+        mx += cv * aox[bf]
+        my += cv * aoy[bf]
+        mz += cv * aoz[bf]
+      w = occups[imo]
+      wm0 = 2.0 * w * m0
+      rho += w * m0 * m0
+      gx += wm0 * mx
+      gy += wm0 * my
+      gz += wm0 * mz
+  else:
+    for imo in range(nmo):
+      m0 = 0.0
+      mx = 0.0
+      my = 0.0
+      mz = 0.0
+      for h in range(n_hit):
+        bf = hit_bfs[h]
+        cv = coeffs_nz[imo, bf]
+        m0 += cv * ao0[bf]
+        mx += cv * aox[bf]
+        my += cv * aoy[bf]
+        mz += cv * aoz[bf]
+      w = occups[imo]
+      wm0 = 2.0 * w * m0
+      rho += w * m0 * m0
+      gx += wm0 * mx
+      gy += wm0 * my
+      gz += wm0 * mz
+  return (rho, gx, gy, gz)
+
+
+def _ao_nb_clip_seg_box_pt(p0x, p0y, p0z, p1x, p1y, p1z, box_r0, box_J, bnx, bny, bnz, pbc_x, pbc_y, pbc_z):
+  d0x, d0y, d0z = p0x - box_r0[0], p0y - box_r0[1], p0z - box_r0[2]
+  d1x, d1y, d1z = p1x - box_r0[0], p1y - box_r0[1], p1z - box_r0[2]
+  u0x = box_J[0, 0] * d0x + box_J[0, 1] * d0y + box_J[0, 2] * d0z
+  u0y = box_J[1, 0] * d0x + box_J[1, 1] * d0y + box_J[1, 2] * d0z
+  u0z = box_J[2, 0] * d0x + box_J[2, 1] * d0y + box_J[2, 2] * d0z
+  u1x = box_J[0, 0] * d1x + box_J[0, 1] * d1y + box_J[0, 2] * d1z
+  u1y = box_J[1, 0] * d1x + box_J[1, 1] * d1y + box_J[1, 2] * d1z
+  u1z = box_J[2, 0] * d1x + box_J[2, 1] * d1y + box_J[2, 2] * d1z
+  t_hit = 1.0
+  if (not pbc_x):
+    du = u1x - u0x
+    hi = float(bnx - 1)
+    if (u1x < 0.0) and (abs(du) > 1e-15):
+      t_d = -u0x / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+    elif (u1x > hi) and (abs(du) > 1e-15):
+      t_d = (hi - u0x) / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+  if (not pbc_y):
+    du = u1y - u0y
+    hi = float(bny - 1)
+    if (u1y < 0.0) and (abs(du) > 1e-15):
+      t_d = -u0y / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+    elif (u1y > hi) and (abs(du) > 1e-15):
+      t_d = (hi - u0y) / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+  if (not pbc_z):
+    du = u1z - u0z
+    hi = float(bnz - 1)
+    if (u1z < 0.0) and (abs(du) > 1e-15):
+      t_d = -u0z / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+    elif (u1z > hi) and (abs(du) > 1e-15):
+      t_d = (hi - u0z) / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+  return (
+    p0x + t_hit * (p1x - p0x),
+    p0y + t_hit * (p1y - p0y),
+    p0z + t_hit * (p1z - p0z),
+  )
+
+
+def _ao_nb_trace_downhill_slice(
+  starts, dirs_init, s0, s1,
+  center_active, cl_active, compact_bf_map,
+  centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+  cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+  prim_exp, prim_rcut2,
+  sh_p, sh_c_start, sh_c0, sh_c1,
+  ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+  ang_sh_bf, max_l, max_shells, coeffs_nz, occups,
+  check_box, box_r0, box_J, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z,
+  check_iso, rho_bound, has_targets, stop_targets,
+  max_steps, ds_base, has_max_d2, max_d2_arr,
+  pts_buf, lens_out, hit_out
+):
+  nnz = coeffs_nz.shape[1]
+  xp = np.empty(max_l + 1, dtype=np.float64)
+  yp = np.empty(max_l + 1, dtype=np.float64)
+  zp = np.empty(max_l + 1, dtype=np.float64)
+  xp[0] = 1.0
+  yp[0] = 1.0
+  zp[0] = 1.0
+  rad0 = np.empty(max(1, max_shells), dtype=np.float64)
+  rad1 = np.empty(max(1, max_shells), dtype=np.float64)
+  ao0 = np.empty(nnz, dtype=np.float64)
+  aox = np.empty(nnz, dtype=np.float64)
+  aoy = np.empty(nnz, dtype=np.float64)
+  aoz = np.empty(nnz, dtype=np.float64)
+  hit_bfs = np.empty(nnz, dtype=np.int32)
+
+  n_tgt = stop_targets.shape[0]
+  ds_thr = max(0.065, ds_base / 0.30) + 1.0e-6
+  hi_bx = float(bnx - 1)
+  hi_by = float(bny - 1)
+  hi_bz = float(bnz - 1)
+  close_d2 = 0.018 * 0.018
+  turn_d2 = 0.065 * 0.065
+
+  for idx in range(s0, s1):
+    loc = idx - s0
+    cx, cy, cz = starts[idx, 0], starts[idx, 1], starts[idx, 2]
+    pdx, pdy, pdz = dirs_init[idx, 0], dirs_init[idx, 1], dirs_init[idx, 2]
+    pts_buf[loc, 0, 0] = cx
+    pts_buf[loc, 0, 1] = cy
+    pts_buf[loc, 0, 2] = cz
+    plen = 1
+    hit_out[loc] = -1
+
+    rho_cur, gxc, gyc, gzc = _ao_nb_eval_rho_grad_pt(
+      cx, cy, cz, center_active, cl_active, compact_bf_map,
+      centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+      cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+      prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+      ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+      ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+    )
+    if check_iso and (not (rho_cur > rho_bound)):
+      lens_out[loc] = 1
+      continue
+    if check_box:
+      dbx, dby, dbz = cx - box_r0[0], cy - box_r0[1], cz - box_r0[2]
+      u0x = box_J[0, 0] * dbx + box_J[0, 1] * dby + box_J[0, 2] * dbz
+      u0y = box_J[1, 0] * dbx + box_J[1, 1] * dby + box_J[1, 2] * dbz
+      u0z = box_J[2, 0] * dbx + box_J[2, 1] * dby + box_J[2, 2] * dbz
+      if ((not bpbc_x) and ((u0x < 0.0) or (u0x > hi_bx))) or \
+         ((not bpbc_y) and ((u0y < 0.0) or (u0y > hi_by))) or \
+         ((not bpbc_z) and ((u0z < 0.0) or (u0z > hi_bz))):
+        lens_out[loc] = 1
+        continue
+
+    min_dst = 1.0e30
+    lb_dst = 1.0e30
+    if has_targets:
+      min_d2 = 1.0e30
+      for t in range(n_tgt):
+        tdx = cx - stop_targets[t, 0]
+        tdy = cy - stop_targets[t, 1]
+        tdz = cz - stop_targets[t, 2]
+        d2 = tdx * tdx + tdy * tdy + tdz * tdz
+        if (d2 < min_d2):
+          min_d2 = d2
+      min_dst = math.sqrt(min_d2)
+      lb_dst = min_dst
+
+    for _ in range(max_steps):
+      ds = min(ds_base, max(0.005, 0.30 * min_dst)) if (has_targets and (lb_dst <= ds_thr)) else ds_base
+      n1 = max(math.sqrt(gxc * gxc + gyc * gyc + gzc * gzc), 1.0e-30)
+      k1x, k1y, k1z = -gxc / n1, -gyc / n1, -gzc / n1
+      hds = 0.5 * ds
+
+      _, gx2, gy2, gz2 = _ao_nb_eval_rho_grad_pt(
+        cx + hds * k1x, cy + hds * k1y, cz + hds * k1z,
+        center_active, cl_active, compact_bf_map,
+        centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+        cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+        prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+        ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+        ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+      )
+      n2 = max(math.sqrt(gx2 * gx2 + gy2 * gy2 + gz2 * gz2), 1.0e-30)
+      k2x, k2y, k2z = -gx2 / n2, -gy2 / n2, -gz2 / n2
+
+      _, gx3, gy3, gz3 = _ao_nb_eval_rho_grad_pt(
+        cx + hds * k2x, cy + hds * k2y, cz + hds * k2z,
+        center_active, cl_active, compact_bf_map,
+        centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+        cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+        prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+        ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+        ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+      )
+      n3 = max(math.sqrt(gx3 * gx3 + gy3 * gy3 + gz3 * gz3), 1.0e-30)
+      k3x, k3y, k3z = -gx3 / n3, -gy3 / n3, -gz3 / n3
+
+      _, gx4, gy4, gz4 = _ao_nb_eval_rho_grad_pt(
+        cx + ds * k3x, cy + ds * k3y, cz + ds * k3z,
+        center_active, cl_active, compact_bf_map,
+        centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+        cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+        prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+        ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+        ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+      )
+      n4 = max(math.sqrt(gx4 * gx4 + gy4 * gy4 + gz4 * gz4), 1.0e-30)
+      k4x, k4y, k4z = -gx4 / n4, -gy4 / n4, -gz4 / n4
+
+      ds6 = ds / 6.0
+      nx_p = cx + ds6 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+      ny_p = cy + ds6 * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)
+      nz_p = cz + ds6 * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
+
+      rho_nxt, gx_nxt, gy_nxt, gz_nxt = _ao_nb_eval_rho_grad_pt(
+        nx_p, ny_p, nz_p, center_active, cl_active, compact_bf_map,
+        centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+        cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+        prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+        ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+        ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+      )
+      gn_nxt = math.sqrt(gx_nxt * gx_nxt + gy_nxt * gy_nxt + gz_nxt * gz_nxt)
+      dn_nxt = max(gn_nxt, 1.0e-30)
+      ndx, ndy, ndz = -gx_nxt / dn_nxt, -gy_nxt / dn_nxt, -gz_nxt / dn_nxt
+
+      if check_box:
+        dbx, dby, dbz = nx_p - box_r0[0], ny_p - box_r0[1], nz_p - box_r0[2]
+        u1x = box_J[0, 0] * dbx + box_J[0, 1] * dby + box_J[0, 2] * dbz
+        u1y = box_J[1, 0] * dbx + box_J[1, 1] * dby + box_J[1, 2] * dbz
+        u1z = box_J[2, 0] * dbx + box_J[2, 1] * dby + box_J[2, 2] * dbz
+        if ((not bpbc_x) and ((u1x < 0.0) or (u1x > hi_bx))) or \
+           ((not bpbc_y) and ((u1y < 0.0) or (u1y > hi_by))) or \
+           ((not bpbc_z) and ((u1z < 0.0) or (u1z > hi_bz))):
+          pcx, pcy, pcz = _ao_nb_clip_seg_box_pt(
+            cx, cy, cz, nx_p, ny_p, nz_p, box_r0, box_J, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z
+          )
+          if check_iso:
+            r_clip, _, _, _ = _ao_nb_eval_rho_grad_pt(
+              pcx, pcy, pcz, center_active, cl_active, compact_bf_map,
+              centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+              cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+              prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+              ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+              ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+            )
+            if (r_clip <= rho_bound) and (rho_cur > r_clip):
+              t_iso = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - r_clip)))
+              pcx = cx + t_iso * (pcx - cx)
+              pcy = cy + t_iso * (pcy - cy)
+              pcz = cz + t_iso * (pcz - cz)
+          pts_buf[loc, plen, 0] = pcx
+          pts_buf[loc, plen, 1] = pcy
+          pts_buf[loc, plen, 2] = pcz
+          plen += 1
+          break
+
+      if check_iso and (rho_nxt <= rho_bound):
+        t_iso = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - rho_nxt)))
+        pmx = cx + t_iso * (nx_p - cx)
+        pmy = cy + t_iso * (ny_p - cy)
+        pmz = cz + t_iso * (nz_p - cz)
+        r_mid, _, _, _ = _ao_nb_eval_rho_grad_pt(
+          pmx, pmy, pmz, center_active, cl_active, compact_bf_map,
+          centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+          cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+          prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+          ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+          ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+        )
+        if (r_mid > rho_bound) and (r_mid > rho_nxt):
+          t2 = min(1.0, max(0.0, (r_mid - rho_bound) / max(1.0e-30, r_mid - rho_nxt)))
+          pex = pmx + t2 * (nx_p - pmx)
+          pey = pmy + t2 * (ny_p - pmy)
+          pez = pmz + t2 * (nz_p - pmz)
+        elif (r_mid < rho_bound) and (rho_cur > r_mid):
+          t2 = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - r_mid)))
+          pex = cx + t2 * (pmx - cx)
+          pey = cy + t2 * (pmy - cy)
+          pez = cz + t2 * (pmz - cz)
+        else:
+          pex, pey, pez = pmx, pmy, pmz
+        pts_buf[loc, plen, 0] = pex
+        pts_buf[loc, plen, 1] = pey
+        pts_buf[loc, plen, 2] = pez
+        plen += 1
+        break
+
+      if has_targets:
+        step_dx, step_dy, step_dz = nx_p - cx, ny_p - cy, nz_p - cz
+        lb_nxt = lb_dst - math.sqrt(step_dx * step_dx + step_dy * step_dy + step_dz * step_dz)
+        if (lb_nxt > ds_thr):
+          lb_dst = lb_nxt
+        else:
+          best_t = 0
+          best_d2 = 1.0e30
+          for t in range(n_tgt):
+            tdx = nx_p - stop_targets[t, 0]
+            tdy = ny_p - stop_targets[t, 1]
+            tdz = nz_p - stop_targets[t, 2]
+            d2 = tdx * tdx + tdy * tdy + tdz * tdz
+            if (d2 < best_d2):
+              best_d2 = d2
+              best_t = t
+          if (best_d2 < close_d2):
+            if (best_d2 > 1.0e-8):
+              pts_buf[loc, plen, 0] = nx_p
+              pts_buf[loc, plen, 1] = ny_p
+              pts_buf[loc, plen, 2] = nz_p
+              plen += 1
+            pts_buf[loc, plen, 0] = stop_targets[best_t, 0]
+            pts_buf[loc, plen, 1] = stop_targets[best_t, 1]
+            pts_buf[loc, plen, 2] = stop_targets[best_t, 2]
+            plen += 1
+            hit_out[loc] = best_t
+            break
+          if (best_d2 < turn_d2):
+            if ((pdx * ndx + pdy * ndy + pdz * ndz) < 0.0):
+              pts_buf[loc, plen, 0] = stop_targets[best_t, 0]
+              pts_buf[loc, plen, 1] = stop_targets[best_t, 1]
+              pts_buf[loc, plen, 2] = stop_targets[best_t, 2]
+              plen += 1
+              hit_out[loc] = best_t
+              break
+          min_dst = math.sqrt(best_d2)
+          lb_dst = min_dst
+
+      pts_buf[loc, plen, 0] = nx_p
+      pts_buf[loc, plen, 1] = ny_p
+      pts_buf[loc, plen, 2] = nz_p
+      plen += 1
+
+      if (gn_nxt < 1.0e-11) or (rho_nxt < 1.0e-9):
+        break
+      if has_max_d2:
+        ddx, ddy, ddz = nx_p - starts[idx, 0], ny_p - starts[idx, 1], nz_p - starts[idx, 2]
+        if ((ddx * ddx + ddy * ddy + ddz * ddz) >= max_d2_arr[idx]):
+          break
+
+      cx, cy, cz = nx_p, ny_p, nz_p
+      pdx, pdy, pdz = ndx, ndy, ndz
+      rho_cur = rho_nxt
+      gxc, gyc, gzc = gx_nxt, gy_nxt, gz_nxt
+
+    lens_out[loc] = plen
+
+
+def _ao_nb_trace_attractors_slice(
+  pts_in, s0, s1,
+  center_active, cl_active, compact_bf_map,
+  centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+  cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+  prim_exp, prim_rcut2,
+  sh_p, sh_c_start, sh_c0, sh_c1,
+  ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+  ang_sh_bf, max_l, max_shells, coeffs_nz, occups,
+  att_xyz, att_global_ids, r_trap2, r_core, max_steps, hybrid_mode, pts_end, out_res
+):
+  nnz = coeffs_nz.shape[1]
+  xp = np.empty(max_l + 1, dtype=np.float64)
+  yp = np.empty(max_l + 1, dtype=np.float64)
+  zp = np.empty(max_l + 1, dtype=np.float64)
+  xp[0] = 1.0
+  yp[0] = 1.0
+  zp[0] = 1.0
+  rad0 = np.empty(max(1, max_shells), dtype=np.float64)
+  rad1 = np.empty(max(1, max_shells), dtype=np.float64)
+  ao0 = np.empty(nnz, dtype=np.float64)
+  aox = np.empty(nnz, dtype=np.float64)
+  aoy = np.empty(nnz, dtype=np.float64)
+  aoz = np.empty(nnz, dtype=np.float64)
+  hit_bfs = np.empty(nnz, dtype=np.int32)
+
+  n_att = att_global_ids.shape[0]
+  for pi in range(s0, s1):
+    x, y, z = pts_in[pi, 0], pts_in[pi, 1], pts_in[pi, 2]
+    assigned = -1
+    for step_i in range(max_steps):
+      bl = 0
+      md2 = 1.0e30
+      for a in range(n_att):
+        dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+        d2 = dx * dx + dy * dy + dz * dz
+        if (d2 < md2):
+          md2 = d2
+          bl = a
+      if (md2 <= r_trap2[bl]):
+        assigned = att_global_ids[bl]
+        break
+
+      md = math.sqrt(md2)
+      if hybrid_mode:
+        if (step_i < 8):
+          ds_cap = 0.055
+        elif (step_i < 22):
+          ds_cap = 0.140
+        else:
+          ds_cap = 0.240
+        ds = min(ds_cap, max(0.022, 0.35 * md))
+      else:
+        if (step_i < 10):
+          ds_cap = 0.036
+        elif (step_i < 22):
+          ds_cap = 0.080
+        elif (step_i < 44):
+          ds_cap = 0.145
+        else:
+          ds_cap = 0.200
+        ds = min(ds_cap, max(0.018, 0.32 * md))
+
+      _, g1x, g1y, g1z = _ao_nb_eval_rho_grad_pt(
+        x, y, z, center_active, cl_active, compact_bf_map,
+        centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+        cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+        prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+        ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+        ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+      )
+      gn1 = math.sqrt(g1x * g1x + g1y * g1y + g1z * g1z)
+      if (not hybrid_mode) and (gn1 < 1.0e-8):
+        assigned = att_global_ids[bl]
+        break
+      dn1 = max(gn1, 1.0e-30)
+      u1x, u1y, u1z = g1x / dn1, g1y / dn1, g1z / dn1
+
+      if (not hybrid_mode) and (step_i >= 6) and (md <= r_core[bl]):
+        tnx, tny, tnz = att_xyz[bl, 0] - x, att_xyz[bl, 1] - y, att_xyz[bl, 2] - z
+        rcos = (u1x * tnx + u1y * tny + u1z * tnz) / max(md, 1.0e-30)
+        if (rcos >= 0.92):
+          assigned = att_global_ids[bl]
+          break
+
+      if (not hybrid_mode) or (step_i < 26):
+        hds = 0.5 * ds
+        _, g2x, g2y, g2z = _ao_nb_eval_rho_grad_pt(
+          x + hds * u1x, y + hds * u1y, z + hds * u1z,
+          center_active, cl_active, compact_bf_map,
+          centers_xyz, center_cl_start, center_cl_end, center_rcut2,
+          cl_l, cl_rcut2, cl_prim_start, cl_prim_end, cl_sh_start, cl_sh_end, cl_ang_start, cl_ang_end,
+          prim_exp, prim_rcut2, sh_p, sh_c_start, sh_c0, sh_c1,
+          ang_t_start, ang_t_end, term_c, term_lx, term_ly, term_lz,
+          ang_sh_bf, coeffs_nz, occups, xp, yp, zp, rad0, rad1, ao0, aox, aoy, aoz, hit_bfs
+        )
+        gn2 = max(math.sqrt(g2x * g2x + g2y * g2y + g2z * g2z), 1.0e-30)
+        x += ds * (g2x / gn2)
+        y += ds * (g2y / gn2)
+        z += ds * (g2z / gn2)
+      else:
+        x += ds * u1x
+        y += ds * u1y
+        z += ds * u1z
+
+    if (assigned < 0):
+      if hybrid_mode:
+        pts_end[pi, 0] = x
+        pts_end[pi, 1] = y
+        pts_end[pi, 2] = z
+      else:
+        bl = 0
+        md2 = 1.0e30
+        for a in range(n_att):
+          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+          d2 = dx * dx + dy * dy + dz * dz
+          if (d2 < md2):
+            md2 = d2
+            bl = a
+        assigned = att_global_ids[bl]
+    out_res[pi] = assigned
+
+
+def _nb_nci_iri_slice(rho, gn, p0, p1, rdg_c, sent, has_cut, cut_val, iri_a, want_nci, want_iri, want_raw, nci_out, iri_out, raw_out):
+  four_thirds = 4.0 / 3.0
+  for p in range(p0, p1):
+    r = rho[p]
+    if (r <= 1.0e-12):
+      if want_nci:
+        nci_out[p] = sent
+      if want_raw:
+        raw_out[p] = sent
+      if want_iri:
+        iri_out[p] = sent
+    else:
+      g = gn[p]
+      if (want_nci or want_raw):
+        if (has_cut and (not want_raw) and (r > cut_val)):
+          nci_out[p] = sent
+        else:
+          v_raw = rdg_c * g / (r ** four_thirds)
+          if (v_raw > sent):
+            v_raw = sent
+          if want_raw:
+            raw_out[p] = v_raw
+          if want_nci:
+            nci_out[p] = sent if (has_cut and (r > cut_val)) else v_raw
+      if want_iri:
+        v_iri = g / (r ** iri_a)
+        if (v_iri > sent):
+          v_iri = sent
+        iri_out[p] = v_iri
+
+
+def _nb_sign_lambda2_rho_packed_slice(rho, hxx, hxy, hxz, hyy, hyz, hzz, p0, p1, two_pi_3, out):
+  one_third = 1.0 / 3.0
+  one_sixth = 1.0 / 6.0
+  for i in range(p0, p1):
+    r_pos = rho[i]
+    if (r_pos <= 1.0e-12):
+      out[i] = 0.0
+      continue
+    v_xx = hxx[i]
+    v_xy = hxy[i]
+    v_xz = hxz[i]
+    v_yy = hyy[i]
+    v_yz = hyz[i]
+    v_zz = hzz[i]
+    p1_v = v_xy * v_xy + v_xz * v_xz + v_yz * v_yz
+    q = (v_xx + v_yy + v_zz) * one_third
+    dxx = v_xx - q
+    dyy = v_yy - q
+    dzz = v_zz - q
+    p2_v = dxx * dxx + dyy * dyy + dzz * dzz + 2.0 * p1_v
+    pv = math.sqrt(p2_v * one_sixth) if (p2_v > 0.0) else 0.0
+    aq = abs(q)
+    thr_p = 1.0e-30 * (aq if (aq > 1.0) else 1.0)
+    if (pv > thr_p):
+      inv_p = 1.0 / pv
+      bxx = dxx * inv_p
+      byy = dyy * inv_p
+      bzz = dzz * inv_p
+      bxy = v_xy * inv_p
+      bxz = v_xz * inv_p
+      byz = v_yz * inv_p
+      det_b = (
+        bxx * (byy * bzz - byz * byz)
+        - bxy * (bxy * bzz - byz * bxz)
+        + bxz * (bxy * byz - byy * bxz)
+      )
+      rv = 0.5 * det_b
+      if (rv < -1.0):
+        rv = -1.0
+      elif (rv > 1.0):
+        rv = 1.0
+      phi = math.acos(rv) * one_third
+      lam2 = q + 2.0 * pv * math.cos(phi - two_pi_3)
+    else:
+      lam2 = q
+    if (lam2 < 0.0):
+      out[i] = -r_pos
+    elif (lam2 > 0.0):
+      out[i] = r_pos
+    else:
+      out[i] = 0.0
+
+
 def _get_numba_kernels():
-  global _numba_kernels
+  global _numba_kernels, _ao_nb_eval_rho_grad_pt, _ao_nb_clip_seg_box_pt
   if (_numba_kernels is not None):
     return _numba_kernels
 
@@ -1578,15 +2359,26 @@ def _get_numba_kernels():
     import numba
 
   def _jit_ao(fn):
+    if hasattr(fn, 'signatures'):
+      return fn
     try:
       return numba.njit(nogil=True, fastmath=False, cache=True)(fn)
     except Exception:
       return numba.njit(nogil=True, fastmath=False, cache=False)(fn)
 
+  _ao_nb_eval_rho_grad_pt = _jit_ao(_ao_nb_eval_rho_grad_pt)
+  _ao_nb_clip_seg_box_pt = _jit_ao(_ao_nb_clip_seg_box_pt)
+
   _numba_kernels = {
     'eval_ao_slice': _jit_ao(_ao_nb_eval_ao_slice),
     'scatter_compact_ao': _jit_ao(_ao_nb_scatter_compact_ao),
     'contract_mo_slice': _jit_ao(_ao_nb_contract_mo_slice),
+    'contract_qtaim_slice': _jit_ao(_ao_nb_contract_qtaim_slice),
+    'eval_rho_grad_pt': _ao_nb_eval_rho_grad_pt,
+    'trace_analytical_downhill': _jit_ao(_ao_nb_trace_downhill_slice),
+    'trace_analytical_attractors': _jit_ao(_ao_nb_trace_attractors_slice),
+    'nci_iri_slice': _jit_ao(_nb_nci_iri_slice),
+    'sign_lambda2_rho_slice': _jit_ao(_nb_sign_lambda2_rho_packed_slice),
   }
   return _numba_kernels
 
@@ -1695,6 +2487,118 @@ def _call_numba_eval_ao(cb, x_chunk, y_chunk, z_chunk, der, todo_bf, out_ao, thr
   )
 
 
+def trace_analytical_downhill_rays_numba(
+  orb, active_bf, coeffs_nz, occups, starts_c, dirs_c,
+  check_box, box_r0_c, box_J_c, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z,
+  check_iso, rb_f, has_targets, stop_c, msteps_i, ds_f, has_md2, md2_c,
+  interrupt_fn=None
+):
+  if (_config['backend'] == 'numpy') or (not _probe_numba()['available']):
+    return None
+  nk = _get_numba_kernels()
+  nb_ray_fn = nk['trace_analytical_downhill']
+  cb = get_compiled_basis(orb)
+  center_active, cl_active, _, _, compact_bf_map = _get_ao_active_meta(cb, active_bf)
+  n = starts_c.shape[0]
+  out_paths = [starts_c[i:i + 1].copy() for i in range(n)]
+  hit_target = np.full(n, -1, dtype=np.int32)
+  if (n == 0):
+    return (out_paths, hit_target)
+
+  def _run_ray_slice(s0, s1):
+    if (interrupt_fn is not None) and interrupt_fn():
+      return
+    cnt_s = s1 - s0
+    pts_buf = np.empty((cnt_s, msteps_i + 2, 3), dtype=np.float64)
+    lens_loc = np.empty(cnt_s, dtype=np.int32)
+    hits_loc = np.full(cnt_s, -1, dtype=np.int32)
+    nb_ray_fn(
+      starts_c, dirs_c, int(s0), int(s1),
+      center_active, cl_active, compact_bf_map,
+      cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+      cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+      cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+      cb.nb_prim_exp, cb.nb_prim_rcut2,
+      cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1,
+      cb.nb_ang_t_start, cb.nb_ang_t_end,
+      cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+      cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), coeffs_nz, occups,
+      bool(check_box), box_r0_c, box_J_c, int(bnx), int(bny), int(bnz), bool(bpbc_x), bool(bpbc_y), bool(bpbc_z),
+      bool(check_iso), float(rb_f), bool(has_targets), stop_c,
+      int(msteps_i), float(ds_f), bool(has_md2), md2_c,
+      pts_buf, lens_loc, hits_loc
+    )
+    for loc in range(cnt_s):
+      out_paths[s0 + loc] = pts_buf[loc, :int(lens_loc[loc])].copy()
+    hit_target[s0:s1] = hits_loc
+
+  threads = _config['threads']
+  if (n <= 1) or (threads <= 1):
+    _run_ray_slice(0, n)
+  else:
+    blk = max(1, min(32, (n + max(1, threads) - 1) // max(1, threads)))
+    _run_numpy_slices(
+      n, threads, _run_ray_slice,
+      interrupt=(bool(interrupt_fn()) if (interrupt_fn is not None) else False),
+      blk=blk, use_blas=False
+    )
+  return (out_paths, hit_target)
+
+
+def trace_analytical_attractors_numba(
+  orb, active_bf, coeffs_nz, occups, pts_in,
+  att_xyz_c, att_ids_c, r_trap2_c, r_core_c, max_steps,
+  hybrid_mode=False, pts_end_out=None
+):
+  if (_config['backend'] == 'numpy') or (not _probe_numba()['available']):
+    return None
+  nk = _get_numba_kernels()
+  nb_att = nk['trace_analytical_attractors']
+  cb = get_compiled_basis(orb)
+  center_active, cl_active, _, _, compact_bf_map = _get_ao_active_meta(cb, active_bf)
+  n_p = pts_in.shape[0]
+  out_res = np.full(n_p, -1, dtype=np.int32)
+  if (n_p == 0):
+    return out_res
+  hm = bool(hybrid_mode)
+  pts_end = pts_end_out if (pts_end_out is not None) else np.empty((max(1, n_p if hm else 1), 3), dtype=np.float64)
+  threads = _config['threads']
+  if (n_p <= 64) or (threads <= 1):
+    nb_att(
+      pts_in, 0, n_p,
+      center_active, cl_active, compact_bf_map,
+      cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+      cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+      cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+      cb.nb_prim_exp, cb.nb_prim_rcut2,
+      cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1,
+      cb.nb_ang_t_start, cb.nb_ang_t_end,
+      cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+      cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), coeffs_nz, occups,
+      att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), hm, pts_end, out_res
+    )
+  else:
+    blk = max(64, (n_p + max(1, threads) - 1) // max(1, threads))
+    _run_numpy_slices(
+      n_p, threads,
+      lambda s0, s1: nb_att(
+        pts_in, int(s0), int(s1),
+        center_active, cl_active, compact_bf_map,
+        cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
+        cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
+        cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
+        cb.nb_prim_exp, cb.nb_prim_rcut2,
+        cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1,
+        cb.nb_ang_t_start, cb.nb_ang_t_end,
+        cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
+        cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), coeffs_nz, occups,
+        att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), hm, pts_end, out_res
+      ),
+      blk=blk, use_blas=False
+    )
+  return out_res
+
+
 # ==============================================================================
 # 3. Optional GPU Array Backend (CuPy / PyTorch CUDA/ROCm, float64)
 # ==============================================================================
@@ -1739,6 +2643,18 @@ class _GPUAdapter(object):
 
   def sqrt(self, a):
     return self.xp.sqrt(a) if (self.kind == 'cupy') else self.torch.sqrt(a)
+
+  def abs(self, a):
+    return self.xp.abs(a) if (self.kind == 'cupy') else self.torch.abs(a)
+
+  def clip(self, a, lo, hi):
+    return self.xp.clip(a, lo, hi) if (self.kind == 'cupy') else self.torch.clamp(a, min=float(lo), max=float(hi))
+
+  def arccos(self, a):
+    return self.xp.arccos(a) if (self.kind == 'cupy') else self.torch.acos(a)
+
+  def cos(self, a):
+    return self.xp.cos(a) if (self.kind == 'cupy') else self.torch.cos(a)
 
   def where(self, cond, x, y):
     return self.xp.where(cond, x, y) if (self.kind == 'cupy') else self.torch.where(cond, x, y)
@@ -4227,7 +5143,10 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
   # Direct GPU path for medium/large point batches (scaled by active basis size nnz to balance PCIe/launch overhead)
   has_numba = _probe_numba()['available']
   nnz = max(1, int(active_idx.size))
-  qtaim_gpu_min_pts = max(1024, min(16384, (16384 * 96) // nnz)) if has_numba else max(512, min(4096, (4096 * 96) // nnz))
+  if need_hess:
+    qtaim_gpu_min_pts = max(256, min(2048, (2048 * 96) // nnz))
+  else:
+    qtaim_gpu_min_pts = max(512, min(4096, (4096 * 96) // nnz)) if has_numba else max(512, min(2048, (2048 * 96) // nnz))
   if ((backend in ('cupy', 'torch')) and (npts >= qtaim_gpu_min_pts)):
     gpu = _GPUAdapter(backend)
     c_g = gpu.asarray(coeffs_nz, 'float64')
@@ -4240,29 +5159,27 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
       if interrupt:
         break
       p1 = min(p0 + chunk_pts, npts)
-      blen = p1 - p0
       xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
       ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, der)
-      ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, ncomp * blen))
-      M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, ncomp, blen))
-      m0 = M_g[:, 0, :]
-      mx = M_g[:, 1, :]
-      my = M_g[:, 2, :]
-      mz = M_g[:, 3, :]
+      M_g = gpu.matmul(c_g[None, :, :], ao_act)
+      m0 = M_g[0]
+      mx = M_g[1]
+      my = M_g[2]
+      mz = M_g[3]
       wm0 = w2_g * m0
       r_g = (w_g * m0 * m0).sum(axis=0)
       gx_g = (wm0 * mx).sum(axis=0)
       gy_g = (wm0 * my).sum(axis=0)
       gz_g = (wm0 * mz).sum(axis=0)
       if need_hess:
-        mxx = M_g[:, 4, :]
-        mxy = M_g[:, 5, :]
-        mxz = M_g[:, 6, :]
-        myy = M_g[:, 7, :]
-        myz = M_g[:, 8, :]
-        mzz = M_g[:, 9, :]
+        mxx = M_g[4]
+        mxy = M_g[5]
+        mxz = M_g[6]
+        myy = M_g[7]
+        myz = M_g[8]
+        mzz = M_g[9]
         hxx_g = (w2_g * mx * mx + wm0 * mxx).sum(axis=0)
         hxy_g = (w2_g * mx * my + wm0 * mxy).sum(axis=0)
         hxz_g = (w2_g * mx * mz + wm0 * mxz).sum(axis=0)
@@ -4295,10 +5212,12 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
 
   # Numba CPU path (also handles < qtaim_gpu_min_pts point batches when GPU is active if Numba is installed)
   if (backend == 'numba') or ((backend in ('cupy', 'torch')) and has_numba):
+    nk = _get_numba_kernels()
     if (not _compiled_ready['numba']):
-      _notify_status(callback, 'Compiling Numba kernels ...', force=True)
-      _get_numba_kernels()
       _compiled_ready['numba'] = True
+    nb_contract_q = nk['contract_qtaim_slice']
+    dummy_h = np.empty((0, 3, 3), dtype=np.float64)
+    dummy_g = np.empty(0, dtype=np.float64)
     cpu_budget = max(64, min(256, 32 * threads)) * (2 ** 20)
     chunk_pts = max(2048, min(npts, cpu_budget // max(1, ncomp * nnz * 8)))
     ao_buf = np.empty((ncomp, nnz, min(chunk_pts, npts)), dtype=np.float64)
@@ -4311,6 +5230,12 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
       ok = _call_numba_eval_ao(cb, x_flat[p0:p1], y_flat[p0:p1], z_flat[p0:p1], der, active_bf, ao_sub, threads, interrupt=interrupt, compact=True)
       if (not ok):
         break
+      if (blen <= 256):
+        nb_contract_q(
+          ao_sub, 0, blen, p0, coeffs_nz, occups, bool(need_hess),
+          rho, grad, hess if need_hess else dummy_h, g_kin if need_hess else dummy_g
+        )
+        continue
       single_c_max = max(512, min(4096, (4096 * 128) // nnz))
       if ((blen <= single_c_max) or (threads <= 1)):
         with _limit_blas_threads(1):
@@ -4417,9 +5342,8 @@ def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
       ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, der)
       if lapl:
-        ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 5 * blen))
-        M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, 5, blen))
-        m0, mx, my, mz, ml = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :], M_g[:, 4, :]
+        M_g = gpu.matmul(c_g[None, :, :], ao_act)
+        m0, mx, my, mz, ml = M_g[0], M_g[1], M_g[2], M_g[3], M_g[4]
         d_g = (w_g * (mx * mx + my * my + mz * mz + m0 * ml)).sum(axis=0)
       else:
         ao0_g = ao_act[0]
@@ -4429,6 +5353,51 @@ def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
     return out
 
   w_vec = (2.0 * occups) if lapl else occups
+  if (backend == 'numba') or ((backend in ('cupy', 'torch')) and has_numba):
+    _get_numba_kernels()
+    chunk = 32768
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    ao_buf = np.empty((ncomp, max(1, nnz), min(chunk, npts)), dtype=np.float64)
+    single_c_max = max(512, min(4096, (4096 * 128) // max(1, nnz)))
+    for ci, start in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        break
+      if (callback is not None):
+        lbl = 'Laplacian' if lapl else 'density'
+        callback('Computing {0}: {1}/{2} ...'.format(lbl, ci, nchunks))
+      end = min(npts, start + chunk)
+      slen = end - start
+      ao_sub = ao_buf[:, :, :slen]
+      ok = _call_numba_eval_ao(cb, x_flat[start:end], y_flat[start:end], z_flat[start:end], der, active_bf, ao_sub, threads, interrupt=interrupt, compact=True)
+      if (not ok):
+        break
+      if lapl:
+        def _lapl_slice(ao_s):
+          m0 = np.dot(coeffs_nz, ao_s[0])
+          mx = np.dot(coeffs_nz, ao_s[1])
+          my = np.dot(coeffs_nz, ao_s[2])
+          mz = np.dot(coeffs_nz, ao_s[3])
+          ml = np.dot(coeffs_nz, ao_s[4])
+          return np.dot(w_vec, mx * mx + my * my + mz * mz + m0 * ml)
+        if ((slen <= single_c_max) or (threads <= 1)):
+          with _limit_blas_threads(1):
+            out[start:end] = _lapl_slice(ao_sub)
+        else:
+          c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
+          _run_numpy_slices(slen, threads, lambda s0, s1, _st=start, _ao=ao_sub: out.__setitem__(slice(_st + s0, _st + s1), _lapl_slice(_ao[:, :, s0:s1])), interrupt=interrupt, blk=c_blk)
+      else:
+        if ((slen <= single_c_max) or (threads <= 1)):
+          with _limit_blas_threads(1):
+            mv = np.dot(coeffs_nz, ao_sub[0])
+            out[start:end] = np.dot(w_vec, mv * mv)
+        else:
+          c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
+          def _rho_fn(s0, s1, _st=start, _ao=ao_sub):
+            mv = np.dot(coeffs_nz, _ao[0, :, s0:s1])
+            out[_st + s0:_st + s1] = np.dot(w_vec, mv * mv)
+          _run_numpy_slices(slen, threads, _rho_fn, interrupt=interrupt, blk=c_blk)
+    return out
+
   chunk = 32768
   nchunks = max(1, (npts + chunk - 1) // chunk)
   for ci, start in enumerate(range(0, npts, chunk), 1):
@@ -4444,9 +5413,11 @@ def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
       break
     if lapl:
       ao_act = ao if (nnz == ao.shape[1]) else ao[:, active_idx, :]
-      ao_2d = np.ascontiguousarray(np.swapaxes(ao_act, 0, 1)).reshape(nnz, 5 * slen)
-      M = np.dot(coeffs_nz, ao_2d).reshape(nmo, 5, slen)
-      m0, mx, my, mz, ml = M[:, 0, :], M[:, 1, :], M[:, 2, :], M[:, 3, :], M[:, 4, :]
+      m0 = np.dot(coeffs_nz, ao_act[0])
+      mx = np.dot(coeffs_nz, ao_act[1])
+      my = np.dot(coeffs_nz, ao_act[2])
+      mz = np.dot(coeffs_nz, ao_act[3])
+      ml = np.dot(coeffs_nz, ao_act[4])
       out[start:end] = np.dot(w_vec, mx * mx + my * my + mz * mz + m0 * ml)
     else:
       ao0 = ao[0] if (nnz == ao.shape[1]) else ao[0, active_idx, :]
@@ -4613,7 +5584,7 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
   backend, _ = ensure_backend_ready(orb, callback=callback)
   threads = _config['threads']
   has_numba = _probe_numba()['available']
-  gpu_min_pts = max(1024, min(8192, (8192 * 96) // nnz)) if has_numba else max(512, min(2048, (2048 * 96) // nnz))
+  gpu_min_pts = max(512, min(4096, (4096 * 96) // nnz)) if has_numba else max(512, min(2048, (2048 * 96) // nnz))
 
   x_flat = np.ascontiguousarray(pts_2d[:, 0], dtype=np.float64)
   y_flat = np.ascontiguousarray(pts_2d[:, 1], dtype=np.float64)
@@ -4642,12 +5613,11 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
       ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, 1)
-      ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 4 * blen))
 
       if (ca_g is not None):
-        Ma_g = gpu.matmul(ca_g, ao_2d).reshape((cf_a_nz.shape[0], 4, blen))
+        Ma_g = gpu.matmul(ca_g[None, :, :], ao_act)
         if (not cplx_a):
-          m0, mx, my, mz = Ma_g[:, 0, :], Ma_g[:, 1, :], Ma_g[:, 2, :], Ma_g[:, 3, :]
+          m0, mx, my, mz = Ma_g[0], Ma_g[1], Ma_g[2], Ma_g[3]
           wm0 = wa2_g * m0
           ra_g = (wa_g * m0 * m0).sum(axis=0)
           gx_g = (wm0 * mx).sum(axis=0)
@@ -4657,10 +5627,10 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
           ta_g = (0.5 * wa_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
         else:
           ma_n = occ_a.size
-          m0_r, m0_i = Ma_g[:ma_n, 0, :], Ma_g[ma_n:, 0, :]
-          mx_r, mx_i = Ma_g[:ma_n, 1, :], Ma_g[ma_n:, 1, :]
-          my_r, my_i = Ma_g[:ma_n, 2, :], Ma_g[ma_n:, 2, :]
-          mz_r, mz_i = Ma_g[:ma_n, 3, :], Ma_g[ma_n:, 3, :]
+          m0_r, m0_i = Ma_g[0, :ma_n, :], Ma_g[0, ma_n:, :]
+          mx_r, mx_i = Ma_g[1, :ma_n, :], Ma_g[1, ma_n:, :]
+          my_r, my_i = Ma_g[2, :ma_n, :], Ma_g[2, ma_n:, :]
+          mz_r, mz_i = Ma_g[3, :ma_n, :], Ma_g[3, ma_n:, :]
           ra_g = (wa_g * (m0_r * m0_r + m0_i * m0_i)).sum(axis=0)
           gx_g = (wa2_g * (m0_r * mx_r + m0_i * mx_i)).sum(axis=0)
           gy_g = (wa2_g * (m0_r * my_r + m0_i * my_i)).sum(axis=0)
@@ -4679,9 +5649,9 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
 
       if is_polarized:
         if (cb_g is not None):
-          Mb_g = gpu.matmul(cb_g, ao_2d).reshape((cf_b_nz.shape[0], 4, blen))
+          Mb_g = gpu.matmul(cb_g[None, :, :], ao_act)
           if (not cplx_b):
-            m0, mx, my, mz = Mb_g[:, 0, :], Mb_g[:, 1, :], Mb_g[:, 2, :], Mb_g[:, 3, :]
+            m0, mx, my, mz = Mb_g[0], Mb_g[1], Mb_g[2], Mb_g[3]
             wm0 = wb2_g * m0
             rb_g = (wb_g * m0 * m0).sum(axis=0)
             gx_g = (wm0 * mx).sum(axis=0)
@@ -4691,10 +5661,10 @@ def eval_qtaim_elf_and_lol(orb, pts, spin_channels, elf_reg=None, callback=None,
             tb_g = (0.5 * wb_g * (mx * mx + my * my + mz * mz)).sum(axis=0)
           else:
             mb_n = occ_b.size
-            m0_r, m0_i = Mb_g[:mb_n, 0, :], Mb_g[mb_n:, 0, :]
-            mx_r, mx_i = Mb_g[:mb_n, 1, :], Mb_g[mb_n:, 1, :]
-            my_r, my_i = Mb_g[:mb_n, 2, :], Mb_g[mb_n:, 2, :]
-            mz_r, mz_i = Mb_g[:mb_n, 3, :], Mb_g[mb_n:, 3, :]
+            m0_r, m0_i = Mb_g[0, :mb_n, :], Mb_g[0, mb_n:, :]
+            mx_r, mx_i = Mb_g[1, :mb_n, :], Mb_g[1, mb_n:, :]
+            my_r, my_i = Mb_g[2, :mb_n, :], Mb_g[2, mb_n:, :]
+            mz_r, mz_i = Mb_g[3, :mb_n, :], Mb_g[3, mb_n:, :]
             rb_g = (wb_g * (m0_r * m0_r + m0_i * m0_i)).sum(axis=0)
             gx_g = (wb2_g * (m0_r * mx_r + m0_i * mx_i)).sum(axis=0)
             gy_g = (wb2_g * (m0_r * my_r + m0_i * my_i)).sum(axis=0)
@@ -4767,13 +5737,81 @@ _NCI_SENTINEL = 100.0
 _TWO_PI_OVER_3 = 2.0 * math.pi / 3.0
 
 
+def nci_and_iri_from_rho_grad(rho, grad_norm, rho_cutoff=0.05, iri_a=1.1, return_raw_nci=False):
+  rho_arr = np.asarray(rho, dtype=np.float64)
+  orig_shape = rho_arr.shape
+  r_flat = np.ascontiguousarray(rho_arr.ravel(), dtype=np.float64)
+  g_flat = np.ascontiguousarray(np.asarray(grad_norm, dtype=np.float64).ravel(), dtype=np.float64)
+  n = r_flat.shape[0]
+  if (n == 0):
+    s = np.full(orig_shape, _NCI_SENTINEL, dtype=np.float64)
+    if return_raw_nci:
+      return (s, s.copy(), s.copy())
+    return (s, s.copy())
+
+  has_cut = (rho_cutoff is not None) and (float(rho_cutoff) > 0.0)
+  cut_val = float(rho_cutoff) if has_cut else 0.0
+  a_val = float(iri_a)
+
+  if (_config['backend'] != 'numpy') and _probe_numba()['available']:
+    nb_fn = _get_numba_kernels()['nci_iri_slice']
+    nci_flat = np.empty(n, dtype=np.float64)
+    iri_flat = np.empty(n, dtype=np.float64)
+    raw_flat = np.empty(n, dtype=np.float64) if return_raw_nci else np.empty(0, dtype=np.float64)
+    threads = _config['threads']
+    if (n <= 16384) or (threads <= 1):
+      nb_fn(r_flat, g_flat, 0, n, _RDG_COEFF, _NCI_SENTINEL, has_cut, cut_val, a_val, True, True, bool(return_raw_nci), nci_flat, iri_flat, raw_flat)
+    else:
+      blk = max(8192, (n + max(1, threads) - 1) // max(1, threads))
+      _run_numpy_slices(
+        n, threads,
+        lambda p0, p1: nb_fn(r_flat, g_flat, int(p0), int(p1), _RDG_COEFF, _NCI_SENTINEL, has_cut, cut_val, a_val, True, True, bool(return_raw_nci), nci_flat, iri_flat, raw_flat),
+        blk=blk, use_blas=False
+      )
+    nci = nci_flat.reshape(orig_shape)
+    iri = iri_flat.reshape(orig_shape)
+    if return_raw_nci:
+      return (nci, iri, raw_flat.reshape(orig_shape))
+    return (nci, iri)
+
+  nci_raw = nci_from_rho_grad(rho_arr, grad_norm, rho_cutoff=None)
+  if has_cut:
+    nci = np.where(rho_arr > cut_val, _NCI_SENTINEL, nci_raw)
+  else:
+    nci = nci_raw.copy() if return_raw_nci else nci_raw
+  iri = iri_from_rho_grad(rho_arr, grad_norm, a=a_val)
+  if return_raw_nci:
+    return (nci, iri, nci_raw)
+  return (nci, iri)
+
+
 def nci_from_rho_grad(rho, grad_norm, rho_cutoff=0.05):
   rho_arr = np.asarray(rho, dtype=np.float64)
   gn_arr = np.asarray(grad_norm, dtype=np.float64)
+  has_cut = (rho_cutoff is not None) and (float(rho_cutoff) > 0.0)
+  cut_val = float(rho_cutoff) if has_cut else 0.0
+  if (_config['backend'] != 'numpy') and _probe_numba()['available'] and (rho_arr.size >= 256):
+    r_flat = np.ascontiguousarray(rho_arr.ravel(), dtype=np.float64)
+    g_flat = np.ascontiguousarray(gn_arr.ravel(), dtype=np.float64)
+    n = r_flat.shape[0]
+    out_flat = np.empty(n, dtype=np.float64)
+    dummy = np.empty(0, dtype=np.float64)
+    nb_fn = _get_numba_kernels()['nci_iri_slice']
+    threads = _config['threads']
+    if (n <= 16384) or (threads <= 1):
+      nb_fn(r_flat, g_flat, 0, n, _RDG_COEFF, _NCI_SENTINEL, has_cut, cut_val, 1.1, True, False, False, out_flat, dummy, dummy)
+    else:
+      blk = max(8192, (n + max(1, threads) - 1) // max(1, threads))
+      _run_numpy_slices(
+        n, threads,
+        lambda p0, p1: nb_fn(r_flat, g_flat, int(p0), int(p1), _RDG_COEFF, _NCI_SENTINEL, has_cut, cut_val, 1.1, True, False, False, out_flat, dummy, dummy),
+        blk=blk, use_blas=False
+      )
+    return out_flat.reshape(rho_arr.shape)
   out = np.full(rho_arr.shape, _NCI_SENTINEL, dtype=np.float64)
   mask = (rho_arr > 1e-12)
-  if (rho_cutoff is not None) and (float(rho_cutoff) > 0.0):
-    mask = mask & (rho_arr <= float(rho_cutoff))
+  if has_cut:
+    mask = mask & (rho_arr <= cut_val)
   if np.any(mask):
     out[mask] = np.minimum(_NCI_SENTINEL, _RDG_COEFF * gn_arr[mask] / np.power(rho_arr[mask], 4.0 / 3.0))
   return out
@@ -4782,10 +5820,29 @@ def nci_from_rho_grad(rho, grad_norm, rho_cutoff=0.05):
 def iri_from_rho_grad(rho, grad_norm, a=1.1):
   rho_arr = np.asarray(rho, dtype=np.float64)
   gn_arr = np.asarray(grad_norm, dtype=np.float64)
+  a_val = float(a)
+  if (_config['backend'] != 'numpy') and _probe_numba()['available'] and (rho_arr.size >= 256):
+    r_flat = np.ascontiguousarray(rho_arr.ravel(), dtype=np.float64)
+    g_flat = np.ascontiguousarray(gn_arr.ravel(), dtype=np.float64)
+    n = r_flat.shape[0]
+    out_flat = np.empty(n, dtype=np.float64)
+    dummy = np.empty(0, dtype=np.float64)
+    nb_fn = _get_numba_kernels()['nci_iri_slice']
+    threads = _config['threads']
+    if (n <= 16384) or (threads <= 1):
+      nb_fn(r_flat, g_flat, 0, n, _RDG_COEFF, _NCI_SENTINEL, False, 0.0, a_val, False, True, False, dummy, out_flat, dummy)
+    else:
+      blk = max(8192, (n + max(1, threads) - 1) // max(1, threads))
+      _run_numpy_slices(
+        n, threads,
+        lambda p0, p1: nb_fn(r_flat, g_flat, int(p0), int(p1), _RDG_COEFF, _NCI_SENTINEL, False, 0.0, a_val, False, True, False, dummy, out_flat, dummy),
+        blk=blk, use_blas=False
+      )
+    return out_flat.reshape(rho_arr.shape)
   out = np.full(rho_arr.shape, _NCI_SENTINEL, dtype=np.float64)
   mask = (rho_arr > 1e-12)
   if np.any(mask):
-    out[mask] = np.minimum(_NCI_SENTINEL, gn_arr[mask] / np.power(rho_arr[mask], float(a)))
+    out[mask] = np.minimum(_NCI_SENTINEL, gn_arr[mask] / np.power(rho_arr[mask], a_val))
   return out
 
 
@@ -4832,8 +5889,31 @@ def hessian_middle_eigenvalue(hess):
   )
 
 
-def sign_lambda2_rho_from_packed(rho, hxx, hxy, hxz, hyy, hyz, hzz):
-  rho_pos = np.maximum(np.asarray(rho, dtype=np.float64), 0.0)
+def sign_lambda2_rho_from_packed(rho, hxx, hxy, hxz, hyy, hyz, hzz, _allow_threads=True):
+  rho_arr = np.asarray(rho, dtype=np.float64)
+  if (_config['backend'] != 'numpy') and _probe_numba()['available'] and (rho_arr.size >= 64):
+    r_flat = np.ascontiguousarray(rho_arr.ravel(), dtype=np.float64)
+    n = r_flat.shape[0]
+    out_flat = np.empty(n, dtype=np.float64)
+    nb_fn = _get_numba_kernels()['sign_lambda2_rho_slice']
+    hxx_f = np.ascontiguousarray(np.asarray(hxx, dtype=np.float64).ravel())
+    hxy_f = np.ascontiguousarray(np.asarray(hxy, dtype=np.float64).ravel())
+    hxz_f = np.ascontiguousarray(np.asarray(hxz, dtype=np.float64).ravel())
+    hyy_f = np.ascontiguousarray(np.asarray(hyy, dtype=np.float64).ravel())
+    hyz_f = np.ascontiguousarray(np.asarray(hyz, dtype=np.float64).ravel())
+    hzz_f = np.ascontiguousarray(np.asarray(hzz, dtype=np.float64).ravel())
+    threads = _config['threads'] if _allow_threads else 1
+    if (n <= 8192) or (threads <= 1):
+      nb_fn(r_flat, hxx_f, hxy_f, hxz_f, hyy_f, hyz_f, hzz_f, 0, n, _TWO_PI_OVER_3, out_flat)
+    else:
+      blk = max(4096, (n + max(1, threads) - 1) // max(1, threads))
+      _run_numpy_slices(
+        n, threads,
+        lambda p0, p1: nb_fn(r_flat, hxx_f, hxy_f, hxz_f, hyy_f, hyz_f, hzz_f, int(p0), int(p1), _TWO_PI_OVER_3, out_flat),
+        blk=blk, use_blas=False
+      )
+    return out_flat.reshape(rho_arr.shape)
+  rho_pos = np.maximum(rho_arr, 0.0)
   out = np.zeros_like(rho_pos)
   m = (rho_pos > 1e-12)
   if np.any(m):
@@ -4843,6 +5923,37 @@ def sign_lambda2_rho_from_packed(rho, hxx, hxy, hxz, hyy, hyz, hzz):
     )
     out[m] = np.where(lam2 < 0.0, -rho_pos[m], np.where(lam2 > 0.0, rho_pos[m], 0.0))
   return out
+
+
+def _gpu_sign_lambda2_rho_from_packed(gpu, r_g, hxx, hxy, hxz, hyy, hyz, hzz):
+  rho_pos = gpu.maximum(r_g, 0.0)
+  p1 = hxy * hxy + hxz * hxz + hyz * hyz
+  q = (hxx + hyy + hzz) * (1.0 / 3.0)
+  dxx = hxx - q
+  dyy = hyy - q
+  dzz = hzz - q
+  p2 = dxx * dxx + dyy * dyy + dzz * dzz + 2.0 * p1
+  p = gpu.sqrt(gpu.maximum(p2 * (1.0 / 6.0), 0.0))
+  thr = 1.0e-30 * gpu.maximum(gpu.abs(q), 1.0)
+  nz = (p > thr)
+  safe_p = gpu.where(nz, p, 1.0)
+  inv_p = 1.0 / safe_p
+  bxx = dxx * inv_p
+  byy = dyy * inv_p
+  bzz = dzz * inv_p
+  bxy = hxy * inv_p
+  bxz = hxz * inv_p
+  byz = hyz * inv_p
+  det_b = (
+    bxx * (byy * bzz - byz * byz)
+    - bxy * (bxy * bzz - byz * bxz)
+    + bxz * (bxy * byz - byy * bxz)
+  )
+  r = gpu.clip(0.5 * det_b, -1.0, 1.0)
+  phi = gpu.arccos(r) * (1.0 / 3.0)
+  lam2 = gpu.where(nz, q + 2.0 * p * gpu.cos(phi - _TWO_PI_OVER_3), q)
+  signed_r = gpu.where(lam2 < 0.0, -rho_pos, gpu.where(lam2 > 0.0, rho_pos, 0.0))
+  return gpu.where(rho_pos > 1.0e-12, signed_r, 0.0)
 
 
 def sign_lambda2_rho_from_hess(rho, hess):
@@ -4859,11 +5970,10 @@ def _contract_rho_grad_norm_slice(ao_act, coeffs_nz, occups):
   if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
     z = np.zeros(slen, dtype=np.float64)
     return (z, z.copy())
-  nmo = coeffs_nz.shape[0]
-  nnz = coeffs_nz.shape[1]
-  ao_2d = np.ascontiguousarray(np.swapaxes(ao_act, 0, 1)).reshape(nnz, 4 * slen)
-  M = np.dot(coeffs_nz, ao_2d).reshape(nmo, 4, slen)
-  m0, mx, my, mz = M[:, 0, :], M[:, 1, :], M[:, 2, :], M[:, 3, :]
+  m0 = np.dot(coeffs_nz, ao_act[0])
+  mx = np.dot(coeffs_nz, ao_act[1])
+  my = np.dot(coeffs_nz, ao_act[2])
+  mz = np.dot(coeffs_nz, ao_act[3])
   w2 = 2.0 * occups
   rho_s = np.dot(occups, m0 * m0)
   gx_s = np.dot(w2, m0 * mx)
@@ -4893,7 +6003,7 @@ def eval_qtaim_rho_and_grad_norm(orb, pts, occups, active_bf, active_idx, coeffs
   backend, _ = ensure_backend_ready(orb, callback=callback)
   threads = _config['threads']
   has_numba = _probe_numba()['available']
-  gpu_min_pts = max(1024, min(8192, (8192 * 96) // max(1, nnz))) if has_numba else max(512, min(2048, (2048 * 96) // max(1, nnz)))
+  gpu_min_pts = max(512, min(4096, (4096 * 96) // max(1, nnz))) if has_numba else max(512, min(2048, (2048 * 96) // max(1, nnz)))
 
   x_flat = np.ascontiguousarray(pts_2d[:, 0], dtype=np.float64)
   y_flat = np.ascontiguousarray(pts_2d[:, 1], dtype=np.float64)
@@ -4911,74 +6021,110 @@ def eval_qtaim_rho_and_grad_norm(orb, pts, occups, active_bf, active_idx, coeffs
       if bool(interrupt):
         break
       p1 = min(p0 + chunk_pts, npts)
-      blen = p1 - p0
       if (callback is not None):
         callback('Computing NCI/IRI (GPU): {0}/{1} ...'.format(ci + 1, len(starts)))
       xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
       ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, 1)
-      ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 4 * blen))
-      M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, 4, blen))
-      m0, mx, my, mz = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :]
+      M_g = gpu.matmul(c_g[None, :, :], ao_act)
+      m0, mx, my, mz = M_g[0], M_g[1], M_g[2], M_g[3]
       wm0 = w2_g * m0
       r_g = (w_g * m0 * m0).sum(axis=0)
       gx_g = (wm0 * mx).sum(axis=0)
       gy_g = (wm0 * my).sum(axis=0)
       gz_g = (wm0 * mz).sum(axis=0)
-      gn2_g = gx_g * gx_g + gy_g * gy_g + gz_g * gz_g
-      packed = gpu.to_numpy(gpu.stack([r_g, gn2_g], axis=0))
+      gn_g = gpu.sqrt(gpu.maximum(gx_g * gx_g + gy_g * gy_g + gz_g * gz_g, 0.0))
+      packed = gpu.to_numpy(gpu.stack([r_g, gn_g], axis=0))
       rho_out[p0:p1] = packed[0]
-      gn_out[p0:p1] = np.sqrt(np.maximum(packed[1], 0.0))
+      gn_out[p0:p1] = packed[1]
     return (rho_out, gn_out)
 
-  chunk = 32768
-  nchunks = max(1, (npts + chunk - 1) // chunk)
-  single_c_max = max(512, min(4096, (4096 * 128) // max(1, nnz)))
-  for ci, start in enumerate(range(0, npts, chunk), 1):
+  if (backend == 'numba') or ((backend in ('cupy', 'torch')) and has_numba):
+    _get_numba_kernels()
+    chunk = 32768
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    ao_buf = np.empty((4, nnz, min(chunk, npts)), dtype=np.float64)
+    single_c_max = max(512, min(4096, (4096 * 128) // max(1, nnz)))
+    for ci, start in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        break
+      if (callback is not None):
+        callback('Computing NCI/IRI: {0}/{1} ...'.format(ci, nchunks))
+      end = min(npts, start + chunk)
+      slen = end - start
+      ao_sub = ao_buf[:, :, :slen]
+      ok = _call_numba_eval_ao(cb, x_flat[start:end], y_flat[start:end], z_flat[start:end], 1, active_bf, ao_sub, threads, interrupt=interrupt, compact=True)
+      if (not ok):
+        break
+      if ((slen <= single_c_max) or (threads <= 1)):
+        with _limit_blas_threads(1):
+          rho_out[start:end], gn_out[start:end] = _contract_rho_grad_norm_slice(ao_sub, coeffs_nz, occups)
+      else:
+        c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
+        def _c_nb_fn(s0, s1, _st=start, _ao=ao_sub):
+          rho_out[_st + s0:_st + s1], gn_out[_st + s0:_st + s1] = _contract_rho_grad_norm_slice(
+            _ao[:, :, s0:s1], coeffs_nz, occups
+          )
+        _run_numpy_slices(slen, threads, _c_nb_fn, interrupt=interrupt, blk=c_blk)
+    return (rho_out, gn_out)
+
+  # Fused per-worker pure NumPy path (keeps per-worker AO buffer in L3 cache)
+  if ((npts <= 2048) or (threads <= 1)):
+    loc_ao = np.empty((4, nbas, npts), dtype=np.float64)
+    with _limit_blas_threads(1):
+      _numpy_eval_ao_slice(cb, x_flat, y_flat, z_flat, active_bf, 1, loc_ao, 0, npts)
+      ao_act = loc_ao if (nnz == nbas) else loc_ao[:, active_idx, :]
+      rho_out[:], gn_out[:] = _contract_rho_grad_norm_slice(ao_act, coeffs_nz, occups)
+    return (rho_out, gn_out)
+
+  w_blk = min(4096, max(512, (npts + max(1, threads) - 1) // max(1, threads)))
+  step_pts = max(w_blk * max(1, threads), 32768)
+  nchunks = max(1, (npts + step_pts - 1) // step_pts)
+  for ci, p0 in enumerate(range(0, npts, step_pts), 1):
     if bool(interrupt):
       break
     if (callback is not None):
       callback('Computing NCI/IRI: {0}/{1} ...'.format(ci, nchunks))
-    end = min(npts, start + chunk)
-    slen = end - start
-    ao = eval_ao(orb, x_flat[start:end], y_flat[start:end], z_flat[start:end], active_bf, cache=None, der=1, interrupt=interrupt)
-    if (ao is None):
+    p1 = min(p0 + step_pts, npts)
+    def _np_rg_worker(s0, s1, _p0=p0):
+      g0 = _p0 + s0
+      g1 = _p0 + s1
+      slen = s1 - s0
+      loc_ao = np.empty((4, nbas, slen), dtype=np.float64)
+      _numpy_eval_ao_slice(cb, x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], active_bf, 1, loc_ao, 0, slen)
+      ao_act = loc_ao if (nnz == nbas) else loc_ao[:, active_idx, :]
+      rho_out[g0:g1], gn_out[g0:g1] = _contract_rho_grad_norm_slice(ao_act, coeffs_nz, occups)
+    ok = _run_numpy_slices(p1 - p0, threads, _np_rg_worker, interrupt=interrupt, blk=w_blk)
+    if (not ok):
       break
-    ao_act = ao if (nnz == ao.shape[1]) else ao[:, active_idx, :]
-    if ((slen <= single_c_max) or (threads <= 1)):
-      with _limit_blas_threads(1):
-        rho_out[start:end], gn_out[start:end] = _contract_rho_grad_norm_slice(ao_act, coeffs_nz, occups)
-    else:
-      c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
-      def _c_fn(s0, s1, _st=start, _ao=ao_act):
-        rho_out[_st + s0:_st + s1], gn_out[_st + s0:_st + s1] = _contract_rho_grad_norm_slice(
-          _ao[:, :, s0:s1], coeffs_nz, occups
-        )
-      _run_numpy_slices(slen, threads, _c_fn, interrupt=interrupt, blk=c_blk)
   return (rho_out, gn_out)
 
 
-def _contract_sign_lambda2_rho_slice(ao_act, coeffs_nz, occups):
+def _contract_sign_lambda2_rho_slice(ao_act, coeffs_nz, occups, _allow_threads=False):
   slen = ao_act.shape[2]
   if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
     return np.zeros(slen, dtype=np.float64)
-  nmo = coeffs_nz.shape[0]
-  nnz = coeffs_nz.shape[1]
-  ao_2d = np.ascontiguousarray(np.swapaxes(ao_act, 0, 1)).reshape(nnz, 10 * slen)
-  M = np.dot(coeffs_nz, ao_2d).reshape(nmo, 10, slen)
-  m0, mx, my, mz = M[:, 0, :], M[:, 1, :], M[:, 2, :], M[:, 3, :]
-  mxx, mxy, mxz = M[:, 4, :], M[:, 5, :], M[:, 6, :]
-  myy, myz, mzz = M[:, 7, :], M[:, 8, :], M[:, 9, :]
+  m0 = np.dot(coeffs_nz, ao_act[0])
+  mx = np.dot(coeffs_nz, ao_act[1])
+  my = np.dot(coeffs_nz, ao_act[2])
+  mz = np.dot(coeffs_nz, ao_act[3])
+  mxx = np.dot(coeffs_nz, ao_act[4])
+  mxy = np.dot(coeffs_nz, ao_act[5])
+  mxz = np.dot(coeffs_nz, ao_act[6])
+  myy = np.dot(coeffs_nz, ao_act[7])
+  myz = np.dot(coeffs_nz, ao_act[8])
+  mzz = np.dot(coeffs_nz, ao_act[9])
   w2 = 2.0 * occups
+  wm0 = w2[:, np.newaxis] * m0
   rho_s = np.dot(occups, m0 * m0)
-  hxx = np.dot(w2, mx * mx + m0 * mxx)
-  hxy = np.dot(w2, mx * my + m0 * mxy)
-  hxz = np.dot(w2, mx * mz + m0 * mxz)
-  hyy = np.dot(w2, my * my + m0 * myy)
-  hyz = np.dot(w2, my * mz + m0 * myz)
-  hzz = np.dot(w2, mz * mz + m0 * mzz)
-  return sign_lambda2_rho_from_packed(rho_s, hxx, hxy, hxz, hyy, hyz, hzz)
+  hxx = np.dot(w2, mx * mx) + np.sum(wm0 * mxx, axis=0)
+  hxy = np.dot(w2, mx * my) + np.sum(wm0 * mxy, axis=0)
+  hxz = np.dot(w2, mx * mz) + np.sum(wm0 * mxz, axis=0)
+  hyy = np.dot(w2, my * my) + np.sum(wm0 * myy, axis=0)
+  hyz = np.dot(w2, my * mz) + np.sum(wm0 * myz, axis=0)
+  hzz = np.dot(w2, mz * mz) + np.sum(wm0 * mzz, axis=0)
+  return sign_lambda2_rho_from_packed(rho_s, hxx, hxy, hxz, hyy, hyz, hzz, _allow_threads=_allow_threads)
 
 
 def eval_qtaim_sign_lambda2_rho(orb, pts, occups, active_bf, active_idx, coeffs_nz,
@@ -5000,7 +6146,7 @@ def eval_qtaim_sign_lambda2_rho(orb, pts, occups, active_bf, active_idx, coeffs_
   backend, _ = ensure_backend_ready(orb, callback=callback)
   threads = _config['threads']
   has_numba = _probe_numba()['available']
-  gpu_min_pts = max(1024, min(16384, (16384 * 96) // max(1, nnz))) if has_numba else max(512, min(4096, (4096 * 96) // max(1, nnz)))
+  gpu_min_pts = max(256, min(2048, (2048 * 96) // max(1, nnz)))
 
   x_flat = np.ascontiguousarray(pts_2d[:, 0], dtype=np.float64)
   y_flat = np.ascontiguousarray(pts_2d[:, 1], dtype=np.float64)
@@ -5018,18 +6164,16 @@ def eval_qtaim_sign_lambda2_rho(orb, pts, occups, active_bf, active_idx, coeffs_
       if bool(interrupt):
         break
       p1 = min(p0 + chunk_pts, npts)
-      blen = p1 - p0
       if (callback is not None):
         callback('Computing sign(λ₂)ρ (GPU): {0}/{1} ...'.format(ci + 1, len(starts)))
       xs_g = gpu.asarray(x_flat[p0:p1], 'float64')
       ys_g = gpu.asarray(y_flat[p0:p1], 'float64')
       zs_g = gpu.asarray(z_flat[p0:p1], 'float64')
       ao_act = _gpu_eval_ao_compact(cb, gpu, xs_g, ys_g, zs_g, active_bf, active_idx, 3)
-      ao_2d = gpu.contiguous(gpu.swapaxes(ao_act, 0, 1)).reshape((nnz, 10 * blen))
-      M_g = gpu.matmul(c_g, ao_2d).reshape((nmo, 10, blen))
-      m0, mx, my, mz = M_g[:, 0, :], M_g[:, 1, :], M_g[:, 2, :], M_g[:, 3, :]
-      mxx, mxy, mxz = M_g[:, 4, :], M_g[:, 5, :], M_g[:, 6, :]
-      myy, myz, mzz = M_g[:, 7, :], M_g[:, 8, :], M_g[:, 9, :]
+      M_g = gpu.matmul(c_g[None, :, :], ao_act)
+      m0, mx, my, mz = M_g[0], M_g[1], M_g[2], M_g[3]
+      mxx, mxy, mxz = M_g[4], M_g[5], M_g[6]
+      myy, myz, mzz = M_g[7], M_g[8], M_g[9]
       wm0 = w2_g * m0
       r_g = (w_g * m0 * m0).sum(axis=0)
       hxx_g = (w2_g * mx * mx + wm0 * mxx).sum(axis=0)
@@ -5038,34 +6182,66 @@ def eval_qtaim_sign_lambda2_rho(orb, pts, occups, active_bf, active_idx, coeffs_
       hyy_g = (w2_g * my * my + wm0 * myy).sum(axis=0)
       hyz_g = (w2_g * my * mz + wm0 * myz).sum(axis=0)
       hzz_g = (w2_g * mz * mz + wm0 * mzz).sum(axis=0)
-      packed = gpu.to_numpy(gpu.stack([r_g, hxx_g, hxy_g, hxz_g, hyy_g, hyz_g, hzz_g], axis=0))
-      out[p0:p1] = sign_lambda2_rho_from_packed(
-        packed[0], packed[1], packed[2], packed[3], packed[4], packed[5], packed[6]
-      )
+      sl2r_g = _gpu_sign_lambda2_rho_from_packed(gpu, r_g, hxx_g, hxy_g, hxz_g, hyy_g, hyz_g, hzz_g)
+      out[p0:p1] = gpu.to_numpy(sl2r_g)
     return out
 
-  chunk = 16384
-  nchunks = max(1, (npts + chunk - 1) // chunk)
-  single_c_max = max(512, min(4096, (4096 * 128) // max(1, nnz)))
-  for ci, start in enumerate(range(0, npts, chunk), 1):
+  if (backend == 'numba') or ((backend in ('cupy', 'torch')) and has_numba):
+    _get_numba_kernels()
+    chunk = 16384
+    nchunks = max(1, (npts + chunk - 1) // chunk)
+    ao_buf = np.empty((10, nnz, min(chunk, npts)), dtype=np.float64)
+    single_c_max = max(512, min(4096, (4096 * 128) // max(1, nnz)))
+    for ci, start in enumerate(range(0, npts, chunk), 1):
+      if bool(interrupt):
+        break
+      if (callback is not None):
+        callback('Computing sign(λ₂)ρ: {0}/{1} ...'.format(ci, nchunks))
+      end = min(npts, start + chunk)
+      slen = end - start
+      ao_sub = ao_buf[:, :, :slen]
+      ok = _call_numba_eval_ao(cb, x_flat[start:end], y_flat[start:end], z_flat[start:end], 3, active_bf, ao_sub, threads, interrupt=interrupt, compact=True)
+      if (not ok):
+        break
+      if ((slen <= single_c_max) or (threads <= 1)):
+        with _limit_blas_threads(1):
+          out[start:end] = _contract_sign_lambda2_rho_slice(ao_sub, coeffs_nz, occups, _allow_threads=False)
+      else:
+        c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
+        def _c_nb_sl(s0, s1, _st=start, _ao=ao_sub):
+          out[_st + s0:_st + s1] = _contract_sign_lambda2_rho_slice(_ao[:, :, s0:s1], coeffs_nz, occups, _allow_threads=False)
+        _run_numpy_slices(slen, threads, _c_nb_sl, interrupt=interrupt, blk=c_blk)
+    return out
+
+  # Fused per-worker pure NumPy path (keeps 10-component AO buffer in L2/L3 cache)
+  if ((npts <= 1024) or (threads <= 1)):
+    loc_ao = np.empty((10, nbas, npts), dtype=np.float64)
+    with _limit_blas_threads(1):
+      _numpy_eval_ao_slice(cb, x_flat, y_flat, z_flat, active_bf, 3, loc_ao, 0, npts)
+      ao_act = loc_ao if (nnz == nbas) else loc_ao[:, active_idx, :]
+      out[:] = _contract_sign_lambda2_rho_slice(ao_act, coeffs_nz, occups, _allow_threads=False)
+    return out
+
+  w_blk = min(2048, max(256, (npts + max(1, threads) - 1) // max(1, threads)))
+  step_pts = max(w_blk * max(1, threads), 16384)
+  nchunks = max(1, (npts + step_pts - 1) // step_pts)
+  for ci, p0 in enumerate(range(0, npts, step_pts), 1):
     if bool(interrupt):
       break
     if (callback is not None):
       callback('Computing sign(λ₂)ρ: {0}/{1} ...'.format(ci, nchunks))
-    end = min(npts, start + chunk)
-    slen = end - start
-    ao = eval_ao(orb, x_flat[start:end], y_flat[start:end], z_flat[start:end], active_bf, cache=None, der=3, interrupt=interrupt)
-    if (ao is None):
+    p1 = min(p0 + step_pts, npts)
+    def _np_sl_worker(s0, s1, _p0=p0):
+      g0 = _p0 + s0
+      g1 = _p0 + s1
+      slen = s1 - s0
+      loc_ao = np.empty((10, nbas, slen), dtype=np.float64)
+      _numpy_eval_ao_slice(cb, x_flat[g0:g1], y_flat[g0:g1], z_flat[g0:g1], active_bf, 3, loc_ao, 0, slen)
+      ao_act = loc_ao if (nnz == nbas) else loc_ao[:, active_idx, :]
+      out[g0:g1] = _contract_sign_lambda2_rho_slice(ao_act, coeffs_nz, occups, _allow_threads=False)
+    ok = _run_numpy_slices(p1 - p0, threads, _np_sl_worker, interrupt=interrupt, blk=w_blk)
+    if (not ok):
       break
-    ao_act = ao if (nnz == ao.shape[1]) else ao[:, active_idx, :]
-    if ((slen <= single_c_max) or (threads <= 1)):
-      with _limit_blas_threads(1):
-        out[start:end] = _contract_sign_lambda2_rho_slice(ao_act, coeffs_nz, occups)
-    else:
-      c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
-      def _c_fn(s0, s1, _st=start, _ao=ao_act):
-        out[_st + s0:_st + s1] = _contract_sign_lambda2_rho_slice(_ao[:, :, s0:s1], coeffs_nz, occups)
-      _run_numpy_slices(slen, threads, _c_fn, interrupt=interrupt, blk=c_blk)
   return out
 
 
@@ -8075,6 +9251,47 @@ def _erfc_np(x):
   return out
 
 
+def _nb_ewald_sr_xslice(v_out, x0, x1, r0, A, img_xyz, img_q, img_bounds, sqrt_eta, rcut2):
+  n_img = img_xyz.shape[0]
+  a00, a10, a20 = A[0, 0], A[1, 0], A[2, 0]
+  a01, a11, a21 = A[0, 1], A[1, 1], A[2, 1]
+  a02, a12, a22 = A[0, 2], A[1, 2], A[2, 2]
+  r0x, r0y, r0z = r0[0], r0[1], r0[2]
+  for a in range(n_img):
+    ix_lo = img_bounds[a, 0]
+    ix_hi = img_bounds[a, 1]
+    if (ix_hi <= x0) or (ix_lo >= x1):
+      continue
+    if (ix_lo < x0):
+      ix_lo = x0
+    if (ix_hi > x1):
+      ix_hi = x1
+    iy_lo = img_bounds[a, 2]
+    iy_hi = img_bounds[a, 3]
+    iz_lo = img_bounds[a, 4]
+    iz_hi = img_bounds[a, 5]
+    ax, ay, az = img_xyz[a, 0], img_xyz[a, 1], img_xyz[a, 2]
+    qa = img_q[a]
+    for i in range(ix_lo, ix_hi):
+      fi = float(i)
+      bx = (r0x - ax) + fi * a00
+      by = (r0y - ay) + fi * a10
+      bz = (r0z - az) + fi * a20
+      for j in range(iy_lo, iy_hi):
+        fj = float(j)
+        cx = bx + fj * a01 + float(iz_lo) * a02
+        cy = by + fj * a11 + float(iz_lo) * a12
+        cz = bz + fj * a21 + float(iz_lo) * a22
+        for k in range(iz_lo, iz_hi):
+          r2 = cx * cx + cy * cy + cz * cz
+          if (r2 <= rcut2):
+            r = math.sqrt(r2) if (r2 > 1.0e-16) else 1.0e-8
+            v_out[i, j, k] += qa * math.erfc(sqrt_eta * r) / r
+          cx += a02
+          cy += a12
+          cz += a22
+
+
 def _get_ewald_sr_numba_fn():
   global _ewald_sr_numba_fn
   if (_ewald_sr_numba_fn is not None):
@@ -8083,49 +9300,10 @@ def _get_ewald_sr_numba_fn():
   if (not info['available']):
     return None
   numba = info['module']
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_ewald_sr_xslice(v_out, x0, x1, r0, A, img_xyz, img_q, img_bounds, sqrt_eta, rcut2):
-    n_img = img_xyz.shape[0]
-    a00, a10, a20 = A[0, 0], A[1, 0], A[2, 0]
-    a01, a11, a21 = A[0, 1], A[1, 1], A[2, 1]
-    a02, a12, a22 = A[0, 2], A[1, 2], A[2, 2]
-    r0x, r0y, r0z = r0[0], r0[1], r0[2]
-    for a in range(n_img):
-      ix_lo = img_bounds[a, 0]
-      ix_hi = img_bounds[a, 1]
-      if (ix_hi <= x0) or (ix_lo >= x1):
-        continue
-      if (ix_lo < x0):
-        ix_lo = x0
-      if (ix_hi > x1):
-        ix_hi = x1
-      iy_lo = img_bounds[a, 2]
-      iy_hi = img_bounds[a, 3]
-      iz_lo = img_bounds[a, 4]
-      iz_hi = img_bounds[a, 5]
-      ax, ay, az = img_xyz[a, 0], img_xyz[a, 1], img_xyz[a, 2]
-      qa = img_q[a]
-      for i in range(ix_lo, ix_hi):
-        fi = float(i)
-        bx = (r0x - ax) + fi * a00
-        by = (r0y - ay) + fi * a10
-        bz = (r0z - az) + fi * a20
-        for j in range(iy_lo, iy_hi):
-          fj = float(j)
-          cx = bx + fj * a01 + float(iz_lo) * a02
-          cy = by + fj * a11 + float(iz_lo) * a12
-          cz = bz + fj * a21 + float(iz_lo) * a22
-          for k in range(iz_lo, iz_hi):
-            r2 = cx * cx + cy * cy + cz * cz
-            if (r2 <= rcut2):
-              r = math.sqrt(r2) if (r2 > 1.0e-16) else 1.0e-8
-              v_out[i, j, k] += qa * math.erfc(sqrt_eta * r) / r
-            cx += a02
-            cy += a12
-            cz += a22
-
-  _ewald_sr_numba_fn = nb_ewald_sr_xslice
+  try:
+    _ewald_sr_numba_fn = numba.njit(nogil=True, fastmath=False, cache=True)(_nb_ewald_sr_xslice)
+  except Exception:
+    _ewald_sr_numba_fn = numba.njit(nogil=True, fastmath=False, cache=False)(_nb_ewald_sr_xslice)
   return _ewald_sr_numba_fn
 
 

@@ -12,689 +12,45 @@ import numpy as np
 from pegamoid.compute import (
   eval_qtaim_field, eval_qtaim_rho_or_lapl, eval_qtaim_elf_and_lol,
   eval_qtaim_rho_and_grad_norm, eval_qtaim_sign_lambda2_rho,
-  nci_from_rho_grad, iri_from_rho_grad, hessian_middle_eigenvalue,
-  sign_lambda2_rho_from_hess, _NCI_SENTINEL,
+  nci_from_rho_grad, iri_from_rho_grad, nci_and_iri_from_rho_grad,
+  hessian_middle_eigenvalue, sign_lambda2_rho_from_hess, _NCI_SENTINEL,
   expand_real_density_components, _probe_numba, _run_numpy_slices, _config,
+  trace_analytical_downhill_rays_numba, trace_analytical_attractors_numba,
 )
 from pegamoid.orbitals import is_complex_orbital, parse_density_label
 
 
 _spline_numba_fn = None
-
-
-def _get_spline_numba_fn():
-  global _spline_numba_fn
-  if (_spline_numba_fn is not None):
-    return _spline_numba_fn
-  info = _probe_numba()
-  if (not info['available']):
-    return None
-  numba = info['module']
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_eval_spline_slice(pts_2d, p0, p1, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, need_hess, use_log, eps0, rho_out, grad_out, hess_out):
-    wx = np.empty(4, dtype=np.float64)
-    wy = np.empty(4, dtype=np.float64)
-    wz = np.empty(4, dtype=np.float64)
-    dwx = np.empty(4, dtype=np.float64)
-    dwy = np.empty(4, dtype=np.float64)
-    dwz = np.empty(4, dtype=np.float64)
-    d2wx = np.empty(4, dtype=np.float64)
-    d2wy = np.empty(4, dtype=np.float64)
-    d2wz = np.empty(4, dtype=np.float64)
-    hu = np.empty((3, 3), dtype=np.float64)
-    tmp = np.empty((3, 3), dtype=np.float64)
-
-    for p in range(p0, p1):
-      dx = pts_2d[p, 0] - r0[0]
-      dy = pts_2d[p, 1] - r0[1]
-      dz = pts_2d[p, 2] - r0[2]
-      ux = J[0, 0] * dx + J[0, 1] * dy + J[0, 2] * dz
-      uy = J[1, 0] * dx + J[1, 1] * dy + J[1, 2] * dz
-      uz = J[2, 0] * dx + J[2, 1] * dy + J[2, 2] * dz
-
-      if (nx > 1):
-        if pbc_x:
-          fnx = float(nx)
-          ux = ux - math.floor(ux / fnx) * fnx
-          if (ux >= fnx) or (ux < 0.0):
-            ux = 0.0
-          ix0 = int(math.floor(ux))
-          tx = ux - float(ix0)
-        else:
-          if (ux < 0.0):
-            ux = 0.0
-          elif (ux > float(nx - 1)):
-            ux = float(nx - 1)
-          ix0 = int(math.floor(ux))
-          if (ix0 > nx - 2):
-            ix0 = nx - 2
-          tx = ux - float(ix0)
-      else:
-        ix0 = 0
-        tx = 0.0
-
-      if (ny > 1):
-        if pbc_y:
-          fny = float(ny)
-          uy = uy - math.floor(uy / fny) * fny
-          if (uy >= fny) or (uy < 0.0):
-            uy = 0.0
-          iy0 = int(math.floor(uy))
-          ty = uy - float(iy0)
-        else:
-          if (uy < 0.0):
-            uy = 0.0
-          elif (uy > float(ny - 1)):
-            uy = float(ny - 1)
-          iy0 = int(math.floor(uy))
-          if (iy0 > ny - 2):
-            iy0 = ny - 2
-          ty = uy - float(iy0)
-      else:
-        iy0 = 0
-        ty = 0.0
-
-      if (nz > 1):
-        if pbc_z:
-          fnz = float(nz)
-          uz = uz - math.floor(uz / fnz) * fnz
-          if (uz >= fnz) or (uz < 0.0):
-            uz = 0.0
-          iz0 = int(math.floor(uz))
-          tz = uz - float(iz0)
-        else:
-          if (uz < 0.0):
-            uz = 0.0
-          elif (uz > float(nz - 1)):
-            uz = float(nz - 1)
-          iz0 = int(math.floor(uz))
-          if (iz0 > nz - 2):
-            iz0 = nz - 2
-          tz = uz - float(iz0)
-      else:
-        iz0 = 0
-        tz = 0.0
-
-      om = 1.0 - tx
-      t2 = tx * tx
-      t3 = t2 * tx
-      wx[0] = (om * om * om) / 6.0
-      wx[1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
-      wx[2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * tx + 1.0) / 6.0
-      wx[3] = t3 / 6.0
-      dwx[0] = -0.5 * om * om
-      dwx[1] = 0.5 * (3.0 * t2 - 4.0 * tx)
-      dwx[2] = 0.5 * (-3.0 * t2 + 2.0 * tx + 1.0)
-      dwx[3] = 0.5 * t2
-      if need_hess:
-        d2wx[0] = om
-        d2wx[1] = 3.0 * tx - 2.0
-        d2wx[2] = -3.0 * tx + 1.0
-        d2wx[3] = tx
-
-      om = 1.0 - ty
-      t2 = ty * ty
-      t3 = t2 * ty
-      wy[0] = (om * om * om) / 6.0
-      wy[1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
-      wy[2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * ty + 1.0) / 6.0
-      wy[3] = t3 / 6.0
-      dwy[0] = -0.5 * om * om
-      dwy[1] = 0.5 * (3.0 * t2 - 4.0 * ty)
-      dwy[2] = 0.5 * (-3.0 * t2 + 2.0 * ty + 1.0)
-      dwy[3] = 0.5 * t2
-      if need_hess:
-        d2wy[0] = om
-        d2wy[1] = 3.0 * ty - 2.0
-        d2wy[2] = -3.0 * ty + 1.0
-        d2wy[3] = ty
-
-      om = 1.0 - tz
-      t2 = tz * tz
-      t3 = t2 * tz
-      wz[0] = (om * om * om) / 6.0
-      wz[1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
-      wz[2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * tz + 1.0) / 6.0
-      wz[3] = t3 / 6.0
-      dwz[0] = -0.5 * om * om
-      dwz[1] = 0.5 * (3.0 * t2 - 4.0 * tz)
-      dwz[2] = 0.5 * (-3.0 * t2 + 2.0 * tz + 1.0)
-      dwz[3] = 0.5 * t2
-      if need_hess:
-        d2wz[0] = om
-        d2wz[1] = 3.0 * tz - 2.0
-        d2wz[2] = -3.0 * tz + 1.0
-        d2wz[3] = tz
-
-      r_val = 0.0
-      gu0 = 0.0
-      gu1 = 0.0
-      gu2 = 0.0
-      hxx = 0.0
-      hxy = 0.0
-      hxz = 0.0
-      hyy = 0.0
-      hyz = 0.0
-      hzz = 0.0
-
-      for a in range(4):
-        ia = ix0 + a
-        pzy = 0.0
-        pzdy = 0.0
-        pdzy = 0.0
-        pz_d2y = 0.0
-        pdz_dy = 0.0
-        pd2z_y = 0.0
-        for b in range(4):
-          ib = iy0 + b
-          c0 = C[ia, ib, iz0]
-          c1 = C[ia, ib, iz0 + 1]
-          c2 = C[ia, ib, iz0 + 2]
-          c3 = C[ia, ib, iz0 + 3]
-          pz = c0 * wz[0] + c1 * wz[1] + c2 * wz[2] + c3 * wz[3]
-          pdz = c0 * dwz[0] + c1 * dwz[1] + c2 * dwz[2] + c3 * dwz[3]
-          wyb = wy[b]
-          dwyb = dwy[b]
-          pzy += pz * wyb
-          pzdy += pz * dwyb
-          pdzy += pdz * wyb
-          if need_hess:
-            pd2z = c0 * d2wz[0] + c1 * d2wz[1] + c2 * d2wz[2] + c3 * d2wz[3]
-            pz_d2y += pz * d2wy[b]
-            pdz_dy += pdz * dwyb
-            pd2z_y += pd2z * wyb
-
-        wxa = wx[a]
-        dwxa = dwx[a]
-        r_val += pzy * wxa
-        gu0 += pzy * dwxa
-        gu1 += pzdy * wxa
-        gu2 += pdzy * wxa
-        if need_hess:
-          hxx += pzy * d2wx[a]
-          hxy += pzdy * dwxa
-          hxz += pdzy * dwxa
-          hyy += pz_d2y * wxa
-          hyz += pdz_dy * wxa
-          hzz += pd2z_y * wxa
-
-      gx = gu0 * J[0, 0] + gu1 * J[1, 0] + gu2 * J[2, 0]
-      gy = gu0 * J[0, 1] + gu1 * J[1, 1] + gu2 * J[2, 1]
-      gz = gu0 * J[0, 2] + gu1 * J[1, 2] + gu2 * J[2, 2]
-
-      if need_hess:
-        hu[0, 0] = hxx
-        hu[0, 1] = hxy
-        hu[1, 0] = hxy
-        hu[0, 2] = hxz
-        hu[2, 0] = hxz
-        hu[1, 1] = hyy
-        hu[1, 2] = hyz
-        hu[2, 1] = hyz
-        hu[2, 2] = hzz
-        for a in range(3):
-          for j in range(3):
-            tmp[a, j] = hu[a, 0] * J[0, j] + hu[a, 1] * J[1, j] + hu[a, 2] * J[2, j]
-        for i in range(3):
-          for j in range(3):
-            hess_out[p, i, j] = J[0, i] * tmp[0, j] + J[1, i] * tmp[1, j] + J[2, i] * tmp[2, j]
-
-      if use_log:
-        rt = math.exp(r_val)
-        r_out = (rt - eps0) if (rt > eps0) else 0.0
-        if need_hess:
-          hess_out[p, 0, 0] = rt * (hess_out[p, 0, 0] + gx * gx)
-          hess_out[p, 0, 1] = rt * (hess_out[p, 0, 1] + gx * gy)
-          hess_out[p, 1, 0] = hess_out[p, 0, 1]
-          hess_out[p, 0, 2] = rt * (hess_out[p, 0, 2] + gx * gz)
-          hess_out[p, 2, 0] = hess_out[p, 0, 2]
-          hess_out[p, 1, 1] = rt * (hess_out[p, 1, 1] + gy * gy)
-          hess_out[p, 1, 2] = rt * (hess_out[p, 1, 2] + gy * gz)
-          hess_out[p, 2, 1] = hess_out[p, 1, 2]
-          hess_out[p, 2, 2] = rt * (hess_out[p, 2, 2] + gz * gz)
-        grad_out[p, 0] = rt * gx
-        grad_out[p, 1] = rt * gy
-        grad_out[p, 2] = rt * gz
-        rho_out[p] = r_out
-      else:
-        grad_out[p, 0] = gx
-        grad_out[p, 1] = gy
-        grad_out[p, 2] = gz
-        rho_out[p] = r_val
-
-  _spline_numba_fn = nb_eval_spline_slice
-  return _spline_numba_fn
-
-
 _ias_merge_numba_fns = None
-
-
-def _get_ias_merge_numba_fns():
-  global _ias_merge_numba_fns
-  if (_ias_merge_numba_fns is not None):
-    return _ias_merge_numba_fns
-  info = _probe_numba()
-  if (not info['available']):
-    return None
-  numba = info['module']
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_pt_tri_dist2(px, py, pz, ax, ay, az, bx, by, bz, cx_t, cy_t, cz_t):
-    abx, aby, abz = bx - ax, by - ay, bz - az
-    acx, acy, acz = cx_t - ax, cy_t - ay, cz_t - az
-    apx, apy, apz = px - ax, py - ay, pz - az
-    d1 = abx * apx + aby * apy + abz * apz
-    d2 = acx * apx + acy * apy + acz * apz
-    if (d1 <= 0.0) and (d2 <= 0.0):
-      qx, qy, qz = ax, ay, az
-    else:
-      bpx, bpy, bpz = px - bx, py - by, pz - bz
-      d3 = abx * bpx + aby * bpy + abz * bpz
-      d4 = acx * bpx + acy * bpy + acz * bpz
-      if (d3 >= 0.0) and (d4 <= d3):
-        qx, qy, qz = bx, by, bz
-      else:
-        vc = d1 * d4 - d3 * d2
-        if (vc <= 0.0) and (d1 >= 0.0) and (d3 <= 0.0):
-          v = d1 / max(d1 - d3, 1e-30)
-          qx, qy, qz = ax + v * abx, ay + v * aby, az + v * abz
-        else:
-          cpx, cpy, cpz = px - cx_t, py - cy_t, pz - cz_t
-          d5 = abx * cpx + aby * cpy + abz * cpz
-          d6 = acx * cpx + acy * cpy + acz * cpz
-          if (d6 >= 0.0) and (d5 <= d6):
-            qx, qy, qz = cx_t, cy_t, cz_t
-          else:
-            vb = d5 * d2 - d1 * d6
-            if (vb <= 0.0) and (d2 >= 0.0) and (d6 <= 0.0):
-              w = d2 / max(d2 - d6, 1e-30)
-              qx, qy, qz = ax + w * acx, ay + w * acy, az + w * acz
-            else:
-              va = d3 * d6 - d5 * d4
-              if (va <= 0.0) and ((d4 - d3) >= 0.0) and ((d5 - d6) >= 0.0):
-                w = (d4 - d3) / max((d4 - d3) + (d5 - d6), 1e-30)
-                qx = bx + w * (cx_t - bx)
-                qy = by + w * (cy_t - by)
-                qz = bz + w * (cz_t - bz)
-              else:
-                denom = 1.0 / max(va + vb + vc, 1e-30)
-                v = vb * denom
-                w = vc * denom
-                qx = ax + abx * v + acx * w
-                qy = ay + aby * v + acy * w
-                qz = az + abz * v + acz * w
-    dx, dy, dz = px - qx, py - qy, pz - qz
-    return (dx * dx + dy * dy + dz * dz, qx, qy, qz)
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_build_tri_grid(m_V, m_F, pad, origin, inv_cell, nx, ny, nz):
-    nt = m_F.shape[0]
-    ncells = nx * ny * nz
-    counts = np.zeros(ncells, dtype=np.int32)
-    bounds = np.empty((nt, 6), dtype=np.int32)
-    for ti in range(nt):
-      i0, i1, i2 = m_F[ti, 0], m_F[ti, 1], m_F[ti, 2]
-      x0 = min(m_V[i0, 0], m_V[i1, 0], m_V[i2, 0]) - pad
-      x1 = max(m_V[i0, 0], m_V[i1, 0], m_V[i2, 0]) + pad
-      y0 = min(m_V[i0, 1], m_V[i1, 1], m_V[i2, 1]) - pad
-      y1 = max(m_V[i0, 1], m_V[i1, 1], m_V[i2, 1]) + pad
-      z0 = min(m_V[i0, 2], m_V[i1, 2], m_V[i2, 2]) - pad
-      z1 = max(m_V[i0, 2], m_V[i1, 2], m_V[i2, 2]) + pad
-      ix0 = max(0, min(nx - 1, int(math.floor((x0 - origin[0]) * inv_cell))))
-      ix1 = max(0, min(nx - 1, int(math.floor((x1 - origin[0]) * inv_cell))))
-      iy0 = max(0, min(ny - 1, int(math.floor((y0 - origin[1]) * inv_cell))))
-      iy1 = max(0, min(ny - 1, int(math.floor((y1 - origin[1]) * inv_cell))))
-      iz0 = max(0, min(nz - 1, int(math.floor((z0 - origin[2]) * inv_cell))))
-      iz1 = max(0, min(nz - 1, int(math.floor((z1 - origin[2]) * inv_cell))))
-      bounds[ti, 0], bounds[ti, 1] = ix0, ix1
-      bounds[ti, 2], bounds[ti, 3] = iy0, iy1
-      bounds[ti, 4], bounds[ti, 5] = iz0, iz1
-      for ix in range(ix0, ix1 + 1):
-        for iy in range(iy0, iy1 + 1):
-          base = (ix * ny + iy) * nz
-          for iz in range(iz0, iz1 + 1):
-            counts[base + iz] += 1
-
-    offsets = np.empty(ncells + 1, dtype=np.int32)
-    offsets[0] = 0
-    for c in range(ncells):
-      offsets[c + 1] = offsets[c] + counts[c]
-    tris = np.empty(offsets[ncells], dtype=np.int32)
-    cursor = offsets[:-1].copy()
-    for ti in range(nt):
-      ix0, ix1 = bounds[ti, 0], bounds[ti, 1]
-      iy0, iy1 = bounds[ti, 2], bounds[ti, 3]
-      iz0, iz1 = bounds[ti, 4], bounds[ti, 5]
-      for ix in range(ix0, ix1 + 1):
-        for iy in range(iy0, iy1 + 1):
-          base = (ix * ny + iy) * nz
-          for iz in range(iz0, iz1 + 1):
-            cid = base + iz
-            tris[cursor[cid]] = ti
-            cursor[cid] += 1
-    return (offsets, tris)
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_closest_on_tris(q_pts, q_norms, exclude_sid, m_V, m_F, m_fnorms, m_sid,
-                         origin, inv_cell, nx, ny, nz, cell_offsets, cell_tris,
-                         max_dist, cos_min):
-    nq = q_pts.shape[0]
-    out_dist = np.full(nq, 1e9, dtype=np.float64)
-    out_proj = np.empty((nq, 3), dtype=np.float64)
-    out_tri = np.full(nq, -1, dtype=np.int32)
-    max_d2 = max_dist * max_dist
-
-    for qi in range(nq):
-      px, py, pz = q_pts[qi, 0], q_pts[qi, 1], q_pts[qi, 2]
-      out_proj[qi, 0], out_proj[qi, 1], out_proj[qi, 2] = px, py, pz
-      ix = int(math.floor((px - origin[0]) * inv_cell))
-      iy = int(math.floor((py - origin[1]) * inv_cell))
-      iz = int(math.floor((pz - origin[2]) * inv_cell))
-      if (ix < 0) or (ix >= nx) or (iy < 0) or (iy >= ny) or (iz < 0) or (iz >= nz):
-        continue
-      cid = (ix * ny + iy) * nz + iz
-      start, end = cell_offsets[cid], cell_offsets[cid + 1]
-      if (start == end):
-        continue
-      nx_q, ny_q, nz_q = q_norms[qi, 0], q_norms[qi, 1], q_norms[qi, 2]
-      best_d2 = max_d2
-      best_t = -1
-      bx, by, bz = px, py, pz
-      for idx in range(start, end):
-        ti = cell_tris[idx]
-        if (exclude_sid >= 0) and (m_sid[ti] == exclude_sid):
-          continue
-        if (abs(nx_q * m_fnorms[ti, 0] + ny_q * m_fnorms[ti, 1] + nz_q * m_fnorms[ti, 2]) < cos_min):
-          continue
-        i0, i1, i2 = m_F[ti, 0], m_F[ti, 1], m_F[ti, 2]
-        dist2, qx, qy, qz = nb_pt_tri_dist2(
-          px, py, pz,
-          m_V[i0, 0], m_V[i0, 1], m_V[i0, 2],
-          m_V[i1, 0], m_V[i1, 1], m_V[i1, 2],
-          m_V[i2, 0], m_V[i2, 1], m_V[i2, 2]
-        )
-        if (dist2 < best_d2):
-          best_d2 = dist2
-          best_t = ti
-          bx, by, bz = qx, qy, qz
-      if (best_t >= 0):
-        out_dist[qi] = math.sqrt(best_d2)
-        out_proj[qi, 0], out_proj[qi, 1], out_proj[qi, 2] = bx, by, bz
-        out_tri[qi] = best_t
-    return (out_dist, out_proj, out_tri)
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_deleted_stack_reach(q_pts, q_norms, exclude_raw_sid, n_raw_sheets,
-                             d_V, d_F, d_fnorms, d_raw_sid,
-                             origin, inv_cell, nx, ny, nz, cell_offsets, cell_tris,
-                             max_stack_rad, start_gap, chain_gap, cos_min):
-    nq = q_pts.shape[0]
-    reach_p = np.zeros(nq, dtype=np.float64)
-    reach_m = np.zeros(nq, dtype=np.float64)
-    has_del = np.zeros(nq, dtype=np.bool_)
-    sid_mask = np.zeros((nq, n_raw_sheets), dtype=np.bool_)
-    max_d2 = max_stack_rad * max_stack_rad
-    near_tol = 0.22 * start_gap
-    near_d2 = min(2.25e-4, near_tol * near_tol)
-
-    buf_sid = np.empty(32, dtype=np.int32)
-    buf_d2 = np.empty(32, dtype=np.float64)
-    buf_sgn = np.empty(32, dtype=np.float64)
-    pos_arr = np.empty(32, dtype=np.float64)
-    pos_sid = np.empty(32, dtype=np.int32)
-    neg_arr = np.empty(32, dtype=np.float64)
-    neg_sid = np.empty(32, dtype=np.int32)
-
-    for qi in range(nq):
-      px, py, pz = q_pts[qi, 0], q_pts[qi, 1], q_pts[qi, 2]
-      ix = int(math.floor((px - origin[0]) * inv_cell))
-      iy = int(math.floor((py - origin[1]) * inv_cell))
-      iz = int(math.floor((pz - origin[2]) * inv_cell))
-      if (ix < 0) or (ix >= nx) or (iy < 0) or (iy >= ny) or (iz < 0) or (iz >= nz):
-        continue
-      cid = (ix * ny + iy) * nz + iz
-      start, end = cell_offsets[cid], cell_offsets[cid + 1]
-      if (start == end):
-        continue
-      nx_q, ny_q, nz_q = q_norms[qi, 0], q_norms[qi, 1], q_norms[qi, 2]
-      n_found = 0
-
-      for idx in range(start, end):
-        ti = cell_tris[idx]
-        sid = d_raw_sid[ti]
-        if (sid == exclude_raw_sid):
-          continue
-        if (abs(nx_q * d_fnorms[ti, 0] + ny_q * d_fnorms[ti, 1] + nz_q * d_fnorms[ti, 2]) < cos_min):
-          continue
-        i0, i1, i2 = d_F[ti, 0], d_F[ti, 1], d_F[ti, 2]
-        dist2, qx, qy, qz = nb_pt_tri_dist2(
-          px, py, pz,
-          d_V[i0, 0], d_V[i0, 1], d_V[i0, 2],
-          d_V[i1, 0], d_V[i1, 1], d_V[i1, 2],
-          d_V[i2, 0], d_V[i2, 1], d_V[i2, 2]
-        )
-        if (dist2 >= max_d2):
-          continue
-        dx, dy, dz = qx - px, qy - py, qz - pz
-        s_off = dx * nx_q + dy * ny_q + dz * nz_q
-        if (dist2 > near_d2) and (s_off * s_off < 0.58 * dist2):
-          continue
-        slot = -1
-        for k in range(n_found):
-          if (buf_sid[k] == sid):
-            slot = k
-            break
-        if (slot >= 0):
-          if (dist2 < buf_d2[slot]):
-            buf_d2[slot] = dist2
-            buf_sgn[slot] = s_off
-        elif (n_found < 32):
-          buf_sid[n_found] = sid
-          buf_d2[n_found] = dist2
-          buf_sgn[n_found] = s_off
-          n_found += 1
-
-      if (n_found == 0):
-        continue
-
-      np_cnt = 0
-      nm_cnt = 0
-      any_close = False
-      for k in range(n_found):
-        so = buf_sgn[k]
-        dist_k = math.sqrt(buf_d2[k])
-        if (dist_k <= start_gap):
-          any_close = True
-        if (so >= -0.015):
-          pos_arr[np_cnt] = max(so, dist_k * 0.85) if (so >= 0.0) else 0.0
-          pos_sid[np_cnt] = buf_sid[k]
-          np_cnt += 1
-        if (so <= 0.015):
-          neg_arr[nm_cnt] = max(-so, dist_k * 0.85) if (so <= 0.0) else 0.0
-          neg_sid[nm_cnt] = buf_sid[k]
-          nm_cnt += 1
-
-      if (not any_close):
-        continue
-
-      for i in range(1, np_cnt):
-        kv = pos_arr[i]
-        ks = pos_sid[i]
-        j = i - 1
-        while (j >= 0) and (pos_arr[j] > kv):
-          pos_arr[j + 1] = pos_arr[j]
-          pos_sid[j + 1] = pos_sid[j]
-          j -= 1
-        pos_arr[j + 1] = kv
-        pos_sid[j + 1] = ks
-      rp = 0.0
-      for i in range(np_cnt):
-        gap_lim = start_gap if (i == 0) else (rp + chain_gap)
-        if (pos_arr[i] <= gap_lim):
-          sid_mask[qi, pos_sid[i]] = True
-          if (pos_arr[i] > rp):
-            rp = pos_arr[i]
-        else:
-          break
-
-      for i in range(1, nm_cnt):
-        kv = neg_arr[i]
-        ks = neg_sid[i]
-        j = i - 1
-        while (j >= 0) and (neg_arr[j] > kv):
-          neg_arr[j + 1] = neg_arr[j]
-          neg_sid[j + 1] = neg_sid[j]
-          j -= 1
-        neg_arr[j + 1] = kv
-        neg_sid[j + 1] = ks
-      rm = 0.0
-      for i in range(nm_cnt):
-        gap_lim = start_gap if (i == 0) else (rm + chain_gap)
-        if (neg_arr[i] <= gap_lim):
-          sid_mask[qi, neg_sid[i]] = True
-          if (neg_arr[i] > rm):
-            rm = neg_arr[i]
-        else:
-          break
-
-      reach_p[qi] = rp
-      reach_m[qi] = rm
-      has_del[qi] = True
-
-    return (reach_p, reach_m, has_del, sid_mask)
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_climb_grad3d_rk2(pts_in, grad_flat, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, att_xyz, att_ids, r_trap2, max_steps):
-    nq = pts_in.shape[0]
-    n_att = att_ids.shape[0]
-    out_att = np.full(nq, -1, dtype=np.int32)
-    s_x = ny * nz
-    s_y = nz
-    s_xy = s_x + s_y
-    per_x = float(max(1, nx - 1))
-    per_y = float(max(1, ny - 1))
-    per_z = float(max(1, nz - 1))
-
-    for pi in range(nq):
-      x, y, z = pts_in[pi, 0], pts_in[pi, 1], pts_in[pi, 2]
-      assigned = -1
-      for _ in range(max_steps):
-        best_a = 0
-        min_d2 = 1e30
-        for a in range(n_att):
-          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
-          d2 = dx * dx + dy * dy + dz * dz
-          if (d2 < min_d2):
-            min_d2 = d2
-            best_a = a
-        if (min_d2 <= r_trap2[best_a]):
-          assigned = att_ids[best_a]
-          break
-
-        rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
-        u = J[0, 0] * rx + J[0, 1] * ry + J[0, 2] * rz
-        v = J[1, 0] * rx + J[1, 1] * ry + J[1, 2] * rz
-        w = J[2, 0] * rx + J[2, 1] * ry + J[2, 2] * rz
-        u = (u - math.floor(u / per_x) * per_x) if pbc_x else min(max(u, 0.0), nx - 1.000001)
-        v = (v - math.floor(v / per_y) * per_y) if pbc_y else min(max(v, 0.0), ny - 1.000001)
-        w = (w - math.floor(w / per_z) * per_z) if pbc_z else min(max(w, 0.0), nz - 1.000001)
-        if pbc_x and ((u >= per_x) or (u < 0.0)):
-          u = 0.0
-        if pbc_y and ((v >= per_y) or (v < 0.0)):
-          v = 0.0
-        if pbc_z and ((w >= per_z) or (w < 0.0)):
-          w = 0.0
-        i0 = min(max(int(math.floor(u)), 0), nx - 2)
-        j0 = min(max(int(math.floor(v)), 0), ny - 2)
-        k0 = min(max(int(math.floor(w)), 0), nz - 2)
-        tx, ty, tz = u - i0, v - j0, w - k0
-        omx, omy, omz = 1.0 - tx, 1.0 - ty, 1.0 - tz
-        base = (i0 * ny + j0) * nz + k0
-        w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
-        w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
-        gx1 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
-               + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
-        gy1 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
-               + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
-        gz1 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
-               + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
-        gn1 = math.sqrt(gx1 * gx1 + gy1 * gy1 + gz1 * gz1)
-        if (gn1 < 1e-24):
-          break
-        ds = min(0.24, max(0.035, 0.38 * math.sqrt(min_d2)))
-        hinv = (0.5 * ds) / gn1
-        xm, ym, zm = x + gx1 * hinv, y + gy1 * hinv, z + gz1 * hinv
-
-        rx, ry, rz = xm - r0[0], ym - r0[1], zm - r0[2]
-        u = J[0, 0] * rx + J[0, 1] * ry + J[0, 2] * rz
-        v = J[1, 0] * rx + J[1, 1] * ry + J[1, 2] * rz
-        w = J[2, 0] * rx + J[2, 1] * ry + J[2, 2] * rz
-        u = (u - math.floor(u / per_x) * per_x) if pbc_x else min(max(u, 0.0), nx - 1.000001)
-        v = (v - math.floor(v / per_y) * per_y) if pbc_y else min(max(v, 0.0), ny - 1.000001)
-        w = (w - math.floor(w / per_z) * per_z) if pbc_z else min(max(w, 0.0), nz - 1.000001)
-        if pbc_x and ((u >= per_x) or (u < 0.0)):
-          u = 0.0
-        if pbc_y and ((v >= per_y) or (v < 0.0)):
-          v = 0.0
-        if pbc_z and ((w >= per_z) or (w < 0.0)):
-          w = 0.0
-        i0 = min(max(int(math.floor(u)), 0), nx - 2)
-        j0 = min(max(int(math.floor(v)), 0), ny - 2)
-        k0 = min(max(int(math.floor(w)), 0), nz - 2)
-        tx, ty, tz = u - i0, v - j0, w - k0
-        omx, omy, omz = 1.0 - tx, 1.0 - ty, 1.0 - tz
-        base = (i0 * ny + j0) * nz + k0
-        w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
-        w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
-        gx2 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
-               + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
-        gy2 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
-               + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
-        gz2 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
-               + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
-        gn2 = math.sqrt(gx2 * gx2 + gy2 * gy2 + gz2 * gz2)
-        if (gn2 < 1e-24):
-          break
-        finv = ds / gn2
-        x += gx2 * finv
-        y += gy2 * finv
-        z += gz2 * finv
-
-      if (assigned < 0):
-        best_a = 0
-        min_d2 = 1e30
-        for a in range(n_att):
-          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
-          d2 = dx * dx + dy * dy + dz * dz
-          if (d2 < min_d2):
-            min_d2 = d2
-            best_a = a
-        assigned = att_ids[best_a]
-      out_att[pi] = assigned
-    return out_att
-
-  _ias_merge_numba_fns = (nb_build_tri_grid, nb_closest_on_tris, nb_deleted_stack_reach, nb_climb_grad3d_rk2)
-  return _ias_merge_numba_fns
-
-
 _qtaim_hot_numba_fns = None
 
 
-def _get_qtaim_hot_numba_fns():
-  global _qtaim_hot_numba_fns
-  if (_qtaim_hot_numba_fns is not None):
-    return _qtaim_hot_numba_fns
-  info = _probe_numba()
-  if (not info['available']):
-    return None
-  numba = info['module']
+def _jit_qtaim_fn(numba, fn):
+  if hasattr(fn, 'signatures'):
+    return fn
+  try:
+    return numba.njit(nogil=True, fastmath=False, cache=True)(fn)
+  except Exception:
+    return numba.njit(nogil=True, fastmath=False, cache=False)(fn)
 
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_spline_rho_grad_pt(px, py, pz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0):
-    dx = px - r0[0]
-    dy = py - r0[1]
-    dz = pz - r0[2]
+
+def nb_eval_spline_slice(pts_2d, p0, p1, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, need_hess, use_log, eps0, rho_out, grad_out, hess_out):
+  wx = np.empty(4, dtype=np.float64)
+  wy = np.empty(4, dtype=np.float64)
+  wz = np.empty(4, dtype=np.float64)
+  dwx = np.empty(4, dtype=np.float64)
+  dwy = np.empty(4, dtype=np.float64)
+  dwz = np.empty(4, dtype=np.float64)
+  d2wx = np.empty(4, dtype=np.float64)
+  d2wy = np.empty(4, dtype=np.float64)
+  d2wz = np.empty(4, dtype=np.float64)
+  hu = np.empty((3, 3), dtype=np.float64)
+  tmp = np.empty((3, 3), dtype=np.float64)
+
+  for p in range(p0, p1):
+    dx = pts_2d[p, 0] - r0[0]
+    dy = pts_2d[p, 1] - r0[1]
+    dz = pts_2d[p, 2] - r0[2]
     ux = J[0, 0] * dx + J[0, 1] * dy + J[0, 2] * dz
     uy = J[1, 0] * dx + J[1, 1] * dy + J[1, 2] * dz
     uz = J[2, 0] * dx + J[2, 1] * dy + J[2, 2] * dz
@@ -765,631 +121,1362 @@ def _get_qtaim_hot_numba_fns():
     om = 1.0 - tx
     t2 = tx * tx
     t3 = t2 * tx
-    wx = (
-      (om * om * om) / 6.0,
-      (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
-      (-3.0 * t3 + 3.0 * t2 + 3.0 * tx + 1.0) / 6.0,
-      t3 / 6.0,
-    )
-    dwx = (
-      -0.5 * om * om,
-      0.5 * (3.0 * t2 - 4.0 * tx),
-      0.5 * (-3.0 * t2 + 2.0 * tx + 1.0),
-      0.5 * t2,
-    )
+    wx[0] = (om * om * om) / 6.0
+    wx[1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    wx[2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * tx + 1.0) / 6.0
+    wx[3] = t3 / 6.0
+    dwx[0] = -0.5 * om * om
+    dwx[1] = 0.5 * (3.0 * t2 - 4.0 * tx)
+    dwx[2] = 0.5 * (-3.0 * t2 + 2.0 * tx + 1.0)
+    dwx[3] = 0.5 * t2
+    if need_hess:
+      d2wx[0] = om
+      d2wx[1] = 3.0 * tx - 2.0
+      d2wx[2] = -3.0 * tx + 1.0
+      d2wx[3] = tx
 
     om = 1.0 - ty
     t2 = ty * ty
     t3 = t2 * ty
-    wy = (
-      (om * om * om) / 6.0,
-      (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
-      (-3.0 * t3 + 3.0 * t2 + 3.0 * ty + 1.0) / 6.0,
-      t3 / 6.0,
-    )
-    dwy = (
-      -0.5 * om * om,
-      0.5 * (3.0 * t2 - 4.0 * ty),
-      0.5 * (-3.0 * t2 + 2.0 * ty + 1.0),
-      0.5 * t2,
-    )
+    wy[0] = (om * om * om) / 6.0
+    wy[1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    wy[2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * ty + 1.0) / 6.0
+    wy[3] = t3 / 6.0
+    dwy[0] = -0.5 * om * om
+    dwy[1] = 0.5 * (3.0 * t2 - 4.0 * ty)
+    dwy[2] = 0.5 * (-3.0 * t2 + 2.0 * ty + 1.0)
+    dwy[3] = 0.5 * t2
+    if need_hess:
+      d2wy[0] = om
+      d2wy[1] = 3.0 * ty - 2.0
+      d2wy[2] = -3.0 * ty + 1.0
+      d2wy[3] = ty
 
     om = 1.0 - tz
     t2 = tz * tz
     t3 = t2 * tz
-    wz0 = (om * om * om) / 6.0
-    wz1 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
-    wz2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * tz + 1.0) / 6.0
-    wz3 = t3 / 6.0
-    dwz0 = -0.5 * om * om
-    dwz1 = 0.5 * (3.0 * t2 - 4.0 * tz)
-    dwz2 = 0.5 * (-3.0 * t2 + 2.0 * tz + 1.0)
-    dwz3 = 0.5 * t2
+    wz[0] = (om * om * om) / 6.0
+    wz[1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    wz[2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * tz + 1.0) / 6.0
+    wz[3] = t3 / 6.0
+    dwz[0] = -0.5 * om * om
+    dwz[1] = 0.5 * (3.0 * t2 - 4.0 * tz)
+    dwz[2] = 0.5 * (-3.0 * t2 + 2.0 * tz + 1.0)
+    dwz[3] = 0.5 * t2
+    if need_hess:
+      d2wz[0] = om
+      d2wz[1] = 3.0 * tz - 2.0
+      d2wz[2] = -3.0 * tz + 1.0
+      d2wz[3] = tz
 
     r_val = 0.0
     gu0 = 0.0
     gu1 = 0.0
     gu2 = 0.0
+    hxx = 0.0
+    hxy = 0.0
+    hxz = 0.0
+    hyy = 0.0
+    hyz = 0.0
+    hzz = 0.0
+
     for a in range(4):
       ia = ix0 + a
       pzy = 0.0
       pzdy = 0.0
       pdzy = 0.0
+      pz_d2y = 0.0
+      pdz_dy = 0.0
+      pd2z_y = 0.0
       for b in range(4):
         ib = iy0 + b
         c0 = C[ia, ib, iz0]
         c1 = C[ia, ib, iz0 + 1]
         c2 = C[ia, ib, iz0 + 2]
         c3 = C[ia, ib, iz0 + 3]
-        pz = c0 * wz0 + c1 * wz1 + c2 * wz2 + c3 * wz3
-        pdz = c0 * dwz0 + c1 * dwz1 + c2 * dwz2 + c3 * dwz3
+        pz = c0 * wz[0] + c1 * wz[1] + c2 * wz[2] + c3 * wz[3]
+        pdz = c0 * dwz[0] + c1 * dwz[1] + c2 * dwz[2] + c3 * dwz[3]
         wyb = wy[b]
+        dwyb = dwy[b]
         pzy += pz * wyb
-        pzdy += pz * dwy[b]
+        pzdy += pz * dwyb
         pdzy += pdz * wyb
+        if need_hess:
+          pd2z = c0 * d2wz[0] + c1 * d2wz[1] + c2 * d2wz[2] + c3 * d2wz[3]
+          pz_d2y += pz * d2wy[b]
+          pdz_dy += pdz * dwyb
+          pd2z_y += pd2z * wyb
+
       wxa = wx[a]
+      dwxa = dwx[a]
       r_val += pzy * wxa
-      gu0 += pzy * dwx[a]
+      gu0 += pzy * dwxa
       gu1 += pzdy * wxa
       gu2 += pdzy * wxa
+      if need_hess:
+        hxx += pzy * d2wx[a]
+        hxy += pzdy * dwxa
+        hxz += pdzy * dwxa
+        hyy += pz_d2y * wxa
+        hyz += pdz_dy * wxa
+        hzz += pd2z_y * wxa
 
     gx = gu0 * J[0, 0] + gu1 * J[1, 0] + gu2 * J[2, 0]
     gy = gu0 * J[0, 1] + gu1 * J[1, 1] + gu2 * J[2, 1]
     gz = gu0 * J[0, 2] + gu1 * J[1, 2] + gu2 * J[2, 2]
 
+    if need_hess:
+      hu[0, 0] = hxx
+      hu[0, 1] = hxy
+      hu[1, 0] = hxy
+      hu[0, 2] = hxz
+      hu[2, 0] = hxz
+      hu[1, 1] = hyy
+      hu[1, 2] = hyz
+      hu[2, 1] = hyz
+      hu[2, 2] = hzz
+      for a in range(3):
+        for j in range(3):
+          tmp[a, j] = hu[a, 0] * J[0, j] + hu[a, 1] * J[1, j] + hu[a, 2] * J[2, j]
+      for i in range(3):
+        for j in range(3):
+          hess_out[p, i, j] = J[0, i] * tmp[0, j] + J[1, i] * tmp[1, j] + J[2, i] * tmp[2, j]
+
     if use_log:
       rt = math.exp(r_val)
       r_out = (rt - eps0) if (rt > eps0) else 0.0
-      return (r_out, rt * gx, rt * gy, rt * gz)
-    return (r_val, gx, gy, gz)
+      if need_hess:
+        hess_out[p, 0, 0] = rt * (hess_out[p, 0, 0] + gx * gx)
+        hess_out[p, 0, 1] = rt * (hess_out[p, 0, 1] + gx * gy)
+        hess_out[p, 1, 0] = hess_out[p, 0, 1]
+        hess_out[p, 0, 2] = rt * (hess_out[p, 0, 2] + gx * gz)
+        hess_out[p, 2, 0] = hess_out[p, 0, 2]
+        hess_out[p, 1, 1] = rt * (hess_out[p, 1, 1] + gy * gy)
+        hess_out[p, 1, 2] = rt * (hess_out[p, 1, 2] + gy * gz)
+        hess_out[p, 2, 1] = hess_out[p, 1, 2]
+        hess_out[p, 2, 2] = rt * (hess_out[p, 2, 2] + gz * gz)
+      grad_out[p, 0] = rt * gx
+      grad_out[p, 1] = rt * gy
+      grad_out[p, 2] = rt * gz
+      rho_out[p] = r_out
+    else:
+      grad_out[p, 0] = gx
+      grad_out[p, 1] = gy
+      grad_out[p, 2] = gz
+      rho_out[p] = r_val
 
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_clip_seg_box_pt(p0x, p0y, p0z, p1x, p1y, p1z, box_r0, box_J, bnx, bny, bnz, pbc_x, pbc_y, pbc_z):
-    d0x, d0y, d0z = p0x - box_r0[0], p0y - box_r0[1], p0z - box_r0[2]
-    d1x, d1y, d1z = p1x - box_r0[0], p1y - box_r0[1], p1z - box_r0[2]
-    u0x = box_J[0, 0] * d0x + box_J[0, 1] * d0y + box_J[0, 2] * d0z
-    u0y = box_J[1, 0] * d0x + box_J[1, 1] * d0y + box_J[1, 2] * d0z
-    u0z = box_J[2, 0] * d0x + box_J[2, 1] * d0y + box_J[2, 2] * d0z
-    u1x = box_J[0, 0] * d1x + box_J[0, 1] * d1y + box_J[0, 2] * d1z
-    u1y = box_J[1, 0] * d1x + box_J[1, 1] * d1y + box_J[1, 2] * d1z
-    u1z = box_J[2, 0] * d1x + box_J[2, 1] * d1y + box_J[2, 2] * d1z
-    t_hit = 1.0
-    if (not pbc_x):
-      du = u1x - u0x
-      hi = float(bnx - 1)
-      if (u1x < 0.0) and (abs(du) > 1e-15):
-        t_d = -u0x / du
-        if (0.0 <= t_d < t_hit):
-          t_hit = t_d
-      elif (u1x > hi) and (abs(du) > 1e-15):
-        t_d = (hi - u0x) / du
-        if (0.0 <= t_d < t_hit):
-          t_hit = t_d
-    if (not pbc_y):
-      du = u1y - u0y
-      hi = float(bny - 1)
-      if (u1y < 0.0) and (abs(du) > 1e-15):
-        t_d = -u0y / du
-        if (0.0 <= t_d < t_hit):
-          t_hit = t_d
-      elif (u1y > hi) and (abs(du) > 1e-15):
-        t_d = (hi - u0y) / du
-        if (0.0 <= t_d < t_hit):
-          t_hit = t_d
-    if (not pbc_z):
-      du = u1z - u0z
-      hi = float(bnz - 1)
-      if (u1z < 0.0) and (abs(du) > 1e-15):
-        t_d = -u0z / du
-        if (0.0 <= t_d < t_hit):
-          t_hit = t_d
-      elif (u1z > hi) and (abs(du) > 1e-15):
-        t_d = (hi - u0z) / du
-        if (0.0 <= t_d < t_hit):
-          t_hit = t_d
-    return (
-      p0x + t_hit * (p1x - p0x),
-      p0y + t_hit * (p1y - p0y),
-      p0z + t_hit * (p1z - p0z),
+
+
+def _get_spline_numba_fn():
+  global _spline_numba_fn
+  if (_spline_numba_fn is not None):
+    return _spline_numba_fn
+  info = _probe_numba()
+  if (not info['available']):
+    return None
+  _spline_numba_fn = _jit_qtaim_fn(info['module'], nb_eval_spline_slice)
+  return _spline_numba_fn
+
+
+def nb_pt_tri_dist2(px, py, pz, ax, ay, az, bx, by, bz, cx_t, cy_t, cz_t):
+  abx, aby, abz = bx - ax, by - ay, bz - az
+  acx, acy, acz = cx_t - ax, cy_t - ay, cz_t - az
+  apx, apy, apz = px - ax, py - ay, pz - az
+  d1 = abx * apx + aby * apy + abz * apz
+  d2 = acx * apx + acy * apy + acz * apz
+  if (d1 <= 0.0) and (d2 <= 0.0):
+    qx, qy, qz = ax, ay, az
+  else:
+    bpx, bpy, bpz = px - bx, py - by, pz - bz
+    d3 = abx * bpx + aby * bpy + abz * bpz
+    d4 = acx * bpx + acy * bpy + acz * bpz
+    if (d3 >= 0.0) and (d4 <= d3):
+      qx, qy, qz = bx, by, bz
+    else:
+      vc = d1 * d4 - d3 * d2
+      if (vc <= 0.0) and (d1 >= 0.0) and (d3 <= 0.0):
+        v = d1 / max(d1 - d3, 1e-30)
+        qx, qy, qz = ax + v * abx, ay + v * aby, az + v * abz
+      else:
+        cpx, cpy, cpz = px - cx_t, py - cy_t, pz - cz_t
+        d5 = abx * cpx + aby * cpy + abz * cpz
+        d6 = acx * cpx + acy * cpy + acz * cpz
+        if (d6 >= 0.0) and (d5 <= d6):
+          qx, qy, qz = cx_t, cy_t, cz_t
+        else:
+          vb = d5 * d2 - d1 * d6
+          if (vb <= 0.0) and (d2 >= 0.0) and (d6 <= 0.0):
+            w = d2 / max(d2 - d6, 1e-30)
+            qx, qy, qz = ax + w * acx, ay + w * acy, az + w * acz
+          else:
+            va = d3 * d6 - d5 * d4
+            if (va <= 0.0) and ((d4 - d3) >= 0.0) and ((d5 - d6) >= 0.0):
+              w = (d4 - d3) / max((d4 - d3) + (d5 - d6), 1e-30)
+              qx = bx + w * (cx_t - bx)
+              qy = by + w * (cy_t - by)
+              qz = bz + w * (cz_t - bz)
+            else:
+              denom = 1.0 / max(va + vb + vc, 1e-30)
+              v = vb * denom
+              w = vc * denom
+              qx = ax + abx * v + acx * w
+              qy = ay + aby * v + acy * w
+              qz = az + abz * v + acz * w
+  dx, dy, dz = px - qx, py - qy, pz - qz
+  return (dx * dx + dy * dy + dz * dz, qx, qy, qz)
+
+def nb_build_tri_grid(m_V, m_F, pad, origin, inv_cell, nx, ny, nz):
+  nt = m_F.shape[0]
+  ncells = nx * ny * nz
+  counts = np.zeros(ncells, dtype=np.int32)
+  bounds = np.empty((nt, 6), dtype=np.int32)
+  for ti in range(nt):
+    i0, i1, i2 = m_F[ti, 0], m_F[ti, 1], m_F[ti, 2]
+    x0 = min(m_V[i0, 0], m_V[i1, 0], m_V[i2, 0]) - pad
+    x1 = max(m_V[i0, 0], m_V[i1, 0], m_V[i2, 0]) + pad
+    y0 = min(m_V[i0, 1], m_V[i1, 1], m_V[i2, 1]) - pad
+    y1 = max(m_V[i0, 1], m_V[i1, 1], m_V[i2, 1]) + pad
+    z0 = min(m_V[i0, 2], m_V[i1, 2], m_V[i2, 2]) - pad
+    z1 = max(m_V[i0, 2], m_V[i1, 2], m_V[i2, 2]) + pad
+    ix0 = max(0, min(nx - 1, int(math.floor((x0 - origin[0]) * inv_cell))))
+    ix1 = max(0, min(nx - 1, int(math.floor((x1 - origin[0]) * inv_cell))))
+    iy0 = max(0, min(ny - 1, int(math.floor((y0 - origin[1]) * inv_cell))))
+    iy1 = max(0, min(ny - 1, int(math.floor((y1 - origin[1]) * inv_cell))))
+    iz0 = max(0, min(nz - 1, int(math.floor((z0 - origin[2]) * inv_cell))))
+    iz1 = max(0, min(nz - 1, int(math.floor((z1 - origin[2]) * inv_cell))))
+    bounds[ti, 0], bounds[ti, 1] = ix0, ix1
+    bounds[ti, 2], bounds[ti, 3] = iy0, iy1
+    bounds[ti, 4], bounds[ti, 5] = iz0, iz1
+    for ix in range(ix0, ix1 + 1):
+      for iy in range(iy0, iy1 + 1):
+        base = (ix * ny + iy) * nz
+        for iz in range(iz0, iz1 + 1):
+          counts[base + iz] += 1
+
+  offsets = np.empty(ncells + 1, dtype=np.int32)
+  offsets[0] = 0
+  for c in range(ncells):
+    offsets[c + 1] = offsets[c] + counts[c]
+  tris = np.empty(offsets[ncells], dtype=np.int32)
+  cursor = offsets[:-1].copy()
+  for ti in range(nt):
+    ix0, ix1 = bounds[ti, 0], bounds[ti, 1]
+    iy0, iy1 = bounds[ti, 2], bounds[ti, 3]
+    iz0, iz1 = bounds[ti, 4], bounds[ti, 5]
+    for ix in range(ix0, ix1 + 1):
+      for iy in range(iy0, iy1 + 1):
+        base = (ix * ny + iy) * nz
+        for iz in range(iz0, iz1 + 1):
+          cid = base + iz
+          tris[cursor[cid]] = ti
+          cursor[cid] += 1
+  return (offsets, tris)
+
+def nb_closest_on_tris(q_pts, q_norms, exclude_sid, m_V, m_F, m_fnorms, m_sid,
+                       origin, inv_cell, nx, ny, nz, cell_offsets, cell_tris,
+                       max_dist, cos_min):
+  nq = q_pts.shape[0]
+  out_dist = np.full(nq, 1e9, dtype=np.float64)
+  out_proj = np.empty((nq, 3), dtype=np.float64)
+  out_tri = np.full(nq, -1, dtype=np.int32)
+  max_d2 = max_dist * max_dist
+
+  for qi in range(nq):
+    px, py, pz = q_pts[qi, 0], q_pts[qi, 1], q_pts[qi, 2]
+    out_proj[qi, 0], out_proj[qi, 1], out_proj[qi, 2] = px, py, pz
+    ix = int(math.floor((px - origin[0]) * inv_cell))
+    iy = int(math.floor((py - origin[1]) * inv_cell))
+    iz = int(math.floor((pz - origin[2]) * inv_cell))
+    if (ix < 0) or (ix >= nx) or (iy < 0) or (iy >= ny) or (iz < 0) or (iz >= nz):
+      continue
+    cid = (ix * ny + iy) * nz + iz
+    start, end = cell_offsets[cid], cell_offsets[cid + 1]
+    if (start == end):
+      continue
+    nx_q, ny_q, nz_q = q_norms[qi, 0], q_norms[qi, 1], q_norms[qi, 2]
+    best_d2 = max_d2
+    best_t = -1
+    bx, by, bz = px, py, pz
+    for idx in range(start, end):
+      ti = cell_tris[idx]
+      if (exclude_sid >= 0) and (m_sid[ti] == exclude_sid):
+        continue
+      if (abs(nx_q * m_fnorms[ti, 0] + ny_q * m_fnorms[ti, 1] + nz_q * m_fnorms[ti, 2]) < cos_min):
+        continue
+      i0, i1, i2 = m_F[ti, 0], m_F[ti, 1], m_F[ti, 2]
+      dist2, qx, qy, qz = nb_pt_tri_dist2(
+        px, py, pz,
+        m_V[i0, 0], m_V[i0, 1], m_V[i0, 2],
+        m_V[i1, 0], m_V[i1, 1], m_V[i1, 2],
+        m_V[i2, 0], m_V[i2, 1], m_V[i2, 2]
+      )
+      if (dist2 < best_d2):
+        best_d2 = dist2
+        best_t = ti
+        bx, by, bz = qx, qy, qz
+    if (best_t >= 0):
+      out_dist[qi] = math.sqrt(best_d2)
+      out_proj[qi, 0], out_proj[qi, 1], out_proj[qi, 2] = bx, by, bz
+      out_tri[qi] = best_t
+  return (out_dist, out_proj, out_tri)
+
+def nb_deleted_stack_reach(q_pts, q_norms, exclude_raw_sid, n_raw_sheets,
+                           d_V, d_F, d_fnorms, d_raw_sid,
+                           origin, inv_cell, nx, ny, nz, cell_offsets, cell_tris,
+                           max_stack_rad, start_gap, chain_gap, cos_min):
+  nq = q_pts.shape[0]
+  reach_p = np.zeros(nq, dtype=np.float64)
+  reach_m = np.zeros(nq, dtype=np.float64)
+  has_del = np.zeros(nq, dtype=np.bool_)
+  sid_mask = np.zeros((nq, n_raw_sheets), dtype=np.bool_)
+  max_d2 = max_stack_rad * max_stack_rad
+  near_tol = 0.22 * start_gap
+  near_d2 = min(2.25e-4, near_tol * near_tol)
+
+  buf_sid = np.empty(32, dtype=np.int32)
+  buf_d2 = np.empty(32, dtype=np.float64)
+  buf_sgn = np.empty(32, dtype=np.float64)
+  pos_arr = np.empty(32, dtype=np.float64)
+  pos_sid = np.empty(32, dtype=np.int32)
+  neg_arr = np.empty(32, dtype=np.float64)
+  neg_sid = np.empty(32, dtype=np.int32)
+
+  for qi in range(nq):
+    px, py, pz = q_pts[qi, 0], q_pts[qi, 1], q_pts[qi, 2]
+    ix = int(math.floor((px - origin[0]) * inv_cell))
+    iy = int(math.floor((py - origin[1]) * inv_cell))
+    iz = int(math.floor((pz - origin[2]) * inv_cell))
+    if (ix < 0) or (ix >= nx) or (iy < 0) or (iy >= ny) or (iz < 0) or (iz >= nz):
+      continue
+    cid = (ix * ny + iy) * nz + iz
+    start, end = cell_offsets[cid], cell_offsets[cid + 1]
+    if (start == end):
+      continue
+    nx_q, ny_q, nz_q = q_norms[qi, 0], q_norms[qi, 1], q_norms[qi, 2]
+    n_found = 0
+
+    for idx in range(start, end):
+      ti = cell_tris[idx]
+      sid = d_raw_sid[ti]
+      if (sid == exclude_raw_sid):
+        continue
+      if (abs(nx_q * d_fnorms[ti, 0] + ny_q * d_fnorms[ti, 1] + nz_q * d_fnorms[ti, 2]) < cos_min):
+        continue
+      i0, i1, i2 = d_F[ti, 0], d_F[ti, 1], d_F[ti, 2]
+      dist2, qx, qy, qz = nb_pt_tri_dist2(
+        px, py, pz,
+        d_V[i0, 0], d_V[i0, 1], d_V[i0, 2],
+        d_V[i1, 0], d_V[i1, 1], d_V[i1, 2],
+        d_V[i2, 0], d_V[i2, 1], d_V[i2, 2]
+      )
+      if (dist2 >= max_d2):
+        continue
+      dx, dy, dz = qx - px, qy - py, qz - pz
+      s_off = dx * nx_q + dy * ny_q + dz * nz_q
+      if (dist2 > near_d2) and (s_off * s_off < 0.58 * dist2):
+        continue
+      slot = -1
+      for k in range(n_found):
+        if (buf_sid[k] == sid):
+          slot = k
+          break
+      if (slot >= 0):
+        if (dist2 < buf_d2[slot]):
+          buf_d2[slot] = dist2
+          buf_sgn[slot] = s_off
+      elif (n_found < 32):
+        buf_sid[n_found] = sid
+        buf_d2[n_found] = dist2
+        buf_sgn[n_found] = s_off
+        n_found += 1
+
+    if (n_found == 0):
+      continue
+
+    np_cnt = 0
+    nm_cnt = 0
+    any_close = False
+    for k in range(n_found):
+      so = buf_sgn[k]
+      dist_k = math.sqrt(buf_d2[k])
+      if (dist_k <= start_gap):
+        any_close = True
+      if (so >= -0.015):
+        pos_arr[np_cnt] = max(so, dist_k * 0.85) if (so >= 0.0) else 0.0
+        pos_sid[np_cnt] = buf_sid[k]
+        np_cnt += 1
+      if (so <= 0.015):
+        neg_arr[nm_cnt] = max(-so, dist_k * 0.85) if (so <= 0.0) else 0.0
+        neg_sid[nm_cnt] = buf_sid[k]
+        nm_cnt += 1
+
+    if (not any_close):
+      continue
+
+    for i in range(1, np_cnt):
+      kv = pos_arr[i]
+      ks = pos_sid[i]
+      j = i - 1
+      while (j >= 0) and (pos_arr[j] > kv):
+        pos_arr[j + 1] = pos_arr[j]
+        pos_sid[j + 1] = pos_sid[j]
+        j -= 1
+      pos_arr[j + 1] = kv
+      pos_sid[j + 1] = ks
+    rp = 0.0
+    for i in range(np_cnt):
+      gap_lim = start_gap if (i == 0) else (rp + chain_gap)
+      if (pos_arr[i] <= gap_lim):
+        sid_mask[qi, pos_sid[i]] = True
+        if (pos_arr[i] > rp):
+          rp = pos_arr[i]
+      else:
+        break
+
+    for i in range(1, nm_cnt):
+      kv = neg_arr[i]
+      ks = neg_sid[i]
+      j = i - 1
+      while (j >= 0) and (neg_arr[j] > kv):
+        neg_arr[j + 1] = neg_arr[j]
+        neg_sid[j + 1] = neg_sid[j]
+        j -= 1
+      neg_arr[j + 1] = kv
+      neg_sid[j + 1] = ks
+    rm = 0.0
+    for i in range(nm_cnt):
+      gap_lim = start_gap if (i == 0) else (rm + chain_gap)
+      if (neg_arr[i] <= gap_lim):
+        sid_mask[qi, neg_sid[i]] = True
+        if (neg_arr[i] > rm):
+          rm = neg_arr[i]
+      else:
+        break
+
+    reach_p[qi] = rp
+    reach_m[qi] = rm
+    has_del[qi] = True
+
+  return (reach_p, reach_m, has_del, sid_mask)
+
+def nb_climb_grad3d_rk2(pts_in, grad_flat, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, att_xyz, att_ids, r_trap2, max_steps):
+  nq = pts_in.shape[0]
+  n_att = att_ids.shape[0]
+  out_att = np.full(nq, -1, dtype=np.int32)
+  s_x = ny * nz
+  s_y = nz
+  s_xy = s_x + s_y
+  per_x = float(max(1, nx - 1))
+  per_y = float(max(1, ny - 1))
+  per_z = float(max(1, nz - 1))
+
+  for pi in range(nq):
+    x, y, z = pts_in[pi, 0], pts_in[pi, 1], pts_in[pi, 2]
+    assigned = -1
+    for _ in range(max_steps):
+      best_a = 0
+      min_d2 = 1e30
+      for a in range(n_att):
+        dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+        d2 = dx * dx + dy * dy + dz * dz
+        if (d2 < min_d2):
+          min_d2 = d2
+          best_a = a
+      if (min_d2 <= r_trap2[best_a]):
+        assigned = att_ids[best_a]
+        break
+
+      rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
+      u = J[0, 0] * rx + J[0, 1] * ry + J[0, 2] * rz
+      v = J[1, 0] * rx + J[1, 1] * ry + J[1, 2] * rz
+      w = J[2, 0] * rx + J[2, 1] * ry + J[2, 2] * rz
+      u = (u - math.floor(u / per_x) * per_x) if pbc_x else min(max(u, 0.0), nx - 1.000001)
+      v = (v - math.floor(v / per_y) * per_y) if pbc_y else min(max(v, 0.0), ny - 1.000001)
+      w = (w - math.floor(w / per_z) * per_z) if pbc_z else min(max(w, 0.0), nz - 1.000001)
+      if pbc_x and ((u >= per_x) or (u < 0.0)):
+        u = 0.0
+      if pbc_y and ((v >= per_y) or (v < 0.0)):
+        v = 0.0
+      if pbc_z and ((w >= per_z) or (w < 0.0)):
+        w = 0.0
+      i0 = min(max(int(math.floor(u)), 0), nx - 2)
+      j0 = min(max(int(math.floor(v)), 0), ny - 2)
+      k0 = min(max(int(math.floor(w)), 0), nz - 2)
+      tx, ty, tz = u - i0, v - j0, w - k0
+      omx, omy, omz = 1.0 - tx, 1.0 - ty, 1.0 - tz
+      base = (i0 * ny + j0) * nz + k0
+      w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
+      w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
+      gx1 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
+             + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
+      gy1 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
+             + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
+      gz1 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
+             + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
+      gn1 = math.sqrt(gx1 * gx1 + gy1 * gy1 + gz1 * gz1)
+      if (gn1 < 1e-24):
+        break
+      ds = min(0.24, max(0.035, 0.38 * math.sqrt(min_d2)))
+      hinv = (0.5 * ds) / gn1
+      xm, ym, zm = x + gx1 * hinv, y + gy1 * hinv, z + gz1 * hinv
+
+      rx, ry, rz = xm - r0[0], ym - r0[1], zm - r0[2]
+      u = J[0, 0] * rx + J[0, 1] * ry + J[0, 2] * rz
+      v = J[1, 0] * rx + J[1, 1] * ry + J[1, 2] * rz
+      w = J[2, 0] * rx + J[2, 1] * ry + J[2, 2] * rz
+      u = (u - math.floor(u / per_x) * per_x) if pbc_x else min(max(u, 0.0), nx - 1.000001)
+      v = (v - math.floor(v / per_y) * per_y) if pbc_y else min(max(v, 0.0), ny - 1.000001)
+      w = (w - math.floor(w / per_z) * per_z) if pbc_z else min(max(w, 0.0), nz - 1.000001)
+      if pbc_x and ((u >= per_x) or (u < 0.0)):
+        u = 0.0
+      if pbc_y and ((v >= per_y) or (v < 0.0)):
+        v = 0.0
+      if pbc_z and ((w >= per_z) or (w < 0.0)):
+        w = 0.0
+      i0 = min(max(int(math.floor(u)), 0), nx - 2)
+      j0 = min(max(int(math.floor(v)), 0), ny - 2)
+      k0 = min(max(int(math.floor(w)), 0), nz - 2)
+      tx, ty, tz = u - i0, v - j0, w - k0
+      omx, omy, omz = 1.0 - tx, 1.0 - ty, 1.0 - tz
+      base = (i0 * ny + j0) * nz + k0
+      w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
+      w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
+      gx2 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
+             + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
+      gy2 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
+             + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
+      gz2 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
+             + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
+      gn2 = math.sqrt(gx2 * gx2 + gy2 * gy2 + gz2 * gz2)
+      if (gn2 < 1e-24):
+        break
+      finv = ds / gn2
+      x += gx2 * finv
+      y += gy2 * finv
+      z += gz2 * finv
+
+    if (assigned < 0):
+      best_a = 0
+      min_d2 = 1e30
+      for a in range(n_att):
+        dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+        d2 = dx * dx + dy * dy + dz * dz
+        if (d2 < min_d2):
+          min_d2 = d2
+          best_a = a
+      assigned = att_ids[best_a]
+    out_att[pi] = assigned
+  return out_att
+
+
+def nb_surviving_sheet_clearance(q_pts, q_norms, rp, rm, exclude_ts_id,
+                                 sv_V, sv_F, sv_fn, sv_own,
+                                 origin, inv_cell, nx, ny, nz, cell_offsets, cell_tris,
+                                 max_rad, cos_min):
+  nq = q_pts.shape[0]
+  surv_p = np.full(nq, 1.0e9, dtype=np.float64)
+  surv_m = np.full(nq, 1.0e9, dtype=np.float64)
+  if (nq == 0) or (sv_F.shape[0] == 0):
+    return (surv_p, surv_m)
+  max_d2 = max_rad * max_rad
+  for qi in range(nq):
+    px, py, pz = q_pts[qi, 0], q_pts[qi, 1], q_pts[qi, 2]
+    ix = int(math.floor((px - origin[0]) * inv_cell))
+    iy = int(math.floor((py - origin[1]) * inv_cell))
+    iz = int(math.floor((pz - origin[2]) * inv_cell))
+    if (ix < 0) or (ix >= nx) or (iy < 0) or (iy >= ny) or (iz < 0) or (iz >= nz):
+      continue
+    cid = (ix * ny + iy) * nz + iz
+    st, en = cell_offsets[cid], cell_offsets[cid + 1]
+    if (st == en):
+      continue
+    nx_q, ny_q, nz_q = q_norms[qi, 0], q_norms[qi, 1], q_norms[qi, 2]
+    rp_q = rp[qi] + 0.002
+    rm_q = rm[qi] + 0.002
+    best_p = 1.0e9
+    best_m = 1.0e9
+    for idx in range(st, en):
+      ti = cell_tris[idx]
+      if (sv_own[ti] == exclude_ts_id):
+        continue
+      if (abs(nx_q * sv_fn[ti, 0] + ny_q * sv_fn[ti, 1] + nz_q * sv_fn[ti, 2]) < cos_min):
+        continue
+      i0, i1, i2 = sv_F[ti, 0], sv_F[ti, 1], sv_F[ti, 2]
+      d2, qx, qy, qz = nb_pt_tri_dist2(
+        px, py, pz,
+        sv_V[i0, 0], sv_V[i0, 1], sv_V[i0, 2],
+        sv_V[i1, 0], sv_V[i1, 1], sv_V[i1, 2],
+        sv_V[i2, 0], sv_V[i2, 1], sv_V[i2, 2],
+      )
+      if (d2 >= max_d2):
+        continue
+      so = (qx - px) * nx_q + (qy - py) * ny_q + (qz - pz) * nz_q
+      if ((so * so) < 0.50 * d2):
+        continue
+      if (so > rp_q) and (so < best_p):
+        best_p = so
+      if ((-so) > rm_q) and ((-so) < best_m):
+        best_m = -so
+    surv_p[qi] = best_p
+    surv_m[qi] = best_m
+  return (surv_p, surv_m)
+
+
+_ias_surv_clear_numba_fn = None
+
+
+def _get_ias_merge_numba_fns():
+  global _ias_merge_numba_fns, _ias_surv_clear_numba_fn, nb_pt_tri_dist2
+  if (_ias_merge_numba_fns is not None):
+    return _ias_merge_numba_fns
+  info = _probe_numba()
+  if (not info['available']):
+    return None
+  numba = info['module']
+  nb_pt_tri_dist2 = _jit_qtaim_fn(numba, nb_pt_tri_dist2)
+  _ias_surv_clear_numba_fn = _jit_qtaim_fn(numba, nb_surviving_sheet_clearance)
+  _ias_merge_numba_fns = (
+    _jit_qtaim_fn(numba, nb_build_tri_grid),
+    _jit_qtaim_fn(numba, nb_closest_on_tris),
+    _jit_qtaim_fn(numba, nb_deleted_stack_reach),
+    _jit_qtaim_fn(numba, nb_climb_grad3d_rk2),
+  )
+  return _ias_merge_numba_fns
+
+
+def nb_spline_rho_grad_pt(px, py, pz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0):
+  dx = px - r0[0]
+  dy = py - r0[1]
+  dz = pz - r0[2]
+  ux = J[0, 0] * dx + J[0, 1] * dy + J[0, 2] * dz
+  uy = J[1, 0] * dx + J[1, 1] * dy + J[1, 2] * dz
+  uz = J[2, 0] * dx + J[2, 1] * dy + J[2, 2] * dz
+
+  if (nx > 1):
+    if pbc_x:
+      fnx = float(nx)
+      ux = ux - math.floor(ux / fnx) * fnx
+      if (ux >= fnx) or (ux < 0.0):
+        ux = 0.0
+      ix0 = int(math.floor(ux))
+      tx = ux - float(ix0)
+    else:
+      if (ux < 0.0):
+        ux = 0.0
+      elif (ux > float(nx - 1)):
+        ux = float(nx - 1)
+      ix0 = int(math.floor(ux))
+      if (ix0 > nx - 2):
+        ix0 = nx - 2
+      tx = ux - float(ix0)
+  else:
+    ix0 = 0
+    tx = 0.0
+
+  if (ny > 1):
+    if pbc_y:
+      fny = float(ny)
+      uy = uy - math.floor(uy / fny) * fny
+      if (uy >= fny) or (uy < 0.0):
+        uy = 0.0
+      iy0 = int(math.floor(uy))
+      ty = uy - float(iy0)
+    else:
+      if (uy < 0.0):
+        uy = 0.0
+      elif (uy > float(ny - 1)):
+        uy = float(ny - 1)
+      iy0 = int(math.floor(uy))
+      if (iy0 > ny - 2):
+        iy0 = ny - 2
+      ty = uy - float(iy0)
+  else:
+    iy0 = 0
+    ty = 0.0
+
+  if (nz > 1):
+    if pbc_z:
+      fnz = float(nz)
+      uz = uz - math.floor(uz / fnz) * fnz
+      if (uz >= fnz) or (uz < 0.0):
+        uz = 0.0
+      iz0 = int(math.floor(uz))
+      tz = uz - float(iz0)
+    else:
+      if (uz < 0.0):
+        uz = 0.0
+      elif (uz > float(nz - 1)):
+        uz = float(nz - 1)
+      iz0 = int(math.floor(uz))
+      if (iz0 > nz - 2):
+        iz0 = nz - 2
+      tz = uz - float(iz0)
+  else:
+    iz0 = 0
+    tz = 0.0
+
+  om = 1.0 - tx
+  t2 = tx * tx
+  t3 = t2 * tx
+  wx = (
+    (om * om * om) / 6.0,
+    (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+    (-3.0 * t3 + 3.0 * t2 + 3.0 * tx + 1.0) / 6.0,
+    t3 / 6.0,
+  )
+  dwx = (
+    -0.5 * om * om,
+    0.5 * (3.0 * t2 - 4.0 * tx),
+    0.5 * (-3.0 * t2 + 2.0 * tx + 1.0),
+    0.5 * t2,
+  )
+
+  om = 1.0 - ty
+  t2 = ty * ty
+  t3 = t2 * ty
+  wy = (
+    (om * om * om) / 6.0,
+    (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+    (-3.0 * t3 + 3.0 * t2 + 3.0 * ty + 1.0) / 6.0,
+    t3 / 6.0,
+  )
+  dwy = (
+    -0.5 * om * om,
+    0.5 * (3.0 * t2 - 4.0 * ty),
+    0.5 * (-3.0 * t2 + 2.0 * ty + 1.0),
+    0.5 * t2,
+  )
+
+  om = 1.0 - tz
+  t2 = tz * tz
+  t3 = t2 * tz
+  wz0 = (om * om * om) / 6.0
+  wz1 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+  wz2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * tz + 1.0) / 6.0
+  wz3 = t3 / 6.0
+  dwz0 = -0.5 * om * om
+  dwz1 = 0.5 * (3.0 * t2 - 4.0 * tz)
+  dwz2 = 0.5 * (-3.0 * t2 + 2.0 * tz + 1.0)
+  dwz3 = 0.5 * t2
+
+  r_val = 0.0
+  gu0 = 0.0
+  gu1 = 0.0
+  gu2 = 0.0
+  for a in range(4):
+    ia = ix0 + a
+    pzy = 0.0
+    pzdy = 0.0
+    pdzy = 0.0
+    for b in range(4):
+      ib = iy0 + b
+      c0 = C[ia, ib, iz0]
+      c1 = C[ia, ib, iz0 + 1]
+      c2 = C[ia, ib, iz0 + 2]
+      c3 = C[ia, ib, iz0 + 3]
+      pz = c0 * wz0 + c1 * wz1 + c2 * wz2 + c3 * wz3
+      pdz = c0 * dwz0 + c1 * dwz1 + c2 * dwz2 + c3 * dwz3
+      wyb = wy[b]
+      pzy += pz * wyb
+      pzdy += pz * dwy[b]
+      pdzy += pdz * wyb
+    wxa = wx[a]
+    r_val += pzy * wxa
+    gu0 += pzy * dwx[a]
+    gu1 += pzdy * wxa
+    gu2 += pdzy * wxa
+
+  gx = gu0 * J[0, 0] + gu1 * J[1, 0] + gu2 * J[2, 0]
+  gy = gu0 * J[0, 1] + gu1 * J[1, 1] + gu2 * J[2, 1]
+  gz = gu0 * J[0, 2] + gu1 * J[1, 2] + gu2 * J[2, 2]
+
+  if use_log:
+    rt = math.exp(r_val)
+    r_out = (rt - eps0) if (rt > eps0) else 0.0
+    return (r_out, rt * gx, rt * gy, rt * gz)
+  return (r_val, gx, gy, gz)
+
+def nb_clip_seg_box_pt(p0x, p0y, p0z, p1x, p1y, p1z, box_r0, box_J, bnx, bny, bnz, pbc_x, pbc_y, pbc_z):
+  d0x, d0y, d0z = p0x - box_r0[0], p0y - box_r0[1], p0z - box_r0[2]
+  d1x, d1y, d1z = p1x - box_r0[0], p1y - box_r0[1], p1z - box_r0[2]
+  u0x = box_J[0, 0] * d0x + box_J[0, 1] * d0y + box_J[0, 2] * d0z
+  u0y = box_J[1, 0] * d0x + box_J[1, 1] * d0y + box_J[1, 2] * d0z
+  u0z = box_J[2, 0] * d0x + box_J[2, 1] * d0y + box_J[2, 2] * d0z
+  u1x = box_J[0, 0] * d1x + box_J[0, 1] * d1y + box_J[0, 2] * d1z
+  u1y = box_J[1, 0] * d1x + box_J[1, 1] * d1y + box_J[1, 2] * d1z
+  u1z = box_J[2, 0] * d1x + box_J[2, 1] * d1y + box_J[2, 2] * d1z
+  t_hit = 1.0
+  if (not pbc_x):
+    du = u1x - u0x
+    hi = float(bnx - 1)
+    if (u1x < 0.0) and (abs(du) > 1e-15):
+      t_d = -u0x / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+    elif (u1x > hi) and (abs(du) > 1e-15):
+      t_d = (hi - u0x) / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+  if (not pbc_y):
+    du = u1y - u0y
+    hi = float(bny - 1)
+    if (u1y < 0.0) and (abs(du) > 1e-15):
+      t_d = -u0y / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+    elif (u1y > hi) and (abs(du) > 1e-15):
+      t_d = (hi - u0y) / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+  if (not pbc_z):
+    du = u1z - u0z
+    hi = float(bnz - 1)
+    if (u1z < 0.0) and (abs(du) > 1e-15):
+      t_d = -u0z / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+    elif (u1z > hi) and (abs(du) > 1e-15):
+      t_d = (hi - u0z) / du
+      if (0.0 <= t_d < t_hit):
+        t_hit = t_d
+  return (
+    p0x + t_hit * (p1x - p0x),
+    p0y + t_hit * (p1y - p0y),
+    p0z + t_hit * (p1z - p0z),
+  )
+
+def nb_trace_spline_downhill_slice(starts, dirs_init, s0, s1,
+                                   C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0,
+                                   check_box, box_r0, box_J, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z,
+                                   check_iso, rho_bound, has_targets, stop_targets,
+                                   max_steps, ds_base, has_max_d2, max_d2_arr,
+                                   pts_buf, lens_out, hit_out):
+  n_tgt = stop_targets.shape[0]
+  ds_thr = max(0.065, ds_base / 0.30) + 1.0e-6
+  hi_bx = float(bnx - 1)
+  hi_by = float(bny - 1)
+  hi_bz = float(bnz - 1)
+  close_d2 = 0.018 * 0.018
+  turn_d2 = 0.065 * 0.065
+
+  for idx in range(s0, s1):
+    loc = idx - s0
+    sx, sy, sz = starts[idx, 0], starts[idx, 1], starts[idx, 2]
+    cx, cy, cz = sx, sy, sz
+    pdx, pdy, pdz = dirs_init[idx, 0], dirs_init[idx, 1], dirs_init[idx, 2]
+    pts_buf[loc, 0, 0] = sx
+    pts_buf[loc, 0, 1] = sy
+    pts_buf[loc, 0, 2] = sz
+    plen = 1
+    hit_out[loc] = -1
+
+    rho_cur, gx_cur, gy_cur, gz_cur = nb_spline_rho_grad_pt(
+      cx, cy, cz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
     )
 
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_trace_spline_downhill_slice(starts, dirs_init, s0, s1,
-                                     C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0,
-                                     check_box, box_r0, box_J, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z,
-                                     check_iso, rho_bound, has_targets, stop_targets,
-                                     max_steps, ds_base, has_max_d2, max_d2_arr,
-                                     pts_buf, lens_out, hit_out):
-    n_tgt = stop_targets.shape[0]
-    ds_thr = max(0.065, ds_base / 0.30) + 1.0e-6
-    hi_bx = float(bnx - 1)
-    hi_by = float(bny - 1)
-    hi_bz = float(bnz - 1)
-    close_d2 = 0.018 * 0.018
-    turn_d2 = 0.065 * 0.065
-
-    for idx in range(s0, s1):
-      loc = idx - s0
-      sx, sy, sz = starts[idx, 0], starts[idx, 1], starts[idx, 2]
-      cx, cy, cz = sx, sy, sz
-      pdx, pdy, pdz = dirs_init[idx, 0], dirs_init[idx, 1], dirs_init[idx, 2]
-      pts_buf[loc, 0, 0] = sx
-      pts_buf[loc, 0, 1] = sy
-      pts_buf[loc, 0, 2] = sz
-      plen = 1
-      hit_out[loc] = -1
-
-      rho_cur, gx_cur, gy_cur, gz_cur = nb_spline_rho_grad_pt(
-        cx, cy, cz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
-      )
-
-      if check_iso and (not (rho_cur > rho_bound)):
+    if check_iso and (not (rho_cur > rho_bound)):
+      lens_out[loc] = plen
+      continue
+    if check_box:
+      dbx, dby, dbz = cx - box_r0[0], cy - box_r0[1], cz - box_r0[2]
+      u0x = box_J[0, 0] * dbx + box_J[0, 1] * dby + box_J[0, 2] * dbz
+      u0y = box_J[1, 0] * dbx + box_J[1, 1] * dby + box_J[1, 2] * dbz
+      u0z = box_J[2, 0] * dbx + box_J[2, 1] * dby + box_J[2, 2] * dbz
+      if ((not bpbc_x) and ((u0x < 0.0) or (u0x > hi_bx))) or \
+         ((not bpbc_y) and ((u0y < 0.0) or (u0y > hi_by))) or \
+         ((not bpbc_z) and ((u0z < 0.0) or (u0z > hi_bz))):
         lens_out[loc] = plen
         continue
+
+    min_dst = 1.0e30
+    lb_dst = 1.0e30
+    if has_targets:
+      min_d2 = 1.0e30
+      for t in range(n_tgt):
+        tdx = cx - stop_targets[t, 0]
+        tdy = cy - stop_targets[t, 1]
+        tdz = cz - stop_targets[t, 2]
+        d2 = tdx * tdx + tdy * tdy + tdz * tdz
+        if (d2 < min_d2):
+          min_d2 = d2
+      min_dst = math.sqrt(min_d2)
+      lb_dst = min_dst
+
+    max_d2_i = max_d2_arr[idx] if has_max_d2 else 0.0
+
+    for _ in range(max_steps):
+      if has_targets and (lb_dst <= ds_thr):
+        ds = min(ds_base, max(0.005, 0.30 * min_dst))
+      else:
+        ds = ds_base
+
+      n1 = max(math.sqrt(gx_cur * gx_cur + gy_cur * gy_cur + gz_cur * gz_cur), 1.0e-30)
+      k1x, k1y, k1z = -gx_cur / n1, -gy_cur / n1, -gz_cur / n1
+
+      hds = 0.5 * ds
+      _, g2x, g2y, g2z = nb_spline_rho_grad_pt(
+        cx + hds * k1x, cy + hds * k1y, cz + hds * k1z,
+        C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+      )
+      n2 = max(math.sqrt(g2x * g2x + g2y * g2y + g2z * g2z), 1.0e-30)
+      k2x, k2y, k2z = -g2x / n2, -g2y / n2, -g2z / n2
+
+      _, g3x, g3y, g3z = nb_spline_rho_grad_pt(
+        cx + hds * k2x, cy + hds * k2y, cz + hds * k2z,
+        C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+      )
+      n3 = max(math.sqrt(g3x * g3x + g3y * g3y + g3z * g3z), 1.0e-30)
+      k3x, k3y, k3z = -g3x / n3, -g3y / n3, -g3z / n3
+
+      _, g4x, g4y, g4z = nb_spline_rho_grad_pt(
+        cx + ds * k3x, cy + ds * k3y, cz + ds * k3z,
+        C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+      )
+      n4 = max(math.sqrt(g4x * g4x + g4y * g4y + g4z * g4z), 1.0e-30)
+      k4x, k4y, k4z = -g4x / n4, -g4y / n4, -g4z / n4
+
+      ds6 = ds / 6.0
+      nx_p = cx + ds6 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+      ny_p = cy + ds6 * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)
+      nz_p = cz + ds6 * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
+
+      rho_nxt, gx_nxt, gy_nxt, gz_nxt = nb_spline_rho_grad_pt(
+        nx_p, ny_p, nz_p, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+      )
+      gn_nxt = math.sqrt(gx_nxt * gx_nxt + gy_nxt * gy_nxt + gz_nxt * gz_nxt)
+      dn_nxt = max(gn_nxt, 1.0e-30)
+      ndx, ndy, ndz = -gx_nxt / dn_nxt, -gy_nxt / dn_nxt, -gz_nxt / dn_nxt
+
       if check_box:
-        dbx, dby, dbz = cx - box_r0[0], cy - box_r0[1], cz - box_r0[2]
-        u0x = box_J[0, 0] * dbx + box_J[0, 1] * dby + box_J[0, 2] * dbz
-        u0y = box_J[1, 0] * dbx + box_J[1, 1] * dby + box_J[1, 2] * dbz
-        u0z = box_J[2, 0] * dbx + box_J[2, 1] * dby + box_J[2, 2] * dbz
-        if ((not bpbc_x) and ((u0x < 0.0) or (u0x > hi_bx))) or \
-           ((not bpbc_y) and ((u0y < 0.0) or (u0y > hi_by))) or \
-           ((not bpbc_z) and ((u0z < 0.0) or (u0z > hi_bz))):
-          lens_out[loc] = plen
-          continue
-
-      min_dst = 1.0e30
-      lb_dst = 1.0e30
-      if has_targets:
-        min_d2 = 1.0e30
-        for t in range(n_tgt):
-          tdx = cx - stop_targets[t, 0]
-          tdy = cy - stop_targets[t, 1]
-          tdz = cz - stop_targets[t, 2]
-          d2 = tdx * tdx + tdy * tdy + tdz * tdz
-          if (d2 < min_d2):
-            min_d2 = d2
-        min_dst = math.sqrt(min_d2)
-        lb_dst = min_dst
-
-      max_d2_i = max_d2_arr[idx] if has_max_d2 else 0.0
-
-      for _ in range(max_steps):
-        if has_targets and (lb_dst <= ds_thr):
-          ds = min(ds_base, max(0.005, 0.30 * min_dst))
-        else:
-          ds = ds_base
-
-        n1 = max(math.sqrt(gx_cur * gx_cur + gy_cur * gy_cur + gz_cur * gz_cur), 1.0e-30)
-        k1x, k1y, k1z = -gx_cur / n1, -gy_cur / n1, -gz_cur / n1
-
-        hds = 0.5 * ds
-        _, g2x, g2y, g2z = nb_spline_rho_grad_pt(
-          cx + hds * k1x, cy + hds * k1y, cz + hds * k1z,
-          C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
-        )
-        n2 = max(math.sqrt(g2x * g2x + g2y * g2y + g2z * g2z), 1.0e-30)
-        k2x, k2y, k2z = -g2x / n2, -g2y / n2, -g2z / n2
-
-        _, g3x, g3y, g3z = nb_spline_rho_grad_pt(
-          cx + hds * k2x, cy + hds * k2y, cz + hds * k2z,
-          C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
-        )
-        n3 = max(math.sqrt(g3x * g3x + g3y * g3y + g3z * g3z), 1.0e-30)
-        k3x, k3y, k3z = -g3x / n3, -g3y / n3, -g3z / n3
-
-        _, g4x, g4y, g4z = nb_spline_rho_grad_pt(
-          cx + ds * k3x, cy + ds * k3y, cz + ds * k3z,
-          C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
-        )
-        n4 = max(math.sqrt(g4x * g4x + g4y * g4y + g4z * g4z), 1.0e-30)
-        k4x, k4y, k4z = -g4x / n4, -g4y / n4, -g4z / n4
-
-        ds6 = ds / 6.0
-        nx_p = cx + ds6 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
-        ny_p = cy + ds6 * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)
-        nz_p = cz + ds6 * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
-
-        rho_nxt, gx_nxt, gy_nxt, gz_nxt = nb_spline_rho_grad_pt(
-          nx_p, ny_p, nz_p, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
-        )
-        gn_nxt = math.sqrt(gx_nxt * gx_nxt + gy_nxt * gy_nxt + gz_nxt * gz_nxt)
-        dn_nxt = max(gn_nxt, 1.0e-30)
-        ndx, ndy, ndz = -gx_nxt / dn_nxt, -gy_nxt / dn_nxt, -gz_nxt / dn_nxt
-
-        if check_box:
-          dbx, dby, dbz = nx_p - box_r0[0], ny_p - box_r0[1], nz_p - box_r0[2]
-          u1x = box_J[0, 0] * dbx + box_J[0, 1] * dby + box_J[0, 2] * dbz
-          u1y = box_J[1, 0] * dbx + box_J[1, 1] * dby + box_J[1, 2] * dbz
-          u1z = box_J[2, 0] * dbx + box_J[2, 1] * dby + box_J[2, 2] * dbz
-          if ((not bpbc_x) and ((u1x < 0.0) or (u1x > hi_bx))) or \
-             ((not bpbc_y) and ((u1y < 0.0) or (u1y > hi_by))) or \
-             ((not bpbc_z) and ((u1z < 0.0) or (u1z > hi_bz))):
-            pcx, pcy, pcz = nb_clip_seg_box_pt(
-              cx, cy, cz, nx_p, ny_p, nz_p, box_r0, box_J, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z
-            )
-            if check_iso:
-              r_clip, _, _, _ = nb_spline_rho_grad_pt(
-                pcx, pcy, pcz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
-              )
-              if (r_clip <= rho_bound) and (rho_cur > r_clip):
-                t_iso = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - r_clip)))
-                pcx = cx + t_iso * (pcx - cx)
-                pcy = cy + t_iso * (pcy - cy)
-                pcz = cz + t_iso * (pcz - cz)
-            pts_buf[loc, plen, 0] = pcx
-            pts_buf[loc, plen, 1] = pcy
-            pts_buf[loc, plen, 2] = pcz
-            plen += 1
-            break
-
-        if check_iso and (rho_nxt <= rho_bound):
-          t_iso = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - rho_nxt)))
-          pmx = cx + t_iso * (nx_p - cx)
-          pmy = cy + t_iso * (ny_p - cy)
-          pmz = cz + t_iso * (nz_p - cz)
-          r_mid, _, _, _ = nb_spline_rho_grad_pt(
-            pmx, pmy, pmz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+        dbx, dby, dbz = nx_p - box_r0[0], ny_p - box_r0[1], nz_p - box_r0[2]
+        u1x = box_J[0, 0] * dbx + box_J[0, 1] * dby + box_J[0, 2] * dbz
+        u1y = box_J[1, 0] * dbx + box_J[1, 1] * dby + box_J[1, 2] * dbz
+        u1z = box_J[2, 0] * dbx + box_J[2, 1] * dby + box_J[2, 2] * dbz
+        if ((not bpbc_x) and ((u1x < 0.0) or (u1x > hi_bx))) or \
+           ((not bpbc_y) and ((u1y < 0.0) or (u1y > hi_by))) or \
+           ((not bpbc_z) and ((u1z < 0.0) or (u1z > hi_bz))):
+          pcx, pcy, pcz = nb_clip_seg_box_pt(
+            cx, cy, cz, nx_p, ny_p, nz_p, box_r0, box_J, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z
           )
-          if (r_mid > rho_bound) and (r_mid > rho_nxt):
-            t2 = min(1.0, max(0.0, (r_mid - rho_bound) / max(1.0e-30, r_mid - rho_nxt)))
-            pex = pmx + t2 * (nx_p - pmx)
-            pey = pmy + t2 * (ny_p - pmy)
-            pez = pmz + t2 * (nz_p - pmz)
-          elif (r_mid < rho_bound) and (rho_cur > r_mid):
-            t2 = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - r_mid)))
-            pex = cx + t2 * (pmx - cx)
-            pey = cy + t2 * (pmy - cy)
-            pez = cz + t2 * (pmz - cz)
-          else:
-            pex, pey, pez = pmx, pmy, pmz
-          pts_buf[loc, plen, 0] = pex
-          pts_buf[loc, plen, 1] = pey
-          pts_buf[loc, plen, 2] = pez
+          if check_iso:
+            r_clip, _, _, _ = nb_spline_rho_grad_pt(
+              pcx, pcy, pcz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+            )
+            if (r_clip <= rho_bound) and (rho_cur > r_clip):
+              t_iso = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - r_clip)))
+              pcx = cx + t_iso * (pcx - cx)
+              pcy = cy + t_iso * (pcy - cy)
+              pcz = cz + t_iso * (pcz - cz)
+          pts_buf[loc, plen, 0] = pcx
+          pts_buf[loc, plen, 1] = pcy
+          pts_buf[loc, plen, 2] = pcz
           plen += 1
           break
 
-        if has_targets:
-          step_dx, step_dy, step_dz = nx_p - cx, ny_p - cy, nz_p - cz
-          lb_nxt = lb_dst - math.sqrt(step_dx * step_dx + step_dy * step_dy + step_dz * step_dz)
-          if (lb_nxt > ds_thr):
-            lb_dst = lb_nxt
-          else:
-            best_t = 0
-            best_d2 = 1.0e30
-            for t in range(n_tgt):
-              tdx = nx_p - stop_targets[t, 0]
-              tdy = ny_p - stop_targets[t, 1]
-              tdz = nz_p - stop_targets[t, 2]
-              d2 = tdx * tdx + tdy * tdy + tdz * tdz
-              if (d2 < best_d2):
-                best_d2 = d2
-                best_t = t
-            if (best_d2 < close_d2):
-              if (best_d2 > 1.0e-8):
-                pts_buf[loc, plen, 0] = nx_p
-                pts_buf[loc, plen, 1] = ny_p
-                pts_buf[loc, plen, 2] = nz_p
-                plen += 1
+      if check_iso and (rho_nxt <= rho_bound):
+        t_iso = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - rho_nxt)))
+        pmx = cx + t_iso * (nx_p - cx)
+        pmy = cy + t_iso * (ny_p - cy)
+        pmz = cz + t_iso * (nz_p - cz)
+        r_mid, _, _, _ = nb_spline_rho_grad_pt(
+          pmx, pmy, pmz, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+        )
+        if (r_mid > rho_bound) and (r_mid > rho_nxt):
+          t2 = min(1.0, max(0.0, (r_mid - rho_bound) / max(1.0e-30, r_mid - rho_nxt)))
+          pex = pmx + t2 * (nx_p - pmx)
+          pey = pmy + t2 * (ny_p - pmy)
+          pez = pmz + t2 * (nz_p - pmz)
+        elif (r_mid < rho_bound) and (rho_cur > r_mid):
+          t2 = min(1.0, max(0.0, (rho_cur - rho_bound) / max(1.0e-30, rho_cur - r_mid)))
+          pex = cx + t2 * (pmx - cx)
+          pey = cy + t2 * (pmy - cy)
+          pez = cz + t2 * (pmz - cz)
+        else:
+          pex, pey, pez = pmx, pmy, pmz
+        pts_buf[loc, plen, 0] = pex
+        pts_buf[loc, plen, 1] = pey
+        pts_buf[loc, plen, 2] = pez
+        plen += 1
+        break
+
+      if has_targets:
+        step_dx, step_dy, step_dz = nx_p - cx, ny_p - cy, nz_p - cz
+        lb_nxt = lb_dst - math.sqrt(step_dx * step_dx + step_dy * step_dy + step_dz * step_dz)
+        if (lb_nxt > ds_thr):
+          lb_dst = lb_nxt
+        else:
+          best_t = 0
+          best_d2 = 1.0e30
+          for t in range(n_tgt):
+            tdx = nx_p - stop_targets[t, 0]
+            tdy = ny_p - stop_targets[t, 1]
+            tdz = nz_p - stop_targets[t, 2]
+            d2 = tdx * tdx + tdy * tdy + tdz * tdz
+            if (d2 < best_d2):
+              best_d2 = d2
+              best_t = t
+          if (best_d2 < close_d2):
+            if (best_d2 > 1.0e-8):
+              pts_buf[loc, plen, 0] = nx_p
+              pts_buf[loc, plen, 1] = ny_p
+              pts_buf[loc, plen, 2] = nz_p
+              plen += 1
+            pts_buf[loc, plen, 0] = stop_targets[best_t, 0]
+            pts_buf[loc, plen, 1] = stop_targets[best_t, 1]
+            pts_buf[loc, plen, 2] = stop_targets[best_t, 2]
+            plen += 1
+            hit_out[loc] = best_t
+            break
+          if (best_d2 < turn_d2):
+            if ((pdx * ndx + pdy * ndy + pdz * ndz) < 0.0):
               pts_buf[loc, plen, 0] = stop_targets[best_t, 0]
               pts_buf[loc, plen, 1] = stop_targets[best_t, 1]
               pts_buf[loc, plen, 2] = stop_targets[best_t, 2]
               plen += 1
               hit_out[loc] = best_t
               break
-            if (best_d2 < turn_d2):
-              if ((pdx * ndx + pdy * ndy + pdz * ndz) < 0.0):
-                pts_buf[loc, plen, 0] = stop_targets[best_t, 0]
-                pts_buf[loc, plen, 1] = stop_targets[best_t, 1]
-                pts_buf[loc, plen, 2] = stop_targets[best_t, 2]
-                plen += 1
-                hit_out[loc] = best_t
-                break
-            min_dst = math.sqrt(best_d2)
-            lb_dst = min_dst
+          min_dst = math.sqrt(best_d2)
+          lb_dst = min_dst
 
-        pts_buf[loc, plen, 0] = nx_p
-        pts_buf[loc, plen, 1] = ny_p
-        pts_buf[loc, plen, 2] = nz_p
-        plen += 1
+      pts_buf[loc, plen, 0] = nx_p
+      pts_buf[loc, plen, 1] = ny_p
+      pts_buf[loc, plen, 2] = nz_p
+      plen += 1
 
-        stag = (gn_nxt < 1.0e-11) or (rho_nxt < 1.0e-9)
-        if (not stag) and has_max_d2:
-          ddx, ddy, ddz = nx_p - sx, ny_p - sy, nz_p - sz
-          if ((ddx * ddx + ddy * ddy + ddz * ddz) >= max_d2_i):
-            stag = True
-        if stag:
-          break
+      stag = (gn_nxt < 1.0e-11) or (rho_nxt < 1.0e-9)
+      if (not stag) and has_max_d2:
+        ddx, ddy, ddz = nx_p - sx, ny_p - sy, nz_p - sz
+        if ((ddx * ddx + ddy * ddy + ddz * ddz) >= max_d2_i):
+          stag = True
+      if stag:
+        break
 
-        cx, cy, cz = nx_p, ny_p, nz_p
-        pdx, pdy, pdz = ndx, ndy, ndz
-        rho_cur = rho_nxt
-        gx_cur, gy_cur, gz_cur = gx_nxt, gy_nxt, gz_nxt
+      cx, cy, cz = nx_p, ny_p, nz_p
+      pdx, pdy, pdz = ndx, ndy, ndz
+      rho_cur = rho_nxt
+      gx_cur, gy_cur, gz_cur = gx_nxt, gy_nxt, gz_nxt
 
-      lens_out[loc] = plen
+    lens_out[loc] = plen
 
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_triangulate_ias_sheet(verts, vids, slit_after_arr, max_cross_chord):
-    nr = vids.shape[0]
-    n_ring_pts = vids.shape[1]
-    max_tris = nr * (1 + 2 * max(0, n_ring_pts - 1))
-    out_tris = np.empty((max_tris, 3), dtype=np.int32)
-    cnt = 0
-    v0x, v0y, v0z = verts[0, 0], verts[0, 1], verts[0, 2]
+def nb_triangulate_ias_sheet(verts, vids, slit_after_arr, max_cross_chord):
+  nr = vids.shape[0]
+  n_ring_pts = vids.shape[1]
+  max_tris = nr * (1 + 2 * max(0, n_ring_pts - 1))
+  out_tris = np.empty((max_tris, 3), dtype=np.int32)
+  cnt = 0
+  v0x, v0y, v0z = verts[0, 0], verts[0, 1], verts[0, 2]
 
-    for r_i in range(nr):
-      if slit_after_arr[r_i]:
+  for r_i in range(nr):
+    if slit_after_arr[r_i]:
+      continue
+    r_j = (r_i + 1) % nr
+    v0_i = vids[r_i, 0]
+    v0_j = vids[r_j, 0]
+    if (v0_i >= 0) and (v0_j >= 0) and (v0_i != v0_j):
+      dx = verts[v0_j, 0] - verts[v0_i, 0]
+      dy = verts[v0_j, 1] - verts[v0_i, 1]
+      dz = verts[v0_j, 2] - verts[v0_i, 2]
+      if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
+        ux, uy, uz = verts[v0_i, 0] - v0x, verts[v0_i, 1] - v0y, verts[v0_i, 2] - v0z
+        vx, vy, vz = verts[v0_j, 0] - v0x, verts[v0_j, 1] - v0y, verts[v0_j, 2] - v0z
+        cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
+          out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = 0, v0_i, v0_j
+          cnt += 1
+
+    for s in range(n_ring_pts - 1):
+      a0 = vids[r_i, s]
+      a1 = vids[r_i, s + 1]
+      b0 = vids[r_j, s]
+      b1 = vids[r_j, s + 1]
+      if (a0 < 0) or (a1 < 0) or (b0 < 0) or (b1 < 0):
         continue
-      r_j = (r_i + 1) % nr
-      v0_i = vids[r_i, 0]
-      v0_j = vids[r_j, 0]
-      if (v0_i >= 0) and (v0_j >= 0) and (v0_i != v0_j):
-        dx = verts[v0_j, 0] - verts[v0_i, 0]
-        dy = verts[v0_j, 1] - verts[v0_i, 1]
-        dz = verts[v0_j, 2] - verts[v0_i, 2]
-        if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
-          ux, uy, uz = verts[v0_i, 0] - v0x, verts[v0_i, 1] - v0y, verts[v0_i, 2] - v0z
-          vx, vy, vz = verts[v0_j, 0] - v0x, verts[v0_j, 1] - v0y, verts[v0_j, 2] - v0z
-          cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
-          if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
-            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = 0, v0_i, v0_j
-            cnt += 1
+      if (a0 == b0) and (a1 == b1):
+        continue
+      a0x, a0y, a0z = verts[a0, 0], verts[a0, 1], verts[a0, 2]
+      a1x, a1y, a1z = verts[a1, 0], verts[a1, 1], verts[a1, 2]
+      b0x, b0y, b0z = verts[b0, 0], verts[b0, 1], verts[b0, 2]
+      b1x, b1y, b1z = verts[b1, 0], verts[b1, 1], verts[b1, 2]
 
-      for s in range(n_ring_pts - 1):
-        a0 = vids[r_i, s]
-        a1 = vids[r_i, s + 1]
-        b0 = vids[r_j, s]
-        b1 = vids[r_j, s + 1]
-        if (a0 < 0) or (a1 < 0) or (b0 < 0) or (b1 < 0):
-          continue
-        if (a0 == b0) and (a1 == b1):
-          continue
-        a0x, a0y, a0z = verts[a0, 0], verts[a0, 1], verts[a0, 2]
-        a1x, a1y, a1z = verts[a1, 0], verts[a1, 1], verts[a1, 2]
-        b0x, b0y, b0z = verts[b0, 0], verts[b0, 1], verts[b0, 2]
-        b1x, b1y, b1z = verts[b1, 0], verts[b1, 1], verts[b1, 2]
+      if (a1 == b1):
+        if (a0 != b0) and (a0 != a1) and (b0 != a1):
+          dx, dy, dz = b0x - a0x, b0y - a0y, b0z - a0z
+          if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
+            ux, uy, uz = a1x - a0x, a1y - a0y, a1z - a0z
+            cx, cy, cz = uy * dz - uz * dy, uz * dx - ux * dz, ux * dy - uy * dx
+            if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
+              out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b0
+              cnt += 1
+        continue
 
-        if (a1 == b1):
-          if (a0 != b0) and (a0 != a1) and (b0 != a1):
-            dx, dy, dz = b0x - a0x, b0y - a0y, b0z - a0z
-            if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
-              ux, uy, uz = a1x - a0x, a1y - a0y, a1z - a0z
-              cx, cy, cz = uy * dz - uz * dy, uz * dx - ux * dz, ux * dy - uy * dx
-              if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
-                out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b0
-                cnt += 1
-          continue
+      if (a0 == b0):
+        if (a1 != b1) and (a0 != a1) and (a0 != b1):
+          dx, dy, dz = b1x - a1x, b1y - a1y, b1z - a1z
+          if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
+            ux, uy, uz = a1x - a0x, a1y - a0y, a1z - a0z
+            vx, vy, vz = b1x - a0x, b1y - a0y, b1z - a0z
+            cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+            if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
+              out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b1
+              cnt += 1
+        continue
 
-        if (a0 == b0):
-          if (a1 != b1) and (a0 != a1) and (a0 != b1):
-            dx, dy, dz = b1x - a1x, b1y - a1y, b1z - a1z
-            if (math.sqrt(dx * dx + dy * dy + dz * dz) <= max_cross_chord):
-              ux, uy, uz = a1x - a0x, a1y - a0y, a1z - a0z
-              vx, vy, vz = b1x - a0x, b1y - a0y, b1z - a0z
-              cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
-              if (math.sqrt(cx * cx + cy * cy + cz * cz) > 1.0e-12):
-                out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b1
-                cnt += 1
-          continue
+      dx0, dy0, dz0 = b0x - a0x, b0y - a0y, b0z - a0z
+      dx1, dy1, dz1 = b1x - a1x, b1y - a1y, b1z - a1z
+      w0 = math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0)
+      w1 = math.sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
+      if (max(w0, w1) > max_cross_chord):
+        continue
 
-        dx0, dy0, dz0 = b0x - a0x, b0y - a0y, b0z - a0z
-        dx1, dy1, dz1 = b1x - a1x, b1y - a1y, b1z - a1z
-        w0 = math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0)
-        w1 = math.sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
-        if (max(w0, w1) > max_cross_chord):
-          continue
+      # Diagonal 1: (a0, a1, b0) & (b0, a1, b1)
+      ea_x, ea_y, ea_z = a1x - a0x, a1y - a0y, a1z - a0z
+      n1ax = ea_y * dz0 - ea_z * dy0
+      n1ay = ea_z * dx0 - ea_x * dz0
+      n1az = ea_x * dy0 - ea_y * dx0
+      l1_a = math.sqrt(n1ax * n1ax + n1ay * n1ay + n1az * n1az)
 
-        # Diagonal 1: (a0, a1, b0) & (b0, a1, b1)
-        ea_x, ea_y, ea_z = a1x - a0x, a1y - a0y, a1z - a0z
-        n1ax = ea_y * dz0 - ea_z * dy0
-        n1ay = ea_z * dx0 - ea_x * dz0
-        n1az = ea_x * dy0 - ea_y * dx0
-        l1_a = math.sqrt(n1ax * n1ax + n1ay * n1ay + n1az * n1az)
-
-        eb_x, eb_y, eb_z = a1x - b0x, a1y - b0y, a1z - b0z
-        ec_x, ec_y, ec_z = b1x - b0x, b1y - b0y, b1z - b0z
-        n1bx = eb_y * ec_z - eb_z * ec_y
-        n1by = eb_z * ec_x - eb_x * ec_z
-        n1bz = eb_x * ec_y - eb_y * ec_x
-        l1_b = math.sqrt(n1bx * n1bx + n1by * n1by + n1bz * n1bz)
-        if (l1_a > 1.0e-12) and (l1_b > 1.0e-12):
-          d1 = (n1ax * n1bx + n1ay * n1by + n1az * n1bz) / max(l1_a * l1_b, 1.0e-30)
-        else:
-          d1 = -2.0
-
-        # Diagonal 2: (a0, a1, b1) & (a0, b1, b0)
-        ed_x, ed_y, ed_z = b1x - a0x, b1y - a0y, b1z - a0z
-        n2ax = ea_y * ed_z - ea_z * ed_y
-        n2ay = ea_z * ed_x - ea_x * ed_z
-        n2az = ea_x * ed_y - ea_y * ed_x
-        l2_a = math.sqrt(n2ax * n2ax + n2ay * n2ay + n2az * n2az)
-
-        n2bx = ed_y * dz0 - ed_z * dy0
-        n2by = ed_z * dx0 - ed_x * dz0
-        n2bz = ed_x * dy0 - ed_y * dx0
-        l2_b = math.sqrt(n2bx * n2bx + n2by * n2by + n2bz * n2bz)
-        if (l2_a > 1.0e-12) and (l2_b > 1.0e-12):
-          d2 = (n2ax * n2bx + n2ay * n2by + n2az * n2bz) / max(l2_a * l2_b, 1.0e-30)
-        else:
-          d2 = -2.0
-
-        ok1 = (d1 > 0.35)
-        ok2 = (d2 > 0.35)
-        if ok1 and (not ok2):
-          use_d1 = True
-        elif ok2 and (not ok1):
-          use_d1 = False
-        elif (not ok1) and (not ok2) and (max(d1, d2) > -1.5):
-          use_d1 = (d1 >= d2)
-        else:
-          len_d1 = math.sqrt(eb_x * eb_x + eb_y * eb_y + eb_z * eb_z)
-          len_d2 = math.sqrt(ed_x * ed_x + ed_y * ed_y + ed_z * ed_z)
-          use_d1 = (len_d1 <= len_d2)
-
-        if use_d1:
-          if (a0 != a1) and (a1 != b0) and (a0 != b0) and (l1_a > 1.0e-12):
-            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b0
-            cnt += 1
-          if (b0 != a1) and (a1 != b1) and (b0 != b1) and (l1_b > 1.0e-12):
-            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = b0, a1, b1
-            cnt += 1
-        else:
-          if (a0 != a1) and (a1 != b1) and (a0 != b1) and (l2_a > 1.0e-12):
-            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b1
-            cnt += 1
-          if (a0 != b1) and (b1 != b0) and (a0 != b0) and (l2_b > 1.0e-12):
-            out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, b1, b0
-            cnt += 1
-
-    return out_tris[:cnt].copy()
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_closest_away_range(pts, p_start, p_end, bx, by, bz, tx, ty, tz, min_leave, max_reach):
-    n_p = p_end - p_start
-    i_s = p_start
-    i_e = p_end
-    if (n_p > 3):
-      ml2 = min_leave * min_leave
-      mr2 = max_reach * max_reach
-      first_m = -1
-      last_m = -1
-      cnt_m = 0
-      for p in range(p_start, p_end):
-        dx = pts[p, 0] - bx
-        dy = pts[p, 1] - by
-        dz = pts[p, 2] - bz
-        d2_b = dx * dx + dy * dy + dz * dz
-        if (d2_b >= ml2) and (d2_b <= mr2):
-          if (first_m < 0):
-            first_m = p
-          last_m = p
-          cnt_m += 1
-      if (cnt_m >= 2):
-        i_s = first_m
-        i_e = last_m + 1
-
-    if ((i_e - i_s) <= 1):
-      qx, qy, qz = pts[i_s, 0], pts[i_s, 1], pts[i_s, 2]
-      dx, dy, dz = qx - tx, qy - ty, qz - tz
-      return (math.sqrt(dx * dx + dy * dy + dz * dz), qx, qy, qz, i_s - p_start)
-
-    best_d2 = 1.0e30
-    best_qx, best_qy, best_qz = pts[i_s, 0], pts[i_s, 1], pts[i_s, 2]
-    best_ci = (i_s - p_start) + 1
-    for s in range(i_s, i_e - 1):
-      p0x, p0y, p0z = pts[s, 0], pts[s, 1], pts[s, 2]
-      sx, sy, sz = pts[s + 1, 0] - p0x, pts[s + 1, 1] - p0y, pts[s + 1, 2] - p0z
-      slen2 = sx * sx + sy * sy + sz * sz
-      if (slen2 > 1.0e-24):
-        t = ((tx - p0x) * sx + (ty - p0y) * sy + (tz - p0z) * sz) / slen2
-        if (t < 0.0):
-          t = 0.0
-        elif (t > 1.0):
-          t = 1.0
+      eb_x, eb_y, eb_z = a1x - b0x, a1y - b0y, a1z - b0z
+      ec_x, ec_y, ec_z = b1x - b0x, b1y - b0y, b1z - b0z
+      n1bx = eb_y * ec_z - eb_z * ec_y
+      n1by = eb_z * ec_x - eb_x * ec_z
+      n1bz = eb_x * ec_y - eb_y * ec_x
+      l1_b = math.sqrt(n1bx * n1bx + n1by * n1by + n1bz * n1bz)
+      if (l1_a > 1.0e-12) and (l1_b > 1.0e-12):
+        d1 = (n1ax * n1bx + n1ay * n1by + n1az * n1bz) / max(l1_a * l1_b, 1.0e-30)
       else:
+        d1 = -2.0
+
+      # Diagonal 2: (a0, a1, b1) & (a0, b1, b0)
+      ed_x, ed_y, ed_z = b1x - a0x, b1y - a0y, b1z - a0z
+      n2ax = ea_y * ed_z - ea_z * ed_y
+      n2ay = ea_z * ed_x - ea_x * ed_z
+      n2az = ea_x * ed_y - ea_y * ed_x
+      l2_a = math.sqrt(n2ax * n2ax + n2ay * n2ay + n2az * n2az)
+
+      n2bx = ed_y * dz0 - ed_z * dy0
+      n2by = ed_z * dx0 - ed_x * dz0
+      n2bz = ed_x * dy0 - ed_y * dx0
+      l2_b = math.sqrt(n2bx * n2bx + n2by * n2by + n2bz * n2bz)
+      if (l2_a > 1.0e-12) and (l2_b > 1.0e-12):
+        d2 = (n2ax * n2bx + n2ay * n2by + n2az * n2bz) / max(l2_a * l2_b, 1.0e-30)
+      else:
+        d2 = -2.0
+
+      ok1 = (d1 > 0.35)
+      ok2 = (d2 > 0.35)
+      if ok1 and (not ok2):
+        use_d1 = True
+      elif ok2 and (not ok1):
+        use_d1 = False
+      elif (not ok1) and (not ok2) and (max(d1, d2) > -1.5):
+        use_d1 = (d1 >= d2)
+      else:
+        len_d1 = math.sqrt(eb_x * eb_x + eb_y * eb_y + eb_z * eb_z)
+        len_d2 = math.sqrt(ed_x * ed_x + ed_y * ed_y + ed_z * ed_z)
+        use_d1 = (len_d1 <= len_d2)
+
+      if use_d1:
+        if (a0 != a1) and (a1 != b0) and (a0 != b0) and (l1_a > 1.0e-12):
+          out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b0
+          cnt += 1
+        if (b0 != a1) and (a1 != b1) and (b0 != b1) and (l1_b > 1.0e-12):
+          out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = b0, a1, b1
+          cnt += 1
+      else:
+        if (a0 != a1) and (a1 != b1) and (a0 != b1) and (l2_a > 1.0e-12):
+          out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, a1, b1
+          cnt += 1
+        if (a0 != b1) and (b1 != b0) and (a0 != b0) and (l2_b > 1.0e-12):
+          out_tris[cnt, 0], out_tris[cnt, 1], out_tris[cnt, 2] = a0, b1, b0
+          cnt += 1
+
+  return out_tris[:cnt].copy()
+
+def nb_closest_away_range(pts, p_start, p_end, bx, by, bz, tx, ty, tz, min_leave, max_reach):
+  n_p = p_end - p_start
+  i_s = p_start
+  i_e = p_end
+  if (n_p > 3):
+    ml2 = min_leave * min_leave
+    mr2 = max_reach * max_reach
+    first_m = -1
+    last_m = -1
+    cnt_m = 0
+    for p in range(p_start, p_end):
+      dx = pts[p, 0] - bx
+      dy = pts[p, 1] - by
+      dz = pts[p, 2] - bz
+      d2_b = dx * dx + dy * dy + dz * dz
+      if (d2_b >= ml2) and (d2_b <= mr2):
+        if (first_m < 0):
+          first_m = p
+        last_m = p
+        cnt_m += 1
+    if (cnt_m >= 2):
+      i_s = first_m
+      i_e = last_m + 1
+
+  if ((i_e - i_s) <= 1):
+    qx, qy, qz = pts[i_s, 0], pts[i_s, 1], pts[i_s, 2]
+    dx, dy, dz = qx - tx, qy - ty, qz - tz
+    return (math.sqrt(dx * dx + dy * dy + dz * dz), qx, qy, qz, i_s - p_start)
+
+  best_d2 = 1.0e30
+  best_qx, best_qy, best_qz = pts[i_s, 0], pts[i_s, 1], pts[i_s, 2]
+  best_ci = (i_s - p_start) + 1
+  for s in range(i_s, i_e - 1):
+    p0x, p0y, p0z = pts[s, 0], pts[s, 1], pts[s, 2]
+    sx, sy, sz = pts[s + 1, 0] - p0x, pts[s + 1, 1] - p0y, pts[s + 1, 2] - p0z
+    slen2 = sx * sx + sy * sy + sz * sz
+    if (slen2 > 1.0e-24):
+      t = ((tx - p0x) * sx + (ty - p0y) * sy + (tz - p0z) * sz) / slen2
+      if (t < 0.0):
         t = 0.0
-      qx = p0x + t * sx
-      qy = p0y + t * sy
-      qz = p0z + t * sz
-      dx, dy, dz = qx - tx, qy - ty, qz - tz
-      d2 = dx * dx + dy * dy + dz * dz
-      if (d2 < best_d2):
-        best_d2 = d2
-        best_qx, best_qy, best_qz = qx, qy, qz
-        best_ci = (s - p_start) + 1
-    return (math.sqrt(best_d2), best_qx, best_qy, best_qz, best_ci)
+      elif (t > 1.0):
+        t = 1.0
+    else:
+      t = 0.0
+    qx = p0x + t * sx
+    qy = p0y + t * sy
+    qz = p0z + t * sz
+    dx, dy, dz = qx - tx, qy - ty, qz - tz
+    d2 = dx * dx + dy * dy + dz * dz
+    if (d2 < best_d2):
+      best_d2 = d2
+      best_qx, best_qy, best_qz = qx, qy, qz
+      best_ci = (s - p_start) + 1
+  return (math.sqrt(best_d2), best_qx, best_qy, best_qz, best_ci)
 
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_scan_ring_brackets(flat_pts, poly_offsets, bcp_xyz, rcp_targets, rcp_nvecs, min_leaves, max_reaches):
-    n_th = poly_offsets.shape[0] - 1
-    n_rcp = rcp_targets.shape[0]
-    dists_all = np.empty((n_rcp, n_th), dtype=np.float64)
-    sigs_all = np.empty((n_rcp, n_th), dtype=np.float64)
-    bx, by, bz = bcp_xyz[0], bcp_xyz[1], bcp_xyz[2]
-    for r in range(n_rcp):
-      tx, ty, tz = rcp_targets[r, 0], rcp_targets[r, 1], rcp_targets[r, 2]
-      nx_v, ny_v, nz_v = rcp_nvecs[r, 0], rcp_nvecs[r, 1], rcp_nvecs[r, 2]
-      ml = min_leaves[r]
-      mr = max_reaches[r]
-      for k in range(n_th):
-        dk, qx, qy, qz, _ = nb_closest_away_range(
-          flat_pts, poly_offsets[k], poly_offsets[k + 1], bx, by, bz, tx, ty, tz, ml, mr
-        )
-        dists_all[r, k] = dk
-        sigs_all[r, k] = (qx - tx) * nx_v + (qy - ty) * ny_v + (qz - tz) * nz_v
-    return (dists_all, sigs_all)
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_bisect_closest_away(flat_pts, poly_offsets, bcp_xyz_arr, target_arr, nvec_arr, min_leaves, max_reaches):
-    m = poly_offsets.shape[0] - 1
-    dks = np.empty(m, dtype=np.float64)
-    sigs = np.empty(m, dtype=np.float64)
-    cis = np.empty(m, dtype=np.int32)
-    for k in range(m):
-      tx, ty, tz = target_arr[k, 0], target_arr[k, 1], target_arr[k, 2]
-      dk, qx, qy, qz, ci = nb_closest_away_range(
-        flat_pts, poly_offsets[k], poly_offsets[k + 1],
-        bcp_xyz_arr[k, 0], bcp_xyz_arr[k, 1], bcp_xyz_arr[k, 2],
-        tx, ty, tz, min_leaves[k], max_reaches[k]
+def nb_scan_ring_brackets(flat_pts, poly_offsets, bcp_xyz, rcp_targets, rcp_nvecs, min_leaves, max_reaches):
+  n_th = poly_offsets.shape[0] - 1
+  n_rcp = rcp_targets.shape[0]
+  dists_all = np.empty((n_rcp, n_th), dtype=np.float64)
+  sigs_all = np.empty((n_rcp, n_th), dtype=np.float64)
+  bx, by, bz = bcp_xyz[0], bcp_xyz[1], bcp_xyz[2]
+  for r in range(n_rcp):
+    tx, ty, tz = rcp_targets[r, 0], rcp_targets[r, 1], rcp_targets[r, 2]
+    nx_v, ny_v, nz_v = rcp_nvecs[r, 0], rcp_nvecs[r, 1], rcp_nvecs[r, 2]
+    ml = min_leaves[r]
+    mr = max_reaches[r]
+    for k in range(n_th):
+      dk, qx, qy, qz, _ = nb_closest_away_range(
+        flat_pts, poly_offsets[k], poly_offsets[k + 1], bx, by, bz, tx, ty, tz, ml, mr
       )
-      dks[k] = dk
-      sigs[k] = (qx - tx) * nvec_arr[k, 0] + (qy - ty) * nvec_arr[k, 1] + (qz - tz) * nvec_arr[k, 2]
-      cis[k] = ci
-    return (dks, sigs, cis)
+      dists_all[r, k] = dk
+      sigs_all[r, k] = (qx - tx) * nx_v + (qy - ty) * ny_v + (qz - tz) * nz_v
+  return (dists_all, sigs_all)
 
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_trace_on_g3d_slice(pts_w0, s0, s1, grad_flat, r0, J_grid,
-                            nx, ny, nz, gnx_c, gny_c, gnz_c, pbc_x, pbc_y, pbc_z,
-                            att_xyz, att_ids_exp, r_trap_trace2,
-                            has_safe, safe_mask, ga_lookup, safe_disp2, max_steps, out_ass):
-    n_att = att_ids_exp.shape[0]
-    s_x = gny_c * gnz_c
-    s_y = gnz_c
-    s_xy = s_x + s_y
-    fnx = float(nx)
-    fny = float(ny)
-    fnz = float(nz)
-    hi_x = max(0.0, float(gnx_c) - 1.000001)
-    hi_y = max(0.0, float(gny_c) - 1.000001)
-    hi_z = max(0.0, float(gnz_c) - 1.000001)
-    max_ix = max(0, gnx_c - 2)
-    max_iy = max(0, gny_c - 2)
-    max_iz = max(0, gnz_c - 2)
+def nb_bisect_closest_away(flat_pts, poly_offsets, bcp_xyz_arr, target_arr, nvec_arr, min_leaves, max_reaches):
+  m = poly_offsets.shape[0] - 1
+  dks = np.empty(m, dtype=np.float64)
+  sigs = np.empty(m, dtype=np.float64)
+  cis = np.empty(m, dtype=np.int32)
+  for k in range(m):
+    tx, ty, tz = target_arr[k, 0], target_arr[k, 1], target_arr[k, 2]
+    dk, qx, qy, qz, ci = nb_closest_away_range(
+      flat_pts, poly_offsets[k], poly_offsets[k + 1],
+      bcp_xyz_arr[k, 0], bcp_xyz_arr[k, 1], bcp_xyz_arr[k, 2],
+      tx, ty, tz, min_leaves[k], max_reaches[k]
+    )
+    dks[k] = dk
+    sigs[k] = (qx - tx) * nvec_arr[k, 0] + (qy - ty) * nvec_arr[k, 1] + (qz - tz) * nvec_arr[k, 2]
+    cis[k] = ci
+  return (dks, sigs, cis)
 
-    for pi in range(s0, s1):
-      x0, y0, z0 = pts_w0[pi, 0], pts_w0[pi, 1], pts_w0[pi, 2]
-      x, y, z = x0, y0, z0
-      assigned = -1
-      for st_i in range(max_steps):
-        best_a = 0
-        min_d2 = 1.0e30
-        for a in range(n_att):
-          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
-          d2 = dx * dx + dy * dy + dz * dz
-          if (d2 < min_d2):
-            min_d2 = d2
-            best_a = a
-        if (min_d2 <= r_trap_trace2[best_a]):
-          assigned = att_ids_exp[best_a]
-          break
+def nb_trace_on_g3d_slice(pts_w0, s0, s1, grad_flat, r0, J_grid,
+                          nx, ny, nz, gnx_c, gny_c, gnz_c, pbc_x, pbc_y, pbc_z,
+                          att_xyz, att_ids_exp, r_trap_trace2,
+                          has_safe, safe_mask, ga_lookup, safe_disp2, max_steps, out_ass):
+  n_att = att_ids_exp.shape[0]
+  s_x = gny_c * gnz_c
+  s_y = gnz_c
+  s_xy = s_x + s_y
+  fnx = float(nx)
+  fny = float(ny)
+  fnz = float(nz)
+  hi_x = max(0.0, float(gnx_c) - 1.000001)
+  hi_y = max(0.0, float(gny_c) - 1.000001)
+  hi_z = max(0.0, float(gnz_c) - 1.000001)
+  max_ix = max(0, gnx_c - 2)
+  max_iy = max(0, gny_c - 2)
+  max_iz = max(0, gnz_c - 2)
 
-        if has_safe and (st_i >= 4):
-          ddx, ddy, ddz = x - x0, y - y0, z - z0
-          if ((ddx * ddx + ddy * ddy + ddz * ddz) >= safe_disp2):
-            rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
-            scx = J_grid[0, 0] * rx + J_grid[0, 1] * ry + J_grid[0, 2] * rz
-            scy = J_grid[1, 0] * rx + J_grid[1, 1] * ry + J_grid[1, 2] * rz
-            scz = J_grid[2, 0] * rx + J_grid[2, 1] * ry + J_grid[2, 2] * rz
-            ir = (int(round(scx)) % nx) if pbc_x else min(max(int(round(scx)), 0), nx - 1)
-            jr = (int(round(scy)) % ny) if pbc_y else min(max(int(round(scy)), 0), ny - 1)
-            kr = (int(round(scz)) % nz) if pbc_z else min(max(int(round(scz)), 0), nz - 1)
-            if safe_mask[ir, jr, kr]:
-              assigned = ga_lookup[ir, jr, kr]
-              break
+  for pi in range(s0, s1):
+    x0, y0, z0 = pts_w0[pi, 0], pts_w0[pi, 1], pts_w0[pi, 2]
+    x, y, z = x0, y0, z0
+    assigned = -1
+    for st_i in range(max_steps):
+      best_a = 0
+      min_d2 = 1.0e30
+      for a in range(n_att):
+        dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+        d2 = dx * dx + dy * dy + dz * dz
+        if (d2 < min_d2):
+          min_d2 = d2
+          best_a = a
+      if (min_d2 <= r_trap_trace2[best_a]):
+        assigned = att_ids_exp[best_a]
+        break
 
-        ds_cap = 0.08 if (st_i < 6) else (0.20 if (st_i < 18) else 0.30)
-        ds = min(ds_cap, max(0.03, 0.38 * math.sqrt(min_d2)))
+      if has_safe and (st_i >= 4):
+        ddx, ddy, ddz = x - x0, y - y0, z - z0
+        if ((ddx * ddx + ddy * ddy + ddz * ddz) >= safe_disp2):
+          rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
+          scx = J_grid[0, 0] * rx + J_grid[0, 1] * ry + J_grid[0, 2] * rz
+          scy = J_grid[1, 0] * rx + J_grid[1, 1] * ry + J_grid[1, 2] * rz
+          scz = J_grid[2, 0] * rx + J_grid[2, 1] * ry + J_grid[2, 2] * rz
+          ir = (int(round(scx)) % nx) if pbc_x else min(max(int(round(scx)), 0), nx - 1)
+          jr = (int(round(scy)) % ny) if pbc_y else min(max(int(round(scy)), 0), ny - 1)
+          kr = (int(round(scz)) % nz) if pbc_z else min(max(int(round(scz)), 0), nz - 1)
+          if safe_mask[ir, jr, kr]:
+            assigned = ga_lookup[ir, jr, kr]
+            break
 
-        rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
+      ds_cap = 0.08 if (st_i < 6) else (0.20 if (st_i < 18) else 0.30)
+      ds = min(ds_cap, max(0.03, 0.38 * math.sqrt(min_d2)))
+
+      rx, ry, rz = x - r0[0], y - r0[1], z - r0[2]
+      u = J_grid[0, 0] * rx + J_grid[0, 1] * ry + J_grid[0, 2] * rz
+      v = J_grid[1, 0] * rx + J_grid[1, 1] * ry + J_grid[1, 2] * rz
+      w = J_grid[2, 0] * rx + J_grid[2, 1] * ry + J_grid[2, 2] * rz
+      if pbc_x:
+        u = u - math.floor(u / fnx) * fnx
+        if (u >= fnx) or (u < 0.0):
+          u = 0.0
+      else:
+        u = min(max(u, 0.0), hi_x)
+      if pbc_y:
+        v = v - math.floor(v / fny) * fny
+        if (v >= fny) or (v < 0.0):
+          v = 0.0
+      else:
+        v = min(max(v, 0.0), hi_y)
+      if pbc_z:
+        w = w - math.floor(w / fnz) * fnz
+        if (w >= fnz) or (w < 0.0):
+          w = 0.0
+      else:
+        w = min(max(w, 0.0), hi_z)
+      i0 = min(max(int(math.floor(u)), 0), max_ix)
+      j0 = min(max(int(math.floor(v)), 0), max_iy)
+      k0 = min(max(int(math.floor(w)), 0), max_iz)
+      tx, ty, tz = u - float(i0), v - float(j0), w - float(k0)
+      omx, omy, omz = 1.0 - tx, 1.0 - ty, 1.0 - tz
+      base = (i0 * gny_c + j0) * gnz_c + k0
+      w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
+      w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
+      gx1 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
+             + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
+      gy1 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
+             + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
+      gz1 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
+             + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
+      gn1 = max(math.sqrt(gx1 * gx1 + gy1 * gy1 + gz1 * gz1), 1.0e-30)
+      u1x, u1y, u1z = gx1 / gn1, gy1 / gn1, gz1 / gn1
+
+      if (st_i < 10):
+        xm, ym, zm = x + 0.5 * ds * u1x, y + 0.5 * ds * u1y, z + 0.5 * ds * u1z
+        rx, ry, rz = xm - r0[0], ym - r0[1], zm - r0[2]
         u = J_grid[0, 0] * rx + J_grid[0, 1] * ry + J_grid[0, 2] * rz
         v = J_grid[1, 0] * rx + J_grid[1, 1] * ry + J_grid[1, 2] * rz
         w = J_grid[2, 0] * rx + J_grid[2, 1] * ry + J_grid[2, 2] * rz
@@ -1419,406 +1506,376 @@ def _get_qtaim_hot_numba_fns():
         base = (i0 * gny_c + j0) * gnz_c + k0
         w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
         w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
-        gx1 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
+        gx2 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
                + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
-        gy1 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
+        gy2 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
                + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
-        gz1 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
+        gz2 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
                + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
-        gn1 = max(math.sqrt(gx1 * gx1 + gy1 * gy1 + gz1 * gz1), 1.0e-30)
-        u1x, u1y, u1z = gx1 / gn1, gy1 / gn1, gz1 / gn1
+        gn2 = max(math.sqrt(gx2 * gx2 + gy2 * gy2 + gz2 * gz2), 1.0e-30)
+        x += ds * (gx2 / gn2)
+        y += ds * (gy2 / gn2)
+        z += ds * (gz2 / gn2)
+      else:
+        x += ds * u1x
+        y += ds * u1y
+        z += ds * u1z
 
-        if (st_i < 10):
-          xm, ym, zm = x + 0.5 * ds * u1x, y + 0.5 * ds * u1y, z + 0.5 * ds * u1z
-          rx, ry, rz = xm - r0[0], ym - r0[1], zm - r0[2]
-          u = J_grid[0, 0] * rx + J_grid[0, 1] * ry + J_grid[0, 2] * rz
-          v = J_grid[1, 0] * rx + J_grid[1, 1] * ry + J_grid[1, 2] * rz
-          w = J_grid[2, 0] * rx + J_grid[2, 1] * ry + J_grid[2, 2] * rz
-          if pbc_x:
-            u = u - math.floor(u / fnx) * fnx
-            if (u >= fnx) or (u < 0.0):
-              u = 0.0
-          else:
-            u = min(max(u, 0.0), hi_x)
-          if pbc_y:
-            v = v - math.floor(v / fny) * fny
-            if (v >= fny) or (v < 0.0):
-              v = 0.0
-          else:
-            v = min(max(v, 0.0), hi_y)
-          if pbc_z:
-            w = w - math.floor(w / fnz) * fnz
-            if (w >= fnz) or (w < 0.0):
-              w = 0.0
-          else:
-            w = min(max(w, 0.0), hi_z)
-          i0 = min(max(int(math.floor(u)), 0), max_ix)
-          j0 = min(max(int(math.floor(v)), 0), max_iy)
-          k0 = min(max(int(math.floor(w)), 0), max_iz)
-          tx, ty, tz = u - float(i0), v - float(j0), w - float(k0)
-          omx, omy, omz = 1.0 - tx, 1.0 - ty, 1.0 - tz
-          base = (i0 * gny_c + j0) * gnz_c + k0
-          w000, w100, w010, w110 = omx * omy * omz, tx * omy * omz, omx * ty * omz, tx * ty * omz
-          w001, w101, w011, w111 = omx * omy * tz, tx * omy * tz, omx * ty * tz, tx * ty * tz
-          gx2 = (grad_flat[base, 0] * w000 + grad_flat[base + s_x, 0] * w100 + grad_flat[base + s_y, 0] * w010 + grad_flat[base + s_xy, 0] * w110
-                 + grad_flat[base + 1, 0] * w001 + grad_flat[base + s_x + 1, 0] * w101 + grad_flat[base + s_y + 1, 0] * w011 + grad_flat[base + s_xy + 1, 0] * w111)
-          gy2 = (grad_flat[base, 1] * w000 + grad_flat[base + s_x, 1] * w100 + grad_flat[base + s_y, 1] * w010 + grad_flat[base + s_xy, 1] * w110
-                 + grad_flat[base + 1, 1] * w001 + grad_flat[base + s_x + 1, 1] * w101 + grad_flat[base + s_y + 1, 1] * w011 + grad_flat[base + s_xy + 1, 1] * w111)
-          gz2 = (grad_flat[base, 2] * w000 + grad_flat[base + s_x, 2] * w100 + grad_flat[base + s_y, 2] * w010 + grad_flat[base + s_xy, 2] * w110
-                 + grad_flat[base + 1, 2] * w001 + grad_flat[base + s_x + 1, 2] * w101 + grad_flat[base + s_y + 1, 2] * w011 + grad_flat[base + s_xy + 1, 2] * w111)
-          gn2 = max(math.sqrt(gx2 * gx2 + gy2 * gy2 + gz2 * gz2), 1.0e-30)
-          x += ds * (gx2 / gn2)
-          y += ds * (gy2 / gn2)
-          z += ds * (gz2 / gn2)
-        else:
-          x += ds * u1x
-          y += ds * u1y
-          z += ds * u1z
-
-      if (assigned < 0):
-        best_a = 0
-        min_d2 = 1.0e30
-        for a in range(n_att):
-          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
-          d2 = dx * dx + dy * dy + dz * dz
-          if (d2 < min_d2):
-            min_d2 = d2
-            best_a = a
-        assigned = att_ids_exp[best_a]
-      out_ass[pi] = assigned
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_trace_spline_attractors_slice(pts_in, s0, s1,
-                                       C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0,
-                                       att_xyz, att_global_ids, r_trap2, r_core, max_steps, out_res):
-    n_att = att_global_ids.shape[0]
-    for pi in range(s0, s1):
-      x, y, z = pts_in[pi, 0], pts_in[pi, 1], pts_in[pi, 2]
-      assigned = -1
-      for step_i in range(max_steps):
-        bl = 0
-        md2 = 1.0e30
-        for a in range(n_att):
-          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
-          d2 = dx * dx + dy * dy + dz * dz
-          if (d2 < md2):
-            md2 = d2
-            bl = a
-        if (md2 <= r_trap2[bl]):
-          assigned = att_global_ids[bl]
-          break
-
-        md = math.sqrt(md2)
-        if (step_i < 10):
-          ds_cap = 0.036
-        elif (step_i < 22):
-          ds_cap = 0.080
-        elif (step_i < 44):
-          ds_cap = 0.145
-        else:
-          ds_cap = 0.200
-        ds = min(ds_cap, max(0.018, 0.32 * md))
-
-        _, g1x, g1y, g1z = nb_spline_rho_grad_pt(
-          x, y, z, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
-        )
-        gn1 = math.sqrt(g1x * g1x + g1y * g1y + g1z * g1z)
-        if (gn1 < 1.0e-8):
-          assigned = att_global_ids[bl]
-          break
-        u1x, u1y, u1z = g1x / gn1, g1y / gn1, g1z / gn1
-
-        if (step_i >= 6) and (md <= r_core[bl]):
-          tnx, tny, tnz = att_xyz[bl, 0] - x, att_xyz[bl, 1] - y, att_xyz[bl, 2] - z
-          rcos = (u1x * tnx + u1y * tny + u1z * tnz) / max(md, 1.0e-30)
-          if (rcos >= 0.92):
-            assigned = att_global_ids[bl]
-            break
-
-        hds = 0.5 * ds
-        _, g2x, g2y, g2z = nb_spline_rho_grad_pt(
-          x + hds * u1x, y + hds * u1y, z + hds * u1z,
-          C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
-        )
-        gn2 = max(math.sqrt(g2x * g2x + g2y * g2y + g2z * g2z), 1.0e-30)
-        x += ds * (g2x / gn2)
-        y += ds * (g2y / gn2)
-        z += ds * (g2z / gn2)
-
-      if (assigned < 0):
-        bl = 0
-        md2 = 1.0e30
-        for a in range(n_att):
-          dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
-          d2 = dx * dx + dy * dy + dz * dz
-          if (d2 < md2):
-            md2 = d2
-            bl = a
-        assigned = att_global_ids[bl]
-      out_res[pi] = assigned
-
-  @numba.njit(nogil=True, fastmath=False)
-  def nb_regularize_cross_ring(pts_ring, sm_l, has_sm_l, sm_r, has_sm_r, blend_w, seam_scale, curv_3d, is_ccp):
-    m_tot = pts_ring.shape[0]
-    if (m_tot < 4) or (blend_w <= 1.0e-6):
-      return
-    segs_raw = np.empty(m_tot - 1, dtype=np.float64)
-    for i in range(m_tot - 1):
-      dx = pts_ring[i + 1, 0] - pts_ring[i, 0]
-      dy = pts_ring[i + 1, 1] - pts_ring[i, 1]
-      dz = pts_ring[i + 1, 2] - pts_ring[i, 2]
-      segs_raw[i] = math.sqrt(dx * dx + dy * dy + dz * dz)
-    med_seg = max(float(np.median(segs_raw)), 1.0e-4)
-
-    cuts = np.empty(m_tot + 1, dtype=np.int32)
-    cuts[0] = 0
-    n_cuts = 1
-    if (not is_ccp):
-      jump_thr = max(0.85, 3.2 * med_seg)
-      for k in range(m_tot - 1):
-        if (segs_raw[k] > jump_thr):
-          cuts[n_cuts] = k + 1
-          n_cuts += 1
-    cuts[n_cuts] = m_tot
-
-    max_disp = max(0.08, min(0.24, 0.55 * med_seg))
-    for ci in range(n_cuts):
-      s0 = cuts[ci]
-      s1 = cuts[ci + 1]
-      m_r = s1 - s0
-      if (m_r < 4):
-        continue
-      sub = pts_ring[s0:s1]
-      orig_in = sub[1:m_r - 1].copy()
-      psx, psy, psz = sub[0, 0], sub[0, 1], sub[0, 2]
-      pex, pey, pez = sub[m_r - 1, 0], sub[m_r - 1, 1], sub[m_r - 1, 2]
-      span_r2 = 0.0
-      for i in range(1, m_r):
-        dx, dy, dz = sub[i, 0] - psx, sub[i, 1] - psy, sub[i, 2] - psz
+    if (assigned < 0):
+      best_a = 0
+      min_d2 = 1.0e30
+      for a in range(n_att):
+        dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
         d2 = dx * dx + dy * dy + dz * dz
-        if (d2 > span_r2):
-          span_r2 = d2
-      span_r = max(math.sqrt(span_r2), 1.0e-9)
-      if (span_r <= 1.0e-6):
-        continue
+        if (d2 < min_d2):
+          min_d2 = d2
+          best_a = a
+      assigned = att_ids_exp[best_a]
+    out_ass[pi] = assigned
 
-      edx, edy, edz = pex - psx, pey - psy, pez - psz
-      open_ends = (math.sqrt(edx * edx + edy * edy + edz * edz) > 0.15 * span_r)
-      ref_rad = min(0.15, 0.35 * span_r)
-      ref_rad2 = ref_rad * ref_rad
-      turn_rad = min(0.10, 0.30 * span_r)
-      seam_clear = (seam_scale * min(0.06, 0.05 * span_r)) if ((span_r > 0.35) and (seam_scale > 0.0)) else 0.0
-      sc2 = seam_clear * seam_clear
-      use_sm_l = has_sm_l and (s0 == 0) and (seam_clear > 0.0)
-      use_sm_r = has_sm_r and (s1 == m_tot) and (seam_clear > 0.0)
-      s_cap_lim = m_r if open_ends else max(2, m_r // 3)
-      e_cap_lim = 0 if open_ends else min(m_r - 3, m_r - 1 - m_r // 3)
-
-      j_ref_s = min(m_r - 1, max(1, m_r // 4))
-      for j_c in range(1, m_r - 1):
-        dx, dy, dz = sub[j_c, 0] - psx, sub[j_c, 1] - psy, sub[j_c, 2] - psz
-        if ((dx * dx + dy * dy + dz * dz) >= ref_rad2):
-          j_ref_s = j_c
-          break
-      dsx, dsy, dsz = sub[j_ref_s, 0] - psx, sub[j_ref_s, 1] - psy, sub[j_ref_s, 2] - psz
-
-      j_ref_e = max(0, m_r - 1 - max(1, m_r // 4))
-      for j_c in range(m_r - 2, 0, -1):
-        dx, dy, dz = pex - sub[j_c, 0], pey - sub[j_c, 1], pez - sub[j_c, 2]
-        if ((dx * dx + dy * dy + dz * dz) >= ref_rad2):
-          j_ref_e = j_c
-          break
-      dex, dey, dez = pex - sub[j_ref_e, 0], pey - sub[j_ref_e, 1], pez - sub[j_ref_e, 2]
-
-      q_buf = np.empty((m_r, 3), dtype=np.float64)
-      q_idx = np.empty(m_r, dtype=np.float64)
-      q_buf[0, 0], q_buf[0, 1], q_buf[0, 2] = psx, psy, psz
-      q_idx[0] = 0.0
-      nq = 1
-
-      for j_p in range(1, m_r - 1):
-        px, py, pz = sub[j_p, 0], sub[j_p, 1], sub[j_p, 2]
-        if use_sm_l:
-          skip_l = False
-          for sl_i in range(sm_l.shape[0]):
-            dx, dy, dz = sm_l[sl_i, 0] - px, sm_l[sl_i, 1] - py, sm_l[sl_i, 2] - pz
-            if ((dx * dx + dy * dy + dz * dz) < sc2):
-              skip_l = True
-              break
-          if skip_l:
-            continue
-        if use_sm_r:
-          skip_r = False
-          for sr_i in range(sm_r.shape[0]):
-            dx, dy, dz = sm_r[sr_i, 0] - px, sm_r[sr_i, 1] - py, sm_r[sr_i, 2] - pz
-            if ((dx * dx + dy * dy + dz * dz) < sc2):
-              skip_r = True
-              break
-          if skip_r:
-            continue
-        if (j_p <= s_cap_lim):
-          dx, dy, dz = px - psx, py - psy, pz - psz
-          if ((dx * dx + dy * dy + dz * dz) < ref_rad2) and ((dx * dsx + dy * dsy + dz * dsz) <= 0.0):
-            continue
-        if (j_p >= e_cap_lim):
-          dx, dy, dz = pex - px, pey - py, pez - pz
-          if ((dx * dx + dy * dy + dz * dz) < ref_rad2) and ((dx * dex + dy * dey + dz * dez) <= 0.0):
-            continue
-        vpx, vpy, vpz = px - q_buf[nq - 1, 0], py - q_buf[nq - 1, 1], pz - q_buf[nq - 1, 2]
-        d_prev = math.sqrt(vpx * vpx + vpy * vpy + vpz * vpz)
-        if (d_prev <= 3.0e-4):
-          continue
-        if (nq >= 2):
-          vbx = q_buf[nq - 1, 0] - q_buf[nq - 2, 0]
-          vby = q_buf[nq - 1, 1] - q_buf[nq - 2, 1]
-          vbz = q_buf[nq - 1, 2] - q_buf[nq - 2, 2]
-          d_back = math.sqrt(vbx * vbx + vby * vby + vbz * vbz)
-          dot_vb = vpx * vbx + vpy * vby + vpz * vbz
-          if (dot_vb < -0.57 * d_prev * d_back) or ((min(d_prev, d_back) < turn_rad) and (dot_vb < -0.15 * d_prev * d_back)):
-            continue
-        q_buf[nq, 0], q_buf[nq, 1], q_buf[nq, 2] = px, py, pz
-        q_idx[nq] = float(j_p)
-        nq += 1
-
-      while (nq >= 2):
-        vlx, vly, vlz = pex - q_buf[nq - 1, 0], pey - q_buf[nq - 1, 1], pez - q_buf[nq - 1, 2]
-        d_last = math.sqrt(vlx * vlx + vly * vly + vlz * vlz)
-        if (d_last <= 3.0e-4):
-          nq -= 1
-          continue
-        if open_ends:
-          vbx = q_buf[nq - 1, 0] - q_buf[nq - 2, 0]
-          vby = q_buf[nq - 1, 1] - q_buf[nq - 2, 1]
-          vbz = q_buf[nq - 1, 2] - q_buf[nq - 2, 2]
-          d_prev_q = math.sqrt(vbx * vbx + vby * vby + vbz * vbz)
-          dot_vq = vlx * vbx + vly * vby + vlz * vbz
-          if (dot_vq < -0.57 * d_last * d_prev_q) or ((min(d_last, d_prev_q) < turn_rad) and (dot_vq < -0.15 * d_last * d_prev_q)):
-            nq -= 1
-            continue
+def nb_trace_spline_attractors_slice(pts_in, s0, s1,
+                                     C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0,
+                                     att_xyz, att_global_ids, r_trap2, r_core, max_steps, out_res):
+  n_att = att_global_ids.shape[0]
+  for pi in range(s0, s1):
+    x, y, z = pts_in[pi, 0], pts_in[pi, 1], pts_in[pi, 2]
+    assigned = -1
+    for step_i in range(max_steps):
+      bl = 0
+      md2 = 1.0e30
+      for a in range(n_att):
+        dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+        d2 = dx * dx + dy * dy + dz * dz
+        if (d2 < md2):
+          md2 = d2
+          bl = a
+      if (md2 <= r_trap2[bl]):
+        assigned = att_global_ids[bl]
         break
 
-      q_buf[nq, 0], q_buf[nq, 1], q_buf[nq, 2] = pex, pey, pez
-      q_idx[nq] = float(m_r - 1)
+      md = math.sqrt(md2)
+      if (step_i < 10):
+        ds_cap = 0.036
+      elif (step_i < 22):
+        ds_cap = 0.080
+      elif (step_i < 44):
+        ds_cap = 0.145
+      else:
+        ds_cap = 0.200
+      ds = min(ds_cap, max(0.018, 0.32 * md))
+
+      _, g1x, g1y, g1z = nb_spline_rho_grad_pt(
+        x, y, z, C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+      )
+      gn1 = math.sqrt(g1x * g1x + g1y * g1y + g1z * g1z)
+      if (gn1 < 1.0e-8):
+        assigned = att_global_ids[bl]
+        break
+      u1x, u1y, u1z = g1x / gn1, g1y / gn1, g1z / gn1
+
+      if (step_i >= 6) and (md <= r_core[bl]):
+        tnx, tny, tnz = att_xyz[bl, 0] - x, att_xyz[bl, 1] - y, att_xyz[bl, 2] - z
+        rcos = (u1x * tnx + u1y * tny + u1z * tnz) / max(md, 1.0e-30)
+        if (rcos >= 0.92):
+          assigned = att_global_ids[bl]
+          break
+
+      hds = 0.5 * ds
+      _, g2x, g2y, g2z = nb_spline_rho_grad_pt(
+        x + hds * u1x, y + hds * u1y, z + hds * u1z,
+        C, r0, J, nx, ny, nz, pbc_x, pbc_y, pbc_z, use_log, eps0
+      )
+      gn2 = max(math.sqrt(g2x * g2x + g2y * g2y + g2z * g2z), 1.0e-30)
+      x += ds * (g2x / gn2)
+      y += ds * (g2y / gn2)
+      z += ds * (g2z / gn2)
+
+    if (assigned < 0):
+      bl = 0
+      md2 = 1.0e30
+      for a in range(n_att):
+        dx, dy, dz = x - att_xyz[a, 0], y - att_xyz[a, 1], z - att_xyz[a, 2]
+        d2 = dx * dx + dy * dy + dz * dz
+        if (d2 < md2):
+          md2 = d2
+          bl = a
+      assigned = att_global_ids[bl]
+    out_res[pi] = assigned
+
+def nb_regularize_cross_ring(pts_ring, sm_l, has_sm_l, sm_r, has_sm_r, blend_w, seam_scale, curv_3d, is_ccp):
+  m_tot = pts_ring.shape[0]
+  if (m_tot < 4) or (blend_w <= 1.0e-6):
+    return
+  segs_raw = np.empty(m_tot - 1, dtype=np.float64)
+  for i in range(m_tot - 1):
+    dx = pts_ring[i + 1, 0] - pts_ring[i, 0]
+    dy = pts_ring[i + 1, 1] - pts_ring[i, 1]
+    dz = pts_ring[i + 1, 2] - pts_ring[i, 2]
+    segs_raw[i] = math.sqrt(dx * dx + dy * dy + dz * dz)
+  med_seg = max(float(np.median(segs_raw)), 1.0e-4)
+
+  cuts = np.empty(m_tot + 1, dtype=np.int32)
+  cuts[0] = 0
+  n_cuts = 1
+  if (not is_ccp):
+    jump_thr = max(0.85, 3.2 * med_seg)
+    for k in range(m_tot - 1):
+      if (segs_raw[k] > jump_thr):
+        cuts[n_cuts] = k + 1
+        n_cuts += 1
+  cuts[n_cuts] = m_tot
+
+  max_disp = max(0.08, min(0.24, 0.55 * med_seg))
+  for ci in range(n_cuts):
+    s0 = cuts[ci]
+    s1 = cuts[ci + 1]
+    m_r = s1 - s0
+    if (m_r < 4):
+      continue
+    sub = pts_ring[s0:s1]
+    orig_in = sub[1:m_r - 1].copy()
+    psx, psy, psz = sub[0, 0], sub[0, 1], sub[0, 2]
+    pex, pey, pez = sub[m_r - 1, 0], sub[m_r - 1, 1], sub[m_r - 1, 2]
+    span_r2 = 0.0
+    for i in range(1, m_r):
+      dx, dy, dz = sub[i, 0] - psx, sub[i, 1] - psy, sub[i, 2] - psz
+      d2 = dx * dx + dy * dy + dz * dz
+      if (d2 > span_r2):
+        span_r2 = d2
+    span_r = max(math.sqrt(span_r2), 1.0e-9)
+    if (span_r <= 1.0e-6):
+      continue
+
+    edx, edy, edz = pex - psx, pey - psy, pez - psz
+    open_ends = (math.sqrt(edx * edx + edy * edy + edz * edz) > 0.15 * span_r)
+    ref_rad = min(0.15, 0.35 * span_r)
+    ref_rad2 = ref_rad * ref_rad
+    turn_rad = min(0.10, 0.30 * span_r)
+    seam_clear = (seam_scale * min(0.06, 0.05 * span_r)) if ((span_r > 0.35) and (seam_scale > 0.0)) else 0.0
+    sc2 = seam_clear * seam_clear
+    use_sm_l = has_sm_l and (s0 == 0) and (seam_clear > 0.0)
+    use_sm_r = has_sm_r and (s1 == m_tot) and (seam_clear > 0.0)
+    s_cap_lim = m_r if open_ends else max(2, m_r // 3)
+    e_cap_lim = 0 if open_ends else min(m_r - 3, m_r - 1 - m_r // 3)
+
+    j_ref_s = min(m_r - 1, max(1, m_r // 4))
+    for j_c in range(1, m_r - 1):
+      dx, dy, dz = sub[j_c, 0] - psx, sub[j_c, 1] - psy, sub[j_c, 2] - psz
+      if ((dx * dx + dy * dy + dz * dz) >= ref_rad2):
+        j_ref_s = j_c
+        break
+    dsx, dsy, dsz = sub[j_ref_s, 0] - psx, sub[j_ref_s, 1] - psy, sub[j_ref_s, 2] - psz
+
+    j_ref_e = max(0, m_r - 1 - max(1, m_r // 4))
+    for j_c in range(m_r - 2, 0, -1):
+      dx, dy, dz = pex - sub[j_c, 0], pey - sub[j_c, 1], pez - sub[j_c, 2]
+      if ((dx * dx + dy * dy + dz * dz) >= ref_rad2):
+        j_ref_e = j_c
+        break
+    dex, dey, dez = pex - sub[j_ref_e, 0], pey - sub[j_ref_e, 1], pez - sub[j_ref_e, 2]
+
+    q_buf = np.empty((m_r, 3), dtype=np.float64)
+    q_idx = np.empty(m_r, dtype=np.float64)
+    q_buf[0, 0], q_buf[0, 1], q_buf[0, 2] = psx, psy, psz
+    q_idx[0] = 0.0
+    nq = 1
+
+    for j_p in range(1, m_r - 1):
+      px, py, pz = sub[j_p, 0], sub[j_p, 1], sub[j_p, 2]
+      if use_sm_l:
+        skip_l = False
+        for sl_i in range(sm_l.shape[0]):
+          dx, dy, dz = sm_l[sl_i, 0] - px, sm_l[sl_i, 1] - py, sm_l[sl_i, 2] - pz
+          if ((dx * dx + dy * dy + dz * dz) < sc2):
+            skip_l = True
+            break
+        if skip_l:
+          continue
+      if use_sm_r:
+        skip_r = False
+        for sr_i in range(sm_r.shape[0]):
+          dx, dy, dz = sm_r[sr_i, 0] - px, sm_r[sr_i, 1] - py, sm_r[sr_i, 2] - pz
+          if ((dx * dx + dy * dy + dz * dz) < sc2):
+            skip_r = True
+            break
+        if skip_r:
+          continue
+      if (j_p <= s_cap_lim):
+        dx, dy, dz = px - psx, py - psy, pz - psz
+        if ((dx * dx + dy * dy + dz * dz) < ref_rad2) and ((dx * dsx + dy * dsy + dz * dsz) <= 0.0):
+          continue
+      if (j_p >= e_cap_lim):
+        dx, dy, dz = pex - px, pey - py, pez - pz
+        if ((dx * dx + dy * dy + dz * dz) < ref_rad2) and ((dx * dex + dy * dey + dz * dez) <= 0.0):
+          continue
+      vpx, vpy, vpz = px - q_buf[nq - 1, 0], py - q_buf[nq - 1, 1], pz - q_buf[nq - 1, 2]
+      d_prev = math.sqrt(vpx * vpx + vpy * vpy + vpz * vpz)
+      if (d_prev <= 3.0e-4):
+        continue
+      if (nq >= 2):
+        vbx = q_buf[nq - 1, 0] - q_buf[nq - 2, 0]
+        vby = q_buf[nq - 1, 1] - q_buf[nq - 2, 1]
+        vbz = q_buf[nq - 1, 2] - q_buf[nq - 2, 2]
+        d_back = math.sqrt(vbx * vbx + vby * vby + vbz * vbz)
+        dot_vb = vpx * vbx + vpy * vby + vpz * vbz
+        if (dot_vb < -0.57 * d_prev * d_back) or ((min(d_prev, d_back) < turn_rad) and (dot_vb < -0.15 * d_prev * d_back)):
+          continue
+      q_buf[nq, 0], q_buf[nq, 1], q_buf[nq, 2] = px, py, pz
+      q_idx[nq] = float(j_p)
       nq += 1
 
-      seg_q = np.empty(nq - 1, dtype=np.float64)
-      cum_q = np.empty(nq, dtype=np.float64)
-      cum_q[0] = 0.0
-      for i in range(nq - 1):
-        dx = q_buf[i + 1, 0] - q_buf[i, 0]
-        dy = q_buf[i + 1, 1] - q_buf[i, 1]
-        dz = q_buf[i + 1, 2] - q_buf[i, 2]
-        sl = math.sqrt(dx * dx + dy * dy + dz * dz)
-        seg_q[i] = sl
-        cum_q[i + 1] = cum_q[i] + sl
-      len_q = cum_q[nq - 1]
-      if (len_q <= 1.0e-9):
+    while (nq >= 2):
+      vlx, vly, vlz = pex - q_buf[nq - 1, 0], pey - q_buf[nq - 1, 1], pez - q_buf[nq - 1, 2]
+      d_last = math.sqrt(vlx * vlx + vly * vly + vlz * vlz)
+      if (d_last <= 3.0e-4):
+        nq -= 1
         continue
+      if open_ends:
+        vbx = q_buf[nq - 1, 0] - q_buf[nq - 2, 0]
+        vby = q_buf[nq - 1, 1] - q_buf[nq - 2, 1]
+        vbz = q_buf[nq - 1, 2] - q_buf[nq - 2, 2]
+        d_prev_q = math.sqrt(vbx * vbx + vby * vby + vbz * vbz)
+        dot_vq = vlx * vbx + vly * vby + vlz * vbz
+        if (dot_vq < -0.57 * d_last * d_prev_q) or ((min(d_last, d_prev_q) < turn_rad) and (dot_vq < -0.15 * d_last * d_prev_q)):
+          nq -= 1
+          continue
+      break
 
-      n_in = m_r - 2
-      tgt_q = np.empty(n_in, dtype=np.float64)
-      if is_ccp:
-        step_l = len_q / float(m_r - 1)
-        for i in range(n_in):
-          tgt_q[i] = float(i + 1) * step_l
-      else:
-        t_all = np.interp(np.arange(m_r, dtype=np.float64), q_idx[:nq], cum_q)
-        t_tmp = np.empty(m_r, dtype=np.float64)
-        for _ in range(2):
-          t_tmp[0] = t_all[0]
-          t_tmp[m_r - 1] = t_all[m_r - 1]
-          for i in range(1, m_r - 1):
-            t_tmp[i] = 0.25 * t_all[i - 1] + 0.50 * t_all[i] + 0.25 * t_all[i + 1]
-          for i in range(1, m_r - 1):
-            t_all[i] = t_tmp[i]
-        for i in range(n_in):
-          tgt_q[i] = t_all[i + 1]
+    q_buf[nq, 0], q_buf[nq, 1], q_buf[nq, 2] = pex, pey, pez
+    q_idx[nq] = float(m_r - 1)
+    nq += 1
 
-      reg_lin = np.empty((n_in, 3), dtype=np.float64)
-      for d in range(3):
-        reg_lin[:, d] = np.interp(tgt_q, cum_q, q_buf[:nq, d])
+    seg_q = np.empty(nq - 1, dtype=np.float64)
+    cum_q = np.empty(nq, dtype=np.float64)
+    cum_q[0] = 0.0
+    for i in range(nq - 1):
+      dx = q_buf[i + 1, 0] - q_buf[i, 0]
+      dy = q_buf[i + 1, 1] - q_buf[i, 1]
+      dz = q_buf[i + 1, 2] - q_buf[i, 2]
+      sl = math.sqrt(dx * dx + dy * dy + dz * dz)
+      seg_q[i] = sl
+      cum_q[i + 1] = cum_q[i] + sl
+    len_q = cum_q[nq - 1]
+    if (len_q <= 1.0e-9):
+      continue
 
-      if (nq <= 2) or (curv_3d <= 1.0e-4):
-        reg_in = reg_lin
-      else:
-        h_q = np.empty(nq - 1, dtype=np.float64)
-        sec_q = np.empty((nq - 1, 3), dtype=np.float64)
-        for i in range(nq - 1):
-          hq = max(seg_q[i], 1.0e-12)
-          h_q[i] = hq
-          sec_q[i, 0] = (q_buf[i + 1, 0] - q_buf[i, 0]) / hq
-          sec_q[i, 1] = (q_buf[i + 1, 1] - q_buf[i, 1]) / hq
-          sec_q[i, 2] = (q_buf[i + 1, 2] - q_buf[i, 2]) / hq
-        tan_q = np.empty((nq, 3), dtype=np.float64)
-        for i in range(1, nq - 1):
-          w0 = h_q[i] / (h_q[i - 1] + h_q[i])
-          w1 = 1.0 - w0
-          tan_q[i, 0] = w0 * sec_q[i - 1, 0] + w1 * sec_q[i, 0]
-          tan_q[i, 1] = w0 * sec_q[i - 1, 1] + w1 * sec_q[i, 1]
-          tan_q[i, 2] = w0 * sec_q[i - 1, 2] + w1 * sec_q[i, 2]
-        for d in range(3):
-          tan_q[0, d] = 1.5 * sec_q[0, d] - 0.5 * tan_q[1, d]
-          tan_q[nq - 1, d] = 1.5 * sec_q[nq - 2, d] - 0.5 * tan_q[nq - 2, d]
-        for i in range(nq):
-          tn = math.sqrt(tan_q[i, 0] * tan_q[i, 0] + tan_q[i, 1] * tan_q[i, 1] + tan_q[i, 2] * tan_q[i, 2])
-          sc_t = min(1.0, 1.25 / max(tn, 1.0e-12))
-          tan_q[i, 0] *= sc_t
-          tan_q[i, 1] *= sc_t
-          tan_q[i, 2] *= sc_t
-
-        reg_in = np.empty((n_in, 3), dtype=np.float64)
-        k_cur = 0
-        for i in range(n_in):
-          tv = tgt_q[i]
-          while (k_cur < nq - 2) and (cum_q[k_cur + 1] <= tv):
-            k_cur += 1
-          while (k_cur > 0) and (cum_q[k_cur] > tv):
-            k_cur -= 1
-          hk = h_q[k_cur]
-          uq = min(max((tv - cum_q[k_cur]) / hk, 0.0), 1.0)
-          u2 = uq * uq
-          u3 = u2 * uq
-          h00 = 2.0 * u3 - 3.0 * u2 + 1.0
-          h10 = (u3 - 2.0 * u2 + uq) * hk
-          h01 = -2.0 * u3 + 3.0 * u2
-          h11 = (u3 - u2) * hk
-          for d in range(3):
-            rc = h00 * q_buf[k_cur, d] + h10 * tan_q[k_cur, d] + h01 * q_buf[k_cur + 1, d] + h11 * tan_q[k_cur + 1, d]
-            reg_in[i, d] = rc if (curv_3d >= 0.999) else ((1.0 - curv_3d) * reg_lin[i, d] + curv_3d * rc)
-
+    n_in = m_r - 2
+    tgt_q = np.empty(n_in, dtype=np.float64)
+    if is_ccp:
+      step_l = len_q / float(m_r - 1)
       for i in range(n_in):
-        rx = reg_in[i, 0]
-        ry = reg_in[i, 1]
-        rz = reg_in[i, 2]
-        ox = orig_in[i, 0]
-        oy = orig_in[i, 1]
-        oz = orig_in[i, 2]
-        if (not is_ccp):
-          dvx, dvy, dvz = rx - ox, ry - oy, rz - oz
-          dn = math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz)
-          if (dn > max_disp):
-            sc_d = max_disp / max(dn, 1.0e-30)
-            rx = ox + dvx * sc_d
-            ry = oy + dvy * sc_d
-            rz = oz + dvz * sc_d
-        if (blend_w >= 0.999):
-          pts_ring[s0 + 1 + i, 0] = rx
-          pts_ring[s0 + 1 + i, 1] = ry
-          pts_ring[s0 + 1 + i, 2] = rz
-        else:
-          omw = 1.0 - blend_w
-          pts_ring[s0 + 1 + i, 0] = omw * ox + blend_w * rx
-          pts_ring[s0 + 1 + i, 1] = omw * oy + blend_w * ry
-          pts_ring[s0 + 1 + i, 2] = omw * oz + blend_w * rz
+        tgt_q[i] = float(i + 1) * step_l
+    else:
+      t_all = np.interp(np.arange(m_r, dtype=np.float64), q_idx[:nq], cum_q)
+      t_tmp = np.empty(m_r, dtype=np.float64)
+      for _ in range(2):
+        t_tmp[0] = t_all[0]
+        t_tmp[m_r - 1] = t_all[m_r - 1]
+        for i in range(1, m_r - 1):
+          t_tmp[i] = 0.25 * t_all[i - 1] + 0.50 * t_all[i] + 0.25 * t_all[i + 1]
+        for i in range(1, m_r - 1):
+          t_all[i] = t_tmp[i]
+      for i in range(n_in):
+        tgt_q[i] = t_all[i + 1]
 
+    reg_lin = np.empty((n_in, 3), dtype=np.float64)
+    for d in range(3):
+      reg_lin[:, d] = np.interp(tgt_q, cum_q, q_buf[:nq, d])
+
+    if (nq <= 2) or (curv_3d <= 1.0e-4):
+      reg_in = reg_lin
+    else:
+      h_q = np.empty(nq - 1, dtype=np.float64)
+      sec_q = np.empty((nq - 1, 3), dtype=np.float64)
+      for i in range(nq - 1):
+        hq = max(seg_q[i], 1.0e-12)
+        h_q[i] = hq
+        sec_q[i, 0] = (q_buf[i + 1, 0] - q_buf[i, 0]) / hq
+        sec_q[i, 1] = (q_buf[i + 1, 1] - q_buf[i, 1]) / hq
+        sec_q[i, 2] = (q_buf[i + 1, 2] - q_buf[i, 2]) / hq
+      tan_q = np.empty((nq, 3), dtype=np.float64)
+      for i in range(1, nq - 1):
+        w0 = h_q[i] / (h_q[i - 1] + h_q[i])
+        w1 = 1.0 - w0
+        tan_q[i, 0] = w0 * sec_q[i - 1, 0] + w1 * sec_q[i, 0]
+        tan_q[i, 1] = w0 * sec_q[i - 1, 1] + w1 * sec_q[i, 1]
+        tan_q[i, 2] = w0 * sec_q[i - 1, 2] + w1 * sec_q[i, 2]
+      for d in range(3):
+        tan_q[0, d] = 1.5 * sec_q[0, d] - 0.5 * tan_q[1, d]
+        tan_q[nq - 1, d] = 1.5 * sec_q[nq - 2, d] - 0.5 * tan_q[nq - 2, d]
+      for i in range(nq):
+        tn = math.sqrt(tan_q[i, 0] * tan_q[i, 0] + tan_q[i, 1] * tan_q[i, 1] + tan_q[i, 2] * tan_q[i, 2])
+        sc_t = min(1.0, 1.25 / max(tn, 1.0e-12))
+        tan_q[i, 0] *= sc_t
+        tan_q[i, 1] *= sc_t
+        tan_q[i, 2] *= sc_t
+
+      reg_in = np.empty((n_in, 3), dtype=np.float64)
+      k_cur = 0
+      for i in range(n_in):
+        tv = tgt_q[i]
+        while (k_cur < nq - 2) and (cum_q[k_cur + 1] <= tv):
+          k_cur += 1
+        while (k_cur > 0) and (cum_q[k_cur] > tv):
+          k_cur -= 1
+        hk = h_q[k_cur]
+        uq = min(max((tv - cum_q[k_cur]) / hk, 0.0), 1.0)
+        u2 = uq * uq
+        u3 = u2 * uq
+        h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+        h10 = (u3 - 2.0 * u2 + uq) * hk
+        h01 = -2.0 * u3 + 3.0 * u2
+        h11 = (u3 - u2) * hk
+        for d in range(3):
+          rc = h00 * q_buf[k_cur, d] + h10 * tan_q[k_cur, d] + h01 * q_buf[k_cur + 1, d] + h11 * tan_q[k_cur + 1, d]
+          reg_in[i, d] = rc if (curv_3d >= 0.999) else ((1.0 - curv_3d) * reg_lin[i, d] + curv_3d * rc)
+
+    for i in range(n_in):
+      rx = reg_in[i, 0]
+      ry = reg_in[i, 1]
+      rz = reg_in[i, 2]
+      ox = orig_in[i, 0]
+      oy = orig_in[i, 1]
+      oz = orig_in[i, 2]
+      if (not is_ccp):
+        dvx, dvy, dvz = rx - ox, ry - oy, rz - oz
+        dn = math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz)
+        if (dn > max_disp):
+          sc_d = max_disp / max(dn, 1.0e-30)
+          rx = ox + dvx * sc_d
+          ry = oy + dvy * sc_d
+          rz = oz + dvz * sc_d
+      if (blend_w >= 0.999):
+        pts_ring[s0 + 1 + i, 0] = rx
+        pts_ring[s0 + 1 + i, 1] = ry
+        pts_ring[s0 + 1 + i, 2] = rz
+      else:
+        omw = 1.0 - blend_w
+        pts_ring[s0 + 1 + i, 0] = omw * ox + blend_w * rx
+        pts_ring[s0 + 1 + i, 1] = omw * oy + blend_w * ry
+        pts_ring[s0 + 1 + i, 2] = omw * oz + blend_w * rz
+
+
+
+def _get_qtaim_hot_numba_fns():
+  global _qtaim_hot_numba_fns, nb_spline_rho_grad_pt, nb_clip_seg_box_pt, nb_closest_away_range
+  if (_qtaim_hot_numba_fns is not None):
+    return _qtaim_hot_numba_fns
+  info = _probe_numba()
+  if (not info['available']):
+    return None
+  numba = info['module']
+  nb_spline_rho_grad_pt = _jit_qtaim_fn(numba, nb_spline_rho_grad_pt)
+  nb_clip_seg_box_pt = _jit_qtaim_fn(numba, nb_clip_seg_box_pt)
+  nb_closest_away_range = _jit_qtaim_fn(numba, nb_closest_away_range)
   _qtaim_hot_numba_fns = {
-    'trace_spline_downhill': nb_trace_spline_downhill_slice,
-    'triangulate_ias': nb_triangulate_ias_sheet,
-    'scan_ring_brackets': nb_scan_ring_brackets,
-    'bisect_closest_away': nb_bisect_closest_away,
-    'trace_on_g3d': nb_trace_on_g3d_slice,
-    'trace_spline_attractors': nb_trace_spline_attractors_slice,
-    'regularize_cross_ring': nb_regularize_cross_ring,
+    'trace_spline_downhill': _jit_qtaim_fn(numba, nb_trace_spline_downhill_slice),
+    'triangulate_ias': _jit_qtaim_fn(numba, nb_triangulate_ias_sheet),
+    'scan_ring_brackets': _jit_qtaim_fn(numba, nb_scan_ring_brackets),
+    'bisect_closest_away': _jit_qtaim_fn(numba, nb_bisect_closest_away),
+    'trace_on_g3d': _jit_qtaim_fn(numba, nb_trace_on_g3d_slice),
+    'trace_spline_attractors': _jit_qtaim_fn(numba, nb_trace_spline_attractors_slice),
+    'regularize_cross_ring': _jit_qtaim_fn(numba, nb_regularize_cross_ring),
   }
   return _qtaim_hot_numba_fns
 
@@ -2358,15 +2415,10 @@ class AnalyticalDensityField(object):
       self.orb, pts, self.occups, self.active_bf, self.active_idx, self.coeffs_nz,
       callback=ao_cb, interrupt=interrupt
     )
-    nci_raw = nci_from_rho_grad(rho, gn, rho_cutoff=None)
-    if (rho_cutoff is not None) and (float(rho_cutoff) > 0.0):
-      nci = np.where(rho > float(rho_cutoff), _NCI_SENTINEL, nci_raw)
-    else:
-      nci = nci_raw.copy() if return_raw_nci else nci_raw
-    iri = iri_from_rho_grad(rho, gn, a=iri_a)
     if return_raw_nci:
+      nci, iri, nci_raw = nci_and_iri_from_rho_grad(rho, gn, rho_cutoff=rho_cutoff, iri_a=iri_a, return_raw_nci=True)
       return (nci, iri, nci_raw, rho)
-    return (nci, iri)
+    return nci_and_iri_from_rho_grad(rho, gn, rho_cutoff=rho_cutoff, iri_a=iri_a, return_raw_nci=False)
 
   def evaluate_nci(self, pts, rho_cutoff=0.05, progress_fn=None, interrupt=False):
     pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
@@ -2763,15 +2815,10 @@ class SplineGridDensityField(object):
         return (s, s.copy(), s.copy(), np.zeros(0, dtype=np.float64))
       return (s, s.copy())
     rho, gn = self._evaluate_rho_and_grad_norm(pts, progress_fn=progress_fn, interrupt=interrupt)
-    nci_raw = nci_from_rho_grad(rho, gn, rho_cutoff=None)
-    if (rho_cutoff is not None) and (float(rho_cutoff) > 0.0):
-      nci = np.where(rho > float(rho_cutoff), _NCI_SENTINEL, nci_raw)
-    else:
-      nci = nci_raw.copy() if return_raw_nci else nci_raw
-    iri = iri_from_rho_grad(rho, gn, a=iri_a)
     if return_raw_nci:
+      nci, iri, nci_raw = nci_and_iri_from_rho_grad(rho, gn, rho_cutoff=rho_cutoff, iri_a=iri_a, return_raw_nci=True)
       return (nci, iri, nci_raw, rho)
-    return (nci, iri)
+    return nci_and_iri_from_rho_grad(rho, gn, rho_cutoff=rho_cutoff, iri_a=iri_a, return_raw_nci=False)
 
   def evaluate_nci(self, pts, rho_cutoff=0.05, progress_fn=None, interrupt=False):
     rho, gn = self._evaluate_rho_and_grad_norm(pts, progress_fn=progress_fn, interrupt=interrupt)
@@ -4306,6 +4353,39 @@ def _trace_downhill_rays(field, starts, dirs_init, bound_mode, rho_bound, box_sp
       tot_p = n_groups if ((group_arr is not None) and (n_groups > 0)) else n
       _emit_progress(progress_fn, '{0} {1}/{1} ...'.format(progress_label, tot_p))
     return (out_paths, hit_target)
+
+  if isinstance(field, AnalyticalDensityField) and (field.occups.size > 0) and (field.active_idx.size > 0) and (_config['backend'] != 'numpy') and _probe_numba()['available']:
+    starts_c = np.ascontiguousarray(starts, dtype=np.float64)
+    dirs_c = np.ascontiguousarray(dirs_init, dtype=np.float64)
+    box_r0_c = np.ascontiguousarray(box_r0, dtype=np.float64) if check_box else np.zeros(3, dtype=np.float64)
+    box_J_c = np.ascontiguousarray(box_J, dtype=np.float64) if check_box else np.eye(3, dtype=np.float64)
+    bnx = int(box_ngrid[0]) if check_box else 2
+    bny = int(box_ngrid[1]) if check_box else 2
+    bnz = int(box_ngrid[2]) if check_box else 2
+    bpbc_x, bpbc_y, bpbc_z = bool(pbc_ray[0]), bool(pbc_ray[1]), bool(pbc_ray[2])
+    stop_c = np.ascontiguousarray(stop_work, dtype=np.float64) if has_targets else np.empty((0, 3), dtype=np.float64)
+    has_md2 = (max_d2_arr is not None)
+    md2_c = np.ascontiguousarray(max_d2_arr, dtype=np.float64) if has_md2 else np.empty(0, dtype=np.float64)
+    if (progress_fn is not None) and progress_label:
+      tot_p = n_groups if ((group_arr is not None) and (n_groups > 0)) else n
+      _emit_progress(progress_fn, '{0} 1/{1} ...'.format(progress_label, tot_p))
+    nb_res = trace_analytical_downhill_rays_numba(
+      field.orb, field.active_bf, field.coeffs_nz, field.occups, starts_c, dirs_c,
+      bool(check_box), box_r0_c, box_J_c, bnx, bny, bnz, bpbc_x, bpbc_y, bpbc_z,
+      bool(check_iso), float(rho_bound), bool(has_targets), stop_c,
+      int(max_steps), float(ds_base), bool(has_md2), md2_c,
+      interrupt_fn=interrupt_fn
+    )
+    if (nb_res is not None):
+      out_paths, hit_target = nb_res
+      if (tgt_orig_idx is not None):
+        valid_h = (hit_target >= 0)
+        if np.any(valid_h):
+          hit_target[valid_h] = tgt_orig_idx[hit_target[valid_h]]
+      if (progress_fn is not None) and progress_label and (not (interrupt_fn and interrupt_fn())):
+        tot_p = n_groups if ((group_arr is not None) and (n_groups > 0)) else n
+        _emit_progress(progress_fn, '{0} {1}/{1} ...'.format(progress_label, tot_p))
+      return (out_paths, hit_target)
 
   tgt_norm2 = np.sum(stop_work * stop_work, axis=1)[None, :] if has_targets else None
   rho_cur, g_cur = field.evaluate(cur, need_hess=False)
@@ -6326,16 +6406,20 @@ def _gentle_seam_relax(V_all, vn_all, start_idx, seam_edges, check_tris, n_iters
   nbr1 = np.array([max(adj[int(k)]) for k in deg2], dtype=np.int32)
 
   ct_arr = np.asarray(check_tris, dtype=np.int32) if (len(check_tris) > 0) else np.zeros((0, 3), dtype=np.int32)
-  inc_map = {int(k): [] for k in deg2}
   if (ct_arr.shape[0] > 0):
-    ref_fn = np.cross(V_all[ct_arr[:, 1]] - V_all[ct_arr[:, 0]], V_all[ct_arr[:, 2]] - V_all[ct_arr[:, 0]])
-    ref_fl = np.linalg.norm(ref_fn, axis=1, keepdims=True)
+    e1_r = V_all[ct_arr[:, 1]] - V_all[ct_arr[:, 0]]
+    e2_r = V_all[ct_arr[:, 2]] - V_all[ct_arr[:, 0]]
+    ref_fn = np.column_stack([
+      e1_r[:, 1] * e2_r[:, 2] - e1_r[:, 2] * e2_r[:, 1],
+      e1_r[:, 2] * e2_r[:, 0] - e1_r[:, 0] * e2_r[:, 2],
+      e1_r[:, 0] * e2_r[:, 1] - e1_r[:, 1] * e2_r[:, 0],
+    ])
+    ref_fl = np.sqrt(np.sum(ref_fn * ref_fn, axis=1))[:, None]
     ref_fn = np.where(ref_fl > 1e-12, ref_fn / np.maximum(ref_fl, 1e-30), vn_all[ct_arr[:, 0]])
-    for ti in range(ct_arr.shape[0]):
-      for c in (0, 1, 2):
-        vid = int(ct_arr[ti, c])
-        if (vid in inc_map):
-          inc_map[vid].append(ti)
+    deg2_list = deg2.tolist()
+  else:
+    ref_fn = None
+    deg2_list = ()
 
   for _ in range(n_iters):
     mid = 0.5 * (V_all[nbr0] + V_all[nbr1])
@@ -6345,25 +6429,47 @@ def _gentle_seam_relax(V_all, vn_all, start_idx, seam_edges, check_tris, n_iters
     old_pos = V_all[deg2].copy()
     V_all[deg2] = old_pos + alpha * dp_tan
     if (ct_arr.shape[0] > 0):
-      bad_v = []
-      for loc_i, vid in enumerate(deg2):
-        t_list = inc_map[int(vid)]
-        if (not t_list):
-          continue
-        ts = ct_arr[t_list]
-        fn_new = np.cross(V_all[ts[:, 1]] - V_all[ts[:, 0]], V_all[ts[:, 2]] - V_all[ts[:, 0]])
-        fl_new = np.linalg.norm(fn_new, axis=1)
-        if np.any(fl_new <= 1e-10) or np.any(np.sum((fn_new / np.maximum(fl_new[:, None], 1e-30)) * ref_fn[t_list], axis=1) < 0.35):
-          bad_v.append(loc_i)
-      if bad_v:
-        bi_arr = np.array(bad_v, dtype=np.int32)
-        V_all[deg2[bi_arr]] = old_pos[bi_arr]
+      e1_n = V_all[ct_arr[:, 1]] - V_all[ct_arr[:, 0]]
+      e2_n = V_all[ct_arr[:, 2]] - V_all[ct_arr[:, 0]]
+      fn_new = np.column_stack([
+        e1_n[:, 1] * e2_n[:, 2] - e1_n[:, 2] * e2_n[:, 1],
+        e1_n[:, 2] * e2_n[:, 0] - e1_n[:, 0] * e2_n[:, 2],
+        e1_n[:, 0] * e2_n[:, 1] - e1_n[:, 1] * e2_n[:, 0],
+      ])
+      fl_new = np.sqrt(np.sum(fn_new * fn_new, axis=1))
+      bad_tri = (fl_new <= 1e-10) | (np.sum(fn_new * ref_fn, axis=1) < 0.35 * fl_new)
+      if np.any(bad_tri):
+        bad_vids = set(ct_arr[bad_tri].ravel().tolist())
+        bad_v = [loc_i for loc_i, vid in enumerate(deg2_list) if (vid in bad_vids)]
+        if bad_v:
+          bi_arr = np.array(bad_v, dtype=np.int32)
+          V_all[deg2[bi_arr]] = old_pos[bi_arr]
 
 
 def _surviving_sheet_clearance(q_pts, q_norms, rp, rm, exclude_ts_id,
                                sv_V, sv_F, sv_fn, sv_own,
                                origin, inv_cell, nx, ny, nz, cell_offsets, cell_tris,
                                max_rad, cos_min=0.68):
+  if (q_pts.shape[0] == 0) or (sv_F.shape[0] == 0):
+    return (np.full(q_pts.shape[0], 1e9, dtype=np.float64), np.full(q_pts.shape[0], 1e9, dtype=np.float64))
+  _get_ias_merge_numba_fns()
+  if (_ias_surv_clear_numba_fn is not None):
+    return _ias_surv_clear_numba_fn(
+      np.ascontiguousarray(q_pts, dtype=np.float64),
+      np.ascontiguousarray(q_norms, dtype=np.float64),
+      np.ascontiguousarray(rp, dtype=np.float64),
+      np.ascontiguousarray(rm, dtype=np.float64),
+      int(exclude_ts_id),
+      np.ascontiguousarray(sv_V, dtype=np.float64),
+      np.ascontiguousarray(sv_F, dtype=np.int32),
+      np.ascontiguousarray(sv_fn, dtype=np.float64),
+      np.ascontiguousarray(sv_own, dtype=np.int32),
+      np.ascontiguousarray(origin, dtype=np.float64),
+      float(inv_cell), int(nx), int(ny), int(nz),
+      np.ascontiguousarray(cell_offsets, dtype=np.int32),
+      np.ascontiguousarray(cell_tris, dtype=np.int32),
+      float(max_rad), float(cos_min),
+    )
   nq = q_pts.shape[0]
   surv_p = np.full(nq, 1e9, dtype=np.float64)
   surv_m = np.full(nq, 1e9, dtype=np.float64)
@@ -6827,15 +6933,43 @@ def _merge_coinciding_ias_surfaces(field, cps, surfaces, rho_3d=None, box_spec=N
         att_xyz, att_ids, r_trap = (att_xyz_base, att_ids_base, r_trap_base)
       r_trap2 = r_trap * r_trap
       has_g3d = (rho_3d is not None) and (box_spec is not None)
-      grad_flat = _build_4th_order_grad_flat(rho_3d, box_spec['J'], pbc=pbc_m) if has_g3d else None
+      grad_flat_box = [None]
       rho_shape = rho_3d.shape if has_g3d else None
       n_an_adapt = 62 if has_g3d else 68
+      att_xyz_c = np.ascontiguousarray(att_xyz, dtype=np.float64)
+      att_ids_c = np.ascontiguousarray(att_ids, dtype=np.int32)
+      r_trap2_c = np.ascontiguousarray(r_trap2, dtype=np.float64)
+      zero_core_c = np.zeros_like(r_trap2_c)
 
       def _hybrid_climb(pts_q):
-        pts0 = np.asarray(pts_q, dtype=np.float64).reshape(-1, 3)
+        pts0 = np.ascontiguousarray(np.asarray(pts_q, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
         nq = pts0.shape[0]
         if (nq == 0):
           return np.full(0, -1, dtype=np.int32)
+        if isinstance(field, AnalyticalDensityField) and (field.occups.size > 0) and (field.active_idx.size > 0):
+          pts_end_buf = np.empty_like(pts0)
+          nb_c = trace_analytical_attractors_numba(
+            field.orb, field.active_bf, field.coeffs_nz, field.occups, pts0,
+            att_xyz_c, att_ids_c, r_trap2_c, zero_core_c, n_an_adapt,
+            hybrid_mode=True, pts_end_out=pts_end_buf
+          )
+          if (nb_c is not None):
+            rem = np.flatnonzero(nb_c < 0)
+            if (rem.size > 0):
+              cur_rem = np.ascontiguousarray(pts_end_buf[rem], dtype=np.float64)
+              if has_g3d:
+                if (grad_flat_box[0] is None):
+                  grad_flat_box[0] = _build_4th_order_grad_flat(rho_3d, box_spec['J'], pbc=pbc_m)
+                nb_c[rem] = fn_climb_g3d(
+                  cur_rem, grad_flat_box[0], box_spec['r0'], box_spec['J'],
+                  rho_shape[0], rho_shape[1], rho_shape[2],
+                  bool(pbc_m[0]), bool(pbc_m[1]), bool(pbc_m[2]),
+                  att_xyz, att_ids, r_trap2, 65
+                )
+              else:
+                d_mat = np.linalg.norm(cur_rem[:, None, :] - att_xyz[None, :, :], axis=2)
+                nb_c[rem] = att_ids[np.argmin(d_mat, axis=1)]
+            return nb_c
         cur = pts0.copy()
         assigned = np.full(nq, -1, dtype=np.int32)
         active = np.arange(nq, dtype=np.int32)
@@ -6869,8 +7003,10 @@ def _merge_coinciding_ias_surfaces(field, cps, surfaces, rho_3d=None, box_spec=N
             cur = cur + ds[:, None] * u1
         if (active.size > 0):
           if has_g3d:
+            if (grad_flat_box[0] is None):
+              grad_flat_box[0] = _build_4th_order_grad_flat(rho_3d, box_spec['J'], pbc=pbc_m)
             assigned[active] = fn_climb_g3d(
-              cur, grad_flat, box_spec['r0'], box_spec['J'],
+              cur, grad_flat_box[0], box_spec['r0'], box_spec['J'],
               rho_shape[0], rho_shape[1], rho_shape[2],
               bool(pbc_m[0]), bool(pbc_m[1]), bool(pbc_m[2]),
               att_xyz, att_ids, r_trap2, 65

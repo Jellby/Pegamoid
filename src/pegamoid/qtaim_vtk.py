@@ -10,11 +10,12 @@ import math
 import numpy as np
 
 from pegamoid.analysis import (
-  SplineGridDensityField, get_accuracy_params, integrate_isosurface_electrons,
+  AnalyticalDensityField, SplineGridDensityField, get_accuracy_params, integrate_isosurface_electrons,
   roll_periodic_closed_volume, _ANGSTROM_TO_BOHR, _config, _expand_periodic_targets,
   _field_pbc_info, _fold_ias_surface_pbc, _fold_polyline_pbc, _get_ias_merge_backends,
   _get_qtaim_hot_numba_fns, _run_numpy_slices, _wrap_points_pbc,
 )
+from pegamoid.compute import trace_analytical_attractors_numba
 from pegamoid.vtk_tools import (
   vtk, numpy_support, set_opacity_wrapper, make_image_contour_filter,
   clone_translated_actors, vtkPeriodicGradientNormalsFilter,
@@ -1077,6 +1078,14 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
           blk=blk, use_blas=False
         )
       return out_res
+
+    if isinstance(field, AnalyticalDensityField) and (field.occups.size > 0) and (field.active_idx.size > 0):
+      nb_att_res = trace_analytical_attractors_numba(
+        field.orb, field.active_bf, field.coeffs_nz, field.occups, pts_in,
+        att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps)
+      )
+      if (nb_att_res is not None):
+        return nb_att_res
 
     cur = pts_in.copy()
     res = np.full(n_p, -1, dtype=np.int32)
@@ -2279,15 +2288,17 @@ def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, b
   rw.AddRenderer(ren)
   ren.ResetCameraClippingRange()
 
+  w2i = vtk.vtkWindowToImageFilter()
+  w2i.SetInput(rw)
+  w2i.SetInputBufferTypeToRGB()
+  w2i.ReadFrontBufferOff()
+
   def _grab():
     rw.Render()
-    w = vtk.vtkWindowToImageFilter()
-    w.SetInput(rw)
-    w.SetInputBufferTypeToRGB()
-    w.ReadFrontBufferOff()
-    w.Update()
+    w2i.Modified()
+    w2i.Update()
     out = vtk.vtkImageData()
-    out.DeepCopy(w.GetOutput())
+    out.DeepCopy(w2i.GetOutput())
     return out
 
   if transparent:
@@ -2302,7 +2313,7 @@ def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, b
     image = _grab()
   writer = vtk.vtkPNGWriter()
   writer.SetFileName(str(filename))
-  writer.SetCompressionLevel(9)
+  writer.SetCompressionLevel(5)
   writer.SetInputData(image)
   writer.Write()
   rw.Finalize()

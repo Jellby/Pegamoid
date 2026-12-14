@@ -10,7 +10,7 @@ import os.path
 import numpy as np
 
 from pegamoid.importqt import (
-  Qt, QtCore, QRectF, QSize, QColor, QCursor, QFont, QFontMetricsF, QImage,
+  Qt, QtCore, QRectF, QSize, QColor, QCursor, QFont, QFontMetricsF, QImage, QPixmap,
   QKeySequence, QLinearGradient, QPainter, QPalette, QPen, QBrush,
   QApplication, QWidget, QFrame, QLabel, QPushButton, QCheckBox, QComboBox,
   QDialog, QFileDialog, QShortcut, QHBoxLayout, QVBoxLayout, QSizePolicy,
@@ -118,6 +118,7 @@ class OmegaCanvas(QWidget):
     self.selected = None  # ('cell', r, c) | ('hole_row', r, -1) | ('particle_col', -1, c)
     self.hovered = None
     self._layout_cache = None
+    self._base_pixmap_cache = None
     self.setMouseTracking(True)
     self.setMinimumSize(300, 260)
     self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -199,7 +200,73 @@ class OmegaCanvas(QWidget):
       'lbl_pt': lbl_pt,
     }
 
-  def _draw_into_painter(self, painter, width, height, title_text=None, subtitle_text=None, interactive_overlays=True):
+  def _draw_labels_and_overlays(self, painter, lay, labels, interactive_overlays=True):
+    n = lay['n']
+    x0 = lay['x0']
+    y0 = lay['y0']
+    side = lay['side']
+    cell = lay['cell']
+
+    step_lbl = 1 if (cell >= 11.0) else max(1, int(math.ceil(11.0 / max(cell, 1.0))))
+    for r in range(0, n, step_lbl):
+      ry = y0 + r * cell
+      is_sel_r = interactive_overlays and (self.selected is not None) and (self.selected[0] in ('hole_row', 'cell')) and (self.selected[1] == r)
+      is_hov_r = interactive_overlays and (self.hovered is not None) and (self.hovered[1] == r)
+      f_cur = QFont(lay['font_lbl'])
+      f_cur.setBold(bool(is_sel_r or is_hov_r))
+      painter.setFont(f_cur)
+      painter.setPen(QColor(175, 82, 0) if is_sel_r else (QColor(15, 75, 145) if is_hov_r else QColor(32, 36, 44)))
+      lrect = QRectF(x0 - lay['left_lbl_w'] - 4.0, ry, lay['left_lbl_w'], max(cell, 12.0))
+      elided_r = QFontMetricsF(f_cur).elidedText(labels[r], Qt.ElideRight, lay['left_lbl_w'])
+      painter.drawText(lrect, Qt.AlignRight | Qt.AlignVCenter, elided_r)
+
+    for c in range(0, n, step_lbl):
+      cx = x0 + c * cell
+      is_sel_c = interactive_overlays and (self.selected is not None) and (self.selected[0] in ('particle_col', 'cell')) and (self.selected[2] == c)
+      is_hov_c = interactive_overlays and (self.hovered is not None) and (self.hovered[2] == c)
+      f_cur = QFont(lay['font_lbl'])
+      f_cur.setBold(bool(is_sel_c or is_hov_c))
+      painter.setFont(f_cur)
+      painter.setPen(QColor(175, 82, 0) if is_sel_c else (QColor(15, 75, 145) if is_hov_c else QColor(32, 36, 44)))
+      if lay['tilt_top']:
+        painter.save()
+        painter.translate(cx + 0.5 * cell, y0 - 4.0)
+        painter.rotate(-42.0)
+        max_top_w = lay['top_lbl_h'] * 1.35
+        elided_c = QFontMetricsF(f_cur).elidedText(labels[c], Qt.ElideRight, max_top_w)
+        painter.drawText(QRectF(0.0, -0.5 * max(cell, 14.0), max_top_w, max(cell, 14.0)),
+                         Qt.AlignLeft | Qt.AlignVCenter, elided_c)
+        painter.restore()
+      else:
+        trect = QRectF(cx, y0 - lay['top_lbl_h'] - 2.0, cell, lay['top_lbl_h'])
+        elided_c = QFontMetricsF(f_cur).elidedText(labels[c], Qt.ElideRight, max(cell, 16.0))
+        painter.drawText(trect, Qt.AlignHCenter | Qt.AlignBottom, elided_c)
+
+    if interactive_overlays and (self.hovered is not None):
+      hk, hr, hc = self.hovered
+      painter.setBrush(Qt.NoBrush)
+      painter.setPen(QPen(QColor(30, 115, 200, 190), 1.8))
+      if (hk == 'cell') and (0 <= hr < n) and (0 <= hc < n):
+        painter.drawRect(QRectF(x0 + hc * cell + 0.8, y0 + hr * cell + 0.8, cell - 1.6, cell - 1.6))
+      elif (hk == 'hole_row') and (0 <= hr < n):
+        painter.drawRect(QRectF(x0 + 0.8, y0 + hr * cell + 0.8, side - 1.6, cell - 1.6))
+      elif (hk == 'particle_col') and (0 <= hc < n):
+        painter.drawRect(QRectF(x0 + hc * cell + 0.8, y0 + 0.8, cell - 1.6, side - 1.6))
+
+    if interactive_overlays and (self.selected is not None):
+      sk, sr, sc = self.selected
+      painter.setBrush(Qt.NoBrush)
+      sel_pen = QPen(QColor(235, 145, 0), 2.5)
+      painter.setPen(sel_pen)
+      if (sk == 'cell') and (0 <= sr < n) and (0 <= sc < n):
+        painter.drawRect(QRectF(x0 + sc * cell + 1.0, y0 + sr * cell + 1.0, cell - 2.0, cell - 2.0))
+      elif (sk == 'hole_row') and (0 <= sr < n):
+        painter.drawRect(QRectF(x0 + 1.0, y0 + sr * cell + 1.0, side - 2.0, cell - 2.0))
+      elif (sk == 'particle_col') and (0 <= sc < n):
+        painter.drawRect(QRectF(x0 + sc * cell + 1.0, y0 + 1.0, cell - 2.0, side - 2.0))
+
+  def _draw_into_painter(self, painter, width, height, title_text=None, subtitle_text=None,
+                         interactive_overlays=True, skip_labels_and_overlays=False):
     painter.setRenderHint(QPainter.Antialiasing, True)
     painter.setRenderHint(QPainter.TextAntialiasing, True)
     painter.fillRect(QRectF(0.0, 0.0, float(width), float(height)), QColor(250, 250, 252))
@@ -300,42 +367,6 @@ class OmegaCanvas(QWidget):
     painter.setBrush(Qt.NoBrush)
     painter.drawRect(QRectF(x0, y0, side, side))
 
-    # 2. Row & column labels
-    step_lbl = 1 if (cell >= 11.0) else max(1, int(math.ceil(11.0 / max(cell, 1.0))))
-    for r in range(0, n, step_lbl):
-      ry = y0 + r * cell
-      is_sel_r = interactive_overlays and (self.selected is not None) and (self.selected[0] in ('hole_row', 'cell')) and (self.selected[1] == r)
-      is_hov_r = interactive_overlays and (self.hovered is not None) and (self.hovered[1] == r)
-      f_cur = QFont(lay['font_lbl'])
-      f_cur.setBold(bool(is_sel_r or is_hov_r))
-      painter.setFont(f_cur)
-      painter.setPen(QColor(175, 82, 0) if is_sel_r else (QColor(15, 75, 145) if is_hov_r else QColor(32, 36, 44)))
-      lrect = QRectF(x0 - lay['left_lbl_w'] - 4.0, ry, lay['left_lbl_w'], max(cell, 12.0))
-      elided_r = QFontMetricsF(f_cur).elidedText(labels[r], Qt.ElideRight, lay['left_lbl_w'])
-      painter.drawText(lrect, Qt.AlignRight | Qt.AlignVCenter, elided_r)
-
-    for c in range(0, n, step_lbl):
-      cx = x0 + c * cell
-      is_sel_c = interactive_overlays and (self.selected is not None) and (self.selected[0] in ('particle_col', 'cell')) and (self.selected[2] == c)
-      is_hov_c = interactive_overlays and (self.hovered is not None) and (self.hovered[2] == c)
-      f_cur = QFont(lay['font_lbl'])
-      f_cur.setBold(bool(is_sel_c or is_hov_c))
-      painter.setFont(f_cur)
-      painter.setPen(QColor(175, 82, 0) if is_sel_c else (QColor(15, 75, 145) if is_hov_c else QColor(32, 36, 44)))
-      if lay['tilt_top']:
-        painter.save()
-        painter.translate(cx + 0.5 * cell, y0 - 4.0)
-        painter.rotate(-42.0)
-        max_top_w = lay['top_lbl_h'] * 1.35
-        elided_c = QFontMetricsF(f_cur).elidedText(labels[c], Qt.ElideRight, max_top_w)
-        painter.drawText(QRectF(0.0, -0.5 * max(cell, 14.0), max_top_w, max(cell, 14.0)),
-                         Qt.AlignLeft | Qt.AlignVCenter, elided_c)
-        painter.restore()
-      else:
-        trect = QRectF(cx, y0 - lay['top_lbl_h'] - 2.0, cell, lay['top_lbl_h'])
-        elided_c = QFontMetricsF(f_cur).elidedText(labels[c], Qt.ElideRight, max(cell, 16.0))
-        painter.drawText(trect, Qt.AlignHCenter | Qt.AlignBottom, elided_c)
-
     # Axis titles
     f_ax = QFont(self.font())
     f_ax.setPointSize(max(7, int(round(9 * compact))))
@@ -382,31 +413,7 @@ class OmegaCanvas(QWidget):
     painter.setPen(QColor(28, 86, 136))
     painter.drawText(QRectF(bx0 - 2.0, py0, bw + 8.0, 15.0), Qt.AlignLeft | Qt.AlignVCenter, u'q_p')
 
-    # 4. Hover & selection highlights
-    if interactive_overlays and (self.hovered is not None):
-      hk, hr, hc = self.hovered
-      painter.setBrush(Qt.NoBrush)
-      painter.setPen(QPen(QColor(30, 115, 200, 190), 1.8))
-      if (hk == 'cell') and (0 <= hr < n) and (0 <= hc < n):
-        painter.drawRect(QRectF(x0 + hc * cell + 0.8, y0 + hr * cell + 0.8, cell - 1.6, cell - 1.6))
-      elif (hk == 'hole_row') and (0 <= hr < n):
-        painter.drawRect(QRectF(x0 + 0.8, y0 + hr * cell + 0.8, side - 1.6, cell - 1.6))
-      elif (hk == 'particle_col') and (0 <= hc < n):
-        painter.drawRect(QRectF(x0 + hc * cell + 0.8, y0 + 0.8, cell - 1.6, side - 1.6))
-
-    if interactive_overlays and (self.selected is not None):
-      sk, sr, sc = self.selected
-      painter.setBrush(Qt.NoBrush)
-      sel_pen = QPen(QColor(235, 145, 0), 2.5)
-      painter.setPen(sel_pen)
-      if (sk == 'cell') and (0 <= sr < n) and (0 <= sc < n):
-        painter.drawRect(QRectF(x0 + sc * cell + 1.0, y0 + sr * cell + 1.0, cell - 2.0, cell - 2.0))
-      elif (sk == 'hole_row') and (0 <= sr < n):
-        painter.drawRect(QRectF(x0 + 1.0, y0 + sr * cell + 1.0, side - 2.0, cell - 2.0))
-      elif (sk == 'particle_col') and (0 <= sc < n):
-        painter.drawRect(QRectF(x0 + sc * cell + 1.0, y0 + 1.0, cell - 2.0, side - 2.0))
-
-    # 5. Colorbar legend on far right
+    # 4. Colorbar legend on far right
     cb_x = lay['cbar_x']
     cb_w = lay['cbar_w']
     grad = QLinearGradient(QtCore.QPointF(cb_x, y0 + side), QtCore.QPointF(cb_x, y0))
@@ -441,11 +448,51 @@ class OmegaCanvas(QWidget):
       painter.setPen(QColor(40, 46, 58))
       painter.drawText(QRectF(cb_x + cb_w + 4.0, ty - 8.0, lay['cbar_lbl_w'] + 6.0, 16.0), Qt.AlignLeft | Qt.AlignVCenter, _fmt_minus(t_str))
 
+    if (not skip_labels_and_overlays):
+      self._draw_labels_and_overlays(painter, lay, labels, interactive_overlays=interactive_overlays)
+
     return lay
 
   def paintEvent(self, event):
+    w = self.width()
+    h = self.height()
     painter = QPainter(self)
-    self._layout_cache = self._draw_into_painter(painter, self.width(), self.height())
+    ct = self.ct_data
+    if (ct is None) or (not ct['labels']) or (w <= 0) or (h <= 0):
+      self._layout_cache = self._draw_into_painter(painter, w, h)
+      painter.end()
+      return
+
+    dpr = float(self.devicePixelRatioF()) if hasattr(self, 'devicePixelRatioF') else 1.0
+    if (dpr <= 0.0):
+      dpr = 1.0
+    font_key = self.font().toString() if hasattr(self.font(), 'toString') else str(self.font().pointSize())
+    cache_key = (
+      w, h, round(dpr, 4), id(ct),
+      bool(self.normalized), str(self.palette_name), bool(self.show_values), font_key,
+    )
+    cached = self._base_pixmap_cache
+    if (cached is None) or (cached[0] != cache_key):
+      pw = max(1, int(round(w * dpr)))
+      ph = max(1, int(round(h * dpr)))
+      pm = QPixmap(pw, ph)
+      if hasattr(pm, 'setDevicePixelRatio'):
+        pm.setDevicePixelRatio(dpr)
+      pm_painter = QPainter(pm)
+      lay = self._draw_into_painter(
+        pm_painter, w, h, interactive_overlays=False, skip_labels_and_overlays=True,
+      )
+      pm_painter.end()
+      cached = (cache_key, pm, lay)
+      self._base_pixmap_cache = cached
+
+    _, pm, lay = cached
+    painter.drawPixmap(0, 0, pm)
+    if (lay is not None):
+      painter.setRenderHint(QPainter.Antialiasing, True)
+      painter.setRenderHint(QPainter.TextAntialiasing, True)
+      self._draw_labels_and_overlays(painter, lay, ct['labels'], interactive_overlays=True)
+    self._layout_cache = lay
     painter.end()
 
   def render_to_qimage(self, width=900, height=780, title_text=None, subtitle_text=None):

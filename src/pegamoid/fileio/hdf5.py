@@ -51,7 +51,11 @@ class Hdf5StateProvider(BaseStateProvider):
                sfs_edipmom=None, sos_edipmom=None):
     self.filepath = filepath
     self.N_bas = [int(n) for n in N_bas]
+    self._tot_bas = int(sum(self.N_bas))
+    self._nbas_offsets = [int(sum(self.N_bas[:s])) for s in range(len(self.N_bas))]
+    self._sym_unpack_plans = {}
     self._ao_overlap_blocks = None
+    self._wfa_cache = {}
     self._so_info = so_info
     self._ds_cache = dict(preloaded_ds) if preloaded_ds else {}
     self._so_tdm_cache = self._ds_cache.get('SFS_TRANSITION_DENSITIES')
@@ -65,17 +69,23 @@ class Hdf5StateProvider(BaseStateProvider):
     return h5py.File(self.filepath, 'r')
 
   def _unpack_sfs_tdm(self, raw_1d, sym):
-    tot = int(sum(self.N_bas))
-    out = np.zeros((tot, tot), dtype=np.result_type(raw_1d.dtype, np.float64))
-    k = 0
-    for s1, n1 in enumerate(self.N_bas):
-      j1 = int(sum(self.N_bas[:s1]))
-      s2 = int(np.flatnonzero(symmult[s1, :] == sym)[0])
-      n2 = self.N_bas[s2]
-      j2 = int(sum(self.N_bas[:s2]))
-      if (n1 > 0) and (n2 > 0):
-        out[j2:j2 + n2, j1:j1 + n1] = np.reshape(raw_1d[k:k + n1 * n2], (n2, n1))
-      k += n1 * n2
+    plan = self._sym_unpack_plans.get(sym)
+    if (plan is None):
+      plan = []
+      k = 0
+      for s1, n1 in enumerate(self.N_bas):
+        j1 = self._nbas_offsets[s1]
+        s2 = int(np.flatnonzero(symmult[s1, :] == sym)[0])
+        n2 = self.N_bas[s2]
+        j2 = self._nbas_offsets[s2]
+        sz = n1 * n2
+        if (sz > 0):
+          plan.append((j2, j2 + n2, j1, j1 + n1, k, k + sz, n2, n1))
+        k += sz
+      self._sym_unpack_plans[sym] = plan
+    out = np.zeros((self._tot_bas, self._tot_bas), dtype=np.result_type(raw_1d.dtype, np.float64))
+    for j2a, j2b, j1a, j1b, ka, kb, n2, n1 in plan:
+      out[j2a:j2b, j1a:j1b] = np.reshape(raw_1d[ka:kb], (n2, n1))
     return out
 
   def _get_so_info(self, f):
@@ -106,13 +116,18 @@ class Hdf5StateProvider(BaseStateProvider):
   # with T_kl the stored (k <= l) spin-free transition densities
   def _so_sfs_weights(self, info, base_density, root):
     mult = info['mult']
-    u_slices = info['u_slices']
     nss = info['nss']
     n_sfs = len(mult)
+    mgroups = info.get('_mult_groups')
+    if (mgroups is None):
+      u_slices = info['u_slices']
+      mgroups = []
+      for m_val in np.unique(mult):
+        idx = np.flatnonzero(mult == m_val)
+        mgroups.append((np.ix_(idx, idx), np.stack([u_slices[k] for k in idx])))
+      info['_mult_groups'] = mgroups
     W = np.zeros((n_sfs, n_sfs), dtype=np.complex128)
-    for m_val in np.unique(mult):
-      idx = np.flatnonzero(mult == m_val)
-      U = np.stack([u_slices[k] for k in idx])
+    for ix_pair, U in mgroups:
       if (base_density == 'State'):
         if (int(root) == 0):
           Wm = np.einsum('kim,lim->kl', np.conj(U), U) / float(max(1, nss))
@@ -127,7 +142,7 @@ class Hdf5StateProvider(BaseStateProvider):
         a1 = U[:, int(root[0]) - 1, :]
         a2 = U[:, int(root[1]) - 1, :]
         Wm = np.dot(np.conj(a1), a2.T)
-      W[np.ix_(idx, idx)] = Wm
+      W[ix_pair] = Wm
     return W
 
   def _get_so_tdm_rows(self, tdm_ds, ks, ls):
@@ -258,11 +273,16 @@ class Hdf5StateProvider(BaseStateProvider):
 
   def get_wfa_orbitals(self, root, wfa_orbs, _ctx=None):
     label = wfa_orbs[root]
+    cached = self._wfa_cache.get(label)
+    if (cached is not None):
+      return (label, cached[0].copy(), cached[1].copy())
     with self._open(_ctx) as f:
-      occ = f['WFA/DESYM_{0}_OCCUPATIONS'.format(label)][:]
+      occ = np.asarray(f['WFA/DESYM_{0}_OCCUPATIONS'.format(label)][:])
       norb = len(occ)
-      vec = np.reshape(f['WFA/DESYM_{0}_VECTORS'.format(label)], (norb, -1))
-    return (label, occ, vec)
+      vec = np.asarray(np.reshape(f['WFA/DESYM_{0}_VECTORS'.format(label)], (norb, -1)))
+    if (len(self._wfa_cache) < 16):
+      self._wfa_cache[label] = (occ, vec)
+    return (label, occ.copy(), vec.copy())
 
   def get_file_dipole(self, density, root, roots=(), _ctx=None):
     base, is_so = parse_density_label(density)

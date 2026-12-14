@@ -5,6 +5,7 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+from collections import OrderedDict
 import importlib.util
 import json
 import math
@@ -752,24 +753,44 @@ def update_scalar_bar_labels(bar_lut, vmin, vmax, n_labels=5):
   return labels
 
 
+_VTK_GLYPH_SUPPORT_CACHE = {}
+_VTK_STRING_RGBA_CACHE = OrderedDict()
+_VTK_STRING_RGBA_CACHE_MAX = 512
+
+
 def _vtk_prop_supports_glyph(tprop, ch):
   try:
+    ck = (
+      int(tprop.GetFontFamily()),
+      str(tprop.GetFontFile() or ''),
+      bool(tprop.GetBold()),
+      bool(tprop.GetItalic()),
+      ch,
+    )
+    cached = _VTK_GLYPH_SUPPORT_CACHE.get(ck)
+    if (cached is not None):
+      return cached
     tr = vtk.vtkTextRenderer.GetInstance()
     if (tr is None):
       return True
     b_ref = [0, 0, 0, 0]
     b_chk = [0, 0, 0, 0]
     if (not tr.GetBoundingBox(tprop, u'AA', b_ref, 72)):
-      return True
-    if (not tr.GetBoundingBox(tprop, u'A' + ch + u'A', b_chk, 72)):
-      return False
-    return (b_chk[1] - b_chk[0]) > (b_ref[1] - b_ref[0])
+      res = True
+    elif (not tr.GetBoundingBox(tprop, u'A' + ch + u'A', b_chk, 72)):
+      res = False
+    else:
+      res = (b_chk[1] - b_chk[0]) > (b_ref[1] - b_ref[0])
+    _VTK_GLYPH_SUPPORT_CACHE[ck] = res
+    return res
   except Exception:
     return True
 
 
 def sanitize_vtk_text_for_prop(tprop, text):
   s = u'{0}'.format(text if (text is not None) else u'')
+  if s.isascii():
+    return s
   for ch, repl in _UNICODE_FALLBACKS.items():
     if (ch in s) and (not _vtk_prop_supports_glyph(tprop, ch)):
       s = s.replace(ch, repl)
@@ -1360,18 +1381,23 @@ def interpolate_volume(values_3d, grid, pts, pbc=(False, False, False)):
   return out
 
 
+def _rgba_from_black_white_u8(w_rgb, b_rgb):
+  w_f = w_rgb.astype(np.float64)
+  b_f = b_rgb.astype(np.float64)
+  alpha = 255.0 - (w_f[..., :3].max(axis=-1) - b_f[..., :3].max(axis=-1))
+  mask = alpha > 0.0
+  out = np.empty(b_rgb.shape[:-1] + (4,), dtype=np.uint8)
+  scale = 255.0 / np.where(mask, alpha, 255.0)[..., np.newaxis]
+  out[..., :3] = (b_f[..., :3] * scale).astype(np.uint8)
+  out[..., 3] = alpha.astype(np.uint8)
+  return out
+
+
 # Combine renders on white and black backgrounds into an RGBA image with transparency
 def transparent_image(white_background, black_background):
-  wdata = numpy_support.vtk_to_numpy(white_background.GetPointData().GetScalars()).astype(float)
-  bdata = numpy_support.vtk_to_numpy(black_background.GetPointData().GetScalars()).astype(float)
-  if (bdata.shape[1] == 3):
-    output = np.hstack((bdata, np.ones((bdata.shape[0], 1))))
-  else:
-    output = np.array(bdata, copy=True)
-  alpha = 255 - (wdata[:,0:3].max(1) - bdata[:,0:3].max(1))
-  mask = alpha > 0
-  output[:,0:3] *= 255/np.where(mask[:,np.newaxis], alpha[:,np.newaxis], 255)
-  output[:,3] = alpha
+  w_u8 = numpy_support.vtk_to_numpy(white_background.GetPointData().GetScalars())
+  b_u8 = numpy_support.vtk_to_numpy(black_background.GetPointData().GetScalars())
+  output = _rgba_from_black_white_u8(w_u8[:, :3], b_u8[:, :3])
   oi = vtk.vtkImageData()
   oi.CopyStructure(black_background)
   oi.GetPointData().SetScalars(numpy_support.numpy_to_vtk(output, 1, vtk.VTK_UNSIGNED_CHAR))
@@ -1615,15 +1641,17 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
   rw.AddRenderer(ren)
   ren.ResetCameraClippingRange()
 
+  w2i = vtk.vtkWindowToImageFilter()
+  w2i.SetInput(rw)
+  w2i.SetInputBufferTypeToRGB()
+  w2i.ReadFrontBufferOff()
+
   def _grab():
     rw.Render()
-    w = vtk.vtkWindowToImageFilter()
-    w.SetInput(rw)
-    w.SetInputBufferTypeToRGB()
-    w.ReadFrontBufferOff()
-    w.Update()
+    w2i.Modified()
+    w2i.Update()
     out = vtk.vtkImageData()
-    out.DeepCopy(w.GetOutput())
+    out.DeepCopy(w2i.GetOutput())
     return out
 
   if transparent:
@@ -1638,7 +1666,7 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
     image = _grab()
   writer = vtk.vtkPNGWriter()
   writer.SetFileName(str(filename))
-  writer.SetCompressionLevel(9)
+  writer.SetCompressionLevel(5)
   writer.SetInputData(image)
   writer.Write()
   rw.Finalize()
@@ -1648,6 +1676,13 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
 def _rasterize_vtk_string_rgba(text, font_file, font_size, rgb_u8=(0, 0, 0), bold=False):
   if (not text):
     return np.zeros((0, 0, 4), dtype=np.uint8)
+  fsz = max(5, int(font_size))
+  rgb_key = (int(rgb_u8[0]), int(rgb_u8[1]), int(rgb_u8[2]))
+  ck = (str(text), str(font_file or ''), fsz, rgb_key, bool(bold))
+  cached = _VTK_STRING_RGBA_CACHE.get(ck)
+  if (cached is not None):
+    _VTK_STRING_RGBA_CACHE.move_to_end(ck)
+    return cached
   tr = vtk.vtkTextRenderer.GetInstance()
   if (tr is None):
     return np.zeros((0, 0, 4), dtype=np.uint8)
@@ -1655,8 +1690,8 @@ def _rasterize_vtk_string_rgba(text, font_file, font_size, rgb_u8=(0, 0, 0), bol
   if font_file:
     tp.SetFontFamily(vtk.VTK_FONT_FILE)
     tp.SetFontFile(font_file)
-  tp.SetFontSize(max(5, int(font_size)))
-  tp.SetColor(rgb_u8[0] / 255.0, rgb_u8[1] / 255.0, rgb_u8[2] / 255.0)
+  tp.SetFontSize(fsz)
+  tp.SetColor(rgb_key[0] / 255.0, rgb_key[1] / 255.0, rgb_key[2] / 255.0)
   tp.ItalicOff()
   if bold:
     tp.BoldOn()
@@ -1666,10 +1701,16 @@ def _rasterize_vtk_string_rgba(text, font_file, font_size, rgb_u8=(0, 0, 0), bol
   dims = [0, 0]
   txt = sanitize_vtk_text_for_prop(tp, text)
   if (not tr.RenderString(tp, txt, out_img, dims, 72)) or (dims[0] <= 0) or (dims[1] <= 0):
-    return np.zeros((0, 0, 4), dtype=np.uint8)
-  iw, ih, _ = out_img.GetDimensions()
-  buf = numpy_support.vtk_to_numpy(out_img.GetPointData().GetScalars()).reshape(ih, iw, 4)
-  return buf[:dims[1], :dims[0], :].copy()
+    res = np.zeros((0, 0, 4), dtype=np.uint8)
+  else:
+    iw, ih, _ = out_img.GetDimensions()
+    buf = numpy_support.vtk_to_numpy(out_img.GetPointData().GetScalars()).reshape(ih, iw, 4)
+    res = buf[:dims[1], :dims[0], :].copy()
+  res.flags.writeable = False
+  _VTK_STRING_RGBA_CACHE[ck] = res
+  if (len(_VTK_STRING_RGBA_CACHE) > _VTK_STRING_RGBA_CACHE_MAX):
+    _VTK_STRING_RGBA_CACHE.popitem(last=False)
+  return res
 
 
 def _alpha_blit_rgba(dst, src, x0, y0_bottom, max_w=None):
@@ -1893,16 +1934,17 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
   rw.SetSize(s, s)
   rw.AddRenderer(ren)
 
-  def _grab_img():
+  w2i = vtk.vtkWindowToImageFilter()
+  w2i.SetInput(rw)
+  w2i.SetInputBufferTypeToRGB()
+  w2i.ReadFrontBufferOff()
+
+  def _grab_rgb_u8(copy=True):
     rw.Render()
-    w = vtk.vtkWindowToImageFilter()
-    w.SetInput(rw)
-    w.SetInputBufferTypeToRGB()
-    w.ReadFrontBufferOff()
-    w.Update()
-    out = vtk.vtkImageData()
-    out.DeepCopy(w.GetOutput())
-    return out
+    w2i.Modified()
+    w2i.Update()
+    arr = numpy_support.vtk_to_numpy(w2i.GetOutput().GetPointData().GetScalars()).reshape(s, s, 3)
+    return arr.copy() if copy else arr
 
   def _render_subtile(arr_vals, t_signed, t_iso, bg_f):
     vol_arr = np.asarray(arr_vals)
@@ -1974,14 +2016,12 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
     ren.ResetCameraClippingRange(*scene_bounds)
     if transparent:
       ren.SetBackground(0, 0, 0)
-      black = _grab_img()
+      b_rgb = _grab_rgb_u8(copy=True)
       ren.SetBackground(1, 1, 1)
-      white = _grab_img()
-      rgba_img = transparent_image(white, black)
-      return numpy_support.vtk_to_numpy(rgba_img.GetPointData().GetScalars()).reshape(s, s, 4).copy()
+      w_rgb = _grab_rgb_u8(copy=False)
+      return _rgba_from_black_white_u8(w_rgb, b_rgb)
     ren.SetBackground(*bg_f)
-    rgb_img = _grab_img()
-    rgb = numpy_support.vtk_to_numpy(rgb_img.GetPointData().GetScalars()).reshape(s, s, 3)
+    rgb = _grab_rgb_u8(copy=False)
     out = np.empty((s, s, 4), dtype=np.uint8)
     out[:, :, :3] = rgb
     out[:, :, 3] = 255
@@ -2052,7 +2092,7 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
   out_vtk.GetPointData().SetScalars(sc)
   writer = vtk.vtkPNGWriter()
   writer.SetFileName(str(filename))
-  writer.SetCompressionLevel(9)
+  writer.SetCompressionLevel(5)
   writer.SetInputData(out_vtk)
   writer.Write()
   return filename
@@ -2191,30 +2231,66 @@ def render_omega_scene(ct_data, filename, normalized=True, palette='Blue', show_
   txt_cache = {}
   grid_rgba = np.array([210, 214, 222, 255], dtype=np.uint8)
 
+  row_of_y = np.full(img_h, -1, dtype=np.int32)
+  row_border_y = np.zeros(img_h, dtype=np.bool_)
   for r in range(n):
     ry = y0 + r * cell
-    for c in range(n):
-      cx = x0 + c * cell
+    iy0 = max(0, int(round(ry)))
+    iy1 = min(img_h, int(round(ry + cell)))
+    if (iy1 > iy0):
+      by0 = img_h - iy1
+      by1 = img_h - iy0
+      row_of_y[by0:by1] = r
+      row_border_y[by0] = True
+      row_border_y[by1 - 1] = True
+
+  col_of_x = np.full(img_w, -1, dtype=np.int32)
+  col_border_x = np.zeros(img_w, dtype=np.bool_)
+  for c in range(n):
+    cx = x0 + c * cell
+    ix0 = max(0, int(round(cx)))
+    ix1 = min(img_w, int(round(cx + cell)))
+    if (ix1 > ix0):
+      col_of_x[ix0:ix1] = c
+      col_border_x[ix0] = True
+      col_border_x[ix1 - 1] = True
+
+  ys_valid = np.flatnonzero(row_of_y >= 0)
+  xs_valid = np.flatnonzero(col_of_x >= 0)
+  if (ys_valid.size > 0) and (xs_valid.size > 0):
+    yb0, yb1 = int(ys_valid[0]), int(ys_valid[-1]) + 1
+    xb0, xb1 = int(xs_valid[0]), int(xs_valid[-1]) + 1
+    rgba_cells = np.empty((n, n, 4), dtype=np.uint8)
+    rgba_cells[:, :, :3] = np.clip(np.rint(rgb_cells * 255.0), 0, 255).astype(np.uint8)
+    rgba_cells[:, :, 3] = 255
+    sub_cells = rgba_cells[row_of_y[yb0:yb1, np.newaxis], col_of_x[np.newaxis, xb0:xb1]]
+    bmask = row_border_y[yb0:yb1, np.newaxis] | col_border_x[np.newaxis, xb0:xb1]
+    sub_cells[bmask] = grid_rgba
+    canvas[yb0:yb1, xb0:xb1] = sub_cells
+
+  if show_nums:
+    thr_txt = 0.1 if normalized else 0.001
+    rs_nz, cs_nz = np.nonzero(disp_mat >= thr_txt)
+    for idx_nz in range(rs_nz.size):
+      r = int(rs_nz[idx_nz])
+      c = int(cs_nz[idx_nz])
+      val = float(disp_mat[r, c])
+      if normalized:
+        v_str = '{0:.0f}'.format(val) if (((val >= 9.95) and (cell < 54.0 * scale)) or (cell < 34.0 * scale)) else '{0:.1f}'.format(val)
+      else:
+        v_str = '{0:.2f}'.format(val) if (cell < 44.0 * scale) else '{0:.3f}'.format(val)
       rc, gc, bc = rgb_cells[r, c]
-      c_rgba = np.array([int(round(rc * 255.0)), int(round(gc * 255.0)), int(round(bc * 255.0)), 255], dtype=np.uint8)
-      _fill_top(cx, ry, cell, cell, c_rgba)
-      _stroke_top(cx, ry, cell, cell, grid_rgba, lw=1)
-      if show_nums:
-        val = float(disp_mat[r, c])
-        thr_txt = 0.1 if normalized else 0.001
-        if (val >= thr_txt):
-          if normalized:
-            v_str = '{0:.0f}'.format(val) if (((val >= 9.95) and (cell < 54.0 * scale)) or (cell < 34.0 * scale)) else '{0:.1f}'.format(val)
-          else:
-            v_str = '{0:.2f}'.format(val) if (cell < 44.0 * scale) else '{0:.3f}'.format(val)
-          lum = 0.299 * rc + 0.587 * gc + 0.114 * bc
-          fg = (248, 249, 252) if (lum < 0.52) else (22, 25, 32)
-          ck = (v_str, fg)
-          if (ck not in txt_cache):
-            txt_cache[ck] = _rasterize_vtk_string_rgba(v_str, font_reg, val_fsz, rgb_u8=fg, bold=False)
-          vb = txt_cache[ck]
-          if vb.size:
-            _blit_top(vb, cx + 0.5 * (cell - vb.shape[1]), ry + 0.5 * (cell - vb.shape[0]))
+      lum = 0.299 * rc + 0.587 * gc + 0.114 * bc
+      fg = (248, 249, 252) if (lum < 0.52) else (22, 25, 32)
+      ck = (v_str, fg)
+      vb = txt_cache.get(ck)
+      if (vb is None):
+        vb = _rasterize_vtk_string_rgba(v_str, font_reg, val_fsz, rgb_u8=fg, bold=False)
+        txt_cache[ck] = vb
+      if vb.size:
+        cx = x0 + c * cell
+        ry = y0 + r * cell
+        _blit_top(vb, cx + 0.5 * (cell - vb.shape[1]), ry + 0.5 * (cell - vb.shape[0]))
 
   _stroke_top(x0, y0, side, side, np.array([70, 76, 88, 255], dtype=np.uint8), lw=max(1, int(round(1.4 * scale))))
 
@@ -2314,7 +2390,7 @@ def render_omega_scene(ct_data, filename, normalized=True, palette='Blue', show_
   out_vtk.GetPointData().SetScalars(sc)
   writer = vtk.vtkPNGWriter()
   writer.SetFileName(str(filename))
-  writer.SetCompressionLevel(9)
+  writer.SetCompressionLevel(5)
   writer.SetInputData(out_vtk)
   writer.Write()
   return filename
