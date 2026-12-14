@@ -124,7 +124,7 @@
          <number>6</number>
         </property>
         <item>
-         <layout class="QHBoxLayout" name="densityAccRowLayout" stretch="0,0,0,0,0,1,0">
+         <layout class="QHBoxLayout" name="densityAccRowLayout" stretch="0,0,0,0,1,0,0">
           <property name="spacing">
            <number>8</number>
           </property>
@@ -137,6 +137,12 @@
           </item>
           <item>
            <widget class="QComboBox" name="densityCombo">
+            <property name="minimumSize">
+             <size>
+              <width>110</width>
+              <height>0</height>
+             </size>
+            </property>
             <property name="toolTip">
              <string>Select state-specific electron density for analysis</string>
             </property>
@@ -144,7 +150,7 @@
              <string>Select which state-specific electron density is analyzed and displayed (average, spin, difference, and transition densities are excluded).</string>
             </property>
             <property name="sizeAdjustPolicy">
-             <enum>QComboBox::AdjustToContents</enum>
+             <enum>QComboBox::AdjustToContentsOnFirstShow</enum>
             </property>
            </widget>
           </item>
@@ -157,6 +163,12 @@
           </item>
           <item>
            <widget class="QComboBox" name="accuracyCombo">
+            <property name="minimumSize">
+             <size>
+              <width>95</width>
+              <height>0</height>
+             </size>
+            </property>
             <property name="toolTip">
              <string>Select numerical accuracy vs. speed preset for CP seeding, Newton–Raphson tolerances, RK4 path steps, and IAS resolution</string>
             </property>
@@ -167,7 +179,7 @@
              <number>1</number>
             </property>
             <property name="sizeAdjustPolicy">
-             <enum>QComboBox::AdjustToContents</enum>
+             <enum>QComboBox::AdjustToContentsOnFirstShow</enum>
             </property>
             <item>
              <property name="text">
@@ -217,6 +229,25 @@
             </property>
             <property name="text">
              <string>Set in main view</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QToolButton" name="collapseButton">
+            <property name="toolTip">
+             <string>Collapse/expand options</string>
+            </property>
+            <property name="text">
+             <string>Collapse</string>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+_</string>
+            </property>
+            <property name="checkable">
+             <bool>true</bool>
+            </property>
+            <property name="autoRaise">
+             <bool>true</bool>
             </property>
            </widget>
           </item>
@@ -451,6 +482,12 @@
           </property>
           <item>
            <widget class="QComboBox" name="secondaryFieldCombo">
+            <property name="minimumSize">
+             <size>
+              <width>110</width>
+              <height>0</height>
+             </size>
+            </property>
             <property name="toolTip">
              <string>Select secondary real-space scalar field to display (Alt+PgUp / Alt+PgDown)</string>
             </property>
@@ -458,7 +495,7 @@
              <string>Select which real-space scalar field is displayed by this row's isosurface controls: Laplacian of the electron density (∇²ρ), 1-RDM Electron Localization Function (1-RDM ELF), Localized-Orbital Locator (LOL), Non-Covalent Interactions / Reduced Density Gradient (NCI / RDG), or Interaction Region Indicator (IRI).&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string>
             </property>
             <property name="sizeAdjustPolicy">
-             <enum>QComboBox::AdjustToContents</enum>
+             <enum>QComboBox::AdjustToContentsOnFirstShow</enum>
             </property>
             <item>
              <property name="text">
@@ -505,6 +542,12 @@
           </item>
           <item>
            <widget class="QComboBox" name="laplacianSignCombo">
+            <property name="minimumSize">
+             <size>
+              <width>70</width>
+              <height>0</height>
+             </size>
+            </property>
             <property name="toolTip">
              <string>Set which sign(s) of the Laplacian isosurface are displayed</string>
             </property>
@@ -512,7 +555,7 @@
              <string>Select whether positive (+), negative (−, valence-shell charge concentration), or both (+ &amp;amp; −) parts of the Laplacian isosurface are displayed (enabled for Laplacian only; 1-RDM ELF and LOL are non-negative).&lt;br&gt;Keys: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
             </property>
             <property name="sizeAdjustPolicy">
-             <enum>QComboBox::AdjustToContents</enum>
+             <enum>QComboBox::AdjustToContentsOnFirstShow</enum>
             </property>
            </widget>
           </item>
@@ -615,7 +658,36 @@
          </layout>
         </item>
         <item>
-         <widget class="QWidget" name="nciOptionsWidget" native="true">
+         <widget class="QStackedWidget" name="nciStack">
+          <property name="sizePolicy">
+           <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+            <horstretch>0</horstretch>
+            <verstretch>0</verstretch>
+           </sizepolicy>
+          </property>
+          <property name="currentIndex">
+           <number>0</number>
+          </property>
+          <widget class="QWidget" name="emptyNciPage"/>
+          <widget class="QWidget" name="nciPage">
+           <layout class="QVBoxLayout" name="nciPageLayout">
+            <property name="spacing">
+             <number>0</number>
+            </property>
+            <property name="leftMargin">
+             <number>0</number>
+            </property>
+            <property name="topMargin">
+             <number>0</number>
+            </property>
+            <property name="rightMargin">
+             <number>0</number>
+            </property>
+            <property name="bottomMargin">
+             <number>0</number>
+            </property>
+            <item>
+             <widget class="QWidget" name="nciOptionsWidget" native="true">
           <layout class="QHBoxLayout" name="nciOptionsLayout">
            <property name="spacing">
             <number>8</number>
@@ -771,6 +843,10 @@
             </widget>
            </item>
           </layout>
+             </widget>
+            </item>
+           </layout>
+          </widget>
          </widget>
         </item>
         <item>

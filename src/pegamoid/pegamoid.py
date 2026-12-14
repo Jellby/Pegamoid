@@ -389,7 +389,6 @@ class MainWindow(QMainWindow):
     self.lowdinBox.setChecked(False)
     self.listDock.lowdinBox.setChecked(False)
     self.filterGroup.setEnabled(False)
-    self.filterGroup.hide()
     self._refresh_color_source_combo(select_mode='none')
     self._set_active_esp_range(-0.05, 0.05, update_boxes=True, rebuild_lut=False)
     self.surfaceBox.setChecked(True)
@@ -426,10 +425,6 @@ class MainWindow(QMainWindow):
     self.setWindowIcon(self.icon)
     self.setWindowFlags(self.windowFlags() | Qt.WindowContextHelpButtonHint)
 
-    self.boxicon = QPixmap(os.path.join(os.path.dirname(__file__), 'images', 'box.png'))
-    self.boxicon = QIcon(self.boxicon)
-    self.transformButton.setIcon(self.boxicon)
-
     self._sign_combo_is_complex = None
     self._set_sign_combo_mode(False)
     self.moleculeButton.setCurrentIndex(0)
@@ -446,17 +441,8 @@ class MainWindow(QMainWindow):
     except Exception:
       pass
     self._refresh_color_source_combo(select_mode='none')
-    row_h = max(
-      self.typeContainer.sizeHint().height(),
-      self.espMapGroup.sizeHint().height(),
-      self.condGroup.sizeHint().height(),
-    )
-    self.typeContainer.setMinimumHeight(row_h)
-    self.espMapGroup.setMinimumHeight(row_h)
-    self.condGroup.setMinimumHeight(row_h)
-    self.espMapGroup.hide()
-    self.condGroup.hide()
-    self.cellsGroup.hide()
+    self.modeStack.setCurrentWidget(self.emptyModePage)
+    self.gridStack.setCurrentWidget(self.boxGridPage)
 
     if os.environ.get('PEGAMOID_DISABLE_OPACITY', None):
       self.opacitySlider.setToolTip('Set opacity of the isosurfaces (disabled)')
@@ -473,6 +459,8 @@ class MainWindow(QMainWindow):
     self.optionsDock.setTitleBarWidget(self.optionsTitleBar)
     self.optionsDock.setWidget(self.optionsBody)
     self.optionsDock.collapse_list = [self.optionsBody]
+    fm_root = self.rootLabel.fontMetrics()
+    self.rootLabel.setMinimumWidth(max(fm_root.boundingRect(t).width() for t in ('Root:', 'Basis:', 'State:')) + 4)
 
     self.listDock = ListDock(self)
     self.listDock.setObjectName('List')
@@ -794,9 +782,7 @@ class MainWindow(QMainWindow):
       return
     if self.isPeriodicGrid:
       pbc = self.orbitals.pbc
-      self.boxSizeGroup.hide()
-      self.transformButton.hide()
-      self.gridPointsGroup.hide()
+      self.gridStack.setCurrentWidget(self.cellsPage)
       if hasattr(self, 'transformDock') and self.transformDock.isVisible():
         self.transformDock.hide()
       self.cellsABox.blockSignals(True)
@@ -838,12 +824,8 @@ class MainWindow(QMainWindow):
         lbl_w.setEnabled(en)
       self.cellsResetButton.setEnabled((self._cell_counts != (1, 1, 1)) or (steps != (0, 0, 0)))
       self.cellsGroup.setEnabled(True)
-      self.cellsGroup.show()
     else:
-      self.cellsGroup.hide()
-      self.boxSizeGroup.show()
-      self.transformButton.show()
-      self.gridPointsGroup.show()
+      self.gridStack.setCurrentWidget(self.boxGridPage)
 
   def _on_cells_spin_changed(self, _val=None):
     if (not self.isPeriodicGrid):
@@ -1507,8 +1489,6 @@ class MainWindow(QMainWindow):
         self.signButton.addItem(u'+ & −', ('real', True, True))
         idx = min(max(0, int(self._saved_real_sign_idx)), self.signButton.count() - 1)
       self.signButton.setCurrentIndex(idx)
-      self.signButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
-      self.signButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     finally:
       self.signButton.blockSignals(False)
 
@@ -1683,9 +1663,7 @@ class MainWindow(QMainWindow):
 
   def _update_esp_ui_visibility(self):
     if self.is_conditional_density_mode():
-      self.typeContainer.hide()
-      self.espMapGroup.hide()
-      self.condGroup.show()
+      self.modeStack.setCurrentWidget(self.condPage)
       self.condGroup.setEnabled(self.orbitals is not None)
       is_cp = (self._orbital_item_text(self.orbital) == 'Particle density')
       partner = 'hole' if is_cp else 'particle'
@@ -1694,9 +1672,7 @@ class MainWindow(QMainWindow):
       )
       self._sync_cond_atoms_box()
     elif self.is_esp_colorable_density():
-      self.typeContainer.hide()
-      self.condGroup.hide()
-      self.espMapGroup.show()
+      self.modeStack.setCurrentWidget(self.espPage)
       en_sub = (self._color_source_mode() in ('esp', 'ext'))
       self.espPaletteButton.setEnabled(en_sub)
       self.espInvertBox.setEnabled(en_sub)
@@ -1706,10 +1682,10 @@ class MainWindow(QMainWindow):
       self.espMaxBox.setEnabled(en_sub and (not auto_on))
       self.espAutoBox.setEnabled(en_sub)
       self.espBarBox.setEnabled(en_sub)
+    elif (not self.isGrid) and (not self.is_ao_view()) and (self.orbital is not None) and (self.orbital > 0):
+      self.modeStack.setCurrentWidget(self.typePage)
     else:
-      self.espMapGroup.hide()
-      self.condGroup.hide()
-      self.typeContainer.show()
+      self.modeStack.setCurrentWidget(self.emptyModePage)
     self._update_cond_highlight()
 
   def _update_esp_bar_visibility(self):
@@ -2262,8 +2238,10 @@ class MainWindow(QMainWindow):
         self.sortedBox.blockSignals(False)
       self.sortedBox.setEnabled(False)
       self.type_setEnabled(False)
+      self.filterGroup.setEnabled(False)
     else:
       self.sortedBox.setEnabled(True)
+      self.filterGroup.setEnabled(has_orb and isinstance(self.orbitals, Orbitals))
       if (self._saved_sorted_checked is not None):
         prev_sort = self._saved_sorted_checked
         self._saved_sorted_checked = None
@@ -2274,17 +2252,12 @@ class MainWindow(QMainWindow):
     if (not has_orb):
       self.rootLabel.setText('Root:')
       self.rootGroup.setEnabled(False)
-      self.rootGroup.hide()
     elif in_ao:
       has_sym = hasattr(self.orbitals, 'N_bas') and (len(self.orbitals.N_bas) > 1)
       self.rootLabel.setText('Basis:')
       self.rootButton.setToolTip('Select symmetry-adapted or atom-centered basis functions')
       self.rootButton.setWhatsThis('Select whether to display symmetry-adapted basis functions (SOs, grouped by irrep) or desymmetrized atom-centered basis functions.<br>Keys: <b>Shift+PgUp</b>, <b>Shift+PgDown</b>')
       self.rootGroup.setEnabled(has_sym)
-      if has_sym:
-        self.rootGroup.show()
-      else:
-        self.rootGroup.hide()
     else:
       is_so = (self.orbitals is not None) and is_so_density_label(self.dens)
       self.rootLabel.setText('State:' if is_so else 'Root:')
@@ -2294,10 +2267,6 @@ class MainWindow(QMainWindow):
       has_wfa = hasattr(self.orbitals, 'wfa_orbs') and (len(self.orbitals.wfa_orbs) > 0)
       show_root = (len(roots) > (1 if is_so else 2)) or (getattr(self.orbitals, 'wf', '') == 'PT2') or has_wfa
       self.rootGroup.setEnabled(show_root)
-      if show_root:
-        self.rootGroup.show()
-      else:
-        self.rootGroup.hide()
 
   @property
   def orbitals(self):
@@ -2344,17 +2313,10 @@ class MainWindow(QMainWindow):
     self.rootButton.clear()
     for i,r in enumerate(roots):
       self.rootButton.addItem(r[1], r[0])
-    self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
-    self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     has_so = bool(enabled and getattr(new, 'has_so', False))
     so_roots = getattr(new, 'so_roots', []) if has_so else []
     densities = available_densities(new) if enabled else ['State']
-    if ((len(roots) > 2) or has_so or (enabled and ((new.wf == 'PT2') or ('WFA' in densities)))):
-      self.rootGroup.setEnabled(True)
-      self.rootGroup.show()
-    else:
-      self.rootGroup.setEnabled(False)
-      self.rootGroup.hide()
+    self.rootGroup.setEnabled((len(roots) > 2) or has_so or (enabled and ((new.wf == 'PT2') or ('WFA' in densities))))
     self.densityTypeButton.blockSignals(True)
     self.densityTypeButton.clear()
     for d in densities:
@@ -2364,21 +2326,9 @@ class MainWindow(QMainWindow):
       self.densityTypeButton.setCurrentIndex(state_idx)
     self.densityTypeButton.blockSignals(False)
     self.densityTypeButton_changed(self.densityTypeButton.currentIndex())
-    self.densityTypeButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
-    self.densityTypeButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-    if (len(densities) > 1):
-      self.densityTypeGroup.setEnabled(True)
-      self.densityTypeGroup.show()
-    else:
-      self.densityTypeGroup.setEnabled(False)
-      self.densityTypeGroup.hide()
+    self.densityTypeGroup.setEnabled(len(densities) > 1)
     self._reset_comp_filter_silent()
-    if enabled and isinstance(new, Orbitals):
-      self.filterGroup.setEnabled(True)
-      self.filterGroup.show()
-    else:
-      self.filterGroup.setEnabled(False)
-      self.filterGroup.hide()
+    self.filterGroup.setEnabled(bool(enabled and isinstance(new, Orbitals)))
     self.listDock.update_filter_enabled(bool(enabled and isinstance(new, Orbitals)))
     if (not enabled):
       self.dipole = None
@@ -2779,8 +2729,6 @@ class MainWindow(QMainWindow):
     if (index >= 0):
       self.rootButton.setCurrentIndex(index)
     self.rootButton.blockSignals(False)
-    self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
-    self.rootButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     index = self.rootButton.currentIndex()
     try:
       self.root = self.rootButton.itemData(index).toPyObject()
@@ -2942,10 +2890,6 @@ class MainWindow(QMainWindow):
     self.spinButton.setCurrentIndex(item)
     enabled = len(value) > 1
     self.spinButton.setEnabled(enabled)
-    if (len(value) > 1):
-      self.spinButton.show()
-    else:
-      self.spinButton.hide()
 
   @property
   def isovalue(self):
@@ -3775,8 +3719,6 @@ class MainWindow(QMainWindow):
         if (new < 0):
           new = 0
         self.orbitalButton.setCurrentIndex(new)
-        self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
-        self.orbitalButton.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     finally:
       if was_updates:
         self.orbitalButton.setUpdatesEnabled(True)

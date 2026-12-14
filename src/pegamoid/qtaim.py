@@ -853,10 +853,11 @@ class QTAIMWindow(QMainWindow):
     self._cage_path_clones = []
     self._basin_actor_clones = []
 
-    # Configure non-collapsible, detachable bottom optionsDock and separate tableDock (off by default)
+    # Configure collapsible, detachable bottom optionsDock and separate tableDock (off by default)
     self.optionsDock.setObjectName('Options')
     self.optionsDock.setTitleBarWidget(self.optionsTitleBar)
     self.optionsDock.setWidget(self.optionsBody)
+    self.optionsDock.collapse_list = [self.optionsBody]
 
     # Stagger CP and Path checkboxes on uniform half-step columns so each path sits strictly between the CPs it joins
     title_w = max(self.cpTitleLabel.sizeHint().width(), self.pathsTitleLabel.sizeHint().width()) + 10
@@ -904,7 +905,7 @@ class QTAIMWindow(QMainWindow):
     self.secondaryFieldCombo.setItemData(2, 'lol')
     self.secondaryFieldCombo.setItemData(3, 'nci')
     self.secondaryFieldCombo.setItemData(4, 'iri')
-    self.nciOptionsWidget.hide()
+    self.nciStack.setCurrentWidget(self.emptyNciPage)
 
     self.laplacianSignCombo.addItem('+', (True, False))
     self.laplacianSignCombo.addItem('−', (False, True))
@@ -923,6 +924,11 @@ class QTAIMWindow(QMainWindow):
     self._sync_lapl_opacity_widgets()
     self._update_laplacian_mode_label()
     self._update_use_in_main_enabled()
+    if (parent is not None) and hasattr(parent, 'settings'):
+      raw_col = parent.settings.value('Analysis/collapsed_options')
+      if (raw_col is None):
+        raw_col = parent.settings.value('QTAIM/collapsed_options', 'false')
+      self.collapseButton.setChecked(qt_to_bool(raw_col))
 
   @property
   def panel(self):
@@ -1288,6 +1294,7 @@ class QTAIMWindow(QMainWindow):
     self.cancelButton.clicked.connect(self.cancel_computation)
     self.tableButton.clicked.connect(self._on_table_button_clicked)
     self.tableDock.visibilityChanged.connect(self._on_table_dock_visibility)
+    self.collapseButton.toggled.connect(self.collapse_options)
 
     # Density surface & isovalue / opacity controls
     self.surfaceBox.toggled.connect(self._on_surface_toggled)
@@ -1391,6 +1398,20 @@ class QTAIMWindow(QMainWindow):
         if self.is_computing() and ((self.qtaim_state is None) or (self.qtaim_state.get('cps') is None)):
           self.detailLabel.setText('Computing critical points and basin populations...')
 
+  def collapse_options(self):
+    if (self.collapseButton.isChecked()):
+      for widget in self.optionsDock.collapse_list:
+        widget.setMaximumHeight(0)
+      shortcut = self.collapseButton.shortcut()
+      self.collapseButton.setText('Show options')
+      self.collapseButton.setShortcut(shortcut)
+    else:
+      for widget in self.optionsDock.collapse_list:
+        widget.setMaximumHeight(16777215)
+      shortcut = self.collapseButton.shortcut()
+      self.collapseButton.setText('Collapse')
+      self.collapseButton.setShortcut(shortcut)
+
   def _apply_default_size_from_main(self, lock=False):
     if self._has_saved_size or (self.parent() is None):
       return
@@ -1419,7 +1440,7 @@ class QTAIMWindow(QMainWindow):
       q_chrome = (
         self.mainMenu.sizeHint().height()
         + self.optionsTitleBar.sizeHint().height()
-        + self.optionsBody.sizeHint().height()
+        + (0 if self.collapseButton.isChecked() else self.optionsBody.sizeHint().height())
         + self.statusBar().sizeHint().height()
         + 6
       )
@@ -2222,7 +2243,7 @@ class QTAIMWindow(QMainWindow):
     self.laplacianSignCombo.setEnabled(is_lapl)
     self.laplacianValueSlider.setInvertedAppearance(is_lapl)
     self.laplacianValueSlider.setInvertedControls(is_lapl)
-    self.nciOptionsWidget.setVisible(is_nci_iri)
+    self.nciStack.setCurrentWidget(self.nciPage if is_nci_iri else self.emptyNciPage)
     en_col = bool(self.nciColorBox.isChecked())
     self.nciRangeLabel.setEnabled(en_col)
     self.nciMinBox.setEnabled(en_col)
@@ -5283,11 +5304,12 @@ class QTAIMWindow(QMainWindow):
   def save_window_settings(self):
     main = self.parent()
     if (main is not None) and hasattr(main, 'settings'):
+      main.settings.beginGroup('Analysis')
       sz = self.window_size_for_save()
       if (sz is not None) and sz.isValid():
-        main.settings.beginGroup('Analysis')
         main.settings.setValue('size', sz)
-        main.settings.endGroup()
+      main.settings.setValue('collapsed_options', self.collapseButton.isChecked())
+      main.settings.endGroup()
 
   def resizeEvent(self, event):
     super().resizeEvent(event)
