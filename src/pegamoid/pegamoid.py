@@ -1491,6 +1491,7 @@ class MainWindow(QMainWindow):
       self.signButton.setCurrentIndex(idx)
     finally:
       self.signButton.blockSignals(False)
+    self.signButton.setMinimumWidth(max(80, self.signButton.sizeHint().width()))
 
   def get_sign_spec(self):
     idx = self.signButton.currentIndex()

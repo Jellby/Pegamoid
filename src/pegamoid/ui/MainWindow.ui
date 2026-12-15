@@ -437,7 +437,7 @@
               <widget class="LineEditWithButton" name="filterBox">
                <property name="minimumSize">
                 <size>
-                 <width>155</width>
+                 <width>95</width>
                  <height>0</height>
                 </size>
                </property>
@@ -1412,8 +1412,8 @@
             </property>
            </widget></item>
           <item><widget class="QComboBox" name="signButton">
-            <property name="minimumSize"><size><width>95</width><height>0</height></size></property>
-            <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContentsOnFirstShow</enum></property>
+            <property name="minimumSize"><size><width>80</width><height>0</height></size></property>
+            <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
             <property name="toolTip">
              <string>Set which parts of the isosurfaces are displayed</string>
             </property>
@@ -1725,7 +1725,7 @@
               <widget class="QSlider" name="cellShiftASlider">
                <property name="minimumSize">
                 <size>
-                 <width>50</width>
+                 <width>28</width>
                  <height>0</height>
                 </size>
                </property>
@@ -1760,7 +1760,7 @@
               <widget class="QSlider" name="cellShiftBSlider">
                <property name="minimumSize">
                 <size>
-                 <width>50</width>
+                 <width>28</width>
                  <height>0</height>
                 </size>
                </property>
@@ -1795,7 +1795,7 @@
               <widget class="QSlider" name="cellShiftCSlider">
                <property name="minimumSize">
                 <size>
-                 <width>50</width>
+                 <width>28</width>
                  <height>0</height>
                 </size>
                </property>

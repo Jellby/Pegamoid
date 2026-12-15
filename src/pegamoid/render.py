@@ -809,7 +809,7 @@ def make_scalar_bar_actor(bar_lut, title, bold_font=None, n_labels=5):
   bar.SetLookupTable(bar_lut)
   bar.SetNumberOfLabels(int(n_labels))
   bar.SetLabelFormat('%+.3g')
-  bar.SetPosition(0.898, 0.022)
+  bar.SetPosition(0.875, 0.022)
   bar.SetWidth(0.095)
   bar.SetHeight(0.30)
   try:

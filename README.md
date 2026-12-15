@@ -9,13 +9,17 @@ calculations.
 Screenshots
 -----------
 
-<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/nonorthogonal.png" height=200 />
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/difference.png" height=200 />
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/labels.png" height=200 />
+<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/nonorthogonal.png" height=200 />
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/list.png" height=200 />
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/texture.png" height=200 />
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/mosaic.png" height=200 />
 <img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/qtaim.png" height=200 />
+<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/omega.png" height=200 />
+<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/complex.png" height=200 />
+<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/esp.png" height=200 />
+<img src="https://gitlab.com/Jellby/pegamoid/raw/master/screenshots/periodic.png" height=200 />
 
 Features
 --------
