@@ -132,6 +132,8 @@ class MainWindow(QMainWindow):
     self.deltmp()
   def resizeEvent(self, event):
     super().resizeEvent(event)
+    if hasattr(self, '_update_filename_label'):
+      self._update_filename_label()
     if getattr(self, '_ready', False) and self.isVisible() and (not self.isMinimized()) and (not self.isMaximized()):
       self._saved_window_size = QSize(self.size())
   def window_size_for_save(self):
@@ -497,6 +499,8 @@ class MainWindow(QMainWindow):
     self.cancelButton.setShortcut('Esc')
     self.filenameLabel.setMinimumWidth(0)
     self.filenameLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    self._full_display_path = ''
+    self._full_display_title = ''
     self.statusLabel = QLabel()
     self.statusLabel.setMinimumWidth(0)
     self.statusLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -752,7 +756,9 @@ class MainWindow(QMainWindow):
 
   def _filename_changed(self, new, old):
     if (new is None):
-      self.filenameLabel.setText('')
+      self._full_display_path = ''
+      self._full_display_title = ''
+      self._update_filename_label()
       return
     self.load_files([new], explicit_multi=False, from_dialog=False)
 
@@ -3501,6 +3507,36 @@ class MainWindow(QMainWindow):
       else:
         QTimer.singleShot(0, partial(self.statusLabel.setText, str(text)))
 
+  def _update_filename_label(self):
+    path = self._full_display_path or ''
+    title = self._full_display_title or ''
+    title_suffix = f' [{title}]' if title else ''
+    full_text = path + title_suffix
+    self.filenameLabel.setToolTip(full_text)
+    if (not full_text):
+      self.filenameLabel.setText('')
+      return
+    avail_w = self.filenameLabel.width()
+    if (avail_w <= 0):
+      self.filenameLabel.setText(full_text)
+      return
+    fm = self.filenameLabel.fontMetrics()
+    text_w = fm.horizontalAdvance if hasattr(fm, 'horizontalAdvance') else fm.width
+    if (text_w(full_text) <= avail_w):
+      self.filenameLabel.setText(full_text)
+      return
+    title_w = text_w(title_suffix) if title_suffix else 0
+    avail_for_path = avail_w - title_w
+    min_path_w = min(text_w(path), max(80, avail_w // 3))
+    if (avail_for_path >= min_path_w) or (not title_suffix):
+      path_shown = fm.elidedText(path, Qt.ElideLeft, max(0, avail_for_path))
+      title_shown = title_suffix
+    else:
+      path_shown = fm.elidedText(path, Qt.ElideLeft, max(0, avail_w // 2))
+      rem_w = max(0, avail_w - text_w(path_shown))
+      title_shown = fm.elidedText(title_suffix, Qt.ElideRight, rem_w)
+    self.filenameLabel.setText(path_shown + title_shown)
+
   def _display_source_path(self, orb=None):
     if (orb is None):
       orb = self.orbitals
@@ -3537,10 +3573,10 @@ class MainWindow(QMainWindow):
       apply_single_molden_re_im_pairing(orb, accept=ans)
     if (orb is not None) and (getattr(orb, 'source', None) is not None) and orb.source.filepath:
       self._filename = orb.source.filepath
-    self.filenameLabel.setText(self._display_source_path(orb))
+    self._full_display_path = self._display_source_path(orb)
     self.orbitals = orb
-    if self.orbitals.title:
-      self.filenameLabel.setText(self.filenameLabel.text() + f' [{self.orbitals.title}]')
+    self._full_display_title = str(self.orbitals.title) if (self.orbitals and self.orbitals.title) else ''
+    self._update_filename_label()
     if (self.otherfile):
       f = self.otherfile
       self.otherfile = None

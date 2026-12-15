@@ -872,8 +872,9 @@ def test_dipoles_and_transition_dipoles(tmp_path):
   fa_path = sample('formaldehyde.rassi.h5')
   with h5py.File(fa_path, 'r') as f:
     fa_edip = f['SFS_EDIPMOM'][:]
+    fa_orig = f['MLTPL_ORIG'][1].copy() if ('MLTPL_ORIG' in f) else None
   s_fa = pg.load(fa_path, use_settings=False)
-  exp_origin = nuclear_charge_center(s_fa.centers)[0]
+  exp_origin = fa_orig if (fa_orig is not None) else nuclear_charge_center(s_fa.centers)[0]
 
   # First check 'file' mode across all states before any 'computed' call so _ao_dipole_cache stays None
   for r, _ in s_fa.roots('State'):
@@ -1112,6 +1113,28 @@ def test_dipoles_and_transition_dipoles(tmp_path):
   d_wg = s_wg.dipole()
   assert d_wg.kind == 'permanent' and d_wg.method == 'computed'
   assert d_wg.magnitude_debye > 1.5
+
+  # 6) Charged systems: signed net center of charge, zero computed permanent dipole,
+  #    and center-of-charge sphere actor in build_dipole_actor
+  s_ion = pg.load(sample('formaldehyde.rassi.h5'), use_settings=False)
+  s_ion.select('State', 1)
+  # Remove 1 electron from the highest-occupied MO to form a +1 cation
+  occ_mos = [o for o in s_ion.data.MO if float(o['occup']) > 0.5]
+  occ_mos[-1]['occup'] = float(occ_mos[-1]['occup']) - 1.0
+  s_ion.data._dipole_cache.clear()
+  s_ion.data._charge_center_cache.clear()
+  d_ion_c = s_ion.dipole(mode='computed')
+  assert d_ion_c.magnitude_au == pytest.approx(0.0, abs=1e-12)
+  assert d_ion_c.summary.startswith('Dipole: 0.000 D')
+  assert d_ion_c._asdict()['is_charged'] is True
+  assert abs(d_ion_c._asdict()['charge'] - 1.0) < 1e-6
+  act_ion = build_dipole_actor(d_ion_c._asdict())
+  assert act_ion is not None
+  assert act_ion.GetMapper().GetInput().GetNumberOfPoints() > 50
+
+  # File dipole on a charged system keeps MLTPL_ORIG when present
+  d_ion_f = s_ion.dipole(mode='file')
+  assert np.allclose(d_ion_f.origin, exp_origin, atol=1e-12)
   wg_dens_src = s_wg.esp_sources()[0][0]
   assert np.allclose(s_wg.dipole(source=wg_dens_src).vector_au, d_wg.vector_au, atol=1e-14)
   with pytest.raises(pg.PegamoidError):

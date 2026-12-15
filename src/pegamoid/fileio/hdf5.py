@@ -48,7 +48,7 @@ class Hdf5StateProvider(BaseStateProvider):
   dataset_cache_bytes = 128 * 1024 ** 2
 
   def __init__(self, filepath, N_bas, so_info=None, preloaded_ds=None, state_irreps=None,
-               sfs_edipmom=None, sos_edipmom=None):
+               sfs_edipmom=None, sos_edipmom=None, mltpl_orig=None):
     self.filepath = filepath
     self.N_bas = [int(n) for n in N_bas]
     self._tot_bas = int(sum(self.N_bas))
@@ -62,6 +62,7 @@ class Hdf5StateProvider(BaseStateProvider):
     self._state_irreps = None if (state_irreps is None) else np.asarray(state_irreps, dtype=np.int64)
     self._sfs_edipmom = sfs_edipmom
     self._sos_edipmom = sos_edipmom
+    self._mltpl_orig = None if (mltpl_orig is None) else np.asarray(mltpl_orig, dtype=np.float64)
 
   def _open(self, _ctx=None):
     if (_ctx is not None):
@@ -284,6 +285,11 @@ class Hdf5StateProvider(BaseStateProvider):
       self._wfa_cache[label] = (occ, vec)
     return (label, occ.copy(), vec.copy())
 
+  def _dipole_result(self, kind, vec):
+    if (self._mltpl_orig is not None):
+      return (kind, vec, self._mltpl_orig.copy())
+    return (kind, vec)
+
   def get_file_dipole(self, density, root, roots=(), _ctx=None):
     base, is_so = parse_density_label(density)
     edip = self._sos_edipmom if is_so else self._sfs_edipmom
@@ -300,21 +306,21 @@ class Hdf5StateProvider(BaseStateProvider):
         if (not ids):
           ids = list(range(nst))
         vec = np.mean(np.real(edip[:, ids, ids]), axis=1)
-        return ('permanent', np.ascontiguousarray(vec, dtype=np.float64))
+        return self._dipole_result('permanent', np.ascontiguousarray(vec, dtype=np.float64))
       if (1 <= r <= nst):
         vec = np.real(edip[:, r - 1, r - 1])
-        return ('permanent', np.ascontiguousarray(vec, dtype=np.float64))
+        return self._dipole_result('permanent', np.ascontiguousarray(vec, dtype=np.float64))
       return None
     if (base == 'Difference') and isinstance(root, (tuple, list)) and (len(root) == 2):
       r1, r2 = (int(root[0]), int(root[1]))
       if (1 <= r1 <= nst) and (1 <= r2 <= nst):
         vec = np.real(edip[:, r2 - 1, r2 - 1] - edip[:, r1 - 1, r1 - 1])
-        return ('difference', np.ascontiguousarray(vec, dtype=np.float64))
+        return self._dipole_result('difference', np.ascontiguousarray(vec, dtype=np.float64))
       return None
     if (base == 'Transition') and isinstance(root, (tuple, list)) and (len(root) == 2):
       r1, r2 = (int(root[0]), int(root[1]))
       if (1 <= r1 <= nst) and (1 <= r2 <= nst):
-        return ('transition', np.array(edip[:, r1 - 1, r2 - 1], copy=True))
+        return self._dipole_result('transition', np.array(edip[:, r1 - 1, r2 - 1], copy=True))
       return None
     return None
 
@@ -915,6 +921,12 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
     ):
       sos_edipmom = sos_re + 1j * sos_im
 
+  mltpl_orig = None
+  if ('MLTPL_ORIG' in f):
+    mo_arr = np.asarray(f['MLTPL_ORIG'][:], dtype=np.float64)
+    if (mo_arr.ndim == 2) and (mo_arr.shape[0] >= 2) and (mo_arr.shape[1] == 3):
+      mltpl_orig = np.ascontiguousarray(mo_arr[1], dtype=np.float64)
+
   return {
     'wf': wf,
     'energy': energy,
@@ -934,6 +946,7 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
     'state_irreps': state_irreps,
     'sfs_edipmom': sfs_edipmom,
     'sos_edipmom': sos_edipmom,
+    'mltpl_orig': mltpl_orig,
     'wfa_orbs': wfa_orbs,
     'notes': notes,
   }
@@ -947,6 +960,7 @@ def read_hdf5(filepath, target=None):
       filepath, binfo['N_bas'], so_info=winfo['so_info'],
       preloaded_ds=winfo['preloaded_ds'], state_irreps=winfo['state_irreps'],
       sfs_edipmom=winfo['sfs_edipmom'], sos_edipmom=winfo['sos_edipmom'],
+      mltpl_orig=winfo['mltpl_orig'],
     )
     if ('AO_OVERLAP_MATRIX' in h5f):
       provider.get_ao_overlap_blocks(_ctx=h5f)

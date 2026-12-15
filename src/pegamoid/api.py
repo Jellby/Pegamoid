@@ -74,7 +74,7 @@ OrbitalComposition.__doc__ = """Per-orbital Löwdin atomic and *l*-shell composi
 DipoleInfo = namedtuple('DipoleInfo', [
   'kind', 'method', 'origin', 'vector_au', 'vector_debye', 'magnitude_au', 'magnitude_debye',
   'is_complex', 'is_elliptical', 'phase', 'major_au', 'minor_au',
-  'nuclear_au', 'electronic_au', 'summary',
+  'nuclear_au', 'electronic_au', 'charge', 'is_charged', 'summary',
 ])
 DipoleInfo.__doc__ = """Electric permanent, difference, or transition dipole moment.
 
@@ -577,6 +577,8 @@ class Session(object):
       minor_au=d['minor_au'].copy(),
       nuclear_au=(None if (d['nuclear_au'] is None) else d['nuclear_au'].copy()),
       electronic_au=(None if (d['electronic_au'] is None) else d['electronic_au'].copy()),
+      charge=float(d.get('charge', 0.0)),
+      is_charged=bool(d.get('is_charged', False)),
       summary=format_dipole_summary(d),
     )
 

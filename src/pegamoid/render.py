@@ -1048,7 +1048,8 @@ def build_dipole_actor(dipole_info, scale=3.0, color=None):
   if (dipole_info is None):
     return None
   mag = float(dipole_info.get('magnitude_au', 0.0))
-  if (mag < 1e-4):
+  is_charged = bool(dipole_info.get('is_charged', False))
+  if (mag < 1e-4) and (not is_charged):
     return None
 
   r0 = np.asarray(dipole_info['origin'], dtype=np.float64)
@@ -1057,29 +1058,35 @@ def build_dipole_actor(dipole_info, scale=3.0, color=None):
   u1 = np.asarray(dipole_info.get('major_au', np.real(dipole_info['vector_au'])), dtype=np.float64)
   u2 = np.asarray(dipole_info.get('minor_au', np.zeros(3)), dtype=np.float64)
   n1 = float(np.linalg.norm(u1))
-  if (n1 <= 1e-12):
+  if (n1 <= 1e-12) and (not is_charged):
     return None
 
-  L_vis = min(16.0, max(0.85, float(scale) * mag))
-  vis_factor = L_vis / mag
-  a1 = 0.5 * vis_factor * u1
-  a2 = 0.5 * vis_factor * u2
-
   appender = vtk.vtkAppendPolyData()
-  _append_arrow_segment(
-    appender, r0 - a1, r0 + a1, double_headed=is_trans,
-    shaft_r=0.06, tip_r=0.18, tip_len=0.44, res=32,
-  )
+  if (mag >= 1e-4) and (n1 > 1e-12):
+    L_vis = min(16.0, max(0.85, float(scale) * mag))
+    vis_factor = L_vis / mag
+    a1 = 0.5 * vis_factor * u1
+    a2 = 0.5 * vis_factor * u2
+
+    _append_arrow_segment(
+      appender, r0 - a1, r0 + a1, double_headed=is_trans,
+      shaft_r=0.06, tip_r=0.18, tip_len=0.44, res=32,
+    )
+    sph_r = 0.085
+  else:
+    a1 = np.zeros(3, dtype=np.float64)
+    a2 = np.zeros(3, dtype=np.float64)
+    sph_r = 0.14
 
   sph = vtk.vtkSphereSource()
   sph.SetCenter(*r0)
-  sph.SetRadius(0.085)
+  sph.SetRadius(sph_r)
   sph.SetThetaResolution(20)
   sph.SetPhiResolution(20)
   sph.Update()
   appender.AddInputData(sph.GetOutput())
 
-  if is_trans and bool(dipole_info.get('is_elliptical', False)):
+  if (mag >= 1e-4) and (n1 > 1e-12) and is_trans and bool(dipole_info.get('is_elliptical', False)):
     n2 = float(np.linalg.norm(u2))
     if (n2 >= 0.20 * n1):
       _append_arrow_segment(

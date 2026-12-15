@@ -237,6 +237,16 @@ def nuclear_charge_center(centers, geomcenter=None):
   return (r0, nuc_dip, float(tot_q))
 
 
+def signed_charge_center(r0, nuc_dip, tot_q, nelec, r_exp, charge_tol=0.05):
+  """Return (is_charged, net_charge, center_of_charge) including nuclei and electrons."""
+  q_net = float(tot_q) - float(nelec)
+  if (abs(q_net) <= charge_tol):
+    return (False, 0.0, np.ascontiguousarray(r0, dtype=np.float64))
+  el_dip = -(np.asarray(r_exp, dtype=np.float64) - float(nelec) * np.asarray(r0, dtype=np.float64))
+  r_coc = np.asarray(r0, dtype=np.float64) + (np.asarray(nuc_dip, dtype=np.float64) + el_dip) / q_net
+  return (True, float(q_net), np.ascontiguousarray(r_coc, dtype=np.float64))
+
+
 def decompose_complex_dipole(vec_au, tol=1e-3):
   v = np.asarray(vec_au)
   if (not np.iscomplexobj(v)) or (float(np.max(np.abs(v.imag))) <= 1e-12):
@@ -308,7 +318,8 @@ def normalize_dipole_mode(mode):
   raise ValueError('Unknown dipole mode {0!r} (choose from none, file, computed, auto)'.format(mode))
 
 
-def _build_dipole_dict(kind, r0, vec_au, nuc_au=None, el_au=None, method='computed'):
+def _build_dipole_dict(kind, r0, vec_au, nuc_au=None, el_au=None, method='computed',
+                       charge=0.0, is_charged=False):
   v = np.asarray(vec_au)
   if np.iscomplexobj(v) and (float(np.max(np.abs(v.imag))) <= 1e-12):
     v = np.ascontiguousarray(v.real, dtype=np.float64)
@@ -338,6 +349,8 @@ def _build_dipole_dict(kind, r0, vec_au, nuc_au=None, el_au=None, method='comput
     'minor_au': dec['minor_au'],
     'nuclear_au': (None if (nuc_au is None) else np.ascontiguousarray(nuc_au, dtype=np.float64)),
     'electronic_au': el_v,
+    'charge': float(charge),
+    'is_charged': bool(is_charged),
   }
 
 
@@ -451,6 +464,7 @@ class Orbitals(object):
     self._overlap_cache = None
     self._ao_dipole_cache = None
     self._dipole_cache = {}
+    self._charge_center_cache = {}
     self._desym_eigs_cache = None
     self._s_half_cache = None
     self._sym_lowdin_cache = None
@@ -556,6 +570,7 @@ class Orbitals(object):
     self._overlap_cache = None
     self._ao_dipole_cache = None
     self._dipole_cache = {}
+    self._charge_center_cache = {}
     self._file_dipole = None
     self._desym_eigs_cache = None
     self._s_half_cache = None
@@ -1285,6 +1300,69 @@ class Orbitals(object):
       return self.has_computed_dipole_available()
     return self.has_file_dipole_available() or self.has_computed_dipole_available()
 
+  def _compute_mos_r_exp(self, mos):
+    S_int, D_int = self._get_ao_dipole_matrices()
+    occ_list = []
+    c_list = []
+    for o in mos:
+      occ = float(o['occup'])
+      if (abs(occ) > self.eps):
+        occ_list.append(occ)
+        c_list.append(o['coeff'])
+    if (not occ_list):
+      return (0.0, np.zeros(3, dtype=np.float64))
+    is_cplx = any(np.iscomplexobj(c) for c in c_list)
+    dt = np.complex128 if is_cplx else np.float64
+    C_act = np.asarray(c_list, dtype=dt)
+    occ_arr = np.asarray(occ_list, dtype=np.float64)
+    norms = np.real(np.sum(C_act.conj() * np.dot(C_act, S_int.T), axis=1))
+    nelec = float(np.dot(occ_arr, norms))
+    r_exp = np.array([
+      float(np.dot(occ_arr, np.real(np.sum(C_act.conj() * np.dot(C_act, D_int[d_ax].T), axis=1))))
+      for d_ax in range(3)
+    ], dtype=np.float64)
+    return (nelec, r_exp)
+
+  def _get_state_charge_center(self, state_dens, state_root):
+    key = (state_dens, state_root)
+    if (key in self._charge_center_cache):
+      return self._charge_center_cache[key]
+    r0, nuc_dip, tot_q = nuclear_charge_center(self.centers, self.geomcenter)
+    if (int(sum(self.N_bas)) == 0):
+      res = (False, 0.0, r0)
+      self._charge_center_cache[key] = res
+      return res
+    if (self.current_orbs == key):
+      mos = (self.MO_a + self.MO_b) if self.MO_b else self.MO
+      nelec, r_exp = self._compute_mos_r_exp(mos)
+    elif (self.state_provider is None):
+      if self.base_MO['a'] or self.base_MO['b']:
+        mos = list(self.base_MO['a']) + list(self.base_MO['b'])
+      else:
+        mos = self.base_MO[0]
+      nelec, r_exp = self._compute_mos_r_exp(mos)
+    else:
+      saved = (
+        self.MO, self.MO_a, self.MO_b, self.current_orbs,
+        self._dipole_cache, self._cond_proj_cache, self._unpaired_cache,
+        dict(self._comp_cache),
+      )
+      try:
+        self.get_orbitals(state_dens, state_root)
+        mos = (self.MO_a + self.MO_b) if self.MO_b else self.MO
+        nelec, r_exp = self._compute_mos_r_exp(mos)
+      finally:
+        (
+          self.MO, self.MO_a, self.MO_b, self.current_orbs,
+          self._dipole_cache, self._cond_proj_cache, self._unpaired_cache,
+          saved_comp,
+        ) = saved
+        self._comp_cache.clear()
+        self._comp_cache.update(saved_comp)
+    res = signed_charge_center(r0, nuc_dip, tot_q, nelec, r_exp)
+    self._charge_center_cache[key] = res
+    return res
+
   # Obtain permanent, difference, or transition electric dipole moment for the current orbital set
   def compute_dipole(self, mode='auto'):
     m = normalize_dipole_mode(mode)
@@ -1295,14 +1373,39 @@ class Orbitals(object):
     if (m in self._dipole_cache):
       return self._dipole_cache[m]
 
+    cur_dens, cur_root = self.current_orbs if (self.current_orbs is not None) else ('State', 0)
+    base_density, is_so = parse_density_label(cur_dens)
+    state_dens = 'State (SO)' if is_so else 'State'
+    if (base_density == 'State'):
+      state_root = cur_root
+    elif isinstance(cur_root, (tuple, list)) and (len(cur_root) >= 1):
+      state_root = cur_root[0]
+    else:
+      state_root = 0
+
     if (m == 'file'):
       raw = self._get_raw_file_dipole()
       if (raw is None):
         self._dipole_cache['file'] = None
         return None
-      kind, vec_au = raw
-      r0, _, _ = nuclear_charge_center(self.centers, self.geomcenter)
-      dip = _build_dipole_dict(kind, r0, vec_au, nuc_au=None, el_au=None, method='file')
+      if (len(raw) >= 3) and (raw[2] is not None):
+        kind, vec_au, origin = raw[0], raw[1], np.asarray(raw[2], dtype=np.float64)
+        is_charged, q_net = (False, 0.0)
+      else:
+        kind, vec_au = raw[0], raw[1]
+        r0, _, tot_q = nuclear_charge_center(self.centers, self.geomcenter)
+        mos_cur = (self.MO_a + self.MO_b) if (base_density == 'State' and (self.MO or self.MO_a or self.MO_b)) else (
+          (list(self.base_MO['a']) + list(self.base_MO['b'])) if (self.base_MO['a'] or self.base_MO['b']) else self.base_MO[0]
+        )
+        nelec_est = sum(float(o['occup']) for o in mos_cur)
+        if (self.wf == 'SI') or (nelec_est <= 0.0 and tot_q > 0.0):
+          is_charged, q_net, origin = self._get_state_charge_center(state_dens, state_root)
+        elif (abs(float(tot_q) - nelec_est) > 0.05):
+          is_charged, q_net, origin = self._get_state_charge_center(state_dens, state_root)
+        else:
+          is_charged, q_net, origin = (False, 0.0, r0)
+      dip = _build_dipole_dict(kind, origin, vec_au, nuc_au=None, el_au=None, method='file',
+                               charge=q_net, is_charged=is_charged)
       self._dipole_cache['file'] = dip
       return dip
 
@@ -1311,11 +1414,9 @@ class Orbitals(object):
       self._dipole_cache['computed'] = None
       return None
 
-    cur_dens, cur_root = self.current_orbs if (self.current_orbs is not None) else ('State', 0)
     if (cur_dens in ('AO', 'Löwdin AO')):
       self._dipole_cache['computed'] = None
       return None
-    base_density, is_so = parse_density_label(cur_dens)
     if (base_density == 'Spin'):
       self._dipole_cache['computed'] = None
       return None
@@ -1329,10 +1430,11 @@ class Orbitals(object):
         self._dipole_cache['computed'] = None
         return None
 
-    r0, nuc_dip, _ = nuclear_charge_center(self.centers, self.geomcenter)
+    r0, nuc_dip, tot_q = nuclear_charge_center(self.centers, self.geomcenter)
     S_int, D_int = self._get_ao_dipole_matrices()
 
     if base_density.startswith('Transition'):
+      is_charged, q_net, origin = self._get_state_charge_center(state_dens, state_root)
       n_pairs = min(len(self.MO_a), len(self.MO_b))
       sig_scale = 1.0 if (('(alpha)' in base_density) or ('(beta)' in base_density)) else 2.0
       sig_list = []
@@ -1345,7 +1447,8 @@ class Orbitals(object):
           ch_list.append(self.MO_b[ii]['coeff'])
           cp_list.append(self.MO_a[ii]['coeff'])
       if (not sig_list):
-        dip = _build_dipole_dict('transition', r0, np.zeros(3, dtype=np.float64), method='computed')
+        dip = _build_dipole_dict('transition', origin, np.zeros(3, dtype=np.float64),
+                                 method='computed', charge=q_net, is_charged=is_charged)
       else:
         is_cplx = any(np.iscomplexobj(c) for c in ch_list) or any(np.iscomplexobj(c) for c in cp_list)
         dt = np.complex128 if is_cplx else np.float64
@@ -1357,8 +1460,9 @@ class Orbitals(object):
           np.sum(sig * np.sum(Ch.conj() * np.dot(Cp, D_int[d_ax].T), axis=1))
           for d_ax in range(3)
         ], dtype=dt)
-        vec_au = -(r_tr - ovl_tr * r0)
-        dip = _build_dipole_dict('transition', r0, vec_au, nuc_au=None, el_au=vec_au, method='computed')
+        vec_au = -(r_tr - ovl_tr * origin)
+        dip = _build_dipole_dict('transition', origin, vec_au, nuc_au=None, el_au=vec_au,
+                                 method='computed', charge=q_net, is_charged=is_charged)
       self._dipole_cache['computed'] = dip
       return dip
 
@@ -1369,39 +1473,25 @@ class Orbitals(object):
         self._dipole_cache['computed'] = None
         return None
 
-    occ_list = []
-    c_list = []
-    for o in mos:
-      occ = float(o['occup'])
-      if (abs(occ) > self.eps):
-        occ_list.append(occ)
-        c_list.append(o['coeff'])
-
-    if (not occ_list):
-      if (base_density == 'Difference') or is_wfa_ndo:
-        dip = _build_dipole_dict('difference', r0, np.zeros(3, dtype=np.float64), method='computed')
-        self._dipole_cache['computed'] = dip
-        return dip
-      self._dipole_cache['computed'] = None
-      return None
-
-    is_cplx = any(np.iscomplexobj(c) for c in c_list)
-    dt = np.complex128 if is_cplx else np.float64
-    C_act = np.asarray(c_list, dtype=dt)
-    occ_arr = np.asarray(occ_list, dtype=np.float64)
-    norms = np.real(np.sum(C_act.conj() * np.dot(C_act, S_int.T), axis=1))
-    nelec = float(np.dot(occ_arr, norms))
-    r_exp = np.array([
-      float(np.dot(occ_arr, np.real(np.sum(C_act.conj() * np.dot(C_act, D_int[d_ax].T), axis=1))))
-      for d_ax in range(3)
-    ], dtype=np.float64)
-    el_dip = -(r_exp - nelec * r0)
-
+    nelec, r_exp = self._compute_mos_r_exp(mos)
     if (base_density == 'Difference') or is_wfa_ndo:
-      dip = _build_dipole_dict('difference', r0, el_dip, nuc_au=None, el_au=el_dip, method='computed')
+      is_charged, q_net, origin = self._get_state_charge_center(state_dens, state_root)
+      el_dip = -(r_exp - nelec * origin)
+      dip = _build_dipole_dict('difference', origin, el_dip, nuc_au=None, el_au=el_dip,
+                               method='computed', charge=q_net, is_charged=is_charged)
     else:
-      tot_dip = nuc_dip + el_dip
-      dip = _build_dipole_dict('permanent', r0, tot_dip, nuc_au=nuc_dip, el_au=el_dip, method='computed')
+      is_charged, q_net, origin = signed_charge_center(r0, nuc_dip, tot_q, nelec, r_exp)
+      self._charge_center_cache[(cur_dens, cur_root)] = (is_charged, q_net, origin)
+      if is_charged:
+        nuc_au = nuc_dip - tot_q * (origin - r0)
+        el_au = -(r_exp - nelec * origin)
+        tot_dip = np.zeros(3, dtype=np.float64)
+      else:
+        nuc_au = nuc_dip
+        el_au = -(r_exp - nelec * r0)
+        tot_dip = nuc_au + el_au
+      dip = _build_dipole_dict('permanent', origin, tot_dip, nuc_au=nuc_au, el_au=el_au,
+                               method='computed', charge=q_net, is_charged=is_charged)
     self._dipole_cache['computed'] = dip
     return dip
 
