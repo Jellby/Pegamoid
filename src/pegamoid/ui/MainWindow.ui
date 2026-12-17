@@ -220,10 +220,11 @@
              <item><widget class="QLabel" name="densityTypeLabel"><property name="text"><string>Set:</string></property></widget></item>
              <item>
               <widget class="QComboBox" name="densityTypeButton">
+               <property name="sizePolicy"><sizepolicy hsizetype="Preferred" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property>
                <property name="minimumSize"><size><width>120</width><height>0</height></size></property>
                <property name="toolTip"><string>Select orbital or density set</string></property>
                <property name="whatsThis"><string>Select the set of orbitals to display (state, spin, difference, transition, WFA, atomic orbitals, or Löwdin-orthonormalized atomic orbitals).&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string></property>
-               <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContentsOnFirstShow</enum></property>
+               <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
               </widget>
              </item>
             </layout>
@@ -240,10 +241,11 @@
              <item><widget class="QLabel" name="rootLabel"><property name="text"><string>Root:</string></property></widget></item>
              <item>
               <widget class="QComboBox" name="rootButton">
+               <property name="sizePolicy"><sizepolicy hsizetype="Preferred" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property>
                <property name="minimumSize"><size><width>130</width><height>0</height></size></property>
                <property name="toolTip"><string>Select root for natural active orbitals</string></property>
                <property name="whatsThis"><string>Select a root to compute the natural active orbitals for, if the file contains root-specific density matrices.&lt;br&gt;Keys: &lt;b&gt;Shift+PgUp&lt;/b&gt;, &lt;b&gt;Shift+PgDown&lt;/b&gt;</string></property>
-               <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContentsOnFirstShow</enum></property>
+               <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
               </widget>
              </item>
             </layout>
@@ -310,7 +312,7 @@
                <property name="minimumSize"><size><width>64</width><height>0</height></size></property>
                <property name="toolTip"><string>Select irrep for the orbital list</string></property>
                <property name="whatsThis"><string>This list shows the irreps available in the file, by name or number. Selecting one irrep restricts the orbitals available in the button on the right to the selected irrep. Select &quot;All&quot; for no restriction.&lt;br&gt;Keys: &lt;b&gt;Ctrl+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+PgDown&lt;/b&gt;</string></property>
-               <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContentsOnFirstShow</enum></property>
+               <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
               </widget>
              </item>
             </layout>
@@ -339,7 +341,7 @@
                <property name="minimumSize"><size><width>80</width><height>0</height></size></property>
                <property name="toolTip"><string>Select spin for the orbital list</string></property>
                <property name="whatsThis"><string>Select alpha or beta orbitals. This list is only visible if the file contains spin-orbitals.&lt;br&gt;Keys: &lt;b&gt;A&lt;/b&gt;, &lt;b&gt;B&lt;/b&gt;</string></property>
-               <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContentsOnFirstShow</enum></property>
+               <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
               </widget>
              </item>
             </layout>

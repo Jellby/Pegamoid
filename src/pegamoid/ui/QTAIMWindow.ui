@@ -150,7 +150,7 @@
              <string>Select which state-specific electron density is analyzed and displayed (average, spin, difference, and transition densities are excluded).</string>
             </property>
             <property name="sizeAdjustPolicy">
-             <enum>QComboBox::AdjustToContentsOnFirstShow</enum>
+             <enum>QComboBox::AdjustToContents</enum>
             </property>
            </widget>
           </item>
