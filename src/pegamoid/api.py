@@ -37,7 +37,7 @@ from pegamoid.orbitals import (
 )
 from pegamoid.fileio import load_files, write_file, get_writer, VolumePayload, WriterContext, format_paired_display_path
 from pegamoid.fileinfo import FileInfo, collect_file_info
-from pegamoid.gridspec import GridSpec, default_box, align_transform
+from pegamoid.gridspec import GridSpec, default_box, align_transform, parse_grid, format_grid
 from pegamoid.compute import set_compute_options, normalize_backend_name, parse_threads, default_threads, compute_summary
 from pegamoid.render import Appearance, render_scene, render_mosaic_scene, render_omega_scene, parse_camera, format_camera
 
@@ -46,7 +46,7 @@ __all__ = [
   'OrbitalInfo', 'OrbitalComposition', 'DipoleInfo',
   'Appearance', 'set_compute', 'get_appearance',
   'render_png', 'render_mosaic', 'render_qtaim', 'render_omega',
-  'parse_camera', 'format_camera', 'PegamoidError',
+  'parse_camera', 'format_camera', 'parse_grid', 'format_grid', 'PegamoidError',
 ]
 
 
@@ -590,18 +590,25 @@ class Session(object):
   # ----------------------------------------------------------------------------
   # Grids
 
-  def grid(self, points=None, box=None, clearance=4.0, transform=None, align=False):
+  def grid(self, points=None, box=None, clearance=4.0, transform=None, align=False, spec=None):
     """Grid for evaluating volumes.
 
     By default reproduces the GUI box: centered on the molecule, with 4 bohr
     ``clearance`` and at most ``points`` points (default 30, or the GUI setting)
     along each axis. ``box`` gives explicit sizes (bohr) along the box axes,
     ``transform`` a 4x4 (or flat 16) matrix for rotation/translation of the box
-    relative to the geometric center, and ``align=True`` aligns the box with the
-    principal axes of the molecule. For grid files the native grid is returned.
+    relative to the geometric center, ``align=True`` aligns the box with the
+    principal axes of the molecule, and ``spec`` applies an explicit
+    :class:`GridSpec` or string as copied by "View > Copy grid" (see
+    :func:`parse_grid`). For precomputed grid files the native grid is returned
+    (and passing ``spec`` raises :class:`PegamoidError`).
     """
     if self.is_grid:
+      if (spec is not None):
+        raise PegamoidError('Cannot apply a custom grid specification to a precomputed grid file')
       return GridSpec(self.data.origin, self.data.step_matrix, self.data.ngrid)
+    if (spec is not None):
+      return parse_grid(spec)
     if (points is None):
       points = get_appearance(self.use_settings).grid_points
     points = int(points)
@@ -620,7 +627,11 @@ class Session(object):
   def _check_grid(self, grid):
     if self.is_grid:
       return self.grid()
-    return self.grid() if (grid is None) else grid
+    if (grid is None):
+      return self.grid()
+    if isinstance(grid, (str, dict)):
+      return parse_grid(grid)
+    return grid
 
   # ----------------------------------------------------------------------------
   # Volumes

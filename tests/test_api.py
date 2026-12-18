@@ -1747,3 +1747,69 @@ def test_file_info():
   d_vasp = pg.load(sample('CHGCAR.oxygen'), use_settings=False).info().to_dict()
   assert d_vasp['sections']['File']['Created by'] == 'VASP'
   assert 'ISPIN=2' in d_vasp['sections']['Volumetric Grid']['Spin']
+
+
+def test_grid_parse_format_and_transfer():
+  from pegamoid.gridspec import grid_to_box_transform
+
+  # 1) Canonical string, JSON, dict, and 15-number round-trips
+  s_ur = pg.load(sample('uracil.rasscf.h5'), use_settings=False)
+  s_o2 = pg.load(sample('O2.scf.h5'), use_settings=False)
+  g_ur = s_ur.grid(points=18, align=True)
+  spec_str = pg.format_grid(g_ur)
+  assert spec_str.startswith('origin=') and ':shape=' in spec_str
+
+  g_rt = pg.parse_grid(spec_str)
+  assert g_rt.shape == g_ur.shape
+  assert np.allclose(g_rt.origin, g_ur.origin, atol=1e-9)
+  assert np.allclose(g_rt.axes, g_ur.axes, atol=1e-9)
+
+  assert pg.parse_grid('--grid="' + spec_str + '"').shape == g_ur.shape
+  assert pg.parse_grid(spec_str.replace(':', '; ')).shape == g_ur.shape
+
+  json_str = (
+    '{"origin": [-1, -2, -3], "ax": [0.25, 0, 0], "ay": [0.05, 0.2, 0], '
+    '"az": [0, 0.03, 0.3], "shape": [10, 12, 14]}'
+  )
+  g_json = pg.parse_grid(json_str)
+  assert g_json.shape == (10, 12, 14)
+  assert np.allclose(g_json.origin, [-1.0, -2.0, -3.0])
+  assert np.allclose(g_json.axes[:, 1], [0.05, 0.2, 0.0])
+
+  g_seq = pg.parse_grid('-1,-2,-3, 0.25,0,0, 0.05,0.2,0, 0,0.03,0.3, 10,12,14')
+  assert g_seq.shape == g_json.shape and np.allclose(g_seq.axes, g_json.axes)
+
+  # 2) Exact point-for-point transfer via GUI box+transform across different molecules and non-orthogonal / left-handed grids
+  s_cube = pg.load(sample('NH3.cube'), use_settings=False)
+  g_cube = s_cube.grid()
+  g_lh = pg.GridSpec([-2.0, 1.5, -0.5], np.array([[-0.3, 0.05, 0.0], [0.0, 0.25, 0.04], [0.02, 0.0, 0.2]]), (11, 15, 9))
+  for g_src in (g_ur, g_cube, g_lh):
+    s_txt = pg.format_grid(g_src)
+    g_p = pg.parse_grid(s_txt)
+    bsize, pts, t16 = grid_to_box_transform(g_p, geomcenter=s_o2.data.geomcenter)
+    g_rebuilt = pg.GridSpec.from_box(bsize, pts, transform=t16, center=s_o2.data.geomcenter)
+    assert g_rebuilt.shape == g_src.shape
+    assert np.allclose(g_rebuilt.origin, g_src.origin, atol=1e-8)
+    assert np.allclose(g_rebuilt.axes, g_src.axes, atol=1e-8)
+    for c_new, c_old in zip(g_rebuilt.points(), g_src.points()):
+      assert np.allclose(c_new, c_old, atol=1e-7)
+
+  # 3) Session.grid(spec=...) and direct string grid on Orbitals vs rejection on precomputed Grid
+  g_applied = s_o2.grid(spec=spec_str)
+  assert g_applied.shape == g_ur.shape and np.allclose(g_applied.origin, g_ur.origin, atol=1e-9)
+  v_o2 = s_o2.orbital('homo', grid=spec_str)
+  assert v_o2.values.shape == g_ur.shape and v_o2.grid.shape == g_ur.shape
+  with pytest.raises(pg.PegamoidError):
+    s_cube.grid(spec=spec_str)
+
+  # 4) Validation errors
+  for bad in (
+    '',
+    'origin=0,0,0:ax=1,0,0:ay=0,1,0:shape=10,10,10',
+    'origin=0,0,0:ax=1,0,0:ay=2,0,0:az=0,0,1:shape=10,10,10',
+    'origin=0,0,0:ax=1,0,0:ay=0,1,0:az=0,0,1:shape=1,10,10',
+    'origin=0,0,0:ax=1,0,0:ay=0,1,0:az=0,0,1:shape=10.5,10,10',
+    'origin=0,0,0:ax=1,0,0:ay=0,1,0:az=0,0,1:shape=10,10,10:bogus=1',
+  ):
+    with pytest.raises(ValueError):
+      pg.parse_grid(bad)

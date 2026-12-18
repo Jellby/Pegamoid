@@ -82,6 +82,8 @@
     <addaction name="resetCameraAction"/>
     <addaction name="copyCameraAction"/>
     <addaction name="pasteCameraAction"/>
+    <addaction name="copyGridAction"/>
+    <addaction name="pasteGridAction"/>
     <addaction name="LightsAction"/>
     <addaction name="hideMMAction"/>
     <addaction name="BGColorAction"/>
@@ -2031,6 +2033,34 @@
    </property>
    <property name="shortcut">
     <string>Ctrl+Shift+V</string>
+   </property>
+  </action>
+  <action name="copyGridAction">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Copy &amp;grid</string>
+   </property>
+   <property name="toolTip">
+    <string>Copy the current grid specification to the clipboard (for pasting or --grid)</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Alt+C</string>
+   </property>
+  </action>
+  <action name="pasteGridAction">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Paste gri&amp;d</string>
+   </property>
+   <property name="toolTip">
+    <string>Apply a grid specification from the clipboard</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Alt+V</string>
    </property>
   </action>
   <action name="LightsAction">

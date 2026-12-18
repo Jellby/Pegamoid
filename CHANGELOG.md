@@ -1,7 +1,7 @@
 **3.0.0** (xxxx-xx-xx)
 * Reorganized as a modular Python 3 package (`pyproject.toml`, separate modules and `.ui` files), with file format readers/writers decoupled into `pegamoid.fileio`
 * Executable command `pegamoid` in addition to `pegamoid.py`
-* Command-line export of cube files, PNG images, and CSV tables without the GUI (`--cube`, `--png`, `--mosaic`, `--qtaim`, `--qtaim-csv`, `--omega`, `--omega-csv`, `--omega-png`, `--list`)
+* Command-line export of cube files, PNG images, and CSV tables without the GUI (`--cube`, `--png`, `--mosaic`, `--qtaim`, `--qtaim-csv`, `--omega`, `--omega-csv`, `--omega-png`, `--list`, `--info`)
 * Qt-free Python API (`pegamoid.api`) for loading files, computing orbitals, densities, etc., and rendering images from scripts
 * Improved compatibility with PyQt6, PySide6, PySide2, and NumPy 2
 
@@ -21,6 +21,8 @@ New features:
 * Click on atoms to toggle their label
 * Axis orientation widget (Shift+X to toggle)
 * Copy and paste camera views via clipboard, `--camera` CLI option, and `camera` argument in `render_png`
+* Copy and paste grid specifications via clipboard, `--grid` CLI option, and `spec` argument in `Session.grid`
+* Input file properties dialog (File > File info..., Ctrl+Shift+I), `--info` CLI option, and `Session.info()` in the Python API
 * Specify image size when saving as PNG
 
 Bug fixes:

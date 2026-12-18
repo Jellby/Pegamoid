@@ -101,6 +101,9 @@ def build_parser():
                    help='pair real/imaginary companion files automatically (default: auto)')
 
   grd = p.add_argument_group('grid')
+  grd.add_argument('--grid', metavar='SPEC',
+                   help='explicit grid specification overriding --box/--points/--align, e.g. as copied by '
+                        '"View > Copy grid" (origin=X,Y,Z:ax=X,Y,Z:ay=X,Y,Z:az=X,Y,Z:shape=NX,NY,NZ)')
   grd.add_argument('--points', type=int, metavar='N', help='maximum grid points per axis (default: GUI setting, 30)')
   grd.add_argument('--box', metavar='X,Y,Z', type=lambda t: _floats(t, 3, 'box'), help='box size in bohr')
   grd.add_argument('--clearance', type=float, default=4.0, metavar='BOHR', help='box clearance around the molecule (default: 4)')
@@ -334,7 +337,7 @@ def print_listing(session, out=None, filter_spec=None, dipole_mode=None):
       o.index, o.sym, o.energy, o.occupation, o.type, low_s, cplx, mark), file=out)
 
 
-_SIGNED_VALUE_OPTS = frozenset(('--camera', '--cell-shift', '--color-range', '--nci-cutoff', '--rotate', '--view'))
+_SIGNED_VALUE_OPTS = frozenset(('--camera', '--cell-shift', '--color-range', '--grid', '--nci-cutoff', '--rotate', '--view'))
 _DIPOLE_CLI_MODES = frozenset(('auto', 'file', 'computed', 'none'))
 _GRADIENT_CLI_DIRS = frozenset(('down', 'both', 'up', 'none'))
 _MOSAIC_USE_PNG = '__PNG__'
@@ -479,10 +482,13 @@ def run(argv=None):
   log = (lambda *a: None) if args.quiet else (lambda *a: print(*a, file=sys.stderr))
   try:
     cam_parsed = pg.parse_camera(args.camera) if (args.camera is not None) else None
+    grid_parsed = pg.parse_grid(args.grid) if (args.grid is not None) else None
     summary = pg.set_compute(backend=args.backend, threads=args.threads, use_settings=use_settings)
     pg._COMPUTE_SET = True
     log('Compute: {0}'.format(summary))
     session = pg.load(*args.files, pair=args.pair, use_settings=use_settings)
+    if (grid_parsed is not None) and session.is_grid:
+      raise pg.PegamoidError('--grid cannot be used with a precomputed grid file')
     if (args.set is not None) or (args.root is not None) or (args.spin is not None):
       session.select(set=args.set, root=args.root, spin=args.spin)
     if (args.cell_shift is not None):
@@ -497,10 +503,12 @@ def run(argv=None):
     if (args.fragments is not None) and (not want_omega_flag):
       raise pg.PegamoidError('--fragments requires --omega, --omega-csv, --omega-png or --list')
     need_3d_grid = bool(args.cube or indiv_png or mosaic_out or want_qtaim_flag or (str(args.orbital or '').strip().lower() == 'qtaim'))
-    grid = (
-      None if (session.is_grid or (not need_3d_grid))
-      else session.grid(points=args.points, box=args.box, clearance=args.clearance, align=args.align)
-    )
+    if session.is_grid or (not need_3d_grid):
+      grid = None
+    elif (grid_parsed is not None):
+      grid = grid_parsed
+    else:
+      grid = session.grid(points=args.points, box=args.box, clearance=args.clearance, align=args.align)
 
     omega_res = None
     def _get_omega():

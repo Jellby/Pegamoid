@@ -520,3 +520,24 @@ def test_file_info_cli(capsys):
   assert 'XCrySDen XSF' in out_grid
   assert 'Unit cell lengths' in out_grid
   assert '3D periodic' in out_grid
+
+
+def test_grid_cli(tmp_path, capsys):
+  import pegamoid.api as pg
+
+  cube_ref = pg.load(sample('NH3.cube'), use_settings=False).grid()
+  spec = pg.format_grid(cube_ref)
+  out_cube = str(tmp_path / 'o2_on_nh3_grid.cube')
+  assert run(['--grid', spec, '--cube', out_cube, '--defaults', '-q', sample('O2.scf.h5')]) == 0
+
+  loaded = read_file(out_cube)
+  assert tuple(loaded.ngrid) == cube_ref.shape
+  assert np.allclose(loaded.origin, cube_ref.origin, atol=1e-5)
+  assert np.allclose(loaded.step_matrix, cube_ref.axes, atol=1e-5)
+
+  # --grid is rejected for precomputed grid files and malformed specs
+  assert run(['--grid', spec, '--cube', str(tmp_path / 'bad.cube'), '--defaults', '-q', sample('NH3.cube')]) == 1
+  assert 'precomputed grid' in capsys.readouterr().err
+  assert run(['--grid', 'origin=0,0,0:shape=10,10,10', '--cube', str(tmp_path / 'bad2.cube'),
+              '--defaults', '-q', sample('O2.scf.h5')]) == 1
+  assert capsys.readouterr().err.strip() != ''

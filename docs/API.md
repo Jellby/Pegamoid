@@ -7,8 +7,9 @@ only used, if installed, to *read* the appearance and computation settings
 saved by the GUI; they are never modified).
 
 The same operations are available on the command line with `pegamoid --cube`,
-`pegamoid --png`, `pegamoid --mosaic`, `pegamoid --qtaim-csv` and
-`pegamoid --list` (see `pegamoid --help`).
+`pegamoid --png`, `pegamoid --mosaic`, `pegamoid --qtaim-csv`,
+`pegamoid --omega`, `pegamoid --omega-csv`, `pegamoid --omega-png`,
+`pegamoid --list` and `pegamoid --info` (see `pegamoid --help`).
 
 ```python
 import pegamoid.api as pg
@@ -50,6 +51,7 @@ and the current selection, with the same meaning as the GUI selectors.
 | Attribute / method | Description |
 | :--- | :--- |
 | `s.source` | Source file name(s) |
+| `s.info()` | Structured `FileInfo` summary (`title`, `sections`, `states`, `to_dict()`, `to_text()`, `to_html()`) of file provenance, system/formula, basis set, symmetry, wavefunction/states, or volumetric grid |
 | `s.is_grid`, `s.is_periodic` | Whether the data are precomputed volumes (and periodic) |
 | `s.centers` | Atoms: list of dicts with `name`, `Z`, `xyz` (bohr), … |
 | `s.sets` | Available orbital sets (GUI "Set" selector): `'State'`, `'Spin'`, `'Difference'`, `'Transition'`, `'State (SO)'`, `'WFA'`, `'AO'`, … |
@@ -64,7 +66,7 @@ and the current selection, with the same meaning as the GUI selectors.
 | `s.orbital_composition(index=None)` | `OrbitalComposition(index, summary, by_atom, by_l, atom_l, atom_labels, l_labels, norm)` for one orbital (`index` or `'homo'`, …) or all `s.orbitals` (`index=None`) |
 | `s.filter_orbitals(spec, min_weight=0.20)` | Subset of `s.orbitals` matching a Löwdin atomic/*l*-shell query (e.g. `'Ni d >= 30%'`, `'C1-C4 p'`, `'O'`, `'Bi p + O p >= 60%'`, `'Ni d >= 20%; O p <= 25%'`) |
 | `s.dipole_modes()` | Tuple of dipole modes available for the current selection (subset of `('file', 'computed')`) |
-| `s.dipole(mode='auto', source=None)` | `DipoleInfo` (`kind`, `method`, `origin`, `vector_au`, `vector_debye`, `magnitude_au`, `magnitude_debye`, `is_complex`, `is_elliptical`, `phase`, `major_au`, `minor_au`, `nuclear_au`, `electronic_au`, `summary`) for the current state, difference, or transition selection (`mode`: `'auto'` uses `'file'` when stored in the input file and `'computed'` otherwise, `'file'`, `'computed'`, or `'none'`; physics / OpenMolcas `− → +` convention, origin at the center of nuclear charge; for non-periodic density grids `source` selects the 0-based volume index) |
+| `s.dipole(mode='auto', source=None)` | `DipoleInfo` (`kind`, `method`, `origin`, `vector_au`, `vector_debye`, `magnitude_au`, `magnitude_debye`, `is_complex`, `is_elliptical`, `phase`, `major_au`, `minor_au`, `nuclear_au`, `electronic_au`, `charge`, `is_charged`, `summary`) for the current state, difference, or transition selection (`mode`: `'auto'` uses `'file'` when stored in the input file and `'computed'` otherwise, `'file'`, `'computed'`, or `'none'`; physics / OpenMolcas `− → +` convention, origin at the center of nuclear charge, or center of total charge with zero dipole for computed permanent dipoles of charged systems; for non-periodic density grids `source` selects the 0-based volume index) |
 | `s.density_kinds()` | Density kinds available for the current orbital set |
 | `s.shift_cell(a, b, c)` / `s.cell_shift` | Shift a periodic grid cell along `(a, b, c)` in fractional units (snapped to grid planes) and read the applied shift |
 
@@ -88,7 +90,7 @@ for o in ni.filter_orbitals('Ni d >= 50%'):
 
 ## Grids
 
-`s.grid(points=None, box=None, clearance=4.0, transform=None, align=False)` → `GridSpec`
+`s.grid(points=None, box=None, clearance=4.0, transform=None, align=False, spec=None)` → `GridSpec`
 
 - By default the GUI box is reproduced: centered on the atoms with basis
   functions, with `clearance` (bohr) around them, and at most `points` points
@@ -96,16 +98,35 @@ for o in ni.filter_orbitals('Ni d >= 50%'):
 - `box=(x, y, z)` sets the box size explicitly; `transform` is a 4×4 (or flat
   16-element) matrix rotating/translating the box relative to the geometric
   center; `align=True` aligns it with the principal axes of the molecule.
-- For grid files, the native grid is returned (other arguments are ignored).
+- `spec` applies an explicit `GridSpec` or specification string/dict/15-number
+  sequence (as copied by `View > Copy grid` or passed to `--grid`), overriding
+  the other parameters and reproducing the exact same world-space grid across
+  different files.
+- For precomputed grid files, the native grid is returned (passing `spec`
+  raises `PegamoidError`).
 
 A `GridSpec(origin, axes, shape)` can also be created directly: point
 `(i, j, k)` is at `origin + axes @ (i, j, k)`, where the columns of `axes` are
 the step vectors. `grid.points()` returns flat `x, y, z` arrays (first index
 running fastest), `grid.npoints` and `grid.box_size` are also available.
 
+`pg.format_grid(grid)` serializes a `GridSpec` into the compact string form
+`origin=ox,oy,oz:ax=v0x,v0y,v0z:ay=v1x,v1y,v1z:az=v2x,v2y,v2z:shape=n0,n1,n2`,
+and `pg.parse_grid(spec)` parses it (or JSON / dict / 15 numbers) back into a
+`GridSpec`.
+
+```python
+g_ref = pg.load('samples/NH3.cube').grid()
+grid_str = pg.format_grid(g_ref)
+s = pg.load('samples/O2.scf.h5')
+v = s.orbital('homo', grid=s.grid(spec=grid_str))   # or grid=grid_str directly
+```
+
 ## Volumes
 
-All these methods return a `Volume`; `grid` defaults to `s.grid()`.
+All these methods return a `Volume`; `grid` defaults to `s.grid()` (for
+basis-set files, a grid specification string or dict is also accepted and
+parsed with `pg.parse_grid`).
 
 | Method | Description |
 | :--- | :--- |

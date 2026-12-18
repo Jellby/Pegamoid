@@ -25,7 +25,7 @@ from pegamoid.importqt import (
   QLabel, QPushButton, QCheckBox, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QSizePolicy, QStyle,
   QtVersion, uic, exec_qt, qt_to_qsize, ensure_c_numeric_locale,
 )
-from pegamoid.gridspec import default_box, box_grid_shape
+from pegamoid.gridspec import GridSpec, default_box, box_grid_shape, parse_grid, format_grid, grid_to_box_transform
 from pegamoid.render import (
   resolve_fonts, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
   fill_continuous_lut, update_scalar_bar_labels, make_scalar_bar_actor, set_scalar_bar_title,
@@ -583,6 +583,8 @@ class MainWindow(QMainWindow):
     self.resetCameraAction.triggered.connect(partial(self.reset_camera, True))
     self.copyCameraAction.triggered.connect(self.copy_camera)
     self.pasteCameraAction.triggered.connect(self.paste_camera)
+    self.copyGridAction.triggered.connect(self.copy_grid)
+    self.pasteGridAction.triggered.connect(self.paste_grid)
     self.LightsAction.triggered.connect(self.config_lights)
     self.hideMMAction.triggered.connect(self.toggleMM)
     self.BGColorAction.triggered.connect(self.config_bgcolor)
@@ -2313,6 +2315,7 @@ class MainWindow(QMainWindow):
     enabled = new is not None
     self.orbitalGroup.setEnabled(enabled)
     self.fileInfoAction.setEnabled(enabled)
+    self.copyGridAction.setEnabled(enabled)
     if (self.fileInfoDialog is not None):
       if enabled:
         self.fileInfoDialog.set_info(new)
@@ -2658,6 +2661,7 @@ class MainWindow(QMainWindow):
     self.transformDock.set_enabled(value)
     self.gridPointsGroup.setEnabled(value)
     self.fitBoxAction.setEnabled(value)
+    self.pasteGridAction.setEnabled(value)
     if (self.orbitals is None):
       self.gridPointsGroup.setEnabled(True)
 
@@ -4305,7 +4309,7 @@ class MainWindow(QMainWindow):
       self.setScratchAction, self.setComputeAction, self.densityTypeGroup,
       self.rootGroup, self.irrepGroup, self.orbitalGroup, self.espMapGroup,
       self.mosaicButton, self.boxSizeGroup, self.gridPointsGroup, self.cellsGroup,
-      self.fitBoxAction, self.transformDock
+      self.fitBoxAction, self.pasteGridAction, self.transformDock
     ]
     self._computeVolumeThread.status_msg.connect(self.setStatus)
     self._computeVolumeThread.finished.connect(self.volume_computed)
@@ -6228,6 +6232,59 @@ class MainWindow(QMainWindow):
     self.set_scale()
     self.vtk_update()
     self.setStatus('Camera view applied.', force=True)
+    return True
+
+  def current_grid_spec(self):
+    if (self.orbitals is None):
+      return None
+    if self.isGrid:
+      return GridSpec(self.orbitals.origin, self.orbitals.step_matrix, self.orbitals.ngrid)
+    if (self.boxSize is None) or (self.gridPoints is None):
+      return None
+    return GridSpec.from_box(self.boxSize, self.gridPoints, transform=self.transform, center=self.orbitals.geomcenter)
+
+  def copy_grid(self):
+    gs = self.current_grid_spec()
+    if (gs is None):
+      return None
+    grid_str = format_grid(gs)
+    cb = QApplication.clipboard()
+    if (cb is not None):
+      cb.setText(grid_str)
+    self.setStatus('Grid specification copied to clipboard.', force=True)
+    return grid_str
+
+  def paste_grid(self, text=None):
+    if (self.orbitals is None):
+      return False
+    if self.isGrid:
+      self.show_error('Cannot apply a grid specification to a precomputed grid file.')
+      return False
+    if (not isinstance(text, str)):
+      cb = QApplication.clipboard()
+      text = cb.text() if (cb is not None) else ''
+    text = str(text or '').strip()
+    if (not text):
+      self.show_error('Clipboard does not contain a grid specification.')
+      return False
+    try:
+      gs = parse_grid(text)
+    except ValueError as e:
+      self.show_error('Invalid grid specification in clipboard:\n{0}'.format(e))
+      return False
+    box_size, points, transform_16 = grid_to_box_transform(gs, geomcenter=self.orbitals.geomcenter)
+    self._transform = list(transform_16)
+    self._boxSize = list(box_size)
+    self._gridPoints = int(points)
+    self.boxSizeBox.blockSignals(True)
+    self.boxSizeBox.setText('{0}, {1}, {2}'.format(*self._boxSize))
+    self.boxSizeBox.blockSignals(False)
+    self.gridPointsBox.blockSignals(True)
+    self.gridPointsBox.setText('{0}'.format(self._gridPoints))
+    self.gridPointsBox.blockSignals(False)
+    self.transformDock.set_boxes(self._transform)
+    self.build_grid()
+    self.setStatus('Grid specification applied.', force=True)
     return True
 
   def toggleMM(self, value):
