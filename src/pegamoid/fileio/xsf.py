@@ -244,7 +244,10 @@ def read_xsf(filepath, target=None):
       spans.append((d_start, d_end))
 
   provider = XsfVolumeProvider(filepath, ref_ngrid, spans)
-  src = SourceInfo(filepath=filepath, format_id='xsf')
+  xsf_fi = {}
+  if dim_keyword:
+    xsf_fi['details'] = [('Structure type', dim_keyword)]
+  src = SourceInfo(filepath=filepath, format_id='xsf', extras=({'file_info': xsf_fi} if xsf_fi else {}))
 
   if (dim_keyword == 'CRYSTAL'):
     struct_pbc = (True, True, True)

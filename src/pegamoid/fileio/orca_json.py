@@ -402,10 +402,41 @@ def read_orca_json(filepath, target=None):
       irrep.append(o['sym'])
   orb.irrep = irrep if irrep else ['a']
 
+  file_info = {}
+  hdr = data.get('ORCA Header') if isinstance(data.get('ORCA Header'), dict) else {}
+  ver = str(hdr.get('Version') or '').strip()
+  file_info['program'] = 'ORCA {0}'.format(ver) if ver else 'ORCA'
+  if hftyp:
+    file_info['method'] = hftyp
+  pg = str(mol.get('PointGroup') or '').strip()
+  if pg:
+    file_info['point_group'] = pg
+  if ('Charge' in mol) and (mol['Charge'] is not None):
+    try:
+      file_info['charge'] = int(mol['Charge'])
+    except Exception:
+      pass
+  if ('Multiplicity' in mol) and (mol['Multiplicity'] is not None):
+    try:
+      file_info['multiplicity'] = int(mol['Multiplicity'])
+    except Exception:
+      pass
+  fi_details = []
+  for k_src, k_lbl in (('Date', 'Date'), ('Git', 'Git revision')):
+    v_s = str(hdr.get(k_src) or '').strip()
+    if v_s:
+      fi_details.append((k_lbl, v_s))
+  bname = str(mol.get('BaseName') or '').strip()
+  if bname:
+    fi_details.append(('Base name', bname))
+  if fi_details:
+    file_info['details'] = fi_details
+  orb.source.extras['file_info'] = file_info
+
   orb.set_wavefunction(
     base_MO={0: MO_0, 'a': MO_a, 'b': MO_b},
     wf=hftyp or 'SCF',
-    title=str(mol.get('PointGroup', '')).strip(),
+    title=pg,
     sdm=bool(MO_b),
     state_provider=provider,
     select_initial=True,

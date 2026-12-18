@@ -379,7 +379,24 @@ def read_vasp(filepath, target=None):
     for lbl in labels
   ]
   provider = VaspVolumeProvider(filepath, ngrid, spans, scale_factor, recipes)
-  src = SourceInfo(filepath=filepath, format_id='vasp', extras={'vasp_kind': kind})
+  vasp_kind_names = {
+    'chg': 'Charge density (CHGCAR / CHG / PARCHG)',
+    'elf': 'Electron localization function (ELFCAR)',
+    'locpot': 'Local potential (LOCPOT)',
+  }
+  vasp_details = [('File kind', vasp_kind_names.get(kind, kind))]
+  if (kind in ('chg', 'elf')) and (nblk == 2):
+    vasp_details.append(('Spin', 'Spin-polarized (ISPIN=2)'))
+  elif (kind == 'chg') and (nblk >= 4):
+    vasp_details.append(('Spin', 'Non-collinear magnetization'))
+  src = SourceInfo(
+    filepath=filepath,
+    format_id='vasp',
+    extras={
+      'vasp_kind': kind,
+      'file_info': {'program': 'VASP', 'details': vasp_details},
+    },
+  )
   return Grid(
     centers=centers,
     ngrid=ngrid,

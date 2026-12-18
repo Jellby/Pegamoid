@@ -388,10 +388,14 @@ def reconcile_paired_molden_orbitals(orb_re, orb_im):
     comb_list.append((hdr, c_re + 1j * c_im))
 
   tot_bas = len(raw_re['bf_meta'])
+  re_fi = orb_re.source.extras.get('file_info')
+  extras_p = {'paired_im_filepath': orb_im.file}
+  if re_fi:
+    extras_p['file_info'] = dict(re_fi)
   src = SourceInfo(
     filepath=orb_re.file,
     format_id='molden',
-    extras={'paired_im_filepath': orb_im.file},
+    extras=extras_p,
   )
   base_orb = Orbitals(
     centers=raw_re['centers'],
@@ -634,7 +638,40 @@ def read_molden(filepath, target=None):
         candidate_re_im = (desc, comb_list, raw_cff_list)
 
   probe_cffs = candidate_re_im[1] if (candidate_re_im is not None) else raw_cff_list
-  src = SourceInfo(filepath=filepath, format_id='molden')
+  molden_fi = {}
+  hint_txt = (program_hint + ' ' + title).lower()
+  if ('orca_2mkl' in hint_txt):
+    molden_fi['program'] = 'ORCA (orca_2mkl)'
+  elif ('orca' in program_hint):
+    molden_fi['program'] = 'ORCA'
+  elif ('molcas' in hint_txt):
+    molden_fi['program'] = 'OpenMolcas'
+  elif ('pyscf' in hint_txt):
+    molden_fi['program'] = 'PySCF'
+  elif ('psi4' in hint_txt):
+    molden_fi['program'] = 'Psi4'
+  elif ('turbomole' in hint_txt) or ('tm2molden' in hint_txt):
+    molden_fi['program'] = 'Turbomole'
+  elif ('molpro' in hint_txt):
+    molden_fi['program'] = 'Molpro'
+  elif ('q-chem' in hint_txt) or ('qchem' in hint_txt):
+    molden_fi['program'] = 'Q-Chem'
+  elif ('veloxchem' in hint_txt):
+    molden_fi['program'] = 'VeloxChem'
+  elif ('terachem' in hint_txt):
+    molden_fi['program'] = 'TeraChem'
+  elif ('bagel' in hint_txt):
+    molden_fi['program'] = 'BAGEL'
+  elif ('dalton' in hint_txt):
+    molden_fi['program'] = 'Dalton'
+  elif ('gamess' in hint_txt):
+    molden_fi['program'] = 'GAMESS'
+  elif ('nwchem' in hint_txt):
+    molden_fi['program'] = 'NWChem'
+  elif program_hint:
+    molden_fi['program'] = program_hint
+
+  src = SourceInfo(filepath=filepath, format_id='molden', extras=({'file_info': molden_fi} if molden_fi else {}))
   orb = Orbitals(
     centers=centers,
     bf_meta=bf_meta,

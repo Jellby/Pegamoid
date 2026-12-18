@@ -85,6 +85,7 @@ def _build_orbitals_from_uncontracted(
   filepath, format_id, title, energy, centers_in,
   prim_centers, prim_types, prim_exps,
   mo_occs, mo_enes, mo_spins, mo_prim_coeffs,
+  file_info=None,
 ):
   natoms = len(centers_in)
   nprim = int(len(prim_exps))
@@ -222,7 +223,7 @@ def _build_orbitals_from_uncontracted(
       'type': '?', 'coeff': np.zeros(tot_bas, dtype=np.float64),
     })
 
-  src = SourceInfo(filepath=filepath, format_id=format_id)
+  src = SourceInfo(filepath=filepath, format_id=format_id, extras=({'file_info': file_info} if file_info else {}))
   orb = Orbitals(
     centers=centers,
     bf_meta=bf_meta,
@@ -491,12 +492,34 @@ def read_wfx(filepath, target=None):
     except Exception:
       energy = None
 
+  wfx_fi = {}
+  wfx_details = []
+  model_raw = sections.get('model', '').strip()
+  if model_raw:
+    wfx_fi['method'] = ' '.join(model_raw.split())
+  if ('net charge' in sections):
+    try:
+      chg_f = fortran_float(sections['net charge'].split()[0])
+      wfx_fi['charge'] = int(round(chg_f)) if (abs(chg_f - round(chg_f)) < 1e-6) else chg_f
+    except Exception:
+      pass
+  if ('electronic spin multiplicity' in sections):
+    try:
+      wfx_fi['multiplicity'] = int(round(fortran_float(sections['electronic spin multiplicity'].split()[0])))
+    except Exception:
+      pass
+  if kw_raw:
+    wfx_details.append(('Keywords', ' '.join(kw_raw.split())))
+  if wfx_details:
+    wfx_fi['details'] = wfx_details
+
   return _build_orbitals_from_uncontracted(
     filepath=filepath, format_id='wfx', title=title, energy=energy,
     centers_in=centers_in, prim_centers=prim_centers,
     prim_types=prim_types, prim_exps=prim_exps,
     mo_occs=mo_occs, mo_enes=mo_enes, mo_spins=mo_spins,
     mo_prim_coeffs=mo_prim_coeffs,
+    file_info=wfx_fi,
   )
 
 

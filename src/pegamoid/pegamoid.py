@@ -65,7 +65,7 @@ from pegamoid.compute import (
 from pegamoid.threads import FileRead, ComputeVolume
 from pegamoid.widgets import SimpleVTK, ScrollMessageBox
 from pegamoid.docks import ListDock, TransformDock, TextureDock
-from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog, ComputeDialog
+from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog, ComputeDialog, FileInfoDialog
 
 
 _resolve_droid_fonts = resolve_fonts
@@ -487,6 +487,7 @@ class MainWindow(QMainWindow):
 
     self.screenshot = None
     self.keymess = None
+    self.fileInfoDialog = None
     self.mosaicWindow = None
     self.qtaimWindow = None
     self.omegaWindow = None
@@ -566,6 +567,7 @@ class MainWindow(QMainWindow):
     # signals
     self.qApp.aboutToQuit.connect(self.deltmp)
     self.loadAction.triggered.connect(self.load_file)
+    self.fileInfoAction.triggered.connect(self.show_file_info)
     self.refresh_save_menu()
     self.screenshotAction.triggered.connect(self.show_screenshot)
     self.overwriteAction.triggered.connect(self.overwrite)
@@ -2310,6 +2312,12 @@ class MainWindow(QMainWindow):
           self._prev_color_source = 'none'
     enabled = new is not None
     self.orbitalGroup.setEnabled(enabled)
+    self.fileInfoAction.setEnabled(enabled)
+    if (self.fileInfoDialog is not None):
+      if enabled:
+        self.fileInfoDialog.set_info(new)
+      else:
+        self.fileInfoDialog.close()
     self._update_save_actions()
     self.MO = None
     self.xyz = None
@@ -6079,6 +6087,16 @@ class MainWindow(QMainWindow):
       if (it is None) or it.isEnabled():
         self.moleculeButton.setCurrentIndex(idx)
         break
+
+  def show_file_info(self):
+    if (self.orbitals is None):
+      return
+    if (self.fileInfoDialog is None):
+      self.fileInfoDialog = FileInfoDialog(self)
+    self.fileInfoDialog.set_info(self.orbitals)
+    self.fileInfoDialog.show()
+    self.fileInfoDialog.raise_()
+    self.fileInfoDialog.activateWindow()
 
   def show_keys(self):
     if (self.keymess is None):

@@ -477,7 +477,14 @@ def _read_binary_molcas_grid(filepath, marker_info):
     title_rec_bytes=title_rec_bytes, cutoff_mask=cutoff_mask,
     aux_unpacked_orbs=aux_unpacked_orbs,
   )
-  src = SourceInfo(filepath=filepath, format_id='grid', extras={'binary': True})
+  src = SourceInfo(
+    filepath=filepath,
+    format_id='grid',
+    extras={
+      'binary': True,
+      'file_info': {'program': 'OpenMolcas (GRID_IT)', 'details': [('Encoding', 'binary')]},
+    },
+  )
   return Grid(
     centers=centers,
     ngrid=ngrid,
@@ -557,7 +564,7 @@ def read_molcas_grid(filepath, target=None):
 
   file_indices = [v['idx'] for v in volumes]
   provider = MolcasGridVolumeProvider(filepath, header_offset, ngrid, nMO, bsize, file_indices, cutoff_mask=cutoff_mask)
-  extras = {}
+  extras = {'file_info': {'program': 'OpenMolcas (GRID_IT)', 'details': [('Encoding', 'ASCII')]}}
   if (inporb_offset is not None):
     extras['inporb_patch_source'] = (filepath, inporb_offset)
   src = SourceInfo(filepath=filepath, format_id='grid', extras=extras)
@@ -635,7 +642,7 @@ def read_luscus(filepath, target=None):
 
   file_indices = [v['idx'] for v in volumes]
   provider = LuscusVolumeProvider(filepath, header_offset, ngrid, nMO, bsize, file_indices)
-  extras = {}
+  extras = {'file_info': {'program': 'OpenMolcas / Luscus'}}
   if (inporb_offset is not None):
     extras['inporb_patch_source'] = (filepath, inporb_offset)
   src = SourceInfo(filepath=filepath, format_id='luscus', extras=extras)

@@ -17,6 +17,8 @@ from pegamoid.importqt import (
 )
 from pegamoid.functions import def_background_color, background_color
 from pegamoid.compute import get_available_backends, resolve_backend, is_gpu_backend
+from pegamoid.widgets import ScrollMessageBox
+from pegamoid.fileinfo import collect_file_info
 
 
 class TakeScreenshot(QDialog):
@@ -607,3 +609,44 @@ class ComputeDialog(QDialog):
     else:
       txt = 'Active: CPU / NumPy ({0} thread{1})'.format(nt, '' if (nt == 1) else 's')
     self.statusLabel.setText(txt)
+
+
+class FileInfoDialog(ScrollMessageBox):
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(
+      *args,
+      title='File info',
+      html='',
+      min_size=(460, 320),
+      initial_size=(580, 520),
+      **kwargs
+    )
+    self._info = None
+    self._plain_text = ''
+    self.copyButton = self.bbox.addButton('&Copy', QDialogButtonBox.ActionRole)
+    self.copyButton.setToolTip('Copy file info as plain text to clipboard')
+    self.copyButton.clicked.connect(self.copy_text)
+
+  def set_info(self, data):
+    if (data is None):
+      self._info = None
+      self._plain_text = ''
+      self.setWindowTitle('File info')
+      self.scroll.setHtml('')
+      return
+    info = collect_file_info(data)
+    self._info = info
+    self._plain_text = info.to_text()
+    self.setWindowTitle(u'File info — {0}'.format(info.title) if info.title else 'File info')
+    self.scroll.setHtml(info.to_html())
+
+  def copy_text(self):
+    if (not self._plain_text):
+      return
+    cb = QApplication.clipboard()
+    if (cb is not None):
+      cb.setText(self._plain_text)
+    parent = self.parent()
+    if (parent is not None) and hasattr(parent, 'statusLabel'):
+      parent.statusLabel.setText('File info copied to clipboard.')

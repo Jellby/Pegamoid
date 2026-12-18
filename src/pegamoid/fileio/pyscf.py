@@ -923,6 +923,57 @@ def read_pyscf(filepath, target=None):
     title_parts.append(grp_name)
   title = ': '.join(title_parts[:2]) + (' ({0})'.format(grp_name) if (len(title_parts) > 2) else '')
 
+  file_info = {'program': 'PySCF'}
+  basis_val = moldic.get('basis')
+  if isinstance(basis_val, str):
+    b_clean = basis_val.strip().strip("'\"")
+    if b_clean and (b_clean not in ('{}', 'None')):
+      file_info['basis_name'] = b_clean
+  elif isinstance(basis_val, dict) and basis_val:
+    b_vals = [str(v).strip().strip("'\"") for v in basis_val.values() if isinstance(v, str)]
+    b_vals = [v for v in b_vals if v]
+    if b_vals:
+      uniq_b = list(dict.fromkeys(b_vals))
+      file_info['basis_name'] = ', '.join(uniq_b) if (len(uniq_b) <= 4) else '{0} (+{1} more)'.format(uniq_b[0], len(uniq_b) - 1)
+  if grp_name:
+    file_info['point_group'] = grp_name
+  if ('charge' in moldic) and (moldic['charge'] is not None):
+    try:
+      file_info['charge'] = int(moldic['charge'])
+    except Exception:
+      pass
+  if ('spin' in moldic) and (moldic['spin'] is not None):
+    try:
+      file_info['multiplicity'] = int(moldic['spin']) + 1
+    except Exception:
+      pass
+  if has_mc and isinstance(mc_dic, dict):
+    ncas_v = mc_dic.get('ncas')
+    nelecas_v = mc_dic.get('nelecas')
+    if (ncas_v is not None) and (nelecas_v is not None):
+      try:
+        nc_i = int(np.asarray(ncas_v).reshape(-1)[0])
+        ne_arr = np.asarray(nelecas_v).reshape(-1)
+        ne_i = int(np.sum(ne_arr))
+        file_info['active_space'] = 'CAS({0}, {1})'.format(ne_i, nc_i)
+      except Exception:
+        pass
+  fi_details = []
+  ecp_val = moldic.get('ecp')
+  if ecp_val:
+    if isinstance(ecp_val, str):
+      e_clean = ecp_val.strip().strip("'\"")
+      if e_clean and (e_clean not in ('{}', 'None')):
+        fi_details.append(('ECP', e_clean))
+    elif isinstance(ecp_val, dict):
+      fi_details.append(('ECP', ', '.join('{0}: {1}'.format(k, v) for k, v in list(ecp_val.items())[:4])))
+  present_secs = [nm for nm, d in (('scf', scf_dic), ('mcscf', mc_dic), ('pdft', pdft_dic), ('tddft', td_dic)) if isinstance(d, dict)]
+  if present_secs:
+    fi_details.append(('Checkpoint sections', ', '.join(present_secs)))
+  if fi_details:
+    file_info['details'] = fi_details
+  orb.source.extras['file_info'] = file_info
+
   orb.irrep = ['a']
   orb.set_wavefunction(
     base_MO=base_MO,

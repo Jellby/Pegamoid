@@ -168,6 +168,7 @@ class ScrollMessageBox(QDialog):
              <p><b>Shift+B</b>: Configure background colors</p>
              <p><b>Shift+X</b>: Toggle axis orientation widget</p>
              <p><b>{0}</b>: Load file</p>
+             <p><b>Ctrl+Shift+I</b>: Show input file info / properties</p>
              <p><b>Ctrl+R</b>: Overwrite file</p>
              <p><b>Ctrl+H</b>: Save HDF5 file</p>
              <p><b>Ctrl+I</b>: Save InpOrb file</p>

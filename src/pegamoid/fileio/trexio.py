@@ -596,8 +596,40 @@ def read_trexio(filepath, target=None):
       if (e_arr.size > 0) and np.isfinite(e_arr[0]):
         state_energy = float(e_arr[0])
 
+    trex_file_info = {}
+    trex_details = [('Backend', 'text' if os.path.isdir(root_path) else 'HDF5')]
+    if st.has('metadata', 'code'):
+      codes = [str(c).strip() for c in np.asarray(st.read('metadata', 'code'), dtype=object).reshape(-1) if str(c).strip()]
+      if codes:
+        trex_file_info['program'] = ', '.join(codes)
+    if st.has('nucleus', 'point_group'):
+      pg_t = str(st.read('nucleus', 'point_group')).strip()
+      if pg_t:
+        trex_file_info['point_group'] = pg_t
+    if st.has('metadata', 'author'):
+      authors = [str(a).strip() for a in np.asarray(st.read('metadata', 'author'), dtype=object).reshape(-1) if str(a).strip()]
+      if authors:
+        trex_details.append(('Author', ', '.join(authors)))
+    if st.has('metadata', 'description'):
+      desc_t = str(st.read('metadata', 'description')).strip()
+      if desc_t:
+        trex_details.append(('Description', desc_t))
+    if st.has('state', 'label'):
+      st_raw = st.read('state', 'label')
+      st_lbls = [str(s).strip() for s in np.asarray(st_raw, dtype=object).reshape(-1) if str(s).strip()]
+      if st_lbls:
+        trex_details.append(('State label', ', '.join(st_lbls)))
+    if mo_type_title:
+      trex_file_info['method'] = mo_type_title
+    if st.has('basis', 'type'):
+      b_tp = str(st.read('basis', 'type')).strip()
+      if b_tp:
+        trex_details.append(('Basis type', b_tp))
+    if trex_details:
+      trex_file_info['details'] = trex_details
+
   # Build Orbitals with normalize_primitives=False, then compute unit-normalized bf_scale
-  src = SourceInfo(filepath=root_path, format_id='trexio')
+  src = SourceInfo(filepath=root_path, format_id='trexio', extras={'file_info': trex_file_info})
   orb = Orbitals(
     centers=centers,
     bf_meta=bf_meta,

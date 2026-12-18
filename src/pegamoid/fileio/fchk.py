@@ -61,6 +61,7 @@ _WANTED_ARRAYS = frozenset((
   'Alpha MO coefficients',
   'Beta MO coefficients',
   'Dipole Moment',
+  'Route',
 ))
 
 _LEVEL_ORDER = ('SCF', 'MP2', 'MP3', 'MP4', 'CI', 'CIS', 'TD', 'QCI', 'CC')
@@ -500,7 +501,38 @@ def read_fchk(filepath, target=None):
   job_toks = job_line.split()
   wf_lbl = job_toks[1] if (len(job_toks) >= 2) else 'SCF'
 
-  src = SourceInfo(filepath=filepath, format_id='fchk')
+  file_info = {}
+  fi_details = []
+  if (len(job_toks) >= 1):
+    fi_details.append(('Job type', job_toks[0]))
+  if (len(job_toks) >= 2):
+    file_info['method'] = job_toks[1]
+  if (len(job_toks) >= 3):
+    file_info['basis_name'] = ' '.join(job_toks[2:])
+  if ('Charge' in scalars):
+    file_info['charge'] = int(scalars['Charge'])
+  if ('Multiplicity' in scalars):
+    file_info['multiplicity'] = int(scalars['Multiplicity'])
+  if ('Number of independent functions' in scalars):
+    n_indep = int(scalars['Number of independent functions'])
+    if (n_indep > 0) and (n_indep != tot_bas):
+      file_info['n_mo'] = [n_indep]
+  if ordered_levels:
+    fi_details.append(('Density levels', ', '.join(ordered_levels)))
+  route_raw = arrays.get('Route')
+  if isinstance(route_raw, str):
+    route_str = ' '.join(route_raw.split())
+    if route_str:
+      fi_details.append(('Route', route_str))
+      r_low = route_str.lower()
+      if ('gaussian' in r_low):
+        file_info['program'] = 'Gaussian'
+  if (file_dip is not None):
+    fi_details.append(('Stored dipoles', 'permanent'))
+  if fi_details:
+    file_info['details'] = fi_details
+
+  src = SourceInfo(filepath=filepath, format_id='fchk', extras={'file_info': file_info})
   orb = Orbitals(
     centers=centers,
     bf_meta=bf_meta,

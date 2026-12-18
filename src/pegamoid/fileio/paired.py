@@ -252,6 +252,13 @@ def apply_paired_inporb_overlay(target, re_path, im_path, parsed_re, parsed_im):
   mo_a = _merge_mo_lists(parsed_re['MO_a'], parsed_im['MO_a'], target.eps)
   mo_b = _merge_mo_lists(parsed_re['MO_b'], parsed_im['MO_b'], target.eps)
   target.source.extras.pop('inporb_patch_source', None)
+  extras_update = {'paired_im_filepath': im_path}
+  if ('basis_file_info' not in target.source.extras) and ('file_info' in target.source.extras):
+    extras_update['basis_file_info'] = dict(target.source.extras['file_info'])
+  if parsed_re.get('file_info'):
+    extras_update['file_info'] = parsed_re['file_info']
+  else:
+    target.source.extras.pop('file_info', None)
   target.apply_mo_overlay(
     MO=mo_0,
     MO_a=mo_a,
@@ -260,7 +267,7 @@ def apply_paired_inporb_overlay(target, re_path, im_path, parsed_re, parsed_im):
     root_label='InpOrb (Re + i·Im)',
     filepath=re_path,
     format_id='inporb',
-    extras_update={'paired_im_filepath': im_path},
+    extras_update=extras_update,
   )
   return target
 

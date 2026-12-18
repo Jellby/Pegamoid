@@ -501,3 +501,22 @@ def test_omega_cli(tmp_path, can_render, capsys):
   assert 'requires a Transition' in capsys.readouterr().err
   assert run(['--fragments', 'heavy', '--png', str(tmp_path / 'x.png'), '--defaults', '-q', ne]) == 1
   assert '--fragments requires' in capsys.readouterr().err
+
+
+def test_file_info_cli(capsys):
+  from pegamoid.cli import is_headless
+
+  assert is_headless(['--info', 'a.h5'])
+
+  assert run(['--info', '--defaults', '-q', sample('uracil.rasscf.h5')]) == 0
+  out_orb = capsys.readouterr().out
+  assert 'OpenMolcas HDF5' in out_orb
+  assert 'C4H4N2O2' in out_orb
+  assert 'Basis functions' in out_orb
+  assert 'States' in out_orb
+
+  assert run(['--info', '--defaults', '-q', sample('urea.xsf')]) == 0
+  out_grid = capsys.readouterr().out
+  assert 'XCrySDen XSF' in out_grid
+  assert 'Unit cell lengths' in out_grid
+  assert '3D periodic' in out_grid

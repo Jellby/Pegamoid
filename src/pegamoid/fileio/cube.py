@@ -435,7 +435,14 @@ def _read_binary_cube(filepath, layout):
     )
 
   provider = BinaryCubeVolumeProvider(filepath, data_offset, ngrid, nMO, marker_sz, m_fmt, val_sz, val_fmt)
-  src = SourceInfo(filepath=filepath, format_id='cube', extras={'binary': True})
+  cube_details = [('Encoding', 'binary')]
+  if title2:
+    cube_details.append(('Comment', title2))
+  src = SourceInfo(
+    filepath=filepath,
+    format_id='cube',
+    extras={'binary': True, 'file_info': {'details': cube_details}},
+  )
   return Grid(
     centers=centers,
     ngrid=ngrid,
@@ -518,7 +525,10 @@ def read_cube(filepath, target=None):
     header_offset = f.tell()
 
   provider = CubeVolumeProvider(filepath, header_offset, ngrid, nMO)
-  src = SourceInfo(filepath=filepath, format_id='cube')
+  cube_details = [('Encoding', 'ASCII')]
+  if title2:
+    cube_details.append(('Comment', title2))
+  src = SourceInfo(filepath=filepath, format_id='cube', extras={'file_info': {'details': cube_details}})
   return Grid(
     centers=centers,
     ngrid=ngrid,

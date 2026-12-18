@@ -36,12 +36,13 @@ from pegamoid.orbitals import (
   write_omega_csv, format_ct_summary,
 )
 from pegamoid.fileio import load_files, write_file, get_writer, VolumePayload, WriterContext, format_paired_display_path
+from pegamoid.fileinfo import FileInfo, collect_file_info
 from pegamoid.gridspec import GridSpec, default_box, align_transform
 from pegamoid.compute import set_compute_options, normalize_backend_name, parse_threads, default_threads, compute_summary
 from pegamoid.render import Appearance, render_scene, render_mosaic_scene, render_omega_scene, parse_camera, format_camera
 
 __all__ = [
-  'load', 'Session', 'Volume', 'QTAIMResult', 'OmegaResult', 'GridSpec',
+  'load', 'Session', 'Volume', 'FileInfo', 'QTAIMResult', 'OmegaResult', 'GridSpec',
   'OrbitalInfo', 'OrbitalComposition', 'DipoleInfo',
   'Appearance', 'set_compute', 'get_appearance',
   'render_png', 'render_mosaic', 'render_qtaim', 'render_omega',
@@ -190,6 +191,10 @@ class Session(object):
   @property
   def is_periodic(self):
     return self.is_grid and bool(getattr(self.data, 'is_periodic', False))
+
+  def info(self):
+    """Return a structured :class:`FileInfo` summary of the loaded input file."""
+    return collect_file_info(self.data)
 
   @property
   def cell_shift(self):

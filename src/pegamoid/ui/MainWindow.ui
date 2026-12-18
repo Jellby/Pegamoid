@@ -61,6 +61,7 @@
      <addaction name="screenshotAction"/>
     </widget>
     <addaction name="loadAction"/>
+    <addaction name="fileInfoAction"/>
     <addaction name="separator"/>
     <addaction name="saveMenu"/>
     <addaction name="overwriteAction"/>
@@ -1860,6 +1861,20 @@
    </property>
    <property name="toolTip">
     <string>Load a file in any supported format</string>
+   </property>
+  </action>
+  <action name="fileInfoAction">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>File &amp;info...</string>
+   </property>
+   <property name="toolTip">
+    <string>Show properties of the loaded input file</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Shift+I</string>
    </property>
   </action>
   <action name="saveHDF5Action">

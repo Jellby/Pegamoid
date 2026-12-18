@@ -11,7 +11,7 @@ import sys
 
 from pegamoid import __appname__, __version__
 
-_EXPORT_OPTIONS = ('--cube', '--png', '--mosaic', '--qtaim-csv', '--omega', '--omega-csv', '--omega-png', '--list')
+_EXPORT_OPTIONS = ('--cube', '--png', '--mosaic', '--qtaim-csv', '--omega', '--omega-csv', '--omega-png', '--list', '--info')
 
 _DENSITY_SPECS = {
   'density': 'total', 'unpaired': 'unpaired', 'spin': 'spin', 'difference': 'difference',
@@ -54,8 +54,8 @@ def _floats(txt, n, name):
 def build_parser():
   p = argparse.ArgumentParser(
     prog='pegamoid',
-    description='{0} {1}: orbital viewer. Without --cube, --png, --mosaic, --qtaim-csv, --omega, --omega-csv, '
-                '--omega-png or --list, the graphical interface is opened with the given files. With any of these '
+    description='{0} {1}: orbital viewer. Without --info, --list, --cube, --png, --mosaic, --qtaim-csv, --omega, '
+                '--omega-csv or --omega-png, the graphical interface is opened with the given files. With any of these '
                 'options, data and images are computed and saved without the GUI.'.format(__appname__, __version__),
     epilog='Output file names can contain the placeholders {orbital}, {set}, {root}, {spin} and {sym}, '
            'e.g. --orbital 20-25 --png "mo_{orbital}.png".',
@@ -64,6 +64,7 @@ def build_parser():
   p.add_argument('--version', action='version', version='{0} {1}'.format(__appname__, __version__))
 
   out = p.add_argument_group('output')
+  out.add_argument('--info', action='store_true', help='show input file properties and metadata and exit')
   out.add_argument('--list', action='store_true', help='list available orbital sets, roots and orbitals and exit')
   out.add_argument('--cube', metavar='OUT', help='write a cube file')
   out.add_argument('--png', metavar='OUT', help='render an isosurface (or QTAIM scene) to a PNG file')
@@ -461,9 +462,9 @@ def run(argv=None):
   import pegamoid.api as pg
   parser = build_parser()
   args = parser.parse_args(_normalize_signed_argv(argv))
-  if not (args.list or args.cube or args.png or args.mosaic or args.qtaim_csv or args.omega or args.omega_csv or args.omega_png):
+  if not (args.info or args.list or args.cube or args.png or args.mosaic or args.qtaim_csv or args.omega or args.omega_csv or args.omega_png):
     parser.error(
-      'one of --list, --cube, --png, --mosaic, --qtaim-csv, --omega, --omega-csv or --omega-png '
+      'one of --info, --list, --cube, --png, --mosaic, --qtaim-csv, --omega, --omega-csv or --omega-png '
       'is required for headless operation'
     )
   mosaic_via_png = (args.mosaic == _MOSAIC_USE_PNG)
@@ -532,6 +533,13 @@ def run(argv=None):
           grid=grid, accuracy=args.accuracy, paths=p_spec, basins=need_b,
         )
       return qtaim_res
+
+    if args.info:
+      print(session.info().to_text())
+      if not (args.list or args.cube or indiv_png or mosaic_out or args.qtaim_csv or args.omega or args.omega_csv or args.omega_png):
+        return 0
+      if args.list or args.omega:
+        print()
 
     if args.list:
       print_listing(session, filter_spec=args.filter, dipole_mode=args.dipole)

@@ -952,10 +952,104 @@ def _parse_h5_wavefunction(f, N_bas, irrep, mat):
   }
 
 
+def _h5_attr_str(f, key):
+  if (key not in f.attrs):
+    return None
+  val = f.attrs[key]
+  if isinstance(val, np.ndarray):
+    if (val.size == 0):
+      return None
+    val = val.reshape(-1)[0]
+  if isinstance(val, (bytes, np.bytes_)):
+    val = val.decode('utf-8', errors='replace')
+  s = str(val).strip()
+  return s if s else None
+
+
+def _h5_attr_int(f, key):
+  if (key not in f.attrs):
+    return None
+  try:
+    arr = np.asarray(f.attrs[key]).reshape(-1)
+    if (arr.size > 0):
+      return int(arr[0])
+  except Exception:
+    pass
+  return None
+
+
+def _h5_attr_float(f, key):
+  if (key not in f.attrs):
+    return None
+  try:
+    arr = np.asarray(f.attrs[key], dtype=np.float64).reshape(-1)
+    if (arr.size > 0) and np.isfinite(arr[0]):
+      return float(arr[0])
+  except Exception:
+    pass
+  return None
+
+
+def _extract_h5_file_info(h5f, N_bas, winfo):
+  info = {}
+  details = []
+
+  molcas_ver = _h5_attr_str(h5f, 'MOLCAS_VERSION')
+  peg_ver = _h5_attr_str(h5f, 'Pegamoid_version')
+  if molcas_ver:
+    info['program'] = 'OpenMolcas {0}'.format(molcas_ver)
+  elif peg_ver:
+    info['program'] = peg_ver if peg_ver.lower().startswith('pegamoid') else 'Pegamoid {0}'.format(peg_ver)
+
+  mod = _h5_attr_str(h5f, 'MOLCAS_MODULE')
+  if mod:
+    info['module'] = mod
+
+  orb_type = _h5_attr_str(h5f, 'ORBITAL_TYPE')
+  if orb_type:
+    info['method'] = orb_type
+
+  spinmult = _h5_attr_int(h5f, 'SPINMULT')
+  if (spinmult is not None) and (spinmult > 0):
+    info['multiplicity'] = spinmult
+
+  nactel = _h5_attr_int(h5f, 'NACTEL')
+  nhole1 = _h5_attr_int(h5f, 'NHOLE1')
+  nelec3 = _h5_attr_int(h5f, 'NELEC3')
+  if (nactel is not None):
+    mo_list = winfo['base_MO'][0] or winfo['base_MO']['a']
+    n1 = sum(1 for o in mo_list if (o.get('type') == '1'))
+    n2 = sum(1 for o in mo_list if (o.get('type') == '2'))
+    n3 = sum(1 for o in mo_list if (o.get('type') == '3'))
+    if (n1 > 0) or (n3 > 0):
+      h1 = nhole1 if (nhole1 is not None) else 0
+      e3 = nelec3 if (nelec3 is not None) else 0
+      info['active_space'] = 'RAS({0}, {1}, {2}; {3}, {4}, {5})'.format(nactel, h1, e3, n1, n2, n3)
+    elif (n2 > 0):
+      info['active_space'] = 'CAS({0}, {1})'.format(nactel, n2)
+
+  potnuc = _h5_attr_float(h5f, 'POTNUC')
+  if (potnuc is not None):
+    details.append(('Nuclear repulsion', '{0:.6f} Eh'.format(potnuc)))
+
+  dip_sources = []
+  if (winfo.get('sfs_edipmom') is not None):
+    dip_sources.append('spin-free')
+  if (winfo.get('sos_edipmom') is not None):
+    dip_sources.append('spin-orbit')
+  if dip_sources:
+    details.append(('Stored dipoles', ', '.join(dip_sources)))
+
+  if details:
+    info['details'] = details
+  return info
+
+
 def read_hdf5(filepath, target=None):
   with h5py.File(filepath, 'r') as h5f:
     binfo = _parse_h5_basis(h5f)
     winfo = _parse_h5_wavefunction(h5f, binfo['N_bas'], binfo['irrep'], binfo['mat'])
+    file_info = _extract_h5_file_info(h5f, binfo['N_bas'], winfo)
     provider = Hdf5StateProvider(
       filepath, binfo['N_bas'], so_info=winfo['so_info'],
       preloaded_ds=winfo['preloaded_ds'], state_irreps=winfo['state_irreps'],
@@ -974,6 +1068,7 @@ def read_hdf5(filepath, target=None):
         'hdf5_basis_file': filepath,
         'molcas_basis': True,
         'ao_overlap_provider': provider.get_ao_overlap_blocks,
+        'file_info': file_info,
       },
     )
     orb = Orbitals(

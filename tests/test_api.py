@@ -1657,3 +1657,93 @@ def test_charge_transfer_matrix_and_rendering(tmp_path, can_render):
   assert np.allclose(ct_sel_13['matrix'], om_ref_13.matrix, atol=1e-15)
   assert list_transition_choices(s_uhf.data) == []
   assert list_transition_choices(s_grid.data) == []
+
+
+def test_file_info():
+  # 1) OpenMolcas RASSCF (RAS1/RAS2/RAS3 active space), RASSI (NSYM=4, SF + SO states), QMMM (MM atoms), NiCO4 (ghost/contaminants)
+  s_ur = pg.load(sample('uracil.rasscf.h5'), use_settings=False)
+  fi_ur = s_ur.info()
+  assert isinstance(fi_ur, pg.FileInfo)
+  d_ur = fi_ur.to_dict()
+  assert d_ur['sections']['File']['Format'] == 'OpenMolcas HDF5'
+  assert d_ur['sections']['File']['Created by'].startswith('OpenMolcas ')
+  assert d_ur['sections']['File']['Module'] == 'RASSCF'
+  assert d_ur['sections']['System']['Formula'] == 'C4H4N2O2'
+  assert d_ur['sections']['System']['Atoms'] == '12'
+  assert d_ur['sections']['System']['Electrons'] == '58'
+  assert d_ur['sections']['System']['Charge'] == '0'
+  assert d_ur['sections']['Basis Set']['Basis functions'] == '132'
+  assert 'RAS(14, 1, 1; 2, 5, 3)' == d_ur['sections']['Wavefunction & Densities']['Active space']
+  assert '2 RAS1 (1)' in d_ur['sections']['Wavefunction & Densities']['Orbital types']
+  assert d_ur['sections']['Wavefunction & Densities']['AO overlap matrix'] == 'Stored in file'
+  assert len(d_ur['states']) == 1 and len(d_ur['states'][0]['rows']) == 4
+  assert 'C<sub>4</sub>H<sub>4</sub>N<sub>2</sub>O<sub>2</sub>' in fi_ur.to_html()
+  assert 'C4H4N2O2' in fi_ur.to_text()
+
+  d_bio = pg.load(sample('BiO.rassi.h5'), use_settings=False).info().to_dict()
+  assert d_bio['sections']['Symmetry']['Irreps (NSYM)'].startswith('4 (')
+  assert '24 (276 transition pairs)' == d_bio['sections']['Wavefunction & Densities']['Spin-orbit states']
+  assert len(d_bio['states']) == 2
+  assert len(d_bio['states'][0]['rows']) == 9 and len(d_bio['states'][1]['rows']) == 24
+
+  d_qmmm = pg.load(sample('QMMM.scf.h5'), use_settings=False).info().to_dict()
+  assert '11 QM, 132 MM / no basis' in d_qmmm['sections']['System']['Atoms']
+
+  d_ni = pg.load(sample('NiCO4.scf.h5'), use_settings=False).info().to_dict()
+  assert '4 ghost' in d_ni['sections']['System']['Atoms']
+  assert d_ni['sections']['Basis Set']['Radial contaminants'] == '5'
+  assert d_ni['sections']['Symmetry']['Unique centers'] == '7 of 13'
+
+  # 2) InpOrb overlay & paired Re/Im Molden
+  d_ov = pg.load(sample('uracil.rasscf.h5'), sample('uracil.LocOrb'), use_settings=False).info().to_dict()
+  assert 'OpenMolcas InpOrb' in d_ov['sections']['File']['Format']
+  assert 'uracil.rasscf.h5' in d_ov['sections']['File']['Basis file']
+  assert d_ov['sections']['File']['Basis created by'].startswith('OpenMolcas ')
+
+  d_pair = pg.load(sample('BiO.dys.molden.SO.1.Re'), use_settings=False).info().to_dict()
+  assert 'BiO.dys.molden.SO.1.Im' in d_pair['sections']['File']['Paired imaginary file']
+  assert d_pair['sections']['Wavefunction & Densities']['Complex orbitals'] == 'Yes'
+
+  # 3) ORCA JSON, Gaussian FCHK (including ECP), PySCF checkpoint, TREXIO, AIMAll WFX
+  d_orca = pg.load(sample('tetraamminediaquacopper.json'), use_settings=False).info().to_dict()
+  assert d_orca['sections']['File']['Created by'].startswith('ORCA ')
+  assert d_orca['sections']['System']['Charge'] == '+2'
+  assert d_orca['sections']['System']['Spin multiplicity'] == '2'
+
+  d_f1 = pg.load(sample('4-cyano-tempo.fchk'), use_settings=False).info().to_dict()
+  assert d_f1['sections']['Basis Set']['Basis set'] == '6-31G'
+  assert 'SCF, CI' in d_f1['sections']['Wavefunction & Densities']['Density levels']
+
+  d_f2 = pg.load(sample('CF3I.fchk'), use_settings=False).info().to_dict()
+  assert '1 with ECP' in d_f2['sections']['System']['Atoms']
+  assert d_f2['sections']['System']['Effective nuclear charge'] == '58'
+
+  d_py = pg.load(sample('nitroethene.tddft.chk'), use_settings=False).info().to_dict()
+  assert d_py['sections']['File']['Created by'] == 'PySCF'
+  assert d_py['sections']['Basis Set']['Basis set'] == 'def2-svp'
+  assert d_py['sections']['Symmetry']['Point group'] == 'Cs'
+  assert len(d_py['states']) == 1 and len(d_py['states'][0]['rows']) == 5
+
+  d_tx = pg.load(sample('biphenyl.scf.trexio'), use_settings=False).info().to_dict()
+  assert d_tx['sections']['File']['Created by'] == 'VeloxChem'
+  assert d_tx['sections']['File']['Backend'] == 'HDF5'
+  assert d_tx['sections']['Wavefunction & Densities']['AO overlap matrix'] == 'Stored in file'
+
+  d_wfx = pg.load(sample('4-cyano-tempo.wfx'), use_settings=False).info().to_dict()
+  assert d_wfx['sections']['File']['Format'] == 'AIMAll WFX'
+  assert d_wfx['sections']['System']['Spin multiplicity'] == '2'
+
+  # 4) Volumetric & periodic grids: Cube, XSF, VASP
+  d_cube = pg.load(sample('NH3.cube'), use_settings=False).info().to_dict()
+  assert d_cube['sections']['System']['Formula'] == 'H3N'
+  assert d_cube['sections']['Volumetric Grid']['Grid axes'] == 'Non-orthogonal'
+  assert d_cube['sections']['Volumetric Grid']['Volumes'] == '15'
+
+  d_xsf = pg.load(sample('urea.xsf'), use_settings=False).info().to_dict()
+  assert d_xsf['sections']['File']['Structure type'] == 'CRYSTAL'
+  assert 'Unit cell lengths' in d_xsf['sections']['System']
+  assert '3D periodic' in d_xsf['sections']['Volumetric Grid']['Periodicity']
+
+  d_vasp = pg.load(sample('CHGCAR.oxygen'), use_settings=False).info().to_dict()
+  assert d_vasp['sections']['File']['Created by'] == 'VASP'
+  assert 'ISPIN=2' in d_vasp['sections']['Volumetric Grid']['Spin']

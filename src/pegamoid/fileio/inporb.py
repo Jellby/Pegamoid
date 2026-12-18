@@ -81,8 +81,13 @@ def parse_inporb_mos(filepath, target):
     raise FormatError(err)
 
   sections = {}
+  format_version = None
   with open(filepath, 'r') as f:
     line = f.readline()
+    if line.startswith('#INPORB'):
+      hdr_toks = line.split()
+      if (len(hdr_toks) >= 2):
+        format_version = hdr_toks[1].strip()
     while ((not line.startswith('#INFO')) and (line != '')):
       line = f.readline()
     if (not line.startswith('#INFO')):
@@ -246,17 +251,39 @@ def parse_inporb_mos(filepath, target):
   else:
     mo_0, mo_a, mo_b = (mo_primary, [], [])
 
+  fi = {}
+  t_low = title.lower()
+  if ('pegamoid' in t_low):
+    fi['program'] = 'Pegamoid'
+  elif ('molcas' in t_low) or ('rasscf' in t_low) or ('scf orbitals' in t_low) or ('localized orbitals' in t_low):
+    fi['program'] = 'OpenMolcas'
+  if format_version:
+    fi['format_version'] = format_version
+  nmo_list = [int(x) for x in nMO.tolist()]
+  if nmo_list:
+    fi['n_mo'] = nmo_list
+  if uhf:
+    fi['details'] = [('UHF flag', 'Yes')]
+
   return {
     'MO': mo_0,
     'MO_a': mo_a,
     'MO_b': mo_b,
     'title': title,
+    'file_info': fi,
   }
 
 
 def read_inporb(filepath, target=None):
   parsed = parse_inporb_mos(filepath, target=target)
   target.source.extras.pop('paired_im_filepath', None)
+  extras_update = {'inporb_patch_source': (filepath, 0)}
+  if ('basis_file_info' not in target.source.extras) and ('file_info' in target.source.extras):
+    extras_update['basis_file_info'] = dict(target.source.extras['file_info'])
+  if parsed.get('file_info'):
+    extras_update['file_info'] = parsed['file_info']
+  else:
+    target.source.extras.pop('file_info', None)
   target.apply_mo_overlay(
     MO=parsed['MO'],
     MO_a=parsed['MO_a'],
@@ -265,7 +292,7 @@ def read_inporb(filepath, target=None):
     root_label='InpOrb',
     filepath=filepath,
     format_id='inporb',
-    extras_update={'inporb_patch_source': (filepath, 0)},
+    extras_update=extras_update,
   )
   return target
 
