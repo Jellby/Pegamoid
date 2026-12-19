@@ -412,15 +412,17 @@ def _collect_system_section(data, fi, html_overrides):
     mo_a = base_mo.get('a') or []
     mo_b = base_mo.get('b') or []
     mo_0 = base_mo.get(0) or []
+    is_nto_only = bool(getattr(data, 'nto_only', False))
     n_elec = 0.0
     n_alpha = None
     n_beta = None
-    if mo_a and mo_b:
-      n_alpha = float(sum(float(o.get('occup', 0.0)) for o in mo_a))
-      n_beta = float(sum(float(o.get('occup', 0.0)) for o in mo_b))
-      n_elec = n_alpha + n_beta
-    elif mo_0:
-      n_elec = float(sum(float(o.get('occup', 0.0)) for o in mo_0))
+    if (not is_nto_only):
+      if mo_a and mo_b:
+        n_alpha = float(sum(float(o.get('occup', 0.0)) for o in mo_a))
+        n_beta = float(sum(float(o.get('occup', 0.0)) for o in mo_b))
+        n_elec = n_alpha + n_beta
+      elif mo_0:
+        n_elec = float(sum(float(o.get('occup', 0.0)) for o in mo_0))
 
     if (n_elec > 1e-6):
       if (n_alpha is not None) and (n_beta is not None):
@@ -513,12 +515,13 @@ def _collect_basis_section(data, fi, basis_fi):
     else:
       items.append(('Kept MOs', str(sum(n_mo_fi))))
   else:
-    n_mo_loaded = len(mo_a) if mo_a else len(mo_0)
-    if (n_mo_loaded > 0) and (n_mo_loaded != tot_bas):
-      if mo_a and mo_b and (len(mo_a) != len(mo_b)):
-        items.append(('Molecular orbitals', u'{0} α, {1} β'.format(len(mo_a), len(mo_b))))
-      else:
-        items.append(('Molecular orbitals', str(n_mo_loaded)))
+    if (not getattr(data, 'nto_only', False)):
+      n_mo_loaded = len(mo_a) if mo_a else len(mo_0)
+      if (n_mo_loaded > 0) and (n_mo_loaded != tot_bas):
+        if mo_a and mo_b and (len(mo_a) != len(mo_b)):
+          items.append(('Molecular orbitals', u'{0} α, {1} β'.format(len(mo_a), len(mo_b))))
+        else:
+          items.append(('Molecular orbitals', str(n_mo_loaded)))
 
   n_shells = 0
   n_prims = 0
@@ -602,8 +605,12 @@ def _collect_wavefunction_section(data, fi):
     items.append(('Total energy', '{0:.8f} Eh'.format(float(ene))))
 
   base_mo = getattr(data, 'base_MO', None) or {}
-  is_unrestricted = bool(base_mo.get('b'))
+  is_nto_only = bool(getattr(data, 'nto_only', False))
+  is_unrestricted = bool(getattr(data, 'tsdm', False)) if is_nto_only else bool(base_mo.get('b'))
   items.append(('Spin channels', 'Unrestricted (alpha + beta)' if is_unrestricted else 'Restricted'))
+  if is_nto_only:
+    phase_lbl = 'Hole/particle pairs' if data.has_transition_phase() else 'Hole/particle pairs (phase-uncorrelated)'
+    items.append(('NTO orbitals', phase_lbl))
 
   if data.has_complex_mos():
     items.append(('Complex orbitals', 'Yes'))

@@ -1221,6 +1221,8 @@ class MainWindow(QMainWindow):
   def is_conditional_density_mode(self):
     if self.isGrid or (self.orbitals is None) or (self.orbital is None):
       return False
+    if (not self.orbitals.has_transition_phase()):
+      return False
     return (self.orbital < 0) and (
       self._orbital_item_text(self.orbital) in ('Hole density', 'Particle density')
     )
@@ -2340,6 +2342,8 @@ class MainWindow(QMainWindow):
     for d in densities:
       self.densityTypeButton.addItem(d)
     state_idx = self.densityTypeButton.findText('State (SF)' if has_so else 'State')
+    if (state_idx < 0):
+      state_idx = self.densityTypeButton.findText('Transition')
     if (state_idx >= 0):
       self.densityTypeButton.setCurrentIndex(state_idx)
     self.densityTypeButton.blockSignals(False)
@@ -2394,15 +2398,19 @@ class MainWindow(QMainWindow):
       irreplist.remove('z')
     self.irreplist = irreplist
     # Generate list of spins
-    spinlist = []
-    if (len(new.MO_a) > 0):
-      spinlist.append('alpha')
-    if (len(new.MO_b) > 0):
-      spinlist.append('beta')
-    if ((len(new.MO) > 0) and spinlist):
-      spinlist.insert(0, u'—')
-    if (not spinlist):
-      spinlist = ['']
+    base_dens = normalize_density_label(self.dens)
+    if base_dens.startswith('Transition') or ((base_dens == 'WFA') and (len(new.MO_a) > 0)):
+      spinlist = ['hole', 'particle']
+    else:
+      spinlist = []
+      if (len(new.MO_a) > 0):
+        spinlist.append('alpha')
+      if (len(new.MO_b) > 0):
+        spinlist.append('beta')
+      if ((len(new.MO) > 0) and spinlist):
+        spinlist.insert(0, u'—')
+      if (not spinlist):
+        spinlist = ['']
     self.spinlist = spinlist
     # Create the list of orbitals for notes
     self.build_notes()
@@ -2714,11 +2722,14 @@ class MainWindow(QMainWindow):
           rootids.append(r[0])
       items = []
       is_tr = (base_dens.split()[0] == 'Transition')
-      for i, r1 in enumerate(rootids):
-        for r2 in rootids[i+1:]:
-          if (is_tr and (have_tdm_mat is not None) and (not have_tdm_mat[r1-1, r2-1])):
-            continue
-          items.append(((r1, r2), u'{0} → {1}'.format(r1, r2)))
+      if is_tr and getattr(self.orbitals, 'nto_only', False):
+        items = roots
+      else:
+        for i, r1 in enumerate(rootids):
+          for r2 in rootids[i+1:]:
+            if (is_tr and (have_tdm_mat is not None) and (not have_tdm_mat[r1-1, r2-1])):
+              continue
+            items.append(((r1, r2), u'{0} → {1}'.format(r1, r2)))
     elif (base_dens == 'WFA'):
       items = enumerate(self.orbitals.wfa_orbs)
     else:
@@ -3707,7 +3718,8 @@ class MainWindow(QMainWindow):
             orblist[-5] = 'Detachment density'
             orblist[_ESP_ORB_BASE] = 'Difference ESP'
           elif ('hole' in self.spinlist):
-            orblist[-8] = 'Transition density'
+            if self.orbitals.has_transition_phase():
+              orblist[-8] = 'Transition density'
             if (self.spin == 'hole'):
               orblist[-7] = 'Hole density'
             elif (self.spin == 'particle'):
@@ -3824,6 +3836,9 @@ class MainWindow(QMainWindow):
     ]
 
   def initial_orbital(self):
+    if normalize_density_label(self.dens).startswith('Transition'):
+      self.orbital = 1
+      return
     thr = 1e-6
     if (len(self.orbitals.MO_b) > 0):
       maxocc = 1.0
@@ -5655,7 +5670,12 @@ class MainWindow(QMainWindow):
           ttype = 'alpha, {0}'.format(ttype)
         elif ('beta' in self.dens):
           ttype = 'beta, {0}'.format(ttype)
-        text = 'Transition{0} ({1}) from {2} {3} to {4}\n'.format(so_tag, ttype, state.lower(), *self.rootButton.currentText().split(u' → '))
+        rt_txt = self.rootButton.currentText()
+        parts = rt_txt.split(u' → ')
+        if (len(parts) == 2):
+          text = 'Transition{0} ({1}) from {2} {3} to {4}\n'.format(so_tag, ttype, state.lower(), *parts)
+        else:
+          text = 'Transition{0} ({1}) ({2})\n'.format(so_tag, ttype, rt_txt)
       elif (base_dens == 'WFA'):
         text = 'WFA ({0})'.format(self.rootButton.currentText())
         if (self.spin):

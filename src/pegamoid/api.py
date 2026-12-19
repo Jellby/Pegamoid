@@ -259,10 +259,12 @@ class Session(object):
     if (base in ('State', 'Spin')):
       return list(roots)
     if (base.split()[0] in ('Difference', 'Transition')):
+      is_tr = (base.split()[0] == 'Transition')
+      if is_tr and getattr(data, 'nto_only', False):
+        return list(roots)
       have_tdm = getattr(data, 'have_so_tdm' if is_so else 'have_tdm', None)
       ids = [r[0] for r in roots if (r[1].find(':') > 0)]
       items = []
-      is_tr = (base.split()[0] == 'Transition')
       for i, r1 in enumerate(ids):
         for r2 in ids[i+1:]:
           if is_tr and (have_tdm is not None) and (not have_tdm[r1-1, r2-1]):
@@ -306,7 +308,15 @@ class Session(object):
     dens_list = available_densities(self.data)
     density = set
     if (density is None):
-      density = self._set or ('State (SF)' if ('State (SF)' in dens_list) else 'State')
+      if (self._set is not None):
+        density = self._set
+      else:
+        for cand in ('State (SF)', 'State', 'Transition'):
+          if (cand in dens_list):
+            density = cand
+            break
+        else:
+          density = dens_list[0] if dens_list else 'State'
     density = self._match_set(density, dens_list)
     choices = self.roots(density)
     keys = [k for k, _ in choices]
@@ -711,7 +721,9 @@ class Session(object):
     if (base == 'Difference'):
       return 'Difference{0} from {1} {2} to {3}\n'.format(so_tag, state.lower(), *self._root)
     if base.startswith('Transition'):
-      return 'Transition{0} ({1}) from {2} {3} to {4}\n'.format(so_tag, self._spin, state.lower(), *self._root)
+      if isinstance(self._root, (tuple, list)) and (len(self._root) == 2):
+        return 'Transition{0} ({1}) from {2} {3} to {4}\n'.format(so_tag, self._spin, state.lower(), *self._root)
+      return 'Transition{0} ({1}) ({2})\n'.format(so_tag, self._spin, root_lbl)
     if (base == 'WFA'):
       return 'WFA ({0})\n'.format(root_lbl)
     return ''
@@ -863,7 +875,9 @@ class Session(object):
     elif (base == 'Difference') or ((self._set == 'WFA') and ('_NDO' in str(dict(self.roots()).get(self._root, '')))):
       out += ['difference', 'attachment', 'detachment']
     elif ('hole' in self.spins):
-      out += ['unrelaxed', 'transition', 'hole', 'particle', 'conditional_hole', 'conditional_particle']
+      out += ['unrelaxed', 'hole', 'particle']
+      if data.has_transition_phase():
+        out += ['transition', 'conditional_hole', 'conditional_particle']
     elif (self._set == 'WFA') and ('_NO' in str(dict(self.roots()).get(self._root, ''))):
       out.append('total')
       if data.has_unpaired_density():

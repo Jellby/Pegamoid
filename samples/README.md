@@ -85,9 +85,20 @@ Some of the features to pay attention to:
 * ``NiCO4.scf.h5``:
   Symmetry, ghost atoms, mixed Cartesian, spherical harmonics and contaminant functions.
 
+* ``nitroethene.s3.nto.json``, ``nitroethene.s3.nto.molden``:
+  ORCA (`orca_2json`, `orca_2mkl`) standalone Natural Transition Orbital files
+  for excited state 3 of nitroethene (PBE0/def2-SVP TD-DFT), loaded as paired
+  hole/particle NTOs (phase-uncorrelated).
+
 * ``nitroethene.tddft.chk``:
   PySCF HDF5 checkpoint file (PBE0/def2-SVP RKS + TDDFT) with canonical
   Kohn-Sham orbitals, excited-state difference densities, and transition densities.
+
+* ``nitroethene.tddft.json``:
+  ORCA (`orca_2json` with `CIS`/`CISNRoots`) JSON file (PBE0/def2-SVP TD-DFT)
+  with Kohn-Sham orbitals and full RPA excitation amplitudes for 4 excited
+  states (difference densities, phase-consistent transition NTOs, and Ω charge
+  transfer analysis).
 
 * ``NO.rasscf.h5``:
   SA-CASSCF spin densities, with symmetry.

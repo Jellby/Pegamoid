@@ -1,0 +1,28 @@
+# ORCA 6 input for nitroethene PBE0/def2-SVP TD-DFT and NTOs
+# Run:
+#   orca nitroethene.inp > nitroethene.out
+#   # Full TD-DFT JSON (all roots) with nitroethene.json.conf:
+#   #   {"JSONFormats": ["json"], "MOCoefficients": true, "Basisset": true, "CIS": true, "CISNRoots": true}
+#   orca_2json nitroethene.gbw && mv nitroethene.json nitroethene.tddft.json
+#   # Standalone State 3 NTO JSON & Molden:
+#   orca_2json nitroethene.s3.nto && mv nitroethene.s3.json nitroethene.s3.nto.json
+#   orca_2mkl nitroethene.s3.nto nitroethene.s3.nto.molden -molden -anyorbs
+! PBE0 def2-SVP TightSCF KeepDens
+
+%tddft
+  nroots 4
+  tda false
+  DoNTO true
+  NTOStates 1,2,3,4
+end
+
+* xyz 0 1
+  C  -1.8380   0.3420  0.0000
+  C  -0.5870  -0.1010  0.0000
+  N   0.5560   0.8120  0.0000
+  O   0.3490   2.0180  0.0000
+  O   1.6770   0.3140  0.0000
+  H  -2.6690  -0.3510  0.0000
+  H  -2.0440   1.4040  0.0000
+  H  -0.3140  -1.1470  0.0000
+*

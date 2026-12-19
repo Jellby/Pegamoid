@@ -453,6 +453,8 @@ class Orbitals(object):
     self.so_roots = None
     self.so_tdm = False
     self.have_so_tdm = None
+    self.nto_only = False
+    self.nto_phase_consistent = True
     self.wfa_orbs = []
     self.notes = None
     self.total_occup = 0.0
@@ -604,7 +606,9 @@ class Orbitals(object):
                        roots=None, msroots=None, sdm=None, tdm=None, tsdm=None,
                        have_tdm=None, has_so=False, so_roots=None, so_tdm=False,
                        have_so_tdm=None, wfa_orbs=None, notes=None,
-                       state_provider=None, file_dipole=None, select_initial=True, _ctx=None):
+                       state_provider=None, file_dipole=None,
+                       nto_only=False, nto_phase_consistent=True,
+                       select_initial=True, _ctx=None):
     self.wf = wf
     if (title is not None):
       self.title = title
@@ -642,6 +646,8 @@ class Orbitals(object):
     self.so_roots = list(so_roots) if (so_roots is not None) else None
     self.so_tdm = bool(so_tdm)
     self.have_so_tdm = have_so_tdm
+    self.nto_only = bool(nto_only)
+    self.nto_phase_consistent = bool(nto_phase_consistent)
     self.wfa_orbs = list(wfa_orbs) if (wfa_orbs is not None) else []
     self.notes = list(notes) if (notes is not None) else None
     self.state_provider = state_provider
@@ -660,7 +666,8 @@ class Orbitals(object):
     self._omega_sel_cache = OrderedDict()
     self._dipole_cache = {}
     if select_initial:
-      self.get_orbitals('State', 0, _ctx=_ctx)
+      init_dens = 'Transition' if self.nto_only else 'State'
+      self.get_orbitals(init_dens, 0, _ctx=_ctx)
 
   # Overlay new molecular orbitals onto the existing basis set
   def apply_mo_overlay(self, MO=None, MO_a=None, MO_b=None, title='', energy=None,
@@ -694,6 +701,8 @@ class Orbitals(object):
     self.so_roots = None
     self.so_tdm = False
     self.have_so_tdm = None
+    self.nto_only = False
+    self.nto_phase_consistent = True
     self.wfa_orbs = []
     self.state_provider = None
     self._file_dipole = None
@@ -1272,6 +1281,8 @@ class Orbitals(object):
     base_density, is_so = parse_density_label(cur_dens)
     if (base_density == 'Spin'):
       return False
+    if base_density.startswith('Transition') and (not self.has_transition_phase()):
+      return False
     if (base_density == 'WFA'):
       wfa_lbl = str(self.wfa_orbs[cur_root]) if (isinstance(cur_root, int) and (0 <= cur_root < len(self.wfa_orbs))) else str(cur_root)
       return ('_NDO' in wfa_lbl)
@@ -1434,6 +1445,9 @@ class Orbitals(object):
     S_int, D_int = self._get_ao_dipole_matrices()
 
     if base_density.startswith('Transition'):
+      if (not self.has_transition_phase()):
+        self._dipole_cache['computed'] = None
+        return None
       is_charged, q_net, origin = self._get_state_charge_center(state_dens, state_root)
       n_pairs = min(len(self.MO_a), len(self.MO_b))
       sig_scale = 1.0 if (('(alpha)' in base_density) or ('(beta)' in base_density)) else 2.0
@@ -1781,8 +1795,11 @@ class Orbitals(object):
       return base_d.startswith('Transition') or (base_d == 'WFA')
     return False
 
+  def has_transition_phase(self):
+    return bool(getattr(self, 'nto_phase_consistent', True))
+
   def has_charge_transfer_matrix(self, mask=None):
-    if (not self.is_transition_nto_mode()) or (int(sum(self.N_bas)) == 0):
+    if (not self.is_transition_nto_mode()) or (not self.has_transition_phase()) or (int(sum(self.N_bas)) == 0):
       return False
     if not any(c.get('bf_ids') for c in self.centers):
       return False
@@ -2748,6 +2765,12 @@ class Orbitals(object):
       self.MO_b = self.base_MO['b']
       self.current_orbs = (canon_density, root)
       return
+    if (algo == 'direct'):
+      self.MO = list(spec.get('MO') or ())
+      self.MO_a = list(spec.get('MO_a') or ())
+      self.MO_b = list(spec.get('MO_b') or ())
+      self.current_orbs = (canon_density, root)
+      return
 
     dm = np.asarray(spec['dm'])
     sdm_raw = spec.get('sdm', False)
@@ -3550,16 +3573,22 @@ def available_densities(data):
       return bool(getattr(data, name, False))
     except Exception:
       return False
-  densities.append('State' + sf)
-  if _flag('sdm'):
-    densities.append('Spin' + sf)
-  if (len(roots) > 2):
-    densities.append('Difference' + sf)
-    if _flag('tdm'):
-      densities.append('Transition' + sf)
-      if _flag('tsdm'):
-        densities.append('Transition ({0}alpha)'.format('SF, ' if has_so else ''))
-        densities.append('Transition ({0}beta)'.format('SF, ' if has_so else ''))
+  if _flag('nto_only'):
+    densities.append('Transition' + sf)
+    if _flag('tsdm'):
+      densities.append('Transition ({0}alpha)'.format('SF, ' if has_so else ''))
+      densities.append('Transition ({0}beta)'.format('SF, ' if has_so else ''))
+  else:
+    densities.append('State' + sf)
+    if _flag('sdm'):
+      densities.append('Spin' + sf)
+    if (len(roots) > 2):
+      densities.append('Difference' + sf)
+      if _flag('tdm'):
+        densities.append('Transition' + sf)
+        if _flag('tsdm'):
+          densities.append('Transition ({0}alpha)'.format('SF, ' if has_so else ''))
+          densities.append('Transition ({0}beta)'.format('SF, ' if has_so else ''))
   if has_so:
     densities.append('State (SO)')
     if (len(so_roots) > 2):
@@ -3574,6 +3603,8 @@ def available_densities(data):
 def list_transition_choices(data):
   """Return available transition / WFA NTO sets and root choices: ``[(set_label, [(root_key, root_label), ...]), ...]``."""
   if (not isinstance(data, Orbitals)) or (int(sum(data.N_bas)) == 0):
+    return []
+  if (not data.has_transition_phase()):
     return []
   if not any(c.get('bf_ids') for c in data.centers):
     return []
@@ -4103,6 +4134,9 @@ class Grid(object):
     return vol
 
   def is_transition_nto_mode(self):
+    return False
+
+  def has_transition_phase(self):
     return False
 
   def has_charge_transfer_matrix(self, mask=None):

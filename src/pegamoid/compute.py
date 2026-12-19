@@ -283,6 +283,27 @@ def _notify_status(callback, text, force=False):
   callback(text)
 
 
+def _first_existing_dir(*paths):
+  for p in paths:
+    if p and os.path.isdir(p):
+      return p
+  return None
+
+
+def _dir_is_writable(path):
+  if (not path) or (not os.path.isdir(path)):
+    return False
+  try:
+    fd, tmp = tempfile.mkstemp(prefix='.pegamoid_probe_', dir=path)
+    try:
+      os.close(fd)
+    finally:
+      os.unlink(tmp)
+    return True
+  except OSError:
+    return False
+
+
 def _probe_cupy():
   if ('cupy' in _probe_cache):
     return _probe_cache['cupy']
@@ -292,8 +313,8 @@ def _probe_cupy():
       if ('CUPY_CACHE_DIR' not in os.environ):
         home = os.path.expanduser('~')
         cupy_dir = os.path.join(home, '.cupy')
-        target_check = cupy_dir if os.path.exists(cupy_dir) else home
-        if (not os.access(target_check, os.W_OK)):
+        target_check = _first_existing_dir(os.path.join(cupy_dir, 'kernel_cache'), cupy_dir, home)
+        if (not _dir_is_writable(target_check)):
           cupy_cache = os.path.join(tempfile.gettempdir(), 'pegamoid_cupy_{0}'.format(os.getuid() if hasattr(os, 'getuid') else 'cache'))
           os.makedirs(cupy_cache, mode=0o755, exist_ok=True)
           try:
@@ -344,8 +365,8 @@ def _probe_numba():
       if ('NUMBA_CACHE_DIR' not in os.environ):
         pkg_dir = os.path.dirname(os.path.abspath(__file__))
         pycache_dir = os.path.join(pkg_dir, '__pycache__')
-        target_check = pycache_dir if os.path.exists(pycache_dir) else pkg_dir
-        if (not os.access(target_check, os.W_OK)):
+        target_check = _first_existing_dir(pycache_dir, pkg_dir)
+        if (not _dir_is_writable(target_check)):
           nb_cache = os.path.join(tempfile.gettempdir(), 'pegamoid_numba_{0}'.format(os.getuid() if hasattr(os, 'getuid') else 'cache'))
           os.makedirs(nb_cache, mode=0o755, exist_ok=True)
           try:

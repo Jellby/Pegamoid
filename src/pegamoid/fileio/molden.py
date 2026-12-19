@@ -5,6 +5,7 @@
 # © 2018–2020,2022–2026, Ignacio Fdez. Galván
 ################################################################################
 
+import os
 import re
 import math
 import numpy as np
@@ -15,6 +16,7 @@ from pegamoid.orbitals import (
   cartesian_m, cartesian_norm_factor, normalize_coeff_dtype,
 )
 from pegamoid.fileio.base import FormatError, ReaderSpec
+from pegamoid.fileio.orca_json import detect_orca_nto_channels, OrcaNtoStateProvider
 
 _ANG_LABELS = 'spdfgh'
 
@@ -709,6 +711,45 @@ def read_molden(filepath, target=None):
 
   base_mo, irrep = _build_mo_channels(raw_cff_list, eff_scale, orb.eps)
   orb.irrep = irrep
+
+  if (candidate_re_im is None) and (('orca' in hint_txt) or ('nto' in os.path.basename(str(filepath or '')).lower())):
+    fname_base = os.path.basename(str(filepath or ''))
+    nto_info = detect_orca_nto_channels(
+      base_mo[0], base_mo['a'], base_mo['b'],
+      name_hint='{0} {1}'.format(title, fname_base),
+    )
+    if (nto_info is not None):
+      nto_lbl = 'NTO'
+      m_st = re.search(r'(?:[._])([st])(\d+)(?:[._]|$)', fname_base, re.IGNORECASE)
+      if (m_st is not None):
+        prefix = 'State' if (m_st.group(1).lower() == 's') else 'Triplet'
+        nto_lbl = '{0} {1}'.format(prefix, int(m_st.group(2)))
+      molden_fi['method'] = 'NTO'
+      if nto_info['tda_occ_repaired']:
+        molden_fi.setdefault('details', []).append(('Note', 'Repaired ORCA TDA shifted particle NTO weights'))
+      orb.source.extras['file_info'] = molden_fi
+      provider = OrcaNtoStateProvider(
+        part_tot=nto_info['part_tot'],
+        hole_tot=nto_info['hole_tot'],
+        part_a=nto_info['part_a'],
+        hole_a=nto_info['hole_a'],
+        part_b=nto_info['part_b'],
+        hole_b=nto_info['hole_b'],
+      )
+      orb.set_wavefunction(
+        base_MO={0: [], 'a': nto_info['part_tot'], 'b': nto_info['hole_tot']},
+        wf='NTO',
+        title=title,
+        roots=[(0, nto_lbl)],
+        tdm=True,
+        tsdm=bool(nto_info['unrestricted']),
+        state_provider=provider,
+        nto_only=True,
+        nto_phase_consistent=False,
+        select_initial=True,
+      )
+      return orb
+
   orb.set_wavefunction(
     base_MO=base_mo,
     wf='SCF',

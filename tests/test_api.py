@@ -1813,3 +1813,167 @@ def test_grid_parse_format_and_transfer():
   ):
     with pytest.raises(ValueError):
       pg.parse_grid(bad)
+
+
+def test_orca_tddft_json_and_cross_check_with_pyscf():
+  s_orca = pg.load(sample('nitroethene.tddft.json'), use_settings=False)
+  s_py = pg.load(sample('nitroethene.tddft.chk'), use_settings=False)
+
+  assert s_orca.sets == ['State', 'Difference', 'Transition', 'AO', 'Löwdin AO']
+  assert len(s_orca.roots(set='State')) == 6  # Average/SCF + 1:SCF + 4 TD roots
+  assert len(s_orca.roots(set='Transition')) == 10  # 4 ground->exc + 6 exc->exc
+
+  info = s_orca.info().to_dict()
+  assert info['sections']['File']['Created by'] == 'ORCA 6.1.1'
+  assert info['sections']['Wavefunction & Densities']['Wavefunction'] == 'TD-DFT'
+  assert info['sections']['Wavefunction & Densities']['States'] == '5'
+  assert info['sections']['Wavefunction & Densities']['Transition pairs'] == '10'
+  assert len(info['states']) == 1 and len(info['states'][0]['rows']) == 5
+
+  # Compare State 3 (root 1 -> 4) transition dipole, NTO weights, and Omega with PySCF
+  s_orca.select(set='Transition', root=(1, 4))
+  s_py.select(set='Transition', root=(1, 4))
+  assert s_orca.has_charge_transfer()
+  assert 'transition' in s_orca.density_kinds()
+  assert 'conditional_hole' in s_orca.density_kinds()
+
+  tdip = s_orca.dipole()
+  assert tdip.kind == 'transition'
+  assert abs(tdip.magnitude_au - 0.70343) < 1e-3
+
+  frags = [[1, 2, 6, 7, 8], [3, 4, 5]]
+  om_orca = s_orca.charge_transfer(fragments=frags)
+  om_py = s_py.charge_transfer(fragments=frags)
+  assert np.allclose(om_orca.matrix, om_py.matrix, atol=2e-3)
+  assert abs(om_orca.ct - om_py.ct) < 2e-3
+
+  # Leading NTO weights match PySCF closely
+  w_orca = [o.occupation for o in s_orca.orbitals[:3]]
+  w_py = [o.occupation for o in s_py.orbitals[:3]]
+  assert np.allclose(w_orca, w_py, atol=2e-3)
+
+  # Excited-to-excited transition (2 -> 4) works
+  s_orca.select(set='Transition', root=(2, 4))
+  assert s_orca.has_charge_transfer()
+  assert s_orca.orbitals[0].occupation > 0.0
+
+
+def test_orca_nto_json_and_molden(tmp_path):
+  import json
+
+  s_json = pg.load(sample('nitroethene.s3.nto.json'), use_settings=False)
+  s_mld = pg.load(sample('nitroethene.s3.nto.molden'), use_settings=False)
+  s_full = pg.load(sample('nitroethene.tddft.json'), use_settings=False)
+
+  for s in (s_json, s_mld):
+    assert s.data.nto_only is True
+    assert s.data.has_transition_phase() is False
+    assert s.sets == ['Transition', 'AO', 'Löwdin AO']
+    assert s.roots() == [(0, 'State 3')]
+    assert s.spins == ['hole', 'particle']
+    assert s.density_kinds() == ['unrelaxed', 'hole', 'particle']
+    assert s.has_charge_transfer() is False
+    assert s.dipole_modes() == ()
+    with pytest.raises(pg.PegamoidError):
+      s.dipole()
+    with pytest.raises(pg.PegamoidError):
+      s.charge_transfer()
+    info = s.info().to_dict()
+    assert 'Electrons' not in info['sections']['System']
+    assert info['sections']['Wavefunction & Densities']['Wavefunction'] == 'NTO'
+    assert 'phase-uncorrelated' in info['sections']['Wavefunction & Densities']['NTO orbitals']
+
+    # Hole & particle leading NTO weights match ORCA output
+    s.select(spin='hole')
+    assert abs(s.orbitals[0].occupation - 0.967473) < 1e-4
+    assert abs(s.orbitals[1].occupation - 0.043661) < 1e-4
+    s.select(spin='particle')
+    assert abs(s.orbitals[0].occupation - 0.967273) < 1e-4
+    assert abs(s.orbitals[1].occupation - 0.043590) < 1e-4
+
+  # Unrelaxed difference density from .nto JSON & Molden matches full TD-DFT Difference (1 -> 4)
+  g = s_full.grid(points=14)
+  s_full.select(set='Difference', root=(1, 4))
+  v_diff = s_full.density(g, kind='difference').values
+  v_json = s_json.density(g, kind='unrelaxed').values
+  v_mld = s_mld.density(g, kind='unrelaxed').values
+  assert np.max(np.abs(v_json - v_mld)) < 1e-5
+  assert np.max(np.abs(v_json - v_diff)) < 1e-4
+
+  # Synthetic ORCA 6.1.1 TDA off-by-one virtual occupation bug repair (JSON)
+  raw = json.loads(open(sample('nitroethene.s3.nto.json'), 'r', encoding='utf-8').read())
+  mos = raw['Molecule']['MolecularOrbitals']['MOs']
+  # Build exact TDA-shifted palindromic occupations around HOMO=18 (hole 0=18, part 0=19 gets lambda_2)
+  lam = [0.878471, 0.091836, 0.015308, 0.006286, 0.003050, 0.002775, 0.001050, 0.000519]
+  for m in mos:
+    m['Occupancy'] = 0.0
+  for k, w in enumerate(lam):
+    mos[18 - k]['Occupancy'] = w
+    if (k >= 1):
+      mos[18 + k]['Occupancy'] = w
+  tda_nto_path = tmp_path / 'nitroethene_tda.s3.json'
+  tda_nto_path.write_text(json.dumps(raw), encoding='utf-8')
+  s_tda_nto = pg.load(str(tda_nto_path), use_settings=False)
+  assert s_tda_nto.data.nto_only is True
+  s_tda_nto.select(spin='hole')
+  assert abs(s_tda_nto.orbitals[0].occupation - 0.878471) < 1e-6
+  s_tda_nto.select(spin='particle')
+  assert abs(s_tda_nto.orbitals[0].occupation - 0.878471) < 1e-6
+  assert abs(s_tda_nto.orbitals[1].occupation - 0.091836) < 1e-6
+  assert 'Repaired ORCA TDA' in s_tda_nto.info().to_text()
+
+  # Synthetic unrestricted (UKS) ORCA .nto file -> Transition, Transition (alpha), Transition (beta)
+  raw_u = json.loads(open(sample('nitroethene.s3.nto.json'), 'r', encoding='utf-8').read())
+  raw_u['Molecule']['HFTyp'] = 'UHF'
+  raw_u['Molecule']['Charge'] = 1
+  raw_u['Molecule']['Multiplicity'] = 2
+  mos_a = [dict(m, Occupancy=0.0) for m in raw_u['Molecule']['MolecularOrbitals']['MOs']]
+  mos_b = [dict(m, Occupancy=0.0) for m in raw_u['Molecule']['MolecularOrbitals']['MOs']]
+  # 37 electrons -> n_occ_a = 19 (HOMO=18), n_occ_b = 18 (HOMO=17)
+  mos_a[18]['Occupancy'] = 0.15
+  mos_a[19]['Occupancy'] = 0.15
+  mos_b[17]['Occupancy'] = 0.85
+  mos_b[18]['Occupancy'] = 0.85
+  raw_u['Molecule']['MolecularOrbitals']['MOs'] = mos_a + mos_b
+  uks_nto_path = tmp_path / 'nitroethene_uks.s1.json'
+  uks_nto_path.write_text(json.dumps(raw_u), encoding='utf-8')
+  s_uks = pg.load(str(uks_nto_path), use_settings=False)
+  assert s_uks.sets == ['Transition', 'Transition (alpha)', 'Transition (beta)', 'AO', 'Löwdin AO']
+  assert abs(s_uks.orbitals[0].occupation - 0.85) < 1e-6
+  assert abs(s_uks.orbitals[1].occupation - 0.15) < 1e-6
+  s_uks.select(set='Transition (alpha)', spin='hole')
+  assert abs(s_uks.orbitals[0].occupation - 0.15) < 1e-6
+  s_uks.select(set='Transition (beta)', spin='particle')
+  assert abs(s_uks.orbitals[0].occupation - 0.85) < 1e-6
+
+  # Synthetic TDA TD-DFT JSON ("TDA": "ON", "X": [0, ...])
+  raw_td = json.loads(open(sample('nitroethene.tddft.json'), 'r', encoding='utf-8').read())
+  r0 = raw_td['Molecule']['TD-DFT'][0]
+  xpy = np.asarray(r0['X+Y'])
+  xmy = np.asarray(r0['X-Y'])
+  x_tda = 0.5 * (xpy + xmy)
+  x_tda = x_tda / np.linalg.norm(x_tda)
+  raw_td['Molecule']['TD-DFT'] = [{
+    'Energy': r0['Energy'], 'IRoot': 1, 'Irrep': 'A', 'Multiplicity': 1,
+    'OrbWin': r0['OrbWin'], 'TDA': 'ON', 'X': [0] + x_tda.tolist(),
+  }]
+  tda_json_path = tmp_path / 'nitroethene_tda.json'
+  tda_json_path.write_text(json.dumps(raw_td), encoding='utf-8')
+  s_tda = pg.load(str(tda_json_path), use_settings=False)
+  assert s_tda.data.wf == 'TDA-DFT'
+  s_tda.select(set='Transition', root=(1, 2))
+  assert abs(sum(o['occup'] for o in s_tda.data.MO_a) - 1.0) < 1e-6
+  assert abs(sum(o.occupation for o in s_tda.orbitals) - 1.0) < 1e-4
+
+  # Guard: natural orbitals with all ene=0 and monotonically decreasing occ (2.0, 2.0, ...) must NOT be detected as .nto
+  raw_no = json.loads(open(sample('nitroethene.s3.nto.json'), 'r', encoding='utf-8').read())
+  raw_no['Molecule']['BaseName'] = 'nitroethene_nat'
+  mos_no = raw_no['Molecule']['MolecularOrbitals']['MOs']
+  for i, m in enumerate(mos_no):
+    m['OrbitalEnergy'] = 0.0
+    m['Occupancy'] = 2.0 if (i < 19) else 0.0
+  no_path = tmp_path / 'nitroethene_nat.json'
+  no_path.write_text(json.dumps(raw_no), encoding='utf-8')
+  s_no = pg.load(str(no_path), use_settings=False)
+  assert s_no.data.nto_only is False
+  assert 'State' in s_no.sets
