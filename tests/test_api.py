@@ -1655,7 +1655,11 @@ def test_charge_transfer_matrix_and_rendering(tmp_path, can_render):
   assert s_ur.data.current_orbs == orig_orbs_ur and len(s_ur.data.MO) == orig_mo_len_ur
   om_ref_13 = s_ur.select('Transition', (1, 3)).charge_transfer('heavy')
   assert np.allclose(ct_sel_13['matrix'], om_ref_13.matrix, atol=1e-15)
-  assert list_transition_choices(s_uhf.data) == []
+  # 4-cyano-tempo.fchk is a Gaussian CIS file with 3 G-to-E transition densities; CF3I.fchk has none
+  tc_tempo = list_transition_choices(s_uhf.data)
+  assert tc_tempo and (tc_tempo[0][0] == 'Transition') and ([rk for rk, _ in tc_tempo[0][1]] == [(1, 2), (1, 3), (1, 4)])
+  s_no_tdm = pg.load(sample('CF3I.fchk'), use_settings=False)
+  assert list_transition_choices(s_no_tdm.data) == []
   assert list_transition_choices(s_grid.data) == []
 
 
@@ -1977,3 +1981,135 @@ def test_orca_nto_json_and_molden(tmp_path):
   s_no = pg.load(str(no_path), use_settings=False)
   assert s_no.data.nto_only is False
   assert 'State' in s_no.sets
+
+
+def test_qchem_and_theodore_signed_molden_ntos(tmp_path):
+  # 1) Real Q-Chem 7 libwfa Molden NTO file (signed Ene=, Occup=1/0, phase-consistent)
+  s_q = pg.load(sample('nitroethene.s3.qchem.molden'), use_settings=False)
+  assert s_q.data.nto_only is True
+  assert s_q.data.has_transition_phase() is True
+  assert s_q.sets == ['Transition', 'AO', 'Löwdin AO']
+  assert s_q.roots() == [(0, 'Singlet 3')]
+  assert s_q.spins == ['hole', 'particle']
+  assert s_q.has_charge_transfer() is True
+  assert 'transition' in s_q.density_kinds()
+  assert 'conditional_hole' in s_q.density_kinds()
+  assert abs(s_q.orbitals[0].occupation - 0.957146) < 1e-5
+  assert abs(s_q.orbitals[1].occupation - 0.040842) < 1e-5
+
+  dip = s_q.dipole()
+  assert dip.kind == 'transition'
+  assert dip.is_charged is False
+  assert dip.magnitude_au > 0.5
+
+  om = s_q.charge_transfer(fragments=[[1, 2, 6, 7, 8], [3, 4, 5]])
+  assert abs(om.ct - 0.6538) < 1e-3
+
+  # 2) Signed-Occup= Molden NTO (TheoDORE / OpenMolcas WFA / Multiwfn convention, both mirrored and interleaved)
+  raw_mld = open(sample('nitroethene.s3.qchem.molden'), 'r', encoding='utf-8').read()
+  # Rewrite [MO] headers: move signed Ene= into Occup= and set Ene= 0.0
+  import re
+  lines = raw_mld.splitlines(True)
+  out_theo = []
+  last_ene = None
+  for ln in lines:
+    s = ln.strip()
+    if s.startswith('Ene='):
+      last_ene = float(s.split('=', 1)[1])
+      out_theo.append(' Ene= 0.000000\n')
+    elif s.startswith('Occup=') and (last_ene is not None):
+      out_theo.append(' Occup= {0:.6f}\n'.format(last_ene))
+      last_ene = None
+    else:
+      out_theo.append(ln)
+  theo_path = tmp_path / 'theodore_s3_nto.molden'
+  theo_path.write_text(''.join(out_theo), encoding='utf-8')
+  s_th = pg.load(str(theo_path), use_settings=False)
+  assert s_th.data.nto_only is True
+  assert s_th.data.has_transition_phase() is True
+  assert s_th.has_charge_transfer() is True
+  assert abs(s_th.orbitals[0].occupation - 0.957146) < 1e-5
+  om_th = s_th.charge_transfer(fragments=[[1, 2, 6, 7, 8], [3, 4, 5]])
+  assert np.allclose(om_th.matrix, om.matrix, atol=1e-6)
+
+  # 3) Guard: _ndo filename must NOT be misclassified as phase-consistent NTO
+  ndo_path = tmp_path / 'S_3_ndo.mo'
+  ndo_path.write_text(raw_mld, encoding='utf-8')
+  s_ndo = pg.load(str(ndo_path), use_settings=False)
+  assert s_ndo.data.nto_only is False
+  assert 'State' in s_ndo.sets
+
+
+def test_gaussian_and_qchem_fchk_tddft_and_savento(tmp_path):
+  import re
+
+  # 1) Real Gaussian 16 and Q-Chem 7 UKS TD-DFT .fchk files agree on alpha/beta NTOs
+  s_g16 = pg.load(sample('ch2o_cat.g16.fchk'), use_settings=False)
+  s_qc = pg.load(sample('ch2o_cat.qchem.fchk'), use_settings=False)
+
+  for s, prog in ((s_g16, 'Gaussian'), (s_qc, 'Q-Chem')):
+    assert s.info().to_dict()['sections']['File']['Created by'] == prog
+    assert 'Transition' in s.sets
+    assert 'Transition (alpha)' in s.sets
+    assert 'Transition (beta)' in s.sets
+    assert s.roots(set='Transition') == [((1, 2), '1 → 2'), ((1, 3), '1 → 3')]
+
+    s.select(set='Transition (alpha)', root=(1, 2))
+    assert s.has_charge_transfer() is True
+    assert abs(s.orbitals[0].occupation - 0.01775) < 5e-4
+
+    s.select(set='Transition (beta)', root=(1, 2))
+    assert abs(s.orbitals[0].occupation - 0.98732) < 5e-4
+
+  # Verify Gaussian 16 State 2 transition dipole matches ETran state values (0.06106 a.u.)
+  s_g16.select(set='Transition', root=(1, 3))
+  assert abs(s_g16.dipole().magnitude_au - 0.06106) < 2e-4
+
+  # 2) Standalone Gaussian Pop=(NTO,SaveNTO) .fchk (UKS 2x-scaled eigenvalues, without G to E trans densities)
+  raw_lines = open(sample('ch2o_cat.g16.fchk'), 'r', encoding='utf-8').read().splitlines(True)
+  hdr_re = re.compile(r'^\s+([IRCL])\s+(?:N=\s*(\d+)|(\S+))\s*$')
+  out_lines = []
+  skip = False
+  replace_ene = None
+  for ln in raw_lines:
+    if (len(ln) >= 44) and hdr_re.match(ln[40:]):
+      k = ln[:40].strip()
+      skip = k in ('Excited state densities', 'G to E trans densities', 'Number of excited states')
+      if (k == 'Alpha Orbital Energies'):
+        replace_ene = 'a'
+        out_lines.append(ln)
+        ea = np.zeros(38)
+        ea[7] = ea[8] = 0.035493  # Gaussian 2x-scaled alpha weight (true 0.017746)
+        ea[6] = ea[9] = 0.000478
+        for i in range(0, 38, 5):
+          out_lines.append(''.join('{0:16.8E}'.format(v) for v in ea[i:i + 5]) + '\n')
+        continue
+      elif (k == 'Beta Orbital Energies'):
+        replace_ene = 'b'
+        out_lines.append(ln)
+        eb = np.zeros(38)
+        eb[6] = eb[7] = 1.974645  # Gaussian 2x-scaled beta weight (true 0.987322)
+        eb[5] = eb[8] = 0.002248
+        for i in range(0, 38, 5):
+          out_lines.append(''.join('{0:16.8E}'.format(v) for v in eb[i:i + 5]) + '\n')
+        continue
+      else:
+        replace_ene = None
+    if skip or (replace_ene is not None):
+      continue
+    out_lines.append(ln)
+
+  savento_path = tmp_path / 'ch2o_cat_savento.fchk'
+  savento_path.write_text(''.join(out_lines), encoding='utf-8')
+  s_sn = pg.load(str(savento_path), use_settings=False)
+  assert s_sn.data.nto_only is True
+  assert s_sn.data.has_transition_phase() is False
+  assert s_sn.sets == ['Transition', 'Transition (alpha)', 'Transition (beta)', 'AO', 'Löwdin AO']
+  assert s_sn.has_charge_transfer() is False
+  assert s_sn.dipole_modes() == ()
+  assert abs(s_sn.orbitals[0].occupation - 0.9873225) < 1e-5
+  assert abs(s_sn.orbitals[1].occupation - 0.0177465) < 1e-5
+  s_sn.select(set='Transition (alpha)', spin='hole')
+  assert abs(s_sn.orbitals[0].occupation - 0.0177465) < 1e-5
+  s_sn.select(set='Transition (beta)', spin='particle')
+  assert abs(s_sn.orbitals[0].occupation - 0.9873225) < 1e-5

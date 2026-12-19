@@ -126,7 +126,7 @@ omitting nuclear charges) can be computed for reduced subsets of orbitals (for
 instance, only for the active orbitals), and the user can write arbitrary notes
 for each orbital.
 
-An interactive 2D electron–hole correlation (ΩAB) charge-transfer
+An interactive 2D electron-hole correlation (ΩAB) charge-transfer
 matrix window (Shift+C) for analyzing transitions with atom/fragment grouping,
 exciton descriptors, and click-to-preview 3D conditional densities.
 
@@ -147,7 +147,7 @@ enabled, with an accuracy/speed control:
     `PEGAMOID_NUMERICAL_LAPLACIAN=1`).
   - 1-RDM Electron Localization Function (1-RDM ELF), evaluated analytically
     from 1-RDM natural/canonical orbitals and occupations via the Savin /
-    Kohout–Savin Pauli kinetic-energy formulation (including Dobson's
+    Kohout-Savin Pauli kinetic-energy formulation (including Dobson's
     gauge-invariant current correction for complex spin-orbit orbitals).
   - Localized-Orbital Locator (LOL), evaluated analytically from the 1-RDM
     positive-definite kinetic energy density.
@@ -155,9 +155,9 @@ enabled, with an accuracy/speed control:
     Interaction Region Indicator (IRI), evaluated analytically from the basis
     set or via cubic B-spline interpolation on volumetric grid file.
 
-* QTAIM critical points — nuclear/non-nuclear attractors (3,-3), bond (3,-1),
+* QTAIM critical points -- nuclear/non-nuclear attractors (3,-3), bond (3,-1),
   ring (3,+1), and cage (3,+3) critical points, rendered as ellipsoids shaped
-  by their relative Hessian curvature magnitudes — together with bond, ring,
+  by their relative Hessian curvature magnitudes -- together with bond, ring,
   and cage critical paths, and a dockable critical-point property table (with
   CSV export).
 

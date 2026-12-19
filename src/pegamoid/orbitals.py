@@ -1339,7 +1339,7 @@ class Orbitals(object):
     if (key in self._charge_center_cache):
       return self._charge_center_cache[key]
     r0, nuc_dip, tot_q = nuclear_charge_center(self.centers, self.geomcenter)
-    if (int(sum(self.N_bas)) == 0):
+    if (int(sum(self.N_bas)) == 0) or getattr(self, 'nto_only', False):
       res = (False, 0.0, r0)
       self._charge_center_cache[key] = res
       return res

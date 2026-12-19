@@ -1,0 +1,26 @@
+! Q-Chem 7 input for nitroethene PBE0/def2-SVP TD-DFT Molden NTOs
+! Run: qchem -nt 2 -save nitroethene.qchem.in nitroethene.qchem.out qc_nit
+! Copy $QCSCRATCH/qc_nit/plots/S_3_nto.mo to nitroethene.s3.qchem.molden
+$molecule
+0 1
+C  -1.8380   0.3420  0.0000
+C  -0.5870  -0.1010  0.0000
+N   0.5560   0.8120  0.0000
+O   0.3490   2.0180  0.0000
+O   1.6770   0.3140  0.0000
+H  -2.6690  -0.3510  0.0000
+H  -2.0440   1.4040  0.0000
+H  -0.3140  -1.1470  0.0000
+$end
+
+$rem
+METHOD            pbe0
+BASIS             def2-svp
+CIS_N_ROOTS       4
+CIS_SINGLETS      true
+CIS_TRIPLETS      false
+RPA               true
+STATE_ANALYSIS    true
+MOLDEN_FORMAT     true
+NTO_PAIRS         6
+$end

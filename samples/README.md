@@ -44,11 +44,17 @@ Some of the features to pay attention to:
 
 * ``CF3I.fchk``:
   Effective core potential (ECP) on iodine (Z = 53, Zeff = 25) with reduced
-  nuclear charge in the electrostatic potential (σ-hole).
+  nuclear charge in the electrostatic potential (sigma-hole).
+
+* ``ch2o_cat.g16.fchk``, ``ch2o_cat.qchem.fchk``:
+  Gaussian 16 and Q-Chem 7 formatted checkpoint files for open-shell UPBE0/def2-SVP
+  TD-DFT of formaldehyde cation, with spin-resolved excited-state densities,
+  transition density matrices, and alpha/beta NTOs.
 
 * ``CHGCAR.oxygen``:
   Spin-polarized (`ISPIN = 2`) VASP charge and magnetization grid file for
-  antiferromagnetic monoclinic α-O₂ (total, spin, alpha, and beta densities).
+  antiferromagnetic monoclinic alpha-oxygen (total, spin, alpha, and beta
+  densities).
 
 * ``CHGCAR.urea``:
   VASP charge-density grid file for the urea crystal.
@@ -90,6 +96,11 @@ Some of the features to pay attention to:
   for excited state 3 of nitroethene (PBE0/def2-SVP TD-DFT), loaded as paired
   hole/particle NTOs (phase-uncorrelated).
 
+* ``nitroethene.s3.qchem.molden``:
+  Q-Chem 7 (`libwfa`) Molden NTO file for excited state 3 of nitroethene
+  (PBE0/def2-SVP TD-DFT), loaded as phase-consistent hole/particle NTOs with
+  Omega charge transfer analysis.
+
 * ``nitroethene.tddft.chk``:
   PySCF HDF5 checkpoint file (PBE0/def2-SVP RKS + TDDFT) with canonical
   Kohn-Sham orbitals, excited-state difference densities, and transition densities.
@@ -97,8 +108,8 @@ Some of the features to pay attention to:
 * ``nitroethene.tddft.json``:
   ORCA (`orca_2json` with `CIS`/`CISNRoots`) JSON file (PBE0/def2-SVP TD-DFT)
   with Kohn-Sham orbitals and full RPA excitation amplitudes for 4 excited
-  states (difference densities, phase-consistent transition NTOs, and Ω charge
-  transfer analysis).
+  states (difference densities, phase-consistent transition NTOs, and Omega
+  charge transfer analysis).
 
 * ``NO.rasscf.h5``:
   SA-CASSCF spin densities, with symmetry.

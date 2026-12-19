@@ -11,7 +11,7 @@ New features:
 * Electrostatic potential and difference ESP (as 3D isosurfaces), and continuous surface coloring of electron density isosurfaces by ESP or external grid files (`.cube`, `.grid`, `.lus`, `.xsf`, VASP)
 * Periodic cell shifting along lattice vectors (a, b, c) and multi-cell visualization (Na × Nb × Nc) for periodic grids (VASP and periodic `CRYSTAL`/`SLAB`/`POLYMER` `.xsf`), including inter-cell covalent bonds, periodic Ewald+FFT electrostatic potential and surface coloring, and periodic QTAIM density analysis
 * Complex-valued orbitals and spin-orbit wavefunctions: constant-magnitude (|ϕ|) isosurfaces colored continuously by phase, paired real/imaginary file loading (Molden, InpOrb on `.h5`, Cube/Grid), complex TREXIO, spin-orbit state/difference/transition natural orbitals from OpenMolcas `rassi.h5`, and gauge-invariant Current-ELF
-* Conditional hole and particle densities (Löwdin partitioning) and interactive 2D electron–hole correlation (ΩAB) charge-transfer matrix window
+* Conditional hole and particle densities (Löwdin partitioning) and interactive 2D electron-hole correlation (ΩAB) charge-transfer matrix window
 * Non-linear Head-Gordon unpaired-electron ("radicalloid") density for open-shell, diradicaloid, multireference, and spin-orbit state densities
 * Per-orbital Löwdin atomic and l-shell composition breakdown and query filtering
 * Computation and 3D display of permanent, difference, and transition dipole moments (including polarization ellipses for complex spin-orbit transitions)

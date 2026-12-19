@@ -1,0 +1,20 @@
+! Q-Chem 7 input for CH2O+ UPBE0/def2-SVP TD-DFT fchk (run: qchem -nt 2 CH2O_cat.qchem.in CH2O_cat.qchem.out)
+$molecule
+1 2
+C   0.0000   0.0000  -0.5260
+O   0.0000   0.0000   0.6770
+H   0.0000   0.9350  -1.1060
+H   0.0000  -0.9350  -1.1060
+$end
+
+$rem
+METHOD            pbe0
+BASIS             def2-svp
+UNRESTRICTED      true
+CIS_N_ROOTS       2
+RPA               true
+STATE_ANALYSIS    true
+MOLDEN_FORMAT     true
+NTO_PAIRS         4
+GUI               2
+$end

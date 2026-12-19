@@ -423,6 +423,170 @@ def reconcile_paired_molden_orbitals(orb_re, orb_im):
   return orb_out
 
 
+def _detect_signed_molden_ntos(base_mo, name_hint=''):
+  """Detect Q-Chem libwfa (signed Ene=, Occup=1/0) or TheoDORE/WFA (signed Occup= -λ/+λ) NTO Molden files.
+
+  Returns a dict compatible with OrcaNtoStateProvider (with 'phase_consistent': True),
+  or None if the orbitals do not match a paired NTO layout.
+  """
+  hint_low = str(name_hint or '').lower()
+  if ('_ndo' in hint_low) or re.search(r'(?:^|[._-])ndo(?:[._-]|$)', hint_low):
+    return None
+
+  is_uhf = bool(base_mo.get('a') and base_mo.get('b'))
+  channels = [('a', base_mo['a']), ('b', base_mo['b'])] if is_uhf else ([('0', base_mo[0])] if base_mo.get(0) else [])
+  if (not channels):
+    return None
+
+  def _pair_signed_values(mos, vals):
+    """Pair equal-and-opposite signed values (-λ hole, +λ particle) in a channel.
+    Supports mirrored halves [-λ_N..-λ_1, +λ_1..+λ_N], parallel halves [-λ_1..-λ_N, +λ_1..+λ_N],
+    and interleaved pairs [-λ_1, +λ_1, -λ_2, +λ_2, ...].
+    """
+    n = len(mos)
+    if (n < 2) or ((n % 2) != 0):
+      return None
+    half = n // 2
+    tol_abs = 5e-5
+    tol_rel = 2e-3
+
+    def _close_opp(a, b):
+      return abs(a + b) <= max(tol_abs, tol_rel * max(abs(a), abs(b)))
+
+    # Pattern 1: mirrored halves (holes [-λ_N..-λ_1] in 0..half-1, particles [+λ_1..+λ_N] in half..2*half-1)
+    if all((vals[i] < -1e-7) for i in range(half)) and all((vals[half + i] > 1e-7) for i in range(half)):
+      if all(_close_opp(vals[half - 1 - k], vals[half + k]) for k in range(half)):
+        pairs = [(mos[half - 1 - k], mos[half + k], abs(vals[half - 1 - k]), abs(vals[half + k])) for k in range(half)]
+        return pairs
+      # Pattern 2: parallel halves (holes [-λ_1..-λ_N] in 0..half-1, particles [+λ_1..+λ_N] in half..2*half-1)
+      if all(_close_opp(vals[k], vals[half + k]) for k in range(half)):
+        pairs = [(mos[k], mos[half + k], abs(vals[k]), abs(vals[half + k])) for k in range(half)]
+        return pairs
+
+    # Pattern 3: interleaved pairs (-λ_k, +λ_k) or (+λ_k, -λ_k)
+    pairs = []
+    ok = True
+    for k in range(half):
+      v0, v1 = vals[2 * k], vals[2 * k + 1]
+      if (v0 < -1e-7) and (v1 > 1e-7) and _close_opp(v0, v1):
+        pairs.append((mos[2 * k], mos[2 * k + 1], abs(v0), abs(v1)))
+      elif (v0 > 1e-7) and (v1 < -1e-7) and _close_opp(v0, v1):
+        pairs.append((mos[2 * k + 1], mos[2 * k], abs(v1), abs(v0)))
+      else:
+        ok = False
+        break
+    if ok and pairs:
+      return pairs
+    return None
+
+  # Convention 1: signed Occup= (-λ hole, +λ particle) — TheoDORE / OpenMolcas WFA / Multiwfn
+  has_neg_occ = any((float(m['occup']) < -1e-6) for _, ch in channels for m in ch)
+  if has_neg_occ:
+    parsed = {}
+    tot_w = 0.0
+    valid = True
+    for ch_key, mos in channels:
+      nz_mos = [m for m in mos if (abs(float(m['occup'])) > 1e-7)]
+      if (not nz_mos):
+        parsed[ch_key] = ([], [])
+        continue
+      occs = [float(m['occup']) for m in nz_mos]
+      if any((abs(v) > 1.5) for v in occs):
+        valid = False
+        break
+      pairs = _pair_signed_values(nz_mos, occs)
+      if (pairs is None):
+        valid = False
+        break
+      pairs.sort(key=lambda it: max(it[2], it[3]), reverse=True)
+      part_l = [dict(p, occup=pw, ene=0.0, hide=(max(hw, pw) < 1e-6)) for _, p, hw, pw in pairs]
+      hole_l = [dict(h, occup=hw, ene=0.0, hide=(max(hw, pw) < 1e-6)) for h, _, hw, pw in pairs]
+      tot_w += sum(hw for _, _, hw, _ in pairs)
+      parsed[ch_key] = (part_l, hole_l)
+    if valid and (0.3 <= tot_w <= 2.5):
+      return _finalize_molden_nto_channels(parsed, is_uhf, style='signed_occup')
+
+  # Convention 2: Q-Chem libwfa Molden NTO — signed Ene= (-λ hole with Occup=1, +λ particle with Occup=0)
+  parsed = {}
+  tot_w = 0.0
+  valid = True
+  for ch_key, mos in channels:
+    n = len(mos)
+    if (n < 2) or ((n % 2) != 0):
+      valid = False
+      break
+    half = n // 2
+    enes = [float(m['ene']) for m in mos]
+    occs = [float(m['occup']) for m in mos]
+    # Check Occup=1 on holes (0..half-1) and Occup=0 on particles (half..2*half-1),
+    # and mirrored antisymmetric Ene= (-λ_N..-λ_1, +λ_1..+λ_N)
+    if not (all((abs(occs[i] - 1.0) < 1e-4) for i in range(half))
+            and all((abs(occs[half + i]) < 1e-4) for i in range(half))):
+      valid = False
+      break
+    if any((abs(v) > 1.5) for v in enes):
+      valid = False
+      break
+    # Require hole energies non-increasing (increasing magnitude) and particle energies non-increasing
+    tol = 2e-5
+    if (half > 1):
+      if any((enes[i] < enes[i + 1] - tol) for i in range(half - 1)):
+        valid = False
+        break
+      if any((enes[half + i] < enes[half + i + 1] - tol) for i in range(half - 1)):
+        valid = False
+        break
+    pairs = _pair_signed_values(mos, enes)
+    if (pairs is None):
+      valid = False
+      break
+    pairs.sort(key=lambda it: max(it[2], it[3]), reverse=True)
+    part_l = [dict(p, occup=pw, ene=0.0, hide=(max(hw, pw) < 1e-6)) for _, p, hw, pw in pairs]
+    hole_l = [dict(h, occup=hw, ene=0.0, hide=(max(hw, pw) < 1e-6)) for h, _, hw, pw in pairs]
+    tot_w += sum(hw for _, _, hw, _ in pairs)
+    parsed[ch_key] = (part_l, hole_l)
+
+  if valid and (0.3 <= tot_w <= 2.5):
+    return _finalize_molden_nto_channels(parsed, is_uhf, style='qchem_libwfa')
+
+  return None
+
+
+def _finalize_molden_nto_channels(parsed, is_uhf, style=''):
+  if is_uhf:
+    part_a, hole_a = parsed['a']
+    part_b, hole_b = parsed['b']
+    merged = []
+    for p, h in zip(part_a, hole_a):
+      merged.append((max(abs(p['occup']), abs(h['occup'])), p, h))
+    for p, h in zip(part_b, hole_b):
+      merged.append((max(abs(p['occup']), abs(h['occup'])), p, h))
+    merged.sort(key=lambda item: item[0], reverse=True)
+    return {
+      'unrestricted': True,
+      'part_tot': [dict(p) for _, p, _ in merged],
+      'hole_tot': [dict(h) for _, _, h in merged],
+      'part_a': part_a,
+      'hole_a': hole_a,
+      'part_b': part_b,
+      'hole_b': hole_b,
+      'phase_consistent': True,
+      'style': style,
+    }
+  part_0, hole_0 = parsed['0']
+  return {
+    'unrestricted': False,
+    'part_tot': part_0,
+    'hole_tot': hole_0,
+    'part_a': None,
+    'hole_a': None,
+    'part_b': None,
+    'hole_b': None,
+    'phase_consistent': True,
+    'style': style,
+  }
+
+
 def read_molden(filepath, target=None):
   # Default Molden conventions: 6D, 10F, 15G, 21H unless spherical tags override
   cart = [False, True, True, True, True, True]
@@ -711,6 +875,41 @@ def read_molden(filepath, target=None):
 
   base_mo, irrep = _build_mo_channels(raw_cff_list, eff_scale, orb.eps)
   orb.irrep = irrep
+
+  if (candidate_re_im is None):
+    fname_base = os.path.basename(str(filepath or ''))
+    signed_nto = _detect_signed_molden_ntos(base_mo, name_hint='{0} {1}'.format(title, fname_base))
+    if (signed_nto is not None):
+      nto_lbl = 'NTO'
+      m_st = re.search(r'(?:^|[._-])([st])[_-]?(\d+)(?:[._-]|$)', fname_base, re.IGNORECASE)
+      if (m_st is not None):
+        prefix = 'Singlet' if (m_st.group(1).lower() == 's') else 'Triplet'
+        nto_lbl = '{0} {1}'.format(prefix, int(m_st.group(2)))
+      molden_fi['method'] = 'NTO'
+      if (signed_nto.get('style') == 'qchem_libwfa') and ('program' not in molden_fi):
+        molden_fi['program'] = 'Q-Chem (libwfa)'
+      orb.source.extras['file_info'] = molden_fi
+      provider = OrcaNtoStateProvider(
+        part_tot=signed_nto['part_tot'],
+        hole_tot=signed_nto['hole_tot'],
+        part_a=signed_nto['part_a'],
+        hole_a=signed_nto['hole_a'],
+        part_b=signed_nto['part_b'],
+        hole_b=signed_nto['hole_b'],
+      )
+      orb.set_wavefunction(
+        base_MO={0: [], 'a': signed_nto['part_tot'], 'b': signed_nto['hole_tot']},
+        wf='NTO',
+        title=title,
+        roots=[(0, nto_lbl)],
+        tdm=True,
+        tsdm=bool(signed_nto['unrestricted']),
+        state_provider=provider,
+        nto_only=True,
+        nto_phase_consistent=True,
+        select_initial=True,
+      )
+      return orb
 
   if (candidate_re_im is None) and (('orca' in hint_txt) or ('nto' in os.path.basename(str(filepath or '')).lower())):
     fname_base = os.path.basename(str(filepath or ''))
