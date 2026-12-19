@@ -2113,3 +2113,42 @@ def test_gaussian_and_qchem_fchk_tddft_and_savento(tmp_path):
   assert abs(s_sn.orbitals[0].occupation - 0.0177465) < 1e-5
   s_sn.select(set='Transition (beta)', spin='particle')
   assert abs(s_sn.orbitals[0].occupation - 0.9873225) < 1e-5
+
+
+def test_qtaim_ecp_core_warning_and_filtering():
+  # CF3I.fchk uses a 28-electron ECP on iodine (I1) creating hollow/shell CPs around I1
+  s_cf3i = pg.load(sample('CF3I.fchk'), use_settings=False)
+  g = s_cf3i.grid(points=28)
+
+  # Default filter_ecp_cores=True collapses inner-core shell CPs and connects C-I cleanly
+  q_filt = s_cf3i.qtaim(g, accuracy='Low', paths=True, filter_ecp_cores=True)
+  assert len(q_filt['ecp_atoms']) == 1
+  assert q_filt['ecp_atoms'][0]['label'] == 'I1'
+  assert q_filt['ecp_atoms'][0]['reason'] == 'ecp'
+  assert q_filt['ecp_atoms'][0]['has_core_shell'] is True
+  assert abs(q_filt['ecp_atoms'][0]['missing_core_electrons'] - 28.0) < 1e-6
+  assert q_filt['counts'] == {'NCP': 5, 'NNA': 0, 'BCP': 4, 'RCP': 0, 'CCP': 0}
+  assert q_filt['poincare_hopf'] == 1
+  assert q_filt['filtered_ecp_cps'] > 0
+  assert any(('I1' in w and 'filtered' in w) for w in q_filt['warnings'])
+  assert all((not cp['ecp_core']) for cp in q_filt['critical_points'])
+  assert len(q_filt['bond_paths']) == 4
+  assert all((-1 not in bp['att_indices']) for bp in q_filt['bond_paths'])
+  # Unified iodine basin holds ~25 valence electrons and total sums to ~58
+  by_lbl = {cp['label']: cp.get('electrons') for cp in q_filt['critical_points'] if cp['type'] == 'NCP'}
+  assert 24.0 < by_lbl['I1'] < 25.5
+  assert abs(sum(by_lbl.values()) - 58.0) < 0.5
+
+  # filter_ecp_cores=False keeps raw ECP shell CPs tagged with ecp_core=True
+  q_raw = s_cf3i.qtaim(g, accuracy='Low', paths=False, filter_ecp_cores=False)
+  assert q_raw['filtered_ecp_cps'] == 0
+  assert any(cp['ecp_core'] for cp in q_raw['critical_points'])
+  assert len(q_raw['critical_points']) > len(q_filt['critical_points'])
+  assert any(('raw ECP topology' in w) for w in q_raw['warnings'])
+
+  # All-electron molecule produces no ECP warnings
+  s_o2 = pg.load(sample('O2.scf.h5'), use_settings=False)
+  q_o2 = s_o2.qtaim(s_o2.grid(points=24), accuracy='Low', paths=False)
+  assert q_o2['ecp_atoms'] == []
+  assert q_o2['filtered_ecp_cps'] == 0
+  assert q_o2['warnings'] == []

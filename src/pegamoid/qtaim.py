@@ -12,7 +12,7 @@ import numpy as np
 # The Qt-free analysis engine lives in pegamoid.analysis (re-exported here)
 from pegamoid.analysis import *
 from pegamoid.analysis import (
-  _ANGSTROM_TO_BOHR, _NCI_SENTINEL, _config, _expand_periodic_targets, _field_pbc_info, _get_ias_merge_backends,
+  _ANGSTROM_TO_BOHR, _NCI_SENTINEL, _config, _ecp_core_radii_map, _expand_periodic_targets, _field_pbc_info, _get_ias_merge_backends,
   _get_qtaim_hot_numba_fns, _min_image_dist2_and_vec, _run_numpy_slices, _assign_points_to_attractors,
   _wrap_points_pbc, _fold_polyline_pbc, _fold_ias_surface_pbc,
 )
@@ -424,6 +424,7 @@ class QTAIMWorker(QThread):
                need_nci_iri_grid=False, nci_rho_cutoff=0.05,
                need_cps=False, need_bond_paths=False, need_ring_paths=False,
                need_cage_paths=False, need_basins=False, merge_ias=True,
+               filter_ecp_cores=True,
                grid_info=None, box_spec=None, parent=None):
     super().__init__(parent)
     self.field = field
@@ -445,6 +446,7 @@ class QTAIMWorker(QThread):
     self.need_cage_paths = need_cage_paths
     self.need_basins = need_basins
     self.merge_ias = bool(merge_ias)
+    self.filter_ecp_cores = bool(filter_ecp_cores)
     self.grid_info = grid_info
     self.box_spec = box_spec
     self._interrupted = False
@@ -580,6 +582,7 @@ class QTAIMWorker(QThread):
           need_cage_paths=self.need_cage_paths,
           need_basins=self.need_basins,
           merge_ias=self.merge_ias,
+          filter_ecp_cores=self.filter_ecp_cores,
           grid_info=self.grid_info,
           box_spec=self.box_spec,
           quad_data=quad_data,
@@ -793,6 +796,8 @@ class QTAIMWindow(QMainWindow):
     self._box_spec = None
     self._field_label = ''
     self._total_electrons = 0.0
+    self._ecp_atoms = []
+    self._ecp_basin_confirmed = set()
     self._state_cache = _AnalysisStateCache(self)
 
     # Density surface pipeline & selected-attractor surface patch cache
@@ -1344,6 +1349,7 @@ class QTAIMWindow(QMainWindow):
       box.toggled.connect(self._on_path_selector_toggled)
 
     self.glyphScaleSlider.valueChanged.connect(self._update_glyph_scale)
+    self.filterEcpBox.toggled.connect(self._on_filter_ecp_toggled)
     self.basinsBox.toggled.connect(self._on_basins_toggled)
     self.mergeBasinsBox.toggled.connect(self._on_merge_basins_toggled)
     self.boundModeCombo.currentIndexChanged.connect(self._on_bound_mode_changed)
@@ -3205,7 +3211,7 @@ class QTAIMWindow(QMainWindow):
       else None
     )
     self._state_cache.put(
-      ('topo', self._density_signature, self.current_accuracy()),
+      ('topo', self._density_signature, self.current_accuracy(), self._want_filter_ecp()),
       {
         'qtaim_state': _clone_qtaim_state_shallow(self.qtaim_state),
         'box_only_sig': self._compute_box_only_signature(self._box_spec),
@@ -3257,7 +3263,7 @@ class QTAIMWindow(QMainWindow):
   def _restore_topology_from_cache(self, dens_sig, box_spec):
     if (dens_sig is None):
       return False
-    cached_topo = self._state_cache.get(('topo', dens_sig, self.current_accuracy()))
+    cached_topo = self._state_cache.get(('topo', dens_sig, self.current_accuracy(), self._want_filter_ecp()))
     if (cached_topo is None) or (cached_topo.get('qtaim_state') is None):
       return False
     st = _clone_qtaim_state_shallow(cached_topo['qtaim_state'])
@@ -3327,8 +3333,10 @@ class QTAIMWindow(QMainWindow):
     if (ga is None):
       if (not allow_compute):
         return None
+      ecp_radii = _ecp_core_radii_map(st.get('ecp_atoms') or self._ecp_atoms, filter_ecp_cores=self._want_filter_ecp())
       ga, b_map = partition_grid_basins(
-        field, self._density_rho_3d, self._box_spec, st['cps'], quad_data=self._quad_data
+        field, self._density_rho_3d, self._box_spec, st['cps'], quad_data=self._quad_data,
+        ecp_core_radii=ecp_radii,
       )
       st['grid_att'] = ga
       st['basin_electrons'] = b_map
@@ -3338,10 +3346,35 @@ class QTAIMWindow(QMainWindow):
     self._save_current_topology_to_cache()
     return b_map
 
+  def _want_filter_ecp(self):
+    return bool(getattr(self, 'filterEcpBox', None) is None or self.filterEcpBox.isChecked())
+
+  def _update_warning_banner(self):
+    if (not hasattr(self, 'ecpWarningFrame')):
+      return
+    st = self.qtaim_state
+    ecp_atoms = (st.get('ecp_atoms') if ((st is not None) and (st.get('ecp_atoms') is not None)) else self._ecp_atoms) or []
+    if (not ecp_atoms):
+      self.ecpWarningFrame.hide()
+      self.ecpWarningLabel.setText('')
+      return
+    has_shell = any(e.get('has_core_shell') for e in ecp_atoms)
+    filt = self._want_filter_ecp()
+    n_filt = int(st.get('filtered_ecp_cps', 0)) if (st is not None) else 0
+    w_list = build_qtaim_warnings(
+      ecp_atoms, ph=None, is_periodic=self._is_periodic_grid(),
+      filtered_ecp_cps=n_filt, filter_ecp_cores=filt,
+    )
+    msg = w_list[0] if w_list else ''
+    self.ecpWarningLabel.setText(u'<b>\u26a0</b> ' + msg)
+    self.filterEcpBox.setVisible(has_shell)
+    self.ecpWarningFrame.show()
+
   def _update_summary_labels(self):
     if (not self._field_label):
       self.phLabel.setText('')
       self.phLabel.setToolTip('')
+      self._update_warning_banner()
       if (self.panel is not None):
         self.panel.SetInput('')
       return
@@ -3372,23 +3405,40 @@ class QTAIMWindow(QMainWindow):
     tip_txt = u'{0} — Total electrons: {1:.4f} e'.format(self._field_label, self._total_electrons)
     if (st is not None) and st.get('basin_electrons'):
       tip_txt += u' (∑ N(Ω) = {0:.4f} e)'.format(sum(st['basin_electrons'].values()))
-    self.phLabel.setToolTip(tip_txt)
 
     is_per = self._is_periodic_grid()
+    ecp_atoms = (st.get('ecp_atoms') if ((st is not None) and (st.get('ecp_atoms') is not None)) else self._ecp_atoms) or []
     if (st is not None) and (st.get('cps') is not None):
       c = st['counts']
       ph = st['poincare_hopf']
       nna_str = '+{0} NNA'.format(c['NNA']) if (c['NNA'] > 0) else ''
+      expected_ph = 0 if is_per else 1
+      ph_ok = (ph == expected_ph)
+      badge = u' \u2713' if ph_ok else u' <span style="color:#b45309;">\u26a0</span>'
       if is_per:
-        inv_html = u'(Morse = <b>{0}</b>{1})'.format(ph, u' \u2713' if (ph == 0) else '')
+        inv_html = u'(Morse = <b>{0}</b>{1})'.format(ph, badge)
       else:
-        inv_html = u'(PH = <b>{0}</b>{1})'.format(ph, u' \u2713' if (ph == 1) else '')
+        inv_html = u'(PH = <b>{0}</b>{1})'.format(ph, badge)
       cp_html = u'NCP: <b>{0}</b>{1} &nbsp; BCP: <b>{2}</b> &nbsp; RCP: <b>{3}</b> &nbsp; CCP: <b>{4}</b> &nbsp; {5}'.format(
         c['NCP'], nna_str, c['BCP'], c['RCP'], c['CCP'], inv_html
       )
       self.phLabel.setText(u'{0} &nbsp;&bull;&nbsp; {1} &nbsp;&bull;&nbsp; {2}'.format(cp_html, iso_html, basin_html))
+      q_warns = build_qtaim_warnings(
+        ecp_atoms, ph=ph, is_periodic=is_per,
+        filtered_ecp_cps=int(st.get('filtered_ecp_cps', 0)),
+        filter_ecp_cores=bool(st.get('filter_ecp_cores', self._want_filter_ecp())),
+      )
+      if q_warns:
+        tip_txt += '\n' + '\n'.join(u'\u26a0 ' + w for w in q_warns)
     else:
       self.phLabel.setText(u'{0} &nbsp;&bull;&nbsp; {1}'.format(iso_html, basin_html))
+      if ecp_atoms:
+        q_warns = build_qtaim_warnings(ecp_atoms, ph=None, is_periodic=is_per, filter_ecp_cores=self._want_filter_ecp())
+        if q_warns:
+          tip_txt += '\n' + '\n'.join(u'\u26a0 ' + w for w in q_warns)
+
+    self.phLabel.setToolTip(tip_txt)
+    self._update_warning_banner()
 
     # Keep the 3D VTK text panel simple: state & energy, total electrons (from occupations), and integrated total electrons
     if (self.panel is not None):
@@ -3460,6 +3510,8 @@ class QTAIMWindow(QMainWindow):
     self._box_spec = None
     self._field_label = ''
     self._total_electrons = 0.0
+    self._ecp_atoms = []
+    self._ecp_basin_confirmed.clear()
     self.selected_cp_idx = None
     self.cpTable.setRowCount(0)
     self.detailLabel.setText('Select a critical point to view coordinates, path length, and energy densities.')
@@ -3532,6 +3584,10 @@ class QTAIMWindow(QMainWindow):
     if (field is not None):
       self._field_label = field.label
       self._total_electrons = field.total_electrons
+      if dens_changed or (not self._ecp_atoms):
+        self._ecp_atoms = detect_ecp_cores(field)
+    else:
+      self._ecp_atoms = []
     self._update_secondary_field_availability((field is not None) and field.is_analytical)
 
     if grid_changed:
@@ -3564,7 +3620,7 @@ class QTAIMWindow(QMainWindow):
     if (self._grid_signature is not None):
       self._state_cache.remove(('vol', self._grid_signature))
     if (self._density_signature is not None):
-      self._state_cache.remove(('topo', self._density_signature, self.current_accuracy()))
+      self._state_cache.remove(('topo', self._density_signature, self.current_accuracy(), self._want_filter_ecp()))
     self._clear_qtaim_actors()
     self._clear_surface_split_actors(restore_full=True)
     self._clear_laplacian_data()
@@ -3704,6 +3760,7 @@ class QTAIMWindow(QMainWindow):
 
     want_cps, want_bp, want_rp, want_cp, want_basins = self._requested_stages()
     want_merge = self._want_merge_ias()
+    want_filter_ecp = self._want_filter_ecp()
     st = self.qtaim_state or {}
     if self.qtaim_state is not None:
       if want_merge:
@@ -3744,7 +3801,11 @@ class QTAIMWindow(QMainWindow):
     req_cps = (miss_cps or miss_partition)
     if self.is_computing():
       w = self._worker
-      if (w.accuracy == self.current_accuracy()) and ((not (w.need_basins or miss_basins)) or (w.merge_ias == want_merge)):
+      if (
+        (w.accuracy == self.current_accuracy())
+        and (w.filter_ecp_cores == want_filter_ecp)
+        and ((not (w.need_basins or miss_basins)) or (w.merge_ias == want_merge))
+      ):
         if need_lapl:
           w.need_laplacian_grid = True
           w.num_laplacian = self.num_laplacian
@@ -3817,6 +3878,7 @@ class QTAIMWindow(QMainWindow):
       need_cage_paths=miss_cp,
       need_basins=miss_basins,
       merge_ias=want_merge,
+      filter_ecp_cores=want_filter_ecp,
       grid_info=grid_info,
       box_spec=self._box_spec,
       parent=self,
@@ -4006,6 +4068,7 @@ class QTAIMWindow(QMainWindow):
 
     want_cps, want_bp, want_rp, want_cp, want_basins = self._requested_stages()
     want_merge = self._want_merge_ias()
+    want_filter_ecp = self._want_filter_ecp()
     st = self.qtaim_state or {}
     any_elem = (want_cps or want_bp or want_rp or want_cp or want_basins)
     sec_now = self._current_secondary_field()
@@ -4479,7 +4542,67 @@ class QTAIMWindow(QMainWindow):
   def _want_merge_ias(self):
     return bool(self.mergeBasinsBox.isChecked())
 
-  def _on_basins_toggled(self, _checked):
+  def _on_filter_ecp_toggled(self, _checked):
+    if (not self.ready):
+      return
+    self._cancel_active_worker()
+    self._clear_qtaim_actors()
+    self._clear_surface_split_actors(restore_full=True)
+    self.qtaim_state = None
+    self._surf_vert_att_cache = None
+    self._surf_split_pd_cache = {}
+    self.selected_cp_idx = None
+    self._restore_topology_from_cache(self._density_signature, self._box_spec)
+    self._populate_table()
+    self._update_summary_labels()
+    self._update_surface_visibility_state(render=False)
+    self._ensure_needed_stages()
+
+  def _confirm_ecp_basins(self):
+    st = self.qtaim_state
+    ecp_atoms = (st.get('ecp_atoms') if ((st is not None) and (st.get('ecp_atoms') is not None)) else self._ecp_atoms) or []
+    if (not ecp_atoms):
+      return True
+    key = (self._density_signature, self._want_filter_ecp())
+    if (key in self._ecp_basin_confirmed):
+      return True
+    # Avoid blocking headless/offscreen runs
+    if (not self.isVisible()) or (os.environ.get('QT_QPA_PLATFORM', '') == 'offscreen'):
+      self._ecp_basin_confirmed.add(key)
+      return True
+    names = ', '.join(e['label'] for e in ecp_atoms[:6]) + (u', \u2026' if (len(ecp_atoms) > 6) else '')
+    has_shell = any(e.get('has_core_shell') for e in ecp_atoms)
+    if has_shell and (not self._want_filter_ecp()):
+      body = (
+        u'ECP/pseudopotential core shells were detected on {0} and "Filter ECP cores" is off.\n\n'
+        u'Tracing zero-flux basin boundaries on the raw ECP topology will create spurious sub-basins '
+        u'around the core shell and can be slow. Enable "Filter ECP cores" to keep only valence '
+        u'interatomic surfaces, or use an all-electron density for physically accurate atomic basins.\n\n'
+        u'Compute basin boundaries anyway?'
+      ).format(names)
+    else:
+      body = (
+        u'ECP/pseudopotential core detected on {0}.\n\n'
+        u'Core electron density is absent on ECP atoms, so atomic basin populations omit core electrons '
+        u'(though valence interatomic surfaces remain qualitatively usable). An all-electron density is '
+        u'recommended for quantitative QTAIM atomic basins.\n\n'
+        u'Compute basin boundaries anyway?'
+      ).format(names)
+    res = QMessageBox.warning(
+      self, 'ECP / Pseudopotential Core', body,
+      QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel if (has_shell and (not self._want_filter_ecp())) else QMessageBox.Yes,
+    )
+    if (res == QMessageBox.Yes):
+      self._ecp_basin_confirmed.add(key)
+      return True
+    return False
+
+  def _on_basins_toggled(self, checked):
+    if checked and (not self._confirm_ecp_basins()):
+      self.basinsBox.blockSignals(True)
+      self.basinsBox.setChecked(False)
+      self.basinsBox.blockSignals(False)
+      return
     self._ensure_needed_stages()
 
   def _on_merge_basins_toggled(self, _checked):
@@ -4646,7 +4769,19 @@ class QTAIMWindow(QMainWindow):
       it_tp.setTextAlignment(Qt.AlignCenter)
 
       conn_text = cp['connectivity'] or cp['label']
+      is_ecp_core = bool(cp.get('ecp_core'))
+      ecp_atom = cp.get('ecp_atom')
+      if is_ecp_core:
+        conn_text = u'{0} [ECP core]'.format(conn_text)
       it_conn = QTableWidgetItem(conn_text)
+      if is_ecp_core:
+        ecp_brush = QBrush(QColor(180, 83, 9))
+        it_conn.setForeground(ecp_brush)
+        it_conn.setToolTip(
+          u'Inner-core ECP/pseudopotential artifact around {0} (enable "Filter ECP cores" to hide).'.format(ecp_atom or 'ECP atom')
+        )
+      elif (tp == 'NCP') and ecp_atom:
+        it_conn.setToolTip(u'ECP/pseudopotential atom ({0}): core electrons are absent from the density.'.format(ecp_atom))
 
       it_rho = _NumericTableItem('{0:.5f}'.format(cp['rho']), sort_val=float(cp['rho']))
       it_rho.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -4792,6 +4927,18 @@ class QTAIMWindow(QMainWindow):
         u'G(r<sub>c</sub>) = {0:.5f} &nbsp; V(r<sub>c</sub>) = {1:+.5f} &nbsp; '
         u'H(r<sub>c</sub>) = {2:+.5f} a.u. &nbsp; (|V|/G = {3:.3f})'.format(
           cp['G'], cp['V'], cp['H'], v_over_g
+        )
+      )
+    if cp.get('ecp_core'):
+      lines.append(
+        u'<span style="color:#b45309;">\u26a0 ECP/pseudopotential core artifact around {0} (enable "Filter ECP cores" to collapse).</span>'.format(
+          cp.get('ecp_atom') or 'ECP atom'
+        )
+      )
+    elif (cp['type'] == 'NCP') and cp.get('ecp_atom'):
+      lines.append(
+        u'<span style="color:#b45309;">\u26a0 ECP/pseudopotential atom ({0}): core electrons are absent from the density.</span>'.format(
+          cp['ecp_atom']
         )
       )
     self.detailLabel.setText('<br>'.join(lines))

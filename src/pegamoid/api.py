@@ -1095,21 +1095,24 @@ class Session(object):
         self.data.get_orbitals(prev_orbs[0], prev_orbs[1])
 
   def qtaim(self, grid=None, accuracy='Medium', paths=True, ring_paths=False, cage_paths=False,
-            basins=False, merge_basins=True):
+            basins=False, merge_basins=True, filter_ecp_cores=True):
     """QTAIM topological analysis of the selected state density.
 
     Returns a :class:`QTAIMResult` (a ``dict`` subclass with :meth:`QTAIMResult.render_png`
     and :meth:`QTAIMResult.write_csv`) containing ``critical_points`` (list of dicts:
     ``index``, ``type``, ``label``, ``position``, ``rho``, ``laplacian``,
-    ``ellipticity``, and ``electrons`` for attractor basins), ``bond_paths``,
+    ``ellipticity``, ``ecp_core``, and ``electrons`` for attractor basins), ``bond_paths``,
     ``ring_paths``, ``cage_paths``, ``counts``, ``poincare_hopf``,
-    ``total_electrons``, and ``raw``.
+    ``total_electrons``, ``ecp_atoms``, ``filtered_ecp_cps``, ``warnings``, and ``raw``.
 
     - ``accuracy``: ``'Low'``, ``'Medium'``, ``'High'``, or ``'Ultra'``.
     - ``paths``: ``True`` (bond paths, default), ``'all'`` (bond + ring + cage
       paths), ``False``/``'none'``, or a subset like ``'bond,ring'``.
     - ``ring_paths``, ``cage_paths``, ``basins``: explicitly enable ring paths,
       cage paths, or zero-flux interatomic basin boundary surfaces (IAS).
+    - ``filter_ecp_cores``: when ``True`` (default), collapses spurious inner-shell
+      critical points around ECP/pseudopotential cores to the nuclear attractor;
+      set to ``False`` to inspect raw ECP critical points.
     """
     from pegamoid.analysis import run_qtaim_stages, build_electron_quadrature
     from pegamoid.qtaim_vtk import normalize_qtaim_path_types
@@ -1154,19 +1157,24 @@ class Session(object):
     res = run_qtaim_stages(
       field, need_cps=True, need_bond_paths=want_bp, need_ring_paths=want_rp,
       need_cage_paths=want_cp, need_basins=bool(basins), merge_ias=bool(merge_basins),
+      filter_ecp_cores=bool(filter_ecp_cores),
       grid_info=grid_info, box_spec=box_spec, quad_data=quad, accuracy=accuracy,
     )
     return QTAIMResult._from_stages(
       res, field=field, rho_3d=rho_3d, grid=grid_for_render, centers=self.data.centers,
       box_spec=box_spec, quad_data=quad, accuracy=accuracy, merge_basins=bool(merge_basins),
-      computed_basins=bool(basins), pbc=pbc, lattice=lattice, unique_shape=unique_shape,
+      computed_basins=bool(basins), filter_ecp_cores=bool(filter_ecp_cores),
+      pbc=pbc, lattice=lattice, unique_shape=unique_shape,
     )
 
   def render_qtaim(self, filepath, grid=None, accuracy='Medium', cps=True, paths='all',
-                   basins=False, merge_basins=True, **kwargs):
+                   basins=False, merge_basins=True, filter_ecp_cores=True, **kwargs):
     """Compute QTAIM topology of the selected state density and render a 3D PNG image."""
     need_b = bool(basins) or (kwargs.get('highlight_basin') is not None)
-    q = self.qtaim(grid=grid, accuracy=accuracy, paths=paths, basins=need_b, merge_basins=merge_basins)
+    q = self.qtaim(
+      grid=grid, accuracy=accuracy, paths=paths, basins=need_b,
+      merge_basins=merge_basins, filter_ecp_cores=filter_ecp_cores,
+    )
     return q.render_png(filepath, cps=cps, paths=paths, basins=need_b, merge_basins=merge_basins, **kwargs)
 
   # ----------------------------------------------------------------------------
@@ -1799,12 +1807,14 @@ class QTAIMResult(dict):
   """Result of :meth:`Session.qtaim` (``dict`` subclass with 3D PNG and CSV export).
 
   Keys: ``label``, ``critical_points``, ``bond_paths``, ``ring_paths``,
-  ``cage_paths``, ``counts``, ``poincare_hopf``, ``total_electrons``, and ``raw``.
+  ``cage_paths``, ``counts``, ``poincare_hopf``, ``total_electrons``,
+  ``ecp_atoms``, ``filtered_ecp_cps``, ``warnings``, and ``raw``.
   """
 
   @classmethod
   def _from_stages(cls, res, field, rho_3d, grid, centers, box_spec, quad_data,
                    accuracy='Medium', merge_basins=True, computed_basins=False,
+                   filter_ecp_cores=True,
                    pbc=(False, False, False), lattice=None, unique_shape=None):
     cps = []
     b_elec = res.get('basin_electrons') or {}
@@ -1817,6 +1827,7 @@ class QTAIMResult(dict):
         'rho': float(cp['rho']) if (cp.get('rho') is not None) else None,
         'laplacian': float(cp['laplacian']) if (cp.get('laplacian') is not None) else None,
         'ellipticity': float(cp['ellipticity']) if (cp.get('ellipticity') is not None) else None,
+        'ecp_core': bool(cp.get('ecp_core', False)),
       }
       if isinstance(b_elec, dict) and (i in b_elec):
         item['electrons'] = float(b_elec[i])
@@ -1835,6 +1846,9 @@ class QTAIMResult(dict):
       'counts': res.get('counts'),
       'poincare_hopf': res.get('poincare_hopf'),
       'total_electrons': res.get('total_electrons'),
+      'ecp_atoms': list(res.get('ecp_atoms') or []),
+      'filtered_ecp_cps': int(res.get('filtered_ecp_cps', 0)),
+      'warnings': list(res.get('warnings') or []),
       'raw': res,
     })
     obj._field = field
@@ -1846,6 +1860,7 @@ class QTAIMResult(dict):
     obj._accuracy = accuracy
     obj._merge_basins = bool(merge_basins)
     obj._computed_basins = bool(computed_basins)
+    obj._filter_ecp_cores = bool(filter_ecp_cores)
     obj._pbc = tuple(bool(p) for p in pbc)
     obj._lattice = lattice
     obj._unique_shape = unique_shape
@@ -1873,7 +1888,8 @@ class QTAIMResult(dict):
       need_ring_paths=(bool(need_ring_paths) or (raw.get('ring_paths') is not None)),
       need_cage_paths=(bool(need_cage_paths) or (raw.get('cage_paths') is not None)),
       need_basins=(bool(need_basins) or (raw.get('basin_surfaces') is not None)),
-      merge_ias=eff_merge, grid_info=grid_info, box_spec=self._box_spec,
+      merge_ias=eff_merge, filter_ecp_cores=bool(getattr(self, '_filter_ecp_cores', True)),
+      grid_info=grid_info, box_spec=self._box_spec,
       quad_data=self._quad_data, accuracy=self._accuracy,
     )
     self['raw'] = updated

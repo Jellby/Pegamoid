@@ -458,6 +458,19 @@ def test_mosaic_and_qtaim_cli(tmp_path, can_render, capsys):
   assert run(['--orbital', 'qtaim', '--cube', str(tmp_path / 'bad.cube'), '--defaults', '-q', o2]) == 1
   assert 'cannot be saved with --cube' in capsys.readouterr().err
 
+  # 5) ECP warning and --no-filter-ecp on CF3I.fchk
+  cf3i = sample('CF3I.fchk')
+  assert run(['--qtaim', '--accuracy', 'Low', '--points', '24', '--list', '--defaults', '-q', cf3i]) == 0
+  cap1 = capsys.readouterr()
+  assert 'NCP=5 NNA=0 BCP=4' in cap1.out and 'PH=1' in cap1.out
+  assert 'Warning:' in cap1.out and 'I1' in cap1.out
+  assert 'pegamoid: warning:' in cap1.err and 'I1' in cap1.err
+
+  assert run(['--qtaim', '--no-filter-ecp', '--accuracy', 'Low', '--points', '24', '--list', '--defaults', '-q', cf3i]) == 0
+  cap2 = capsys.readouterr()
+  assert '[ECP]' in cap2.out
+  assert 'raw ECP topology' in cap2.err
+
 
 def test_omega_cli(tmp_path, can_render, capsys):
   import csv

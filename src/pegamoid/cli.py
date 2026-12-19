@@ -170,6 +170,8 @@ def build_parser():
   qtm.add_argument('--qtaim-scale', type=float, default=1.0, metavar='S',
                    help='critical point and path size scale factor (default: 1.0)')
   qtm.add_argument('--no-surface', action='store_true', help='hide the outer electron-density isosurface in QTAIM rendering')
+  qtm.add_argument('--no-filter-ecp', action='store_true',
+                   help='do not filter spurious inner-core critical points around ECP/pseudopotential atoms in QTAIM analysis')
   qtm.add_argument('--gradient', nargs='?', const='both', default=None,
                    choices=('down', 'both', 'up', 'none'), metavar='DIR',
                    help='draw electron-density gradient stream lines in QTAIM rendering (down, both, up)')
@@ -363,9 +365,12 @@ def print_qtaim_listing(qtaim_res, out=None):
     for cp in cps:
       el_s = '{0:10.4f}'.format(cp['ellipticity']) if (cp.get('ellipticity') is not None) else '         -'
       ne_s = '{0:10.4f}'.format(cp['electrons']) if (cp.get('electrons') is not None) else '         -'
+      lbl_s = str(cp.get('label', '')) + (' [ECP]' if cp.get('ecp_core') else '')
       print('  {0:4d}  {1:4}  {2:<16}  {3:12.5e}  {4:14.5e}  {5}  {6}'.format(
-        int(cp.get('index', 0)), cp['type'], str(cp.get('label', ''))[:16],
+        int(cp.get('index', 0)), cp['type'], lbl_s[:16],
         float(cp['rho']), float(cp['laplacian']), el_s, ne_s), file=out)
+  for w_msg in (qtaim_res.get('warnings') or ()):
+    print('  Warning: {0}'.format(w_msg), file=out)
 
 
 def print_omega_listing(om_res, raw=False, out=None):
@@ -539,7 +544,10 @@ def run(argv=None):
         log('Computing QTAIM topology (accuracy={0})...'.format(args.accuracy))
         qtaim_res = session.qtaim(
           grid=grid, accuracy=args.accuracy, paths=p_spec, basins=need_b,
+          filter_ecp_cores=(not args.no_filter_ecp),
         )
+        for w_msg in (qtaim_res.get('warnings') or ()):
+          print('pegamoid: warning: {0}'.format(w_msg), file=sys.stderr)
       return qtaim_res
 
     if args.info:

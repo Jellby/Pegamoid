@@ -318,6 +318,68 @@
           </item>
          </layout>
         </item>
+        <item>
+         <widget class="QFrame" name="ecpWarningFrame">
+          <property name="visible">
+           <bool>false</bool>
+          </property>
+          <property name="styleSheet">
+           <string notr="true">QFrame#ecpWarningFrame { background-color: #fffbeb; border: 1px solid #f59e0b; border-radius: 4px; }</string>
+          </property>
+          <layout class="QHBoxLayout" name="ecpWarningLayout" stretch="1,0">
+           <property name="spacing">
+            <number>8</number>
+           </property>
+           <property name="leftMargin">
+            <number>6</number>
+           </property>
+           <property name="topMargin">
+            <number>3</number>
+           </property>
+           <property name="rightMargin">
+            <number>6</number>
+           </property>
+           <property name="bottomMargin">
+            <number>3</number>
+           </property>
+           <item>
+            <widget class="QLabel" name="ecpWarningLabel">
+             <property name="styleSheet">
+              <string notr="true">color: #78350f;</string>
+             </property>
+             <property name="text">
+              <string/>
+             </property>
+             <property name="wordWrap">
+              <bool>true</bool>
+             </property>
+             <property name="textInteractionFlags">
+              <set>Qt::TextSelectableByMouse</set>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QCheckBox" name="filterEcpBox">
+             <property name="toolTip">
+              <string>Collapse spurious inner-shell critical points around ECP/pseudopotential cores to the nuclear attractor (uncheck to inspect raw ECP topology)</string>
+             </property>
+             <property name="whatsThis">
+              <string>When checked, spurious critical points on inner core shells produced by effective core potentials (ECPs) or pseudopotentials are filtered out and valence bond paths connect cleanly to the nucleus. Uncheck to view the raw pseudodensity critical points.</string>
+             </property>
+             <property name="styleSheet">
+              <string notr="true">color: #78350f;</string>
+             </property>
+             <property name="text">
+              <string>Filter ECP cores</string>
+             </property>
+             <property name="checked">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </widget>
+        </item>
        </layout>
       </widget>
      </item>

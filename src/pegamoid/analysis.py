@@ -4004,8 +4004,318 @@ def _poincare_hopf_sum(cps):
   return (ph, counts)
 
 
+_ECP_PROBE_DIRS = np.array([
+  [1.0, 0.0, 0.0],
+  [-1.0, 0.0, 0.0],
+  [0.0, 1.0, 0.0],
+  [0.0, -1.0, 0.0],
+  [0.0, 0.0, 1.0],
+  [0.0, 0.0, -1.0],
+], dtype=np.float64)
+
+
+def detect_ecp_cores(field):
+  """Detect atoms with ECPs or pseudopotential-depleted cores and measure core shell radii."""
+  centers = getattr(field, 'centers', None) or []
+  if (not centers):
+    return []
+  any_pbc, _, _, _, _, _, _ = _field_pbc_info(field)
+  shifts_arr, _ = _periodic_image_shifts(field, max_shell=1) if any_pbc else (np.zeros((1, 3), dtype=np.float64), [(0, 0, 0)])
+  is_ana = bool(getattr(field, 'is_analytical', False))
+
+  real_indices = [i for i, c in enumerate(centers) if (int(c.get('Z', 0)) >= 1)]
+  if (not real_indices):
+    return []
+  real_xyz = np.array([centers[i]['xyz'] for i in real_indices], dtype=np.float64)
+
+  # Identify candidate atoms: explicit ECP (charge < Z - 0.25) or heavy atoms (Z >= 3) for density-based depletion check
+  cand_list = []
+  for pos_r, a_idx in enumerate(real_indices):
+    c = centers[a_idx]
+    z_val = int(c.get('Z', 0))
+    if is_ana and ('bf_ids' in c) and (not c.get('bf_ids')):
+      continue
+    q_val = float(c.get('charge', z_val))
+    is_explicit = (q_val < (float(z_val) - 0.25))
+    if (not is_explicit) and (z_val < 3):
+      continue
+    # Nearest neighbor distance among real atoms
+    if (len(real_indices) > 1):
+      p_a = real_xyz[pos_r]
+      if any_pbc:
+        d2_all, _ = _min_image_dist2_and_vec(real_xyz, p_a, shifts_arr)
+        d2_all[pos_r] = np.inf
+      else:
+        d2_all = np.sum((real_xyz - p_a[None, :]) ** 2, axis=1)
+        d2_all[pos_r] = np.inf
+      d_nn = float(np.sqrt(np.min(d2_all)))
+    else:
+      d_nn = 10.0
+    cand_list.append((a_idx, z_val, q_val, is_explicit, d_nn))
+
+  if (not cand_list):
+    return []
+
+  # Batch radial density probe around every candidate atom (center + 6 cardinal rays x 24 radii)
+  n_rad = 24
+  probe_blocks = []
+  cand_r_grids = []
+  for a_idx, z_val, q_val, is_explicit, d_nn in cand_list:
+    p_a = np.asarray(centers[a_idx]['xyz'], dtype=np.float64)
+    r_max_probe = min(1.25, 0.42 * d_nn)
+    if (r_max_probe <= 0.06):
+      r_grid = np.zeros(0, dtype=np.float64)
+      cand_r_grids.append(r_grid)
+      probe_blocks.append(p_a[None, :])
+      continue
+    r_grid = np.linspace(0.03, r_max_probe, n_rad)
+    cand_r_grids.append(r_grid)
+    pts_a = np.empty((1 + 6 * n_rad, 3), dtype=np.float64)
+    pts_a[0] = p_a
+    for d_i in range(6):
+      s0 = 1 + d_i * n_rad
+      pts_a[s0:s0 + n_rad] = p_a[None, :] + r_grid[:, None] * _ECP_PROBE_DIRS[d_i][None, :]
+    probe_blocks.append(pts_a)
+
+  all_pts = np.vstack(probe_blocks)
+  if (not is_ana):
+    in_b = field.in_bounds_mask(all_pts, tol=-1e-4)
+    rho_all = np.zeros(all_pts.shape[0], dtype=np.float64)
+    if np.any(in_b):
+      rho_all[in_b] = field.evaluate_rho_only(all_pts[in_b])
+  else:
+    rho_all = field.evaluate_rho_only(all_pts)
+
+  ecp_atoms = []
+  cursor = 0
+  for (a_idx, z_val, q_val, is_explicit, d_nn), r_grid in zip(cand_list, cand_r_grids):
+    n_pts_a = 1 + 6 * int(r_grid.size)
+    vals = rho_all[cursor:cursor + n_pts_a]
+    cursor += n_pts_a
+    rho0 = float(vals[0])
+    has_shell = False
+    shell_r = 0.0
+    core_r = 0.0
+
+    if (r_grid.size >= 4):
+      rays = vals[1:].reshape(6, r_grid.size)
+      peak_idx = np.argmax(rays, axis=1)
+      peak_rho = rays[np.arange(6), peak_idx]
+      peak_r = r_grid[peak_idx]
+
+      if is_explicit:
+        n_rise = int(np.sum((peak_r >= 0.04) & (peak_rho > np.maximum(1.05 * rho0, rho0 + 1e-4))))
+        if (n_rise >= 5):
+          has_shell = True
+        else:
+          # Check for an interior dip + secondary shell peak even if rho_peak <= rho0
+          n_dip = 0
+          for d_i in range(6):
+            p_i = int(peak_idx[d_i])
+            if (p_i >= 2) and (r_grid[p_i] >= 0.08):
+              if (float(np.min(rays[d_i, :p_i])) < 0.90 * float(peak_rho[d_i])):
+                n_dip += 1
+          if (n_dip >= 5):
+            has_shell = True
+      else:
+        # Strict density-only criterion for formats lacking effective nuclear charge metadata
+        if bool(np.all((peak_r >= 0.05) & (peak_rho > max(1.25 * rho0, 0.05)))):
+          has_shell = True
+
+      if has_shell:
+        shell_r = float(np.median(peak_r))
+        core_r = min(0.45 * d_nn, max(shell_r + 0.16, 1.25 * shell_r))
+
+    if is_explicit or has_shell:
+      clean_lbl = ''.join(str(centers[a_idx].get('name', 'X{0}'.format(a_idx + 1))).split())
+      ecp_atoms.append({
+        'atom_idx': int(a_idx),
+        'label': clean_lbl,
+        'Z': int(z_val),
+        'charge': float(q_val),
+        'missing_core_electrons': max(0.0, float(z_val) - float(q_val)),
+        'reason': 'ecp' if is_explicit else 'depleted_core',
+        'has_core_shell': bool(has_shell),
+        'shell_radius': float(shell_r),
+        'core_radius': float(core_r),
+      })
+
+  return ecp_atoms
+
+
+def _ecp_core_radii_map(ecp_atoms, filter_ecp_cores=True):
+  if (not filter_ecp_cores) or (not ecp_atoms):
+    return {}
+  return {
+    int(e['atom_idx']): float(e['core_radius'])
+    for e in ecp_atoms
+    if e.get('has_core_shell') and (float(e.get('core_radius', 0.0)) > 0.0)
+  }
+
+
+def build_qtaim_warnings(ecp_atoms, ph=None, is_periodic=False, filtered_ecp_cps=0, filter_ecp_cores=True):
+  warnings = []
+  if ecp_atoms:
+    parts = []
+    for e in ecp_atoms:
+      miss = float(e.get('missing_core_electrons', 0.0))
+      if (e.get('reason') == 'ecp') and (miss >= 0.5):
+        parts.append(u'{0} ({1:.0f} core e\u2212)'.format(e['label'], miss))
+      else:
+        parts.append(str(e['label']))
+    atom_s = ', '.join(parts[:6]) + (u', \u2026 (+{0})'.format(len(parts) - 6) if (len(parts) > 6) else '')
+    has_shell = any(e.get('has_core_shell') for e in ecp_atoms)
+    if has_shell and filter_ecp_cores and (int(filtered_ecp_cps) > 0):
+      warnings.append(
+        u'ECP/pseudopotential core on {0}: {1} inner-core critical point{2} filtered. '
+        u'Core topology, atomic basins, and core \u2207\u00b2\u03c1/ELF/LOL near ECP atoms omit core electrons (valence bond CPs remain valid).'.format(
+          atom_s, int(filtered_ecp_cps), '' if (int(filtered_ecp_cps) == 1) else 's'
+        )
+      )
+    elif has_shell and (not filter_ecp_cores):
+      warnings.append(
+        u'ECP/pseudopotential core on {0}: showing raw ECP topology (inner shell CPs are artifacts of missing core electrons; valence bond CPs remain valid).'.format(
+          atom_s
+        )
+      )
+    else:
+      warnings.append(
+        u'ECP/pseudopotential on {0}: core electron density is absent, so atomic basin populations and core \u2207\u00b2\u03c1/ELF/LOL near ECP atoms omit core electrons.'.format(
+          atom_s
+        )
+      )
+  if (ph is not None):
+    expected = 0 if is_periodic else 1
+    if (int(ph) != expected):
+      if is_periodic:
+        warnings.append(
+          u'Morse relation not satisfied (sum = {0}, expected 0): some critical points may be missing or spurious.'.format(int(ph))
+        )
+      else:
+        warnings.append(
+          u'Poincar\u00e9\u2013Hopf relation not satisfied (sum = {0}, expected 1): some critical points may be missing or spurious.'.format(int(ph))
+        )
+  return warnings
+
+
+def _apply_ecp_core_handling(field, cps, ecp_atoms, filter_ecp_cores=True):
+  """Tag CPs inside ECP/depleted core shells and optionally collapse them to nuclear attractors."""
+  if (not ecp_atoms):
+    for cp in cps:
+      cp['ecp_core'] = False
+    return (cps, 0)
+
+  centers = getattr(field, 'centers', None) or []
+  any_pbc, _, _, _, _, _, _ = _field_pbc_info(field)
+  shifts_arr, _ = _periodic_image_shifts(field, max_shell=1) if any_pbc else (np.zeros((1, 3), dtype=np.float64), [(0, 0, 0)])
+
+  ecp_by_idx = {int(e['atom_idx']): e for e in ecp_atoms}
+  shell_atoms = [e for e in ecp_atoms if e.get('has_core_shell') and (float(e.get('core_radius', 0.0)) > 0.0)]
+  shell_xyz = np.array([centers[e['atom_idx']]['xyz'] for e in shell_atoms], dtype=np.float64) if shell_atoms else np.zeros((0, 3), dtype=np.float64)
+  shell_r2 = np.array([float(e['core_radius']) ** 2 for e in shell_atoms], dtype=np.float64) if shell_atoms else np.zeros(0, dtype=np.float64)
+
+  kept = []
+  n_filtered = 0
+  present_ncp_atoms = set()
+
+  for cp in cps:
+    cp['ecp_core'] = False
+    cp.pop('ecp_atom', None)
+    a_idx = cp.get('atom_idx')
+    if (cp['type'] == 'NCP') and (a_idx is not None):
+      present_ncp_atoms.add(int(a_idx))
+      if (int(a_idx) in ecp_by_idx):
+        cp['ecp_atom'] = ecp_by_idx[int(a_idx)]['label']
+      kept.append(cp)
+      continue
+
+    in_ecp_shell = None
+    if shell_atoms:
+      p = np.asarray(cp['xyz'], dtype=np.float64)
+      if any_pbc:
+        d2_s, _ = _min_image_dist2_and_vec(shell_xyz, p, shifts_arr)
+      else:
+        d2_s = np.sum((shell_xyz - p[None, :]) ** 2, axis=1)
+      hits = np.flatnonzero(d2_s <= shell_r2)
+      if (hits.size > 0):
+        best_h = int(hits[int(np.argmin(d2_s[hits]))])
+        in_ecp_shell = shell_atoms[best_h]
+
+    if (in_ecp_shell is not None):
+      cp['ecp_core'] = True
+      cp['ecp_atom'] = in_ecp_shell['label']
+      if filter_ecp_cores:
+        n_filtered += 1
+        continue
+    kept.append(cp)
+
+  # If an ECP-shell nucleus had a local minimum (no NCP) and we filtered its shell, add a nuclear placeholder NCP
+  added_placeholder = False
+  if filter_ecp_cores:
+    for e in shell_atoms:
+      a_idx = int(e['atom_idx'])
+      if (a_idx not in present_ncp_atoms) and (0 <= a_idx < len(centers)):
+        p_nuc = np.asarray(centers[a_idx]['xyz'], dtype=np.float64).copy()
+        rho_n, g_n, h_n = field.evaluate(p_nuc[None, :], need_hess=True)
+        ev, vec = np.linalg.eigh(h_n[0])
+        if (np.linalg.det(vec) < 0.0):
+          vec[:, 2] *= -1.0
+        lap_n = float(ev[0] + ev[1] + ev[2])
+        G_n = None
+        V_n = None
+        H_n = None
+        if getattr(field, 'has_kinetic_density', False):
+          G_n = float(field.evaluate_kinetic_density(p_nuc[None, :])[0])
+          V_n = 0.25 * lap_n - 2.0 * G_n
+          H_n = G_n + V_n
+        kept.append({
+          'type': 'NCP',
+          'rank': 3,
+          'signature': -3,
+          'xyz': p_nuc,
+          'rho': float(rho_n[0]),
+          'grad_norm': float(np.linalg.norm(g_n[0])),
+          'laplacian': lap_n,
+          'evals': ev,
+          'evecs': vec,
+          'ellipticity': None,
+          'G': G_n,
+          'V': V_n,
+          'H': H_n,
+          'atom_idx': a_idx,
+          'label': e['label'],
+          'connectivity': e['label'],
+          'connected_cps': [],
+          'path_length': None,
+          'geom_length': None,
+          'ecp_core': False,
+          'ecp_atom': e['label'],
+          'ecp_synthetic': True,
+        })
+        added_placeholder = True
+
+  if filter_ecp_cores and ((n_filtered > 0) or added_placeholder):
+    type_order = {'NCP': 0, 'NNA': 1, 'BCP': 2, 'RCP': 3, 'CCP': 4}
+    kept.sort(key=lambda c: (
+      type_order[c['type']],
+      c['atom_idx'] if (c.get('atom_idx') is not None) else 999999,
+      -float(c['rho']),
+    ))
+    counters = {'NCP': 0, 'NNA': 0, 'BCP': 0, 'RCP': 0, 'CCP': 0}
+    for i, cp in enumerate(kept):
+      cp['index'] = i + 1
+      t = cp['type']
+      counters[t] += 1
+      if (t == 'NCP'):
+        cp['label'] = cp['connectivity']
+      else:
+        cp['label'] = '{0}{1}'.format(t, counters[t])
+
+  return (kept, n_filtered)
+
+
 def find_critical_points(field, grid_info=None, rho_min=None, accuracy='Medium', only_attractors_bcps=False,
-                         progress_fn=None, interrupt_fn=None):
+                         progress_fn=None, interrupt_fn=None, filter_ecp_cores=True, ecp_info=None):
   acc = get_accuracy_params(accuracy)
   if (rho_min is None):
     rho_min = acc['rho_min']
@@ -4127,12 +4437,16 @@ def find_critical_points(field, grid_info=None, rho_min=None, accuracy='Medium',
     only_attractors_bcps=only_attractors_bcps,
     progress_fn=progress_fn, progress_label='Refining critical points', interrupt_fn=interrupt_fn
   )
+  ecp_atoms = detect_ecp_cores(field) if (ecp_info is None) else list(ecp_info)
   cps = _classify_and_dedup_cps(field, raw_conv, centers, rho_min=rho_min)
+  cps, n_ecp_filtered = _apply_ecp_core_handling(field, cps, ecp_atoms, filter_ecp_cores=filter_ecp_cores)
   if only_attractors_bcps:
     cps = [cp for cp in cps if cp['type'] in ('NCP', 'NNA', 'BCP')]
     for idx_i, cp in enumerate(cps):
       cp['index'] = idx_i + 1
     ph, counts = _poincare_hopf_sum(cps)
+    field._last_ecp_info = ecp_atoms
+    field._last_filtered_ecp_cps = int(n_ecp_filtered)
     return (cps, counts, ph)
 
   ph, counts = _poincare_hopf_sum(cps)
@@ -4170,8 +4484,11 @@ def find_critical_points(field, grid_info=None, rho_min=None, accuracy='Medium',
       if (raw_extra.shape[0] > 0):
         combined = np.vstack([raw_conv, raw_extra]) if (raw_conv.shape[0] > 0) else raw_extra
         cps = _classify_and_dedup_cps(field, combined, centers, rho_min=rho_min)
+        cps, n_ecp_filtered = _apply_ecp_core_handling(field, cps, ecp_atoms, filter_ecp_cores=filter_ecp_cores)
         ph, counts = _poincare_hopf_sum(cps)
 
+  field._last_ecp_info = ecp_atoms
+  field._last_filtered_ecp_cps = int(n_ecp_filtered)
   return (cps, counts, ph)
 
 
@@ -4590,7 +4907,7 @@ def _refresh_rcp_connectivity(cps):
         cp['connectivity'] = '{0} BCPs'.format(len(cp['connected_cps']))
 
 
-def trace_bond_paths(field, cps, accuracy='Medium', progress_fn=None, interrupt_fn=None):
+def trace_bond_paths(field, cps, accuracy='Medium', progress_fn=None, interrupt_fn=None, ecp_core_radii=None):
   acc = get_accuracy_params(accuracy)
   attractors = [(i, cp) for i, cp in enumerate(cps) if cp['type'] in ('NCP', 'NNA')]
   bcps = [(i, cp) for i, cp in enumerate(cps) if (cp['type'] == 'BCP')]
@@ -4602,7 +4919,18 @@ def trace_bond_paths(field, cps, accuracy='Medium', progress_fn=None, interrupt_
   _emit_progress(progress_fn, 'Tracing bond path 1/{0} ...'.format(n_bcps), 45)
   att_xyz_base = np.array([cp['xyz'] for _, cp in attractors], dtype=np.float64)
   att_global_base = np.array([i for i, _ in attractors], dtype=np.int32)
-  att_xyz, att_global_idx = _expand_periodic_targets(att_xyz_base, att_global_base, field=field, max_shell=1)
+  ecp_map = ecp_core_radii or {}
+  att_ecp_base = np.array([
+    float(ecp_map.get(cp.get('atom_idx'), 0.0)) if (cp['type'] == 'NCP') else 0.0
+    for _, cp in attractors
+  ], dtype=np.float64)
+  if np.any(att_ecp_base > 0.0):
+    att_xyz, att_global_idx, att_ecp_r = _expand_periodic_targets(
+      att_xyz_base, att_global_base, extras=att_ecp_base, field=field, max_shell=1
+    )
+  else:
+    att_xyz, att_global_idx = _expand_periodic_targets(att_xyz_base, att_global_base, field=field, max_shell=1)
+    att_ecp_r = np.zeros(att_xyz.shape[0], dtype=np.float64)
   att_global_idx = att_global_idx.tolist()
   delta0 = 0.015
 
@@ -4655,7 +4983,9 @@ def trace_bond_paths(field, cps, accuracy='Medium', progress_fn=None, interrupt_
       p_next = nxt[loc_i]
       best_a = int(best_a_arr[loc_i])
       d2_b = float(best_d2_na[loc_i])
-      if (d2_b < (0.03 * 0.03)) or (
+      ecp_r = float(att_ecp_r[best_a])
+      hit_ecp_core = (ecp_r > 0.0) and (d2_b <= (ecp_r * ecp_r))
+      if hit_ecp_core or (d2_b < (0.03 * 0.03)) or (
         (d2_b < (0.12 * 0.12)) and (float(np.dot(prev_dir[loc_i], ndir[loc_i])) < 0.0)
       ) or ((not field.is_analytical) and (d2_b < (0.18 * 0.18)) and (gn[loc_i] < 1e-3)):
         b_polys[gi].append(att_xyz[best_a].copy())
@@ -7805,7 +8135,7 @@ def _assign_points_to_attractors(field, pts, att_xyz, att_global_ids, max_steps=
   return assigned
 
 
-def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress_fn=None, interrupt_fn=None):
+def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress_fn=None, interrupt_fn=None, ecp_core_radii=None):
   if (rho_3d is None) or (box_spec is None) or (not cps):
     return (None, {})
   att_ids = np.array([i for i, cp in enumerate(cps) if cp['type'] in ('NCP', 'NNA')], dtype=np.int32)
@@ -7845,6 +8175,13 @@ def partition_grid_basins(field, rho_3d, box_spec, cps, quad_data=None, progress
     np.fill_diagonal(dm_aa, np.inf)
     d_bcp = 0.45 * np.min(dm_aa, axis=1)
   r_trap_base = np.maximum(0.38, 0.82 * d_bcp)
+  if ecp_core_radii:
+    for loc_a, aid in enumerate(att_ids):
+      cp_a = cps[int(aid)]
+      if (cp_a['type'] == 'NCP') and (cp_a.get('atom_idx') in ecp_core_radii):
+        r_ecp = float(ecp_core_radii[cp_a['atom_idx']])
+        if (r_ecp > 0.0):
+          r_trap_base[loc_a] = max(r_trap_base[loc_a], min(r_ecp, 0.85 * float(d_bcp[loc_a])))
   if any_pbc_p:
     att_xyz, att_ids_exp, r_trap = _expand_periodic_targets(
       att_xyz_base, att_ids, extras=r_trap_base, field=field, max_shell=1, box_spec=box_spec
@@ -8212,13 +8549,22 @@ def integrate_basin_electrons(quad_data, grid_att, cps, cp_idx, isovalue=0.0):
 def run_qtaim_analysis(field, compute_paths=True, compute_basins=True,
                        bound_mode='box', rho_bound=0.001,
                        grid_info=None, box_spec=None, rho_min=None, accuracy='Medium',
-                       merge_ias=True, progress_fn=None, interrupt_fn=None):
+                       merge_ias=True, filter_ecp_cores=True, progress_fn=None, interrupt_fn=None):
   if (box_spec is None):
     box_spec = _fallback_box_spec(field)
 
+  ecp_atoms = detect_ecp_cores(field)
+  ecp_radii = _ecp_core_radii_map(ecp_atoms, filter_ecp_cores=filter_ecp_cores)
   cps, counts, ph = find_critical_points(
     field, grid_info=grid_info, rho_min=rho_min, accuracy=accuracy,
+    filter_ecp_cores=filter_ecp_cores, ecp_info=ecp_atoms,
     progress_fn=progress_fn, interrupt_fn=interrupt_fn
+  )
+  n_ecp_filtered = int(getattr(field, '_last_filtered_ecp_cps', 0))
+  any_pbc, _, _, _, _, _, _ = _field_pbc_info(field, box_spec=box_spec)
+  q_warnings = build_qtaim_warnings(
+    ecp_atoms, ph=ph, is_periodic=any_pbc,
+    filtered_ecp_cps=n_ecp_filtered, filter_ecp_cores=filter_ecp_cores
   )
 
   if (interrupt_fn is not None) and interrupt_fn():
@@ -8230,6 +8576,11 @@ def run_qtaim_analysis(field, compute_paths=True, compute_basins=True,
       field, cps, bound_mode=bound_mode, rho_bound=rho_bound, box_spec=box_spec,
       accuracy=accuracy, progress_fn=progress_fn, interrupt_fn=interrupt_fn
     )
+    if ecp_radii:
+      bond_paths = trace_bond_paths(
+        field, cps, accuracy=accuracy, progress_fn=progress_fn,
+        interrupt_fn=interrupt_fn, ecp_core_radii=ecp_radii
+      )
 
   if (interrupt_fn is not None) and interrupt_fn():
     return None
@@ -8255,6 +8606,10 @@ def run_qtaim_analysis(field, compute_paths=True, compute_basins=True,
     'cps': cps,
     'counts': counts,
     'poincare_hopf': ph,
+    'ecp_atoms': ecp_atoms,
+    'filtered_ecp_cps': n_ecp_filtered,
+    'filter_ecp_cores': bool(filter_ecp_cores),
+    'warnings': q_warnings,
     'bond_paths': bond_paths if compute_paths else [],
     'ring_paths': ring_paths if compute_paths else [],
     'cage_paths': cage_paths if compute_paths else [],
@@ -8268,7 +8623,7 @@ def run_qtaim_analysis(field, compute_paths=True, compute_basins=True,
 def run_qtaim_stages(field, state=None, need_cps=False, need_bond_paths=False,
                      need_ring_paths=False, need_cage_paths=False, need_basins=False,
                      grid_info=None, box_spec=None, quad_data=None, rho_min=None, accuracy='Medium',
-                     merge_ias=True, progress_fn=None, interrupt_fn=None, stage_cb=None):
+                     merge_ias=True, filter_ecp_cores=True, progress_fn=None, interrupt_fn=None, stage_cb=None):
   if (box_spec is None):
     box_spec = _fallback_box_spec(field)
 
@@ -8280,6 +8635,10 @@ def run_qtaim_stages(field, state=None, need_cps=False, need_bond_paths=False,
     'cps': None,
     'counts': None,
     'poincare_hopf': None,
+    'ecp_atoms': None,
+    'filtered_ecp_cps': 0,
+    'filter_ecp_cores': bool(filter_ecp_cores),
+    'warnings': [],
     'grid_att': None,
     'basin_electrons': None,
     'bond_paths': None,
@@ -8290,8 +8649,9 @@ def run_qtaim_stages(field, state=None, need_cps=False, need_bond_paths=False,
     'basin_surfaces_raw': None,
     'basin_surfaces_merged': None,
   }
-  if (state is not None):
-    for k in ('cps', 'counts', 'poincare_hopf', 'grid_att', 'basin_electrons',
+  if (state is not None) and (bool(state.get('filter_ecp_cores', True)) == bool(filter_ecp_cores)):
+    for k in ('cps', 'counts', 'poincare_hopf', 'ecp_atoms', 'filtered_ecp_cps', 'warnings',
+              'grid_att', 'basin_electrons',
               'bond_paths', 'ring_paths', 'bcp_seam_info', 'cage_paths',
               'basin_surfaces', 'basin_surfaces_raw', 'basin_surfaces_merged'):
       if (state.get(k) is not None):
@@ -8302,11 +8662,18 @@ def run_qtaim_stages(field, state=None, need_cps=False, need_bond_paths=False,
       else:
         out['basin_surfaces_raw'] = out['basin_surfaces']
 
+  if (out['ecp_atoms'] is None):
+    out['ecp_atoms'] = detect_ecp_cores(field)
+  ecp_atoms = out['ecp_atoms']
+  ecp_radii = _ecp_core_radii_map(ecp_atoms, filter_ecp_cores=filter_ecp_cores)
+  any_pbc, _, _, _, _, _, _ = _field_pbc_info(field, box_spec=box_spec)
+
   did_cp_or_part = False
   want_cps = need_cps or need_bond_paths or need_ring_paths or need_cage_paths or need_basins
   if want_cps and (out['cps'] is None):
     cps, counts, ph = find_critical_points(
       field, grid_info=grid_info, rho_min=rho_min, accuracy=accuracy,
+      filter_ecp_cores=filter_ecp_cores, ecp_info=ecp_atoms,
       progress_fn=progress_fn, interrupt_fn=interrupt_fn
     )
     if (interrupt_fn is not None) and interrupt_fn():
@@ -8314,17 +8681,26 @@ def run_qtaim_stages(field, state=None, need_cps=False, need_bond_paths=False,
     out['cps'] = cps
     out['counts'] = counts
     out['poincare_hopf'] = ph
+    out['filtered_ecp_cps'] = int(getattr(field, '_last_filtered_ecp_cps', 0))
+    out['warnings'] = build_qtaim_warnings(
+      ecp_atoms, ph=ph, is_periodic=any_pbc,
+      filtered_ecp_cps=out['filtered_ecp_cps'], filter_ecp_cores=filter_ecp_cores
+    )
     did_cp_or_part = True
 
   cps = out['cps']
   if (cps is None):
+    out['warnings'] = build_qtaim_warnings(
+      ecp_atoms, ph=None, is_periodic=any_pbc,
+      filtered_ecp_cps=out['filtered_ecp_cps'], filter_ecp_cores=filter_ecp_cores
+    )
     _emit_progress(progress_fn, 'Ready.', 100)
     return out
 
   if (out['grid_att'] is None) and (grid_info is not None) and (grid_info.get('rho_3d') is not None):
     ga, b_elec = partition_grid_basins(
       field, grid_info['rho_3d'], box_spec, cps, quad_data=quad_data,
-      progress_fn=progress_fn, interrupt_fn=interrupt_fn
+      progress_fn=progress_fn, interrupt_fn=interrupt_fn, ecp_core_radii=ecp_radii
     )
     if (interrupt_fn is not None) and interrupt_fn():
       return None
@@ -8354,7 +8730,10 @@ def run_qtaim_stages(field, state=None, need_cps=False, need_bond_paths=False,
     stage_cb(snap)
 
   if want_bp and (out['bond_paths'] is None):
-    bp = trace_bond_paths(field, cps, accuracy=accuracy, progress_fn=progress_fn, interrupt_fn=interrupt_fn)
+    bp = trace_bond_paths(
+      field, cps, accuracy=accuracy, progress_fn=progress_fn,
+      interrupt_fn=interrupt_fn, ecp_core_radii=ecp_radii
+    )
     if (interrupt_fn is not None) and interrupt_fn():
       return None
     out['bond_paths'] = bp
@@ -8401,15 +8780,20 @@ def run_qtaim_stages(field, state=None, need_cps=False, need_bond_paths=False,
   return out
 
 
-def compute_molecular_graph(field, grid_info=None, accuracy='Medium', progress_fn=None, interrupt_fn=None):
+def compute_molecular_graph(field, grid_info=None, accuracy='Medium', filter_ecp_cores=True,
+                            progress_fn=None, interrupt_fn=None):
+  ecp_atoms = detect_ecp_cores(field)
+  ecp_radii = _ecp_core_radii_map(ecp_atoms, filter_ecp_cores=filter_ecp_cores)
   cps, counts, ph = find_critical_points(
     field, grid_info=grid_info, accuracy=accuracy, only_attractors_bcps=True,
+    filter_ecp_cores=filter_ecp_cores, ecp_info=ecp_atoms,
     progress_fn=progress_fn, interrupt_fn=interrupt_fn
   )
   if (interrupt_fn is not None) and interrupt_fn():
     return None
   bond_paths = trace_bond_paths(
-    field, cps, accuracy=accuracy, progress_fn=progress_fn, interrupt_fn=interrupt_fn
+    field, cps, accuracy=accuracy, progress_fn=progress_fn,
+    interrupt_fn=interrupt_fn, ecp_core_radii=ecp_radii
   )
   if (interrupt_fn is not None) and interrupt_fn():
     return None
@@ -8418,5 +8802,7 @@ def compute_molecular_graph(field, grid_info=None, accuracy='Medium', progress_f
     'cps': cps,
     'counts': counts,
     'poincare_hopf': ph,
+    'ecp_atoms': ecp_atoms,
+    'filtered_ecp_cps': int(getattr(field, '_last_filtered_ecp_cps', 0)),
     'bond_paths': bond_paths,
   }

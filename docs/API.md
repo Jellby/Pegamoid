@@ -307,12 +307,16 @@ v.render_png('mo.png', appearance=app)
 
 ## QTAIM analysis and rendering
 
-`s.qtaim(grid=None, accuracy='Medium', paths=True, ring_paths=False, cage_paths=False, basins=False, merge_basins=True)`
+`s.qtaim(grid=None, accuracy='Medium', paths=True, ring_paths=False, cage_paths=False, basins=False, merge_basins=True, filter_ecp_cores=True)`
 analyzes the selected state density and returns a `QTAIMResult` (a `dict`
 subclass) with `critical_points` (each with `index`, `type`, `label`,
-`position`, `rho`, `laplacian`, `ellipticity`, and `electrons` for attractor
+`position`, `rho`, `laplacian`, `ellipticity`, `ecp_core`, and `electrons` for attractor
 basins), `bond_paths`, `ring_paths`, `cage_paths`, `counts`, `poincare_hopf`,
-`total_electrons` and `raw`.
+`total_electrons`, `ecp_atoms`, `filtered_ecp_cps`, `warnings` and `raw`.
+When `filter_ecp_cores=True` (default), spurious inner-shell critical points
+around ECP/pseudopotential cores are collapsed to the nuclear attractor and
+valence bond paths connect cleanly to the nucleus; set `filter_ecp_cores=False`
+to inspect the raw ECP critical points.
 
 - `q.write_csv(path)` exports the 24-column critical-point and basin-population
   CSV table.
