@@ -164,7 +164,7 @@ class MainWindow(QMainWindow):
           thr.wait(10000)
         setattr(self, thr_attr, None)
     self.save_settings()
-    for child_win in (self.omegaWindow, self.qtaimWindow, self.mosaicWindow, getattr(self, 'message', None)):
+    for child_win in (self.volumeWindow, self.omegaWindow, self.qtaimWindow, self.mosaicWindow, getattr(self, 'message', None)):
       if (child_win is not None):
         try:
           child_win.close()
@@ -514,6 +514,7 @@ class MainWindow(QMainWindow):
     self.mosaicWindow = None
     self.qtaimWindow = None
     self.omegaWindow = None
+    self.volumeWindow = None
 
     self.cancelButton = QPushButton('Cancel')
     self.cancelButton.setEnabled(False)
@@ -614,6 +615,12 @@ class MainWindow(QMainWindow):
     self.BGColorAction.triggered.connect(self.config_bgcolor)
     self.antialiasAction.triggered.connect(self.toggleAA)
     self.axisWidgetAction.triggered.connect(self.toggle_axis_widget)
+    self.viewMenu.addSeparator()
+    self.volumeAction = QAction('Volume rendering (test)...', self)
+    self.volumeAction.setShortcut(QKeySequence('Shift+V'))
+    self.volumeAction.setToolTip('Open experimental 3D volume rendering window to test transfer functions and shading')
+    self.volumeAction.triggered.connect(self.show_volume_window)
+    self.viewMenu.addAction(self.volumeAction)
     self.fileButton.clicked.connect(self.load_file)
     self.collapseButton.toggled.connect(self.collapse_options)
     self.densityTypeButton.currentIndexChanged.connect(self.densityTypeButton_changed)
@@ -3868,6 +3875,8 @@ class MainWindow(QMainWindow):
       self.mosaicWindow.sync()
     if ((self.qtaimWindow is not None) and self.qtaimWindow.isVisible()):
       self.qtaimWindow.sync()
+    if ((self.volumeWindow is not None) and self.volumeWindow.isVisible()):
+      self.volumeWindow.sync_from_main()
     if ((not getattr(self, '_syncing_omega', False)) and (self.omegaWindow is not None) and self.omegaWindow.isVisible()):
       self.omegaWindow.sync()
 
@@ -4586,6 +4595,8 @@ class MainWindow(QMainWindow):
       self.setStatus('Ready.', force=True)
     if ((self.qtaimWindow is not None) and self.qtaimWindow.isVisible()):
       self.qtaimWindow.sync()
+    if ((self.volumeWindow is not None) and self.volumeWindow.isVisible()):
+      self.volumeWindow.sync_from_main()
 
   def update_range(self):
     minval, maxval = self.xyz.GetInput().GetScalarRange()
@@ -4803,6 +4814,15 @@ class MainWindow(QMainWindow):
 
   def show_list(self):
     self._toggle_dock(self.listDock, self.listButton.isChecked())
+
+  def show_volume_window(self):
+    if (self.volumeWindow is None):
+      from pegamoid.volume import VolumeWindow
+      self.volumeWindow = VolumeWindow(self)
+    self.volumeWindow.show()
+    self.volumeWindow.raise_()
+    self.volumeWindow.activateWindow()
+    self.volumeWindow.sync_from_main(force=True)
 
   def show_mosaic(self):
     if (self.mosaicButton.isChecked()):
@@ -6379,7 +6399,9 @@ class MainWindow(QMainWindow):
   def sync_mosaic_camera(self, obj=None, event=None):
     if (self._syncing):
       return
-    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()) or (
+      (self.volumeWindow is not None) and self.volumeWindow.isVisible() and self.volumeWindow.linkCamCheck.isChecked()
+    ):
       if (not self._mosaic_sync_pending):
         self._mosaic_sync_pending = True
         QTimer.singleShot(0, self._do_sync_mosaic_camera)
@@ -6388,10 +6410,15 @@ class MainWindow(QMainWindow):
     self._mosaic_sync_pending = False
     if (self._syncing):
       return
-    if ((self.mosaicWindow is not None) and self.mosaicWindow.isVisible()):
+    need_m = (self.mosaicWindow is not None) and self.mosaicWindow.isVisible()
+    need_v = (self.volumeWindow is not None) and self.volumeWindow.isVisible() and self.volumeWindow.linkCamCheck.isChecked()
+    if need_m or need_v:
       self._syncing = True
       try:
-        self.mosaicWindow.render_live_views()
+        if need_m:
+          self.mosaicWindow.render_live_views()
+        if need_v:
+          self.volumeWindow.sync_camera_from_main()
         self.vtkWidget.GetRenderWindow().MakeCurrent()
       finally:
         self._syncing = False
@@ -6404,4 +6431,6 @@ class MainWindow(QMainWindow):
         self.mosaicWindow.sync(live_only=True)
       if ((self.qtaimWindow is not None) and self.qtaimWindow.isVisible()):
         self.qtaimWindow.sync_scene_from_main()
+      if ((self.volumeWindow is not None) and self.volumeWindow.isVisible()):
+        self.volumeWindow.sync_appearance_from_main()
 
