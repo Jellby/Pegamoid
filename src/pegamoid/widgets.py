@@ -9,8 +9,8 @@ import os
 import os.path
 import sys
 from pegamoid.importqt import (
-  Qt, QEvent, QKeySequence, QColor, QPalette,
-  QWidget, QFrame, QHBoxLayout, QLineEdit, QToolButton, QMenu, QDialog,
+  Qt, QEvent, QTimer, QKeySequence, QColor, QPalette,
+  QApplication, QWidget, QFrame, QHBoxLayout, QLineEdit, QToolButton, QMenu, QDialog,
   QStyle, QToolTip, QColorDialog, uic, QVTKRenderWindowInteractor, exec_qt,
 )
 from pegamoid.vtk_tools import vtk, check_vtk_opengl, format_opengl_error
@@ -55,12 +55,54 @@ class SimpleVTK(QVTKRenderWindowInteractor):
           win.deltmp()
         sys.stderr.write('Error: {0}\n'.format(format_opengl_error(reason, interactive=True)))
         sys.exit(1)
+    self._resize_render_timer = QTimer(self)
+    self._resize_render_timer.setSingleShot(True)
+    self._resize_render_timer.timeout.connect(self._sync_render_after_resize)
+  def schedule_resize_render(self):
+    if (not self._offscreen_noop) and hasattr(self, '_resize_render_timer'):
+      self._resize_render_timer.start(0)
+  def _sync_render_after_resize(self):
+    if self._offscreen_noop or (not self.isVisible()):
+      return
+    win = self.window()
+    if getattr(win, '_shutting_down_vtk', False):
+      return
+    rw = self.GetRenderWindow()
+    if (rw is None):
+      return
+    scale = self._getPixelRatio()
+    w = int(round(scale * self.width()))
+    h = int(round(scale * self.height()))
+    if (w <= 0) or (h <= 0):
+      return
+    if hasattr(QApplication, 'sync'):
+      try:
+        QApplication.sync()
+      except Exception:
+        pass
+    rw.SetDPI(int(round(72 * scale)))
+    vtk.vtkRenderWindow.SetSize(rw, w, h)
+    self._Iren.SetSize(w, h)
+    self._Iren.ConfigureEvent()
+    if hasattr(win, 'vtk_update') and getattr(win, 'ready', False):
+      win.vtk_update()
+    else:
+      rw.Render()
+  def Finalize(self):
+    if hasattr(self, '_resize_render_timer'):
+      self._resize_render_timer.stop()
+    super().Finalize()
+  def closeEvent(self, event):
+    if hasattr(self, '_resize_render_timer'):
+      self._resize_render_timer.stop()
+    super().closeEvent(event)
   def resizeEvent(self, event):
     super().resizeEvent(event)
     win = self.window()
     sc = getattr(win, 'screenshot', None)
     if ((sc is not None) and hasattr(sc, 'sync_default_size')):
       sc.sync_default_size()
+    self.schedule_resize_render()
   def keyPressEvent(self, event):
     pass
   def keyReleaseEvent(self, event):

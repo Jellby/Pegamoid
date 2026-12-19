@@ -385,6 +385,12 @@
      </item>
      <item>
       <widget class="QWidget" name="optionsBody" native="true">
+       <property name="sizePolicy">
+        <sizepolicy hsizetype="Expanding" vsizetype="Maximum">
+         <horstretch>0</horstretch>
+         <verstretch>0</verstretch>
+        </sizepolicy>
+       </property>
        <layout class="QVBoxLayout" name="optionsBodyLayout">
         <property name="spacing">
          <number>6</number>

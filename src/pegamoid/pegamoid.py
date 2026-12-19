@@ -4711,15 +4711,22 @@ class MainWindow(QMainWindow):
     if (self.collapseButton.isChecked()):
       for widget in self.optionsDock.collapse_list:
         widget.setMaximumHeight(0)
+        widget.updateGeometry()
       shortcut = self.collapseButton.shortcut()
       self.collapseButton.setText('Show options')
       self.collapseButton.setShortcut(shortcut)
     else:
       for widget in self.optionsDock.collapse_list:
         widget.setMaximumHeight(16777215)
+        widget.updateGeometry()
       shortcut = self.collapseButton.shortcut()
       self.collapseButton.setText('Collapse')
       self.collapseButton.setShortcut(shortcut)
+    self.optionsDock.updateGeometry()
+    if (self.layout() is not None):
+      self.layout().activate()
+    if (getattr(self, 'vtkWidget', None) is not None) and hasattr(self.vtkWidget, 'schedule_resize_render'):
+      self.vtkWidget.schedule_resize_render()
 
   def show_list(self):
     if (self.listButton.isChecked()):

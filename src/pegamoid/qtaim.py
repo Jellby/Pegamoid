@@ -1408,15 +1408,22 @@ class QTAIMWindow(QMainWindow):
     if (self.collapseButton.isChecked()):
       for widget in self.optionsDock.collapse_list:
         widget.setMaximumHeight(0)
+        widget.updateGeometry()
       shortcut = self.collapseButton.shortcut()
       self.collapseButton.setText('Show options')
       self.collapseButton.setShortcut(shortcut)
     else:
       for widget in self.optionsDock.collapse_list:
         widget.setMaximumHeight(16777215)
+        widget.updateGeometry()
       shortcut = self.collapseButton.shortcut()
       self.collapseButton.setText('Collapse')
       self.collapseButton.setShortcut(shortcut)
+    self.optionsDock.updateGeometry()
+    if (self.layout() is not None):
+      self.layout().activate()
+    if (getattr(self, 'vtkWidget', None) is not None) and hasattr(self.vtkWidget, 'schedule_resize_render'):
+      self.vtkWidget.schedule_resize_render()
 
   def _apply_default_size_from_main(self, lock=False):
     if self._has_saved_size or (self.parent() is None):
@@ -3357,6 +3364,7 @@ class QTAIMWindow(QMainWindow):
     if (not ecp_atoms):
       self.ecpWarningFrame.hide()
       self.ecpWarningLabel.setText('')
+      self.ecpWarningLabel.setToolTip('')
       return
     has_shell = any(e.get('has_core_shell') for e in ecp_atoms)
     filt = self._want_filter_ecp()
@@ -3365,8 +3373,27 @@ class QTAIMWindow(QMainWindow):
       ecp_atoms, ph=None, is_periodic=self._is_periodic_grid(),
       filtered_ecp_cps=n_filt, filter_ecp_cores=filt,
     )
-    msg = w_list[0] if w_list else ''
-    self.ecpWarningLabel.setText(u'<b>\u26a0</b> ' + msg)
+    full_msg = w_list[0] if w_list else ''
+    parts = []
+    for e in ecp_atoms[:4]:
+      miss = float(e.get('missing_core_electrons', 0.0))
+      if (e.get('reason') == 'ecp') and (miss >= 0.5):
+        parts.append(u'{0} ({1:.0f} core e\u2212)'.format(e['label'], miss))
+      else:
+        parts.append(str(e['label']))
+    atom_s = ', '.join(parts) + (u', \u2026 (+{0})'.format(len(ecp_atoms) - 4) if (len(ecp_atoms) > 4) else '')
+    if has_shell:
+      if filt and (n_filt > 0):
+        status_s = u'{0} core CP{1} filtered'.format(n_filt, '' if (n_filt == 1) else 's')
+      elif filt:
+        status_s = u'inner core CPs filtered'
+      else:
+        status_s = u'showing raw ECP CPs'
+      short_msg = u'ECP/pseudopotential on {0}: core basins/fields omit core e\u2212 ({1}).'.format(atom_s, status_s)
+    else:
+      short_msg = u'ECP/pseudopotential on {0}: core basins/fields omit core e\u2212.'.format(atom_s)
+    self.ecpWarningLabel.setText(u'<b>\u26a0</b> ' + short_msg)
+    self.ecpWarningLabel.setToolTip(full_msg)
     self.filterEcpBox.setVisible(has_shell)
     self.ecpWarningFrame.show()
 
