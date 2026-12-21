@@ -2569,7 +2569,7 @@ def trace_analytical_downhill_rays_numba(
 def trace_analytical_attractors_numba(
   orb, active_bf, coeffs_nz, occups, pts_in,
   att_xyz_c, att_ids_c, r_trap2_c, r_core_c, max_steps,
-  hybrid_mode=False, pts_end_out=None
+  hybrid_mode=False, pts_end_out=None, interrupt_fn=None
 ):
   if (_config['backend'] == 'numpy') or (not _probe_numba()['available']):
     return None
@@ -2584,9 +2584,10 @@ def trace_analytical_attractors_numba(
   hm = bool(hybrid_mode)
   pts_end = pts_end_out if (pts_end_out is not None) else np.empty((max(1, n_p if hm else 1), 3), dtype=np.float64)
   threads = _config['threads']
-  if (n_p <= 64) or (threads <= 1):
+
+  def _run_range(r0, r1):
     nb_att(
-      pts_in, 0, n_p,
+      pts_in, int(r0), int(r1),
       center_active, cl_active, compact_bf_map,
       cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
       cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
@@ -2598,25 +2599,26 @@ def trace_analytical_attractors_numba(
       cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), coeffs_nz, occups,
       att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), hm, pts_end, out_res
     )
+
+  if (interrupt_fn is not None):
+    wave = max(128, max(1, threads) * 64)
+    for w0 in range(0, n_p, wave):
+      if interrupt_fn():
+        return None
+      w1 = min(n_p, w0 + wave)
+      nw = w1 - w0
+      if (nw <= 64) or (threads <= 1):
+        _run_range(w0, w1)
+      else:
+        blk = max(64, (nw + max(1, threads) - 1) // max(1, threads))
+        _run_numpy_slices(nw, threads, lambda s0, s1, _off=w0: _run_range(_off + s0, _off + s1), blk=blk, use_blas=False)
+    if interrupt_fn():
+      return None
+  elif (n_p <= 64) or (threads <= 1):
+    _run_range(0, n_p)
   else:
     blk = max(64, (n_p + max(1, threads) - 1) // max(1, threads))
-    _run_numpy_slices(
-      n_p, threads,
-      lambda s0, s1: nb_att(
-        pts_in, int(s0), int(s1),
-        center_active, cl_active, compact_bf_map,
-        cb.centers_xyz, cb.nb_center_cl_start, cb.nb_center_cl_end, cb.center_rcut2,
-        cb.nb_cl_l, cb.nb_cl_rcut2, cb.nb_cl_prim_start, cb.nb_cl_prim_end,
-        cb.nb_cl_sh_start, cb.nb_cl_sh_end, cb.nb_cl_ang_start, cb.nb_cl_ang_end,
-        cb.nb_prim_exp, cb.nb_prim_rcut2,
-        cb.nb_sh_p, cb.nb_sh_c_start, cb.nb_sh_c0, cb.nb_sh_c1,
-        cb.nb_ang_t_start, cb.nb_ang_t_end,
-        cb.nb_term_c, cb.nb_term_lx, cb.nb_term_ly, cb.nb_term_lz,
-        cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), coeffs_nz, occups,
-        att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), hm, pts_end, out_res
-      ),
-      blk=blk, use_blas=False
-    )
+    _run_numpy_slices(n_p, threads, _run_range, blk=blk, use_blas=False)
   return out_res
 
 

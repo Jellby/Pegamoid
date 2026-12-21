@@ -627,10 +627,37 @@ def _build_ias_obb_locator(basin_surfaces):
   return obb
 
 
+class _SplitInterrupted(Exception):
+  pass
+
+
 def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
                                     grid_att=None, box_spec=None, cached_vert_att=None,
                                     basin_surfaces=None, ias_obb=None, target_ias_obb=None,
-                                    rho_3d=None, accuracy='Medium', rough=False):
+                                    rho_3d=None, accuracy='Medium', rough=False,
+                                    sheet_query_cache=None, progress_fn=None, interrupt_fn=None):
+  try:
+    return _split_isosurface_for_attractor_impl(
+      surf_pd, field, cps, target_cp_idx,
+      grid_att=grid_att, box_spec=box_spec, cached_vert_att=cached_vert_att,
+      basin_surfaces=basin_surfaces, ias_obb=ias_obb, target_ias_obb=target_ias_obb,
+      rho_3d=rho_3d, accuracy=accuracy, rough=rough,
+      sheet_query_cache=sheet_query_cache, progress_fn=progress_fn, interrupt_fn=interrupt_fn,
+    )
+  except _SplitInterrupted:
+    return (None, None, None)
+
+
+def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
+                                         grid_att=None, box_spec=None, cached_vert_att=None,
+                                         basin_surfaces=None, ias_obb=None, target_ias_obb=None,
+                                         rho_3d=None, accuracy='Medium', rough=False,
+                                         sheet_query_cache=None, progress_fn=None, interrupt_fn=None):
+  def _check_interrupt():
+    if (interrupt_fn is not None) and interrupt_fn():
+      raise _SplitInterrupted()
+
+  _check_interrupt()
   tri_f = vtk.vtkTriangleFilter()
   _set_vtk_input(tri_f, surf_pd)
   tri_f.Update()
@@ -859,9 +886,12 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
   fn_build_ts, fn_closest_ts, _, _ = _get_ias_merge_backends()
   dummy_n = np.array([[1.0, 0.0, 0.0]], dtype=np.float64)
 
-  def _make_sheet_dist_query(sheet_list, max_rad):
+  def _make_sheet_dist_query(sheet_list, max_rad, cache_key=None):
     if (not sheet_list):
       return None
+    if (sheet_query_cache is not None) and (cache_key is not None) and (cache_key in sheet_query_cache):
+      return sheet_query_cache[cache_key]
+    _check_interrupt()
     s_Vb, s_Fb, s_fnb = [], [], []
     s_off = 0
     for s in sheet_list:
@@ -882,8 +912,8 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
     s_F = np.vstack(s_Fb)
     s_fn = np.vstack(s_fnb)
     s_own = np.zeros(s_F.shape[0], dtype=np.int32)
-    s_min = np.minimum(s_V.min(axis=0), V.min(axis=0)) - (max_rad + 0.4)
-    s_max = np.maximum(s_V.max(axis=0), V.max(axis=0)) + (max_rad + 0.4)
+    s_min = s_V.min(axis=0) - (max_rad + 0.4)
+    s_max = s_V.max(axis=0) + (max_rad + 0.4)
     s_invc = 1.0 / 0.55
     s_nx = max(1, int(math.ceil((s_max[0] - s_min[0]) * s_invc)) + 1)
     s_ny = max(1, int(math.ceil((s_max[1] - s_min[1]) * s_invc)) + 1)
@@ -901,11 +931,16 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
       )
       return ds_t
 
+    if (sheet_query_cache is not None) and (cache_key is not None):
+      sheet_query_cache[cache_key] = _q_dist
     return _q_dist
 
-  ts_query_fn = _make_sheet_dist_query(t_sheets, ias_band_rad)
+  can_cache_sq = (sheet_query_cache is not None) and bool(basin_surfaces) and (not any_pbc_sp)
+  ts_ck = (id(basin_surfaces), t_id, 'ts', round(float(ias_band_rad), 3)) if can_cache_sq else None
+  ts_query_fn = _make_sheet_dist_query(t_sheets, ias_band_rad, cache_key=ts_ck)
   other_rad = max(2.0 * float(merge_eps_eff or 0.022), 0.12)
-  other_query_fn = _make_sheet_dist_query(other_merged_sheets, other_rad) if is_merged_ias else None
+  oth_ck = (id(basin_surfaces), t_id, 'oth', round(float(other_rad), 3)) if (can_cache_sq and is_merged_ias) else None
+  other_query_fn = _make_sheet_dist_query(other_merged_sheets, other_rad, cache_key=oth_ck) if is_merged_ias else None
 
   if has_ga:
     nx, ny, nz = grid_att.shape
@@ -948,49 +983,55 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
         dil_wide[tuple(sN_p)] = dil_wide[tuple(s0_p)]
 
     has_r3d = (rho_3d is not None) and (rho_3d.shape == grid_att.shape)
-    if (nx >= 2) and (ny >= 2) and (nz >= 2):
-      g000 = grid_att[:-1, :-1, :-1]
-      unanim8 = (
-        (g000 >= 0)
-        & (grid_att[1:, :-1, :-1] == g000)
-        & (grid_att[:-1, 1:, :-1] == g000)
-        & (grid_att[1:, 1:, :-1] == g000)
-        & (grid_att[:-1, :-1, 1:] == g000)
-        & (grid_att[1:, :-1, 1:] == g000)
-        & (grid_att[:-1, 1:, 1:] == g000)
-        & (grid_att[1:, 1:, 1:] == g000)
-      )
-      if has_r3d:
-        r_min8 = np.minimum.reduce([
-          rho_3d[:-1, :-1, :-1], rho_3d[1:, :-1, :-1],
-          rho_3d[:-1, 1:, :-1], rho_3d[1:, 1:, :-1],
-          rho_3d[:-1, :-1, 1:], rho_3d[1:, :-1, 1:],
-          rho_3d[:-1, 1:, 1:], rho_3d[1:, 1:, 1:],
-        ])
-        c_ok = unanim8 & (r_min8 >= 1.2e-2)
-      else:
-        v_ero_att = np.full((nx, ny, nz), -1, dtype=np.int32)
-        if (nx >= 4) and (ny >= 4) and (nz >= 4):
-          center_ga = grid_att[1:-1, 1:-1, 1:-1]
-          same27 = (center_ga >= 0)
-          for di in (-1, 0, 1):
-            for dj in (-1, 0, 1):
-              for dk in (-1, 0, 1):
-                if (di == 0) and (dj == 0) and (dk == 0):
-                  continue
-                same27 &= (grid_att[1 + di:nx - 1 + di, 1 + dj:ny - 1 + dj, 1 + dk:nz - 1 + dk] == center_ga)
-          v_ero_att[1:-1, 1:-1, 1:-1] = np.where(same27, center_ga, -1)
-        c_ok = (
-          (v_ero_att[:-1, :-1, :-1] >= 0) & (v_ero_att[1:, :-1, :-1] >= 0)
-          & (v_ero_att[:-1, 1:, :-1] >= 0) & (v_ero_att[1:, 1:, :-1] >= 0)
-          & (v_ero_att[:-1, :-1, 1:] >= 0) & (v_ero_att[1:, :-1, 1:] >= 0)
-          & (v_ero_att[:-1, 1:, 1:] >= 0) & (v_ero_att[1:, 1:, 1:] >= 0)
+    _cell_cert_box = [False, None]
+
+    def _get_cell_cert():
+      if _cell_cert_box[0]:
+        return _cell_cert_box[1]
+      _cell_cert_box[0] = True
+      if (nx >= 2) and (ny >= 2) and (nz >= 2):
+        g000 = grid_att[:-1, :-1, :-1]
+        unanim8 = (
+          (g000 >= 0)
+          & (grid_att[1:, :-1, :-1] == g000)
+          & (grid_att[:-1, 1:, :-1] == g000)
+          & (grid_att[1:, 1:, :-1] == g000)
+          & (grid_att[:-1, :-1, 1:] == g000)
+          & (grid_att[1:, :-1, 1:] == g000)
+          & (grid_att[:-1, 1:, 1:] == g000)
+          & (grid_att[1:, 1:, 1:] == g000)
         )
-      cell_cert = np.where(c_ok, g000, -1)
-    else:
-      cell_cert = None
+        if has_r3d:
+          r_min8 = np.minimum.reduce([
+            rho_3d[:-1, :-1, :-1], rho_3d[1:, :-1, :-1],
+            rho_3d[:-1, 1:, :-1], rho_3d[1:, 1:, :-1],
+            rho_3d[:-1, :-1, 1:], rho_3d[1:, :-1, 1:],
+            rho_3d[:-1, 1:, 1:], rho_3d[1:, 1:, 1:],
+          ])
+          c_ok = unanim8 & (r_min8 >= 1.2e-2)
+        else:
+          v_ero_att = np.full((nx, ny, nz), -1, dtype=np.int32)
+          if (nx >= 4) and (ny >= 4) and (nz >= 4):
+            center_ga = grid_att[1:-1, 1:-1, 1:-1]
+            same27 = (center_ga >= 0)
+            for di in (-1, 0, 1):
+              for dj in (-1, 0, 1):
+                for dk in (-1, 0, 1):
+                  if (di == 0) and (dj == 0) and (dk == 0):
+                    continue
+                  same27 &= (grid_att[1 + di:nx - 1 + di, 1 + dj:ny - 1 + dj, 1 + dk:nz - 1 + dk] == center_ga)
+            v_ero_att[1:-1, 1:-1, 1:-1] = np.where(same27, center_ga, -1)
+          c_ok = (
+            (v_ero_att[:-1, :-1, :-1] >= 0) & (v_ero_att[1:, :-1, :-1] >= 0)
+            & (v_ero_att[:-1, 1:, :-1] >= 0) & (v_ero_att[1:, 1:, :-1] >= 0)
+            & (v_ero_att[:-1, :-1, 1:] >= 0) & (v_ero_att[1:, :-1, 1:] >= 0)
+            & (v_ero_att[:-1, 1:, 1:] >= 0) & (v_ero_att[1:, 1:, 1:] >= 0)
+          )
+        _cell_cert_box[1] = np.where(c_ok, g000, -1)
+      return _cell_cert_box[1]
 
     def _query_cell_cert(pts):
+      cell_cert = _get_cell_cert()
       if (cell_cert is None):
         return np.full(pts.shape[0], -1, dtype=np.int32)
       sc = np.dot(pts - box_spec['r0'][None, :], box_spec['J'].T)
@@ -1048,6 +1089,7 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
   hot_sp_fns = _get_qtaim_hot_numba_fns() if isinstance(field, SplineGridDensityField) else None
 
   def _trace_attractors(pts, max_steps=64):
+    _check_interrupt()
     pts_in = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
     n_p = pts_in.shape[0]
     if (n_p == 0):
@@ -1060,30 +1102,40 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
       fpx, fpy, fpz = bool(field.pbc[0]), bool(field.pbc[1]), bool(field.pbc[2])
       out_res = np.full(n_p, -1, dtype=np.int32)
       threads = _config['threads']
-      if (n_p <= 256) or (threads <= 1):
+
+      def _run_sp_range(s0, s1):
         nb_att(
-          pts_in, 0, n_p,
+          pts_in, int(s0), int(s1),
           field.coeffs, r0_c, J_c, fnx, fny, fnz, fpx, fpy, fpz, bool(field._use_log), float(field._eps0),
           att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), out_res
         )
+
+      if (interrupt_fn is not None):
+        wave = max(256, max(1, threads) * 128)
+        for w0 in range(0, n_p, wave):
+          _check_interrupt()
+          w1 = min(n_p, w0 + wave)
+          nw = w1 - w0
+          if (nw <= 256) or (threads <= 1):
+            _run_sp_range(w0, w1)
+          else:
+            blk = max(256, (nw + max(1, threads) - 1) // max(1, threads))
+            _run_numpy_slices(nw, threads, lambda s0, s1, _off=w0: _run_sp_range(_off + s0, _off + s1), blk=blk, use_blas=False)
+        _check_interrupt()
+      elif (n_p <= 256) or (threads <= 1):
+        _run_sp_range(0, n_p)
       else:
         blk = max(256, (n_p + max(1, threads) - 1) // max(1, threads))
-        _run_numpy_slices(
-          n_p, threads,
-          lambda s0, s1: nb_att(
-            pts_in, int(s0), int(s1),
-            field.coeffs, r0_c, J_c, fnx, fny, fnz, fpx, fpy, fpz, bool(field._use_log), float(field._eps0),
-            att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), out_res
-          ),
-          blk=blk, use_blas=False
-        )
+        _run_numpy_slices(n_p, threads, _run_sp_range, blk=blk, use_blas=False)
       return out_res
 
     if isinstance(field, AnalyticalDensityField) and (field.occups.size > 0) and (field.active_idx.size > 0):
       nb_att_res = trace_analytical_attractors_numba(
         field.orb, field.active_bf, field.coeffs_nz, field.occups, pts_in,
-        att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps)
+        att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps),
+        interrupt_fn=interrupt_fn,
       )
+      _check_interrupt()
       if (nb_att_res is not None):
         return nb_att_res
 
@@ -1091,6 +1143,7 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
     res = np.full(n_p, -1, dtype=np.int32)
     act = np.arange(n_p, dtype=np.int32)
     for step_i in range(max_steps):
+      _check_interrupt()
       if (act.size == 0):
         break
       d2_mat = np.maximum(0.0, np.sum(cur * cur, axis=1, keepdims=True) + att_norm2_sp - 2.0 * np.dot(cur, att_xyz_c.T))
@@ -1201,12 +1254,15 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
       in_q = _suppress_merged_tail(pts_q, in_q, ts_query_fn(pts_q))
     return in_q
 
+  if (progress_fn is not None):
+    progress_fn('tracing surface')
   d_ias_v = ts_query_fn(V) if (ts_query_fn is not None) else None
-  vert_att_out = None
   if (cached_vert_att is not None) and (cached_vert_att.shape[0] == n_pts0):
-    vert_att_out = cached_vert_att
-    att_v = cached_vert_att.astype(np.int32, copy=True)
-  elif has_ga:
+    vert_att_out = cached_vert_att.astype(np.int32, copy=True)
+  else:
+    vert_att_out = np.full(n_pts0, -1, dtype=np.int32)
+
+  if has_ga:
     sc0 = np.dot(V - box_spec['r0'][None, :], box_spec['J'].T)
     if any_pbc_sp:
       for d_ax in range(3):
@@ -1216,23 +1272,30 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
     gj0 = np.clip(np.rint(sc0[:, 1]).astype(np.int32), 0, ny - 1)
     gk0 = np.clip(np.rint(sc0[:, 2]).astype(np.int32), 0, nz - 1)
     att_v = grid_att[gi0, gj0, gk0].astype(np.int32, copy=True)
+    known_v = (vert_att_out >= 0)
+    if np.any(known_v):
+      att_v[known_v] = vert_att_out[known_v]
     din0, _, near_wide0 = _voxel_masks(V)
     if (d_ias_v is not None):
       near_ias0 = (d_ias_v <= max(0.95, 1.75 * max_h, 1.50 * med_edge0))
       din0 = din0 & (~near_ias0)
       near_wide0 = near_wide0 | near_ias0
-    att_v[din0] = t_id
+    att_v[din0 & (~known_v)] = t_id
     amb_mask = (near_wide0 | (att_v == t_id)) & (~din0)
     in_tmp = (att_v == t_id)
     c0 = in_tmp[F[:, 0]].astype(np.int32) + in_tmp[F[:, 1]].astype(np.int32) + in_tmp[F[:, 2]].astype(np.int32)
     touch_t = amb_mask[F[:, 0]] | amb_mask[F[:, 1]] | amb_mask[F[:, 2]] | (c0 == 1) | (c0 == 2)
     amb_mask[F[touch_t].ravel()] = True
     amb_mask &= (~din0)
-    amb_idx = np.flatnonzero(amb_mask)
-    if (amb_idx.size > 0):
-      att_v[amb_idx] = _trace_attractors(V[amb_idx])
+    need_tr_idx = np.flatnonzero(amb_mask & (~known_v))
+    if (need_tr_idx.size > 0):
+      traced_v = _trace_attractors(V[need_tr_idx])
+      att_v[need_tr_idx] = traced_v
+      vert_att_out[need_tr_idx] = traced_v
   else:
-    vert_att_out = _trace_attractors(V)
+    need_tr_idx = np.flatnonzero(vert_att_out < 0)
+    if (need_tr_idx.size > 0):
+      vert_att_out[need_tr_idx] = _trace_attractors(V[need_tr_idx])
     att_v = vert_att_out.copy()
 
   att_v, inside = _apply_tail_suppression(V, att_v, d_ias_v)
@@ -1244,6 +1307,9 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
   n_ma_bisect = {'Low': 4, 'Medium': 5, 'High': 6, 'Ultra': 6}.get(acc_key, 5)
   tested_empty_ma_edges = set()
   for sub_i in range(n_sub):
+    _check_interrupt()
+    if (progress_fn is not None):
+      progress_fn('refining boundary {0}/{1}'.format(sub_i + 1, n_sub))
     c_tri = inside[F[:, 0]].astype(np.int32) + inside[F[:, 1]].astype(np.int32) + inside[F[:, 2]].astype(np.int32)
     e01_2 = np.sum((V[F[:, 1]] - V[F[:, 0]]) ** 2, axis=1)
     e12_2 = np.sum((V[F[:, 2]] - V[F[:, 1]]) ** 2, axis=1)
@@ -1568,6 +1634,9 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
 
   n_cut = len(a_in_list)
   if (n_cut > 0):
+    _check_interrupt()
+    if (progress_fn is not None):
+      progress_fn('cutting basin boundary')
     a_arr = np.array(a_in_list, dtype=np.int32)
     b_arr = np.array(b_out_list, dtype=np.int32)
     va = V[a_arr]

@@ -654,6 +654,135 @@ class QTAIMGraphWorker(QThread):
       self.finished_result.emit(None, str(exc))
 
 
+class _BasinHighlightWorker(QThread):
+
+  progress = _Signal(int, str)
+  finished_result = _Signal(int, object, object, str)
+
+  def __init__(self, req_id, want_split_key, cache_key, surf_pd, field, cps,
+               target_cp_idx, target_label, grid_att=None, box_spec=None,
+               rho_3d=None, quad_data=None, ecp_core_radii=None,
+               cached_vert_att=None, basins=None, ias_obb=None, target_ias_obb=None,
+               obb_cache_key=None, sheet_query_cache=None, accuracy='Medium', parent=None):
+    super().__init__(parent)
+    self.req_id = int(req_id)
+    self.want_split_key = want_split_key
+    self.cache_key = cache_key
+    self.surf_pd = surf_pd
+    self.field = field
+    self.cps = cps
+    self.target_cp_idx = int(target_cp_idx)
+    self.target_label = str(target_label)
+    self.grid_att = grid_att
+    self.box_spec = box_spec
+    self.rho_3d = rho_3d
+    self.quad_data = quad_data
+    self.ecp_core_radii = ecp_core_radii
+    self.cached_vert_att = cached_vert_att
+    self.basins = basins
+    self.ias_obb = ias_obb
+    self.target_ias_obb = target_ias_obb
+    self.obb_cache_key = obb_cache_key
+    self.sheet_query_cache = sheet_query_cache if (sheet_query_cache is not None) else {}
+    self.accuracy = accuracy
+    self._interrupted = False
+    self._last_msg = None
+
+  def cancel(self):
+    self._interrupted = True
+
+  def is_interrupted(self):
+    return self._interrupted
+
+  def _emit_progress(self, msg):
+    if self._interrupted:
+      return
+    s = str(msg)
+    if (s != self._last_msg):
+      self._last_msg = s
+      self.progress.emit(self.req_id, s)
+
+  def run(self):
+    try:
+      if self._interrupted:
+        self.finished_result.emit(self.req_id, self.want_split_key, None, 'Interrupted.')
+        return
+      ga = self.grid_att
+      b_map = None
+      q_data = self.quad_data
+      if (ga is None) and (self.rho_3d is not None) and (self.box_spec is not None):
+        self._emit_progress('Partitioning basins...')
+        if (q_data is None):
+          q_data = build_electron_quadrature(
+            self.field, self.rho_3d, self.box_spec, interrupt_fn=self.is_interrupted
+          )
+          if self._interrupted or (q_data is None):
+            self.finished_result.emit(self.req_id, self.want_split_key, None, 'Interrupted.')
+            return
+        ga, b_map = partition_grid_basins(
+          self.field, self.rho_3d, self.box_spec, self.cps,
+          quad_data=q_data, progress_fn=self._emit_progress,
+          interrupt_fn=self.is_interrupted, ecp_core_radii=self.ecp_core_radii,
+        )
+        if self._interrupted or (ga is None):
+          self.finished_result.emit(self.req_id, self.want_split_key, None, 'Interrupted.')
+          return
+
+      prefix = 'Highlighting basin {0}'.format(self.target_label)
+      self._emit_progress(prefix + '...')
+
+      ias_obb = self.ias_obb
+      target_ias_obb = self.target_ias_obb
+      built_ias_obb = None
+      built_target_obb = None
+      if self.basins and (target_ias_obb is None):
+        t_id = self.target_cp_idx
+        if any(('att_indices' in s) for s in self.basins):
+          t_sheets = [s for s in self.basins if (t_id in s.get('att_indices', ()))]
+          target_ias_obb = _build_ias_obb_locator(t_sheets) if t_sheets else None
+        else:
+          if (ias_obb is None):
+            ias_obb = _build_ias_obb_locator(self.basins)
+            built_ias_obb = ias_obb
+          target_ias_obb = ias_obb
+        built_target_obb = target_ias_obb
+        if self._interrupted:
+          self.finished_result.emit(self.req_id, self.want_split_key, None, 'Interrupted.')
+          return
+
+      def _sub_progress(detail):
+        if detail:
+          self._emit_progress('{0} ({1})...'.format(prefix, detail))
+
+      pd_in, pd_out, vert_att = _split_isosurface_for_attractor(
+        self.surf_pd, self.field, self.cps, self.target_cp_idx,
+        grid_att=ga, box_spec=self.box_spec, cached_vert_att=self.cached_vert_att,
+        basin_surfaces=self.basins, ias_obb=ias_obb, target_ias_obb=target_ias_obb,
+        rho_3d=self.rho_3d, accuracy=self.accuracy, rough=False,
+        sheet_query_cache=self.sheet_query_cache,
+        progress_fn=_sub_progress, interrupt_fn=self.is_interrupted,
+      )
+      if self._interrupted:
+        self.finished_result.emit(self.req_id, self.want_split_key, None, 'Interrupted.')
+        return
+      self.finished_result.emit(self.req_id, self.want_split_key, {
+        'cache_key': self.cache_key,
+        'pd_in': pd_in,
+        'pd_out': pd_out,
+        'vert_att': vert_att,
+        'grid_att': ga if (self.grid_att is None) else None,
+        'basin_electrons': b_map,
+        'quad_data': q_data if (self.quad_data is None) else None,
+        'basins_id': id(self.basins) if self.basins else None,
+        'obb_cache_key': self.obb_cache_key,
+        'built_ias_obb': built_ias_obb,
+        'built_target_obb': built_target_obb,
+        'sheet_query_cache': self.sheet_query_cache,
+      }, '')
+    except Exception as exc:
+      self.finished_result.emit(self.req_id, self.want_split_key, None, str(exc))
+
+
 class QTAIMMoleculeDialog(QDialog):
 
   def __init__(self, parent=None, choices=None, need_density_choice=False, preselect_choice=None):
@@ -810,6 +939,10 @@ class QTAIMWindow(QMainWindow):
     self._surf_split_built_key = None
     self._ias_obb_cache = None        # (id(basin_surfaces), vtkOBBTree)
     self._target_ias_obb_cache = {}   # (id(basin_surfaces), cp_idx) -> vtkOBBTree
+    self._sheet_query_cache = {}      # (id(basin_surfaces), cp_idx, kind, rad_key) -> callable
+    self._basin_hl_worker = None
+    self._retiring_hl_workers = []
+    self._surf_split_req_id = 0
     self._surf_split_needs_refine = False
     self._last_iso_preview_t = 0.0
     self._iso_drag_timer = QTimer(self)
@@ -1151,6 +1284,7 @@ class QTAIMWindow(QMainWindow):
     try:
       self._iso_drag_timer.stop()
       self._surf_split_timer.stop()
+      self._cancel_basin_highlight_worker(wait=True, restore_status=False)
       if (self._worker is not None):
         try:
           self._worker.progress.disconnect(self._on_worker_progress)
@@ -1543,10 +1677,55 @@ class QTAIMWindow(QMainWindow):
   def is_computing(self):
     return (self._worker is not None) and self._worker.isRunning()
 
+  def _is_highlighting_basin(self):
+    return (self._basin_hl_worker is not None) and self._basin_hl_worker.isRunning()
+
+  def _retire_basin_hl_worker(self, w):
+    if (w is None):
+      return
+    try:
+      w.progress.disconnect(self._on_basin_highlight_progress)
+    except Exception:
+      pass
+    try:
+      w.finished_result.disconnect(self._on_basin_highlight_finished)
+    except Exception:
+      pass
+    if w.isRunning():
+      w.cancel()
+      if (w not in self._retiring_hl_workers):
+        self._retiring_hl_workers.append(w)
+        w.finished.connect(partial(self._cleanup_retired_hl_worker, w))
+
+  def _cleanup_retired_hl_worker(self, w):
+    if (w in self._retiring_hl_workers):
+      self._retiring_hl_workers.remove(w)
+
+  def _cancel_basin_highlight_worker(self, wait=False, restore_status=False):
+    self._surf_split_req_id += 1
+    had_worker = (self._basin_hl_worker is not None)
+    if (self._basin_hl_worker is not None):
+      w = self._basin_hl_worker
+      self._basin_hl_worker = None
+      self._retire_basin_hl_worker(w)
+    if wait:
+      for w in list(self._retiring_hl_workers):
+        if w.isRunning():
+          w.cancel()
+          w.quit()
+          w.wait(2000)
+      self._retiring_hl_workers = [w for w in self._retiring_hl_workers if w.isRunning()]
+    if restore_status and had_worker and (not self.is_computing()):
+      self.cancelButton.setEnabled(False)
+      self.cancelButton.hide()
+      self.setStatus('Ready.', force=True)
+
   def cancel_computation(self):
     if self.is_computing():
       self._worker.cancel()
       self.setStatus('Cancelling...', force=True)
+    elif self._is_highlighting_basin():
+      self._cancel_basin_highlight_worker(restore_status=True)
 
   def current_accuracy(self):
     return self.accuracyCombo.currentText().split()[0]
@@ -1768,10 +1947,12 @@ class QTAIMWindow(QMainWindow):
           mat_i.SetElement(r, 3, float(orb.origin[r]))
         self._iri_transform.SetMatrix(mat_i)
 
+    self._cancel_basin_highlight_worker(restore_status=False)
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
     self._ias_obb_cache = None
     self._target_ias_obb_cache = {}
+    self._sheet_query_cache = {}
 
     if (self.qtaim_state is not None):
       shift_periodic_qtaim_state(
@@ -1851,6 +2032,7 @@ class QTAIMWindow(QMainWindow):
     self._clear_qtaim_actors()
     self._clear_surface_split_actors(restore_full=True)
     self.qtaim_state = None
+    self._cancel_basin_highlight_worker(restore_status=False)
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
     self.selected_cp_idx = None
@@ -3463,7 +3645,7 @@ class QTAIMWindow(QMainWindow):
     basin_html = u'Basin: <b>—</b>'
     if self._is_attractor_selected():
       cp = st['cps'][self.selected_cp_idx]
-      b_map = self._ensure_basin_population_map(allow_compute=(not self.is_computing()))
+      b_map = self._ensure_basin_population_map(allow_compute=False)
       b_tot = b_map.get(int(self.selected_cp_idx)) if (b_map is not None) else None
       b_iso = integrate_basin_electrons(
         self._quad_data, st.get('grid_att'), st['cps'], self.selected_cp_idx, isovalue=self._isovalue
@@ -3528,6 +3710,7 @@ class QTAIMWindow(QMainWindow):
       self.panel.SetInput(u'{0}\n{1}'.format(hdr_lbl, elec_line))
 
   def _cancel_active_worker(self):
+    self._cancel_basin_highlight_worker(wait=True, restore_status=False)
     if (self._worker is not None):
       try:
         self._worker.progress.disconnect(self._on_worker_progress)
@@ -3562,6 +3745,7 @@ class QTAIMWindow(QMainWindow):
     self._built_clone_counts = (1, 1, 1)
     self._selected_cp_shift = np.zeros(3, dtype=np.float64)
     self._surf_normals_filter = None
+    self._cancel_basin_highlight_worker(restore_status=False)
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
     self.qtaim_state = None
@@ -3640,6 +3824,7 @@ class QTAIMWindow(QMainWindow):
       self._built_basins_id = None
       self._ias_obb_cache = None
       self._target_ias_obb_cache = {}
+      self._sheet_query_cache = {}
       self.qtaim_state['basin_surfaces'] = None
       self.qtaim_state['basin_surfaces_raw'] = None
       self.qtaim_state['basin_surfaces_merged'] = None
@@ -3698,6 +3883,7 @@ class QTAIMWindow(QMainWindow):
     self._clear_surface_split_actors(restore_full=True)
     self._clear_laplacian_data()
     self._clear_gradient_actor()
+    self._cancel_basin_highlight_worker(restore_status=False)
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
     self.qtaim_state = None
@@ -3718,6 +3904,7 @@ class QTAIMWindow(QMainWindow):
     self._density_img = img
     self._density_transform = tr
     self._density_rho_3d = rho_3d
+    self._cancel_basin_highlight_worker(restore_status=False)
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
 
@@ -3925,6 +4112,7 @@ class QTAIMWindow(QMainWindow):
         'step_matrix': self._box_spec['A'],
       }
 
+    self._cancel_basin_highlight_worker(restore_status=False)
     self.recomputeButton.setEnabled(False)
     self._update_use_in_main_enabled(force_disable=True)
     self.cancelButton.setEnabled(True)
@@ -4174,7 +4362,9 @@ class QTAIMWindow(QMainWindow):
 
   # --- Incremental VTK Actor Construction & Visibility ---
 
-  def _clear_surface_split_actors(self, restore_full=True, stop_timer=True):
+  def _clear_surface_split_actors(self, restore_full=True, stop_timer=True, cancel_worker=True):
+    if cancel_worker:
+      self._cancel_basin_highlight_worker(restore_status=restore_full)
     if stop_timer:
       self._iso_drag_timer.stop()
       self._surf_split_timer.stop()
@@ -4193,6 +4383,32 @@ class QTAIMWindow(QMainWindow):
     if restore_full and (self.surface is not None):
       set_actor_group_visibility(self.surface, self._surface_clones, bool(self.surfaceBox.isChecked()))
 
+  def _install_surface_split_actors(self, pd_in, pd_out, built_key):
+    self._clear_surface_split_actors(restore_full=False, stop_timer=False, cancel_worker=False)
+    if (self.ren is None):
+      return
+    if (pd_in is not None) and (pd_in.GetNumberOfPolys() > 0):
+      m_in = vtk.vtkPolyDataMapper()
+      _set_vtk_input(m_in, pd_in)
+      m_in.ScalarVisibilityOff()
+      act_in = vtk.vtkActor()
+      act_in.SetMapper(m_in)
+      _apply_sheet_material(act_in, _BASIN_HIGHLIGHT_COLOR, min(0.95, self._opacity + 0.30))
+      self.ren.AddActor(act_in)
+      self._surf_highlight_actor = act_in
+    if (pd_out is not None) and (pd_out.GetNumberOfPolys() > 0):
+      m_out = vtk.vtkPolyDataMapper()
+      _set_vtk_input(m_out, pd_out)
+      m_out.ScalarVisibilityOff()
+      act_out = vtk.vtkActor()
+      act_out.SetMapper(m_out)
+      _apply_sheet_material(act_out, _DENSITY_SURF_COLOR, max(0.08, 0.45 * self._opacity))
+      self.ren.AddActor(act_out)
+      self._surf_rest_actor = act_out
+    self._rebuild_single_actor_clones(self._surf_highlight_actor, '_surf_highlight_clones')
+    self._rebuild_single_actor_clones(self._surf_rest_actor, '_surf_rest_clones')
+    self._surf_split_built_key = built_key
+
   def _is_attractor_selected(self):
     st = self.qtaim_state
     if (st is None) or (st.get('cps') is None) or (self.selected_cp_idx is None):
@@ -4202,9 +4418,80 @@ class QTAIMWindow(QMainWindow):
       return False
     return cps[self.selected_cp_idx]['type'] in ('NCP', 'NNA')
 
+  def _on_basin_highlight_progress(self, req_id, msg):
+    if (req_id == self._surf_split_req_id) and (not self.is_computing()):
+      self.setStatus(msg)
+
+  def _on_basin_highlight_finished(self, req_id, want_split_key, payload, err_msg):
+    if (self._basin_hl_worker is not None) and (self._basin_hl_worker.req_id == req_id):
+      self._basin_hl_worker = None
+    if (req_id != self._surf_split_req_id):
+      return
+    if (not self.is_computing()):
+      self.cancelButton.setEnabled(False)
+      self.cancelButton.hide()
+      self.setStatus('Ready.', force=True)
+    if (payload is None) or (err_msg == 'Interrupted.'):
+      return
+    if err_msg:
+      return
+
+    if (payload.get('quad_data') is not None) and (self._quad_data is None):
+      self._quad_data = payload['quad_data']
+    st = self.qtaim_state
+    if (st is not None) and (payload.get('grid_att') is not None) and (st.get('grid_att') is None):
+      st['grid_att'] = payload['grid_att']
+      if (payload.get('basin_electrons') is not None):
+        st['basin_electrons'] = payload['basin_electrons']
+      self._save_current_topology_to_cache()
+      if self.tableDock.isVisible():
+        self._populate_table()
+        self._update_detail_panel()
+      self._update_summary_labels()
+
+    va = payload.get('vert_att')
+    ck = payload.get('cache_key')
+    if (va is not None) and (ck is not None):
+      if (
+        (self._surf_vert_att_cache is not None)
+        and (self._surf_vert_att_cache[0] == ck)
+        and (self._surf_vert_att_cache[1].shape == va.shape)
+      ):
+        merged_va = np.where(va >= 0, va, self._surf_vert_att_cache[1])
+        self._surf_vert_att_cache = (ck, merged_va)
+      else:
+        self._surf_vert_att_cache = (ck, va)
+
+    basins_id = payload.get('basins_id')
+    if (basins_id is not None) and (st is not None):
+      cur_basins = (
+        (st.get('basin_surfaces_merged') or st.get('basin_surfaces'))
+        if self._want_merge_ias()
+        else (st.get('basin_surfaces_raw') or st.get('basin_surfaces'))
+      )
+      if (cur_basins is not None) and (id(cur_basins) == basins_id):
+        if (payload.get('built_ias_obb') is not None):
+          self._ias_obb_cache = (basins_id, payload['built_ias_obb'])
+        if (payload.get('obb_cache_key') is not None) and (payload.get('built_target_obb') is not None):
+          self._target_ias_obb_cache[payload['obb_cache_key']] = payload['built_target_obb']
+        sq_upd = payload.get('sheet_query_cache')
+        if sq_upd:
+          self._sheet_query_cache.update(sq_upd)
+
+    pd_in = payload.get('pd_in')
+    pd_out = payload.get('pd_out')
+    if (len(self._surf_split_pd_cache) >= 64):
+      self._surf_split_pd_cache.pop(next(iter(self._surf_split_pd_cache)))
+    self._surf_split_pd_cache[want_split_key] = (pd_in, pd_out)
+
+    if (self.ren is None) or (not self._is_attractor_selected()) or (not self.surfaceBox.isChecked()):
+      return
+    self._install_surface_split_actors(pd_in, pd_out, want_split_key)
+    self._update_surface_visibility_state(render=True)
+
   def _refresh_surface_attractor_patch(self, render=True, rough=False, stop_timer=True):
     if (self.ren is None) or (not self._is_attractor_selected()) or (not self.surfaceBox.isChecked()) or (self._surf_normals_filter is None):
-      self._clear_surface_split_actors(restore_full=False, stop_timer=stop_timer)
+      self._clear_surface_split_actors(restore_full=False, stop_timer=stop_timer, cancel_worker=True)
       self._update_surface_visibility_state(render=render)
       return
 
@@ -4224,6 +4511,7 @@ class QTAIMWindow(QMainWindow):
       bool(rough),
     )
     if (self._surf_split_built_key == want_split_key) and ((self._surf_highlight_actor is not None) or (self._surf_rest_actor is not None)):
+      self._cancel_basin_highlight_worker(restore_status=True)
       if stop_timer:
         self._iso_drag_timer.stop()
         self._surf_split_timer.stop()
@@ -4235,118 +4523,136 @@ class QTAIMWindow(QMainWindow):
       self._update_surface_visibility_state(render=render)
       return
 
-    self._clear_surface_split_actors(restore_full=False, stop_timer=stop_timer)
     cached_pds = self._surf_split_pd_cache.get(want_split_key) if (not rough) else None
     if (cached_pds is not None):
+      self._cancel_basin_highlight_worker(restore_status=True)
+      if stop_timer:
+        self._iso_drag_timer.stop()
+        self._surf_split_timer.stop()
+        self._surf_split_needs_refine = False
       pd_in, pd_out = cached_pds
-      if (pd_in is not None) and (pd_in.GetNumberOfPolys() > 0):
-        m_in = vtk.vtkPolyDataMapper()
-        _set_vtk_input(m_in, pd_in)
-        m_in.ScalarVisibilityOff()
-        act_in = vtk.vtkActor()
-        act_in.SetMapper(m_in)
-        _apply_sheet_material(act_in, _BASIN_HIGHLIGHT_COLOR, min(0.95, self._opacity + 0.30))
-        self.ren.AddActor(act_in)
-        self._surf_highlight_actor = act_in
-      if (pd_out is not None) and (pd_out.GetNumberOfPolys() > 0):
-        m_out = vtk.vtkPolyDataMapper()
-        _set_vtk_input(m_out, pd_out)
-        m_out.ScalarVisibilityOff()
-        act_out = vtk.vtkActor()
-        act_out.SetMapper(m_out)
-        _apply_sheet_material(act_out, _DENSITY_SURF_COLOR, max(0.08, 0.45 * self._opacity))
-        self.ren.AddActor(act_out)
-        self._surf_rest_actor = act_out
-      self._rebuild_single_actor_clones(self._surf_highlight_actor, '_surf_highlight_clones')
-      self._rebuild_single_actor_clones(self._surf_rest_actor, '_surf_rest_clones')
-      self._surf_split_built_key = want_split_key
+      self._install_surface_split_actors(pd_in, pd_out, want_split_key)
       self._update_surface_visibility_state(render=render)
       return
 
     field = self._build_field()
     if (field is None) or (not cps):
+      self._clear_surface_split_actors(restore_full=False, stop_timer=stop_timer, cancel_worker=True)
       self._update_surface_visibility_state(render=render)
       return
 
-    if (not rough):
-      QApplication.setOverrideCursor(Qt.WaitCursor)
-    try:
-      self._surf_normals_filter.Update()
-      surf_pd = self._surf_normals_filter.GetOutput()
-      if (surf_pd is None) or (surf_pd.GetNumberOfPoints() == 0):
-        self._update_surface_visibility_state(render=render)
-        return
+    self._surf_normals_filter.Update()
+    surf_pd = self._surf_normals_filter.GetOutput()
+    if (surf_pd is None) or (surf_pd.GetNumberOfPoints() == 0):
+      self._clear_surface_split_actors(restore_full=False, stop_timer=stop_timer, cancel_worker=True)
+      self._update_surface_visibility_state(render=render)
+      return
 
-      cache_key = (self._grid_signature, round(float(self._isovalue), 9), id(cps))
-      cached_att = None
-      if (self._surf_vert_att_cache is not None) and (self._surf_vert_att_cache[0] == cache_key):
-        cached_att = self._surf_vert_att_cache[1]
+    grid_att = self.qtaim_state.get('grid_att')
+    rough_key = (
+      self._grid_signature,
+      round(float(self._isovalue), 9),
+      id(cps),
+      None,
+      None,
+      int(self.selected_cp_idx),
+      True,
+    )
 
-      grid_att = self.qtaim_state.get('grid_att')
-      if (grid_att is None) and (self._density_rho_3d is not None) and (self._box_spec is not None):
-        self._ensure_basin_population_map()
-        grid_att = self.qtaim_state.get('grid_att')
+    if rough:
+      self._cancel_basin_highlight_worker(restore_status=False)
+      if (grid_att is not None) and (self._box_spec is not None):
+        pd_in_r, pd_out_r, _ = _split_isosurface_for_attractor(
+          surf_pd, field, cps, self.selected_cp_idx,
+          grid_att=grid_att, box_spec=self._box_spec, rough=True,
+        )
+        self._install_surface_split_actors(pd_in_r, pd_out_r, rough_key)
+      else:
+        self._clear_surface_split_actors(restore_full=False, stop_timer=False, cancel_worker=False)
+      self._update_surface_visibility_state(render=render)
+      return
 
-      ias_obb = None
-      target_ias_obb = None
-      if basins and (not rough):
-        t_key = (id(basins), int(self.selected_cp_idx))
+    # Non-rough exact highlight: show instant rough preview (~3-5 ms) and refine asynchronously
+    self._cancel_basin_highlight_worker(restore_status=False)
+    if stop_timer:
+      self._iso_drag_timer.stop()
+      self._surf_split_timer.stop()
+      self._surf_split_needs_refine = False
+
+    if (grid_att is not None) and (self._box_spec is not None):
+      if (self._surf_split_built_key != rough_key) or ((self._surf_highlight_actor is None) and (self._surf_rest_actor is None)):
+        pd_in_r, pd_out_r, _ = _split_isosurface_for_attractor(
+          surf_pd, field, cps, self.selected_cp_idx,
+          grid_att=grid_att, box_spec=self._box_spec, rough=True,
+        )
+        self._install_surface_split_actors(pd_in_r, pd_out_r, rough_key)
+      self._update_surface_visibility_state(render=render)
+    else:
+      self._clear_surface_split_actors(restore_full=False, stop_timer=False, cancel_worker=False)
+      self._update_surface_visibility_state(render=render)
+
+    # While main QTAIMWorker is still running, keep the instant preview and defer refinement until it finishes
+    if self.is_computing():
+      return
+
+    surf_pd_copy = vtk.vtkPolyData()
+    surf_pd_copy.DeepCopy(surf_pd)
+
+    cache_key = (self._grid_signature, round(float(self._isovalue), 9), id(cps))
+    cached_att = None
+    if (self._surf_vert_att_cache is not None) and (self._surf_vert_att_cache[0] == cache_key):
+      cached_att = self._surf_vert_att_cache[1].copy()
+
+    ias_obb = None
+    target_ias_obb = None
+    t_key = None
+    if basins:
+      t_key = (id(basins), int(self.selected_cp_idx))
+      obb_in_use = any(
+        w.isRunning() and ((w.obb_cache_key == t_key) or (w.ias_obb is not None))
+        for w in self._retiring_hl_workers
+      )
+      if (not obb_in_use):
         if (t_key in self._target_ias_obb_cache):
           target_ias_obb = self._target_ias_obb_cache[t_key]
-        else:
-          t_id = int(self.selected_cp_idx)
-          if any(('att_indices' in s) for s in basins):
-            t_sheets = [s for s in basins if (t_id in s.get('att_indices', ()))]
-            target_ias_obb = _build_ias_obb_locator(t_sheets) if t_sheets else None
-          else:
-            if (self._ias_obb_cache is not None) and (self._ias_obb_cache[0] == id(basins)):
-              ias_obb = self._ias_obb_cache[1]
-            else:
-              ias_obb = _build_ias_obb_locator(basins)
-              self._ias_obb_cache = (id(basins), ias_obb)
-            target_ias_obb = ias_obb
-          self._target_ias_obb_cache[t_key] = target_ias_obb
+        elif (self._ias_obb_cache is not None) and (self._ias_obb_cache[0] == id(basins)):
+          ias_obb = self._ias_obb_cache[1]
 
-      pd_in, pd_out, vert_att = _split_isosurface_for_attractor(
-        surf_pd, field, cps, self.selected_cp_idx,
-        grid_att=grid_att, box_spec=self._box_spec, cached_vert_att=cached_att,
-        basin_surfaces=basins, ias_obb=ias_obb, target_ias_obb=target_ias_obb,
-        rho_3d=self._density_rho_3d, accuracy=acc_name, rough=rough
+    ecp_radii = None
+    if (grid_att is None):
+      ecp_radii = _ecp_core_radii_map(
+        self.qtaim_state.get('ecp_atoms') or self._ecp_atoms,
+        filter_ecp_cores=self._want_filter_ecp(),
       )
-      if (vert_att is not None):
-        self._surf_vert_att_cache = (cache_key, vert_att)
-      if (not rough):
-        if (len(self._surf_split_pd_cache) >= 24):
-          self._surf_split_pd_cache.pop(next(iter(self._surf_split_pd_cache)))
-        self._surf_split_pd_cache[want_split_key] = (pd_in, pd_out)
 
-      if (pd_in is not None) and (pd_in.GetNumberOfPolys() > 0):
-        m_in = vtk.vtkPolyDataMapper()
-        _set_vtk_input(m_in, pd_in)
-        m_in.ScalarVisibilityOff()
-        act_in = vtk.vtkActor()
-        act_in.SetMapper(m_in)
-        _apply_sheet_material(act_in, _BASIN_HIGHLIGHT_COLOR, min(0.95, self._opacity + 0.30))
-        self.ren.AddActor(act_in)
-        self._surf_highlight_actor = act_in
+    cp_cur = cps[self.selected_cp_idx]
+    cp_lbl = cp_cur.get('label') or '#{0}'.format(cp_cur.get('index', int(self.selected_cp_idx) + 1))
 
-      if (pd_out is not None) and (pd_out.GetNumberOfPolys() > 0):
-        m_out = vtk.vtkPolyDataMapper()
-        _set_vtk_input(m_out, pd_out)
-        m_out.ScalarVisibilityOff()
-        act_out = vtk.vtkActor()
-        act_out.SetMapper(m_out)
-        _apply_sheet_material(act_out, _DENSITY_SURF_COLOR, max(0.08, 0.45 * self._opacity))
-        self.ren.AddActor(act_out)
-        self._surf_rest_actor = act_out
+    self._surf_split_req_id += 1
+    req_id = self._surf_split_req_id
 
-      self._rebuild_single_actor_clones(self._surf_highlight_actor, '_surf_highlight_clones')
-      self._rebuild_single_actor_clones(self._surf_rest_actor, '_surf_rest_clones')
-      self._surf_split_built_key = want_split_key
-      self._update_surface_visibility_state(render=render)
-    finally:
-      if (not rough):
-        QApplication.restoreOverrideCursor()
+    if (not self.is_computing()):
+      self.cancelButton.setEnabled(True)
+      self.cancelButton.show()
+      if (grid_att is None):
+        self.setStatus('Partitioning basins...', force=True)
+      else:
+        self.setStatus('Highlighting basin {0}...'.format(cp_lbl), force=True)
+
+    worker = _BasinHighlightWorker(
+      req_id, want_split_key, cache_key, surf_pd_copy, field, cps,
+      self.selected_cp_idx, cp_lbl,
+      grid_att=grid_att, box_spec=self._box_spec, rho_3d=self._density_rho_3d,
+      quad_data=self._quad_data, ecp_core_radii=ecp_radii,
+      cached_vert_att=cached_att, basins=basins,
+      ias_obb=ias_obb, target_ias_obb=target_ias_obb, obb_cache_key=t_key,
+      sheet_query_cache=dict(self._sheet_query_cache),
+      accuracy=acc_name, parent=self,
+    )
+    worker.progress.connect(self._on_basin_highlight_progress)
+    worker.finished_result.connect(self._on_basin_highlight_finished)
+    self._basin_hl_worker = worker
+    worker.start()
 
   def _clear_qtaim_actors(self):
     self._remove_clone_list('_cp_actor_clones')
@@ -4384,6 +4690,7 @@ class QTAIMWindow(QMainWindow):
     self._built_basins_id = None
     self._ias_obb_cache = None
     self._target_ias_obb_cache = {}
+    self._sheet_query_cache = {}
 
   def _glyph_scale(self):
     return float(self.glyphScaleSlider.value()) / 100.0
@@ -4560,6 +4867,7 @@ class QTAIMWindow(QMainWindow):
       self._basin_actors = []
       self._ias_obb_cache = None
       self._target_ias_obb_cache = {}
+      self._sheet_query_cache = {}
       opac = self._basin_opacity()
       iso_val = float(self._isovalue)
       clip_to_iso = (self.boundModeCombo.currentIndex() == 0)
@@ -4622,6 +4930,7 @@ class QTAIMWindow(QMainWindow):
     self._clear_qtaim_actors()
     self._clear_surface_split_actors(restore_full=True)
     self.qtaim_state = None
+    self._cancel_basin_highlight_worker(restore_status=False)
     self._surf_vert_att_cache = None
     self._surf_split_pd_cache = {}
     self.selected_cp_idx = None
@@ -4822,7 +5131,7 @@ class QTAIMWindow(QMainWindow):
       allowed = ('CCP',)
 
     cps = st['cps']
-    b_map = self._ensure_basin_population_map(allow_compute=(not self.is_computing())) or {}
+    b_map = self._ensure_basin_population_map(allow_compute=False) or {}
     rows = [i for i, cp in enumerate(cps) if (allowed is None) or (cp['type'] in allowed)]
     self.cpTable.setRowCount(len(rows))
 
@@ -4974,7 +5283,7 @@ class QTAIMWindow(QMainWindow):
       ),
     ]
     if cp['type'] in ('NCP', 'NNA'):
-      b_map = self._ensure_basin_population_map(allow_compute=(not self.is_computing()))
+      b_map = self._ensure_basin_population_map(allow_compute=False)
       b_tot = b_map.get(int(self.selected_cp_idx)) if (b_map is not None) else None
       b_iso = integrate_basin_electrons(
         self._quad_data, st.get('grid_att'), st['cps'], self.selected_cp_idx, isovalue=self._isovalue
