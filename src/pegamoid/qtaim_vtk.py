@@ -46,6 +46,58 @@ _CP_BASE_RADII = {
 _DENSITY_SURF_COLOR = (0.76, 0.79, 0.84)
 _IAS_BASE_COLOR = (0.22, 0.56, 0.70)
 _BASIN_HIGHLIGHT_COLOR = (0.96, 0.68, 0.18)
+_BASIN_SEAM_COLOR = (0.12, 0.12, 0.12)
+_BASIN_SEAM_WIDTH = 1.5
+_PERIODIC_TABLE = None
+
+
+def _basin_seam_opacity(surf_opacity):
+  op = float(surf_opacity)
+  return 0.0 if (op <= 1e-6) else min(0.95, op + 0.35)
+
+
+def attractor_basin_color(cp, centers=None):
+  """Return the default RGB color tuple (0..1) for a QTAIM attractor basin."""
+  global _PERIODIC_TABLE
+  if (cp is None):
+    return _DENSITY_SURF_COLOR
+  tp = cp.get('type')
+  if (tp == 'NNA'):
+    return _CP_COLORS['NNA']
+  if (tp == 'NCP') and (centers is not None):
+    a_idx = cp.get('atom_idx')
+    if (a_idx is not None):
+      try:
+        a_i = int(a_idx)
+        if (0 <= a_i < len(centers)):
+          z_val = int(centers[a_i].get('Z', 0))
+          if (z_val >= 1):
+            if (_PERIODIC_TABLE is None):
+              _PERIODIC_TABLE = vtk.vtkPeriodicTable()
+            if (z_val <= _PERIODIC_TABLE.GetNumberOfElements()):
+              rgb = [0.0, 0.0, 0.0]
+              _PERIODIC_TABLE.GetDefaultRGBTuple(z_val, rgb)
+              return (float(rgb[0]), float(rgb[1]), float(rgb[2]))
+      except (TypeError, ValueError):
+        pass
+  return _DENSITY_SURF_COLOR
+
+
+def build_attractor_color_table(cps, centers=None):
+  """Return dict mapping 0-based attractor cp_idx to its default RGB color tuple."""
+  out = {}
+  for i, cp in enumerate(cps or ()):
+    if cp.get('type') in ('NCP', 'NNA'):
+      out[int(i)] = attractor_basin_color(cp, centers)
+  return out
+
+
+def _same_basin_color(rgb_a, rgb_b, atol=1e-3):
+  return (
+    (abs(float(rgb_a[0]) - float(rgb_b[0])) <= atol)
+    and (abs(float(rgb_a[1]) - float(rgb_b[1])) <= atol)
+    and (abs(float(rgb_a[2]) - float(rgb_b[2])) <= atol)
+  )
 
 _SEC_LINEAR_RANGES = {
   'elf': (0.0, 1.0),
@@ -711,16 +763,7 @@ def _assemble_split_triangles(V, N, F, inside, cnt, mixed_idx, edge_map,
   return V_all, N_all, F_in, F_out
 
 
-def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
-                                         grid_att=None, box_spec=None, cached_vert_att=None,
-                                         basin_surfaces=None, ias_obb=None, target_ias_obb=None,
-                                         rho_3d=None, accuracy='Medium', rough=False,
-                                         sheet_query_cache=None, progress_fn=None, interrupt_fn=None):
-  def _check_interrupt():
-    if (interrupt_fn is not None) and interrupt_fn():
-      raise _SplitInterrupted()
-
-  _check_interrupt()
+def _triangulate_polydata_arrays(surf_pd):
   tri_f = vtk.vtkTriangleFilter()
   _set_vtk_input(tri_f, surf_pd)
   tri_f.Update()
@@ -729,7 +772,7 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
   n_pts0 = tpd.GetNumberOfPoints()
   n_tris0 = tpd.GetNumberOfPolys()
   if (n_pts0 == 0) or (n_tris0 == 0):
-    return (None, None, None)
+    return (tpd, None, None, None)
 
   V = numpy_support.vtk_to_numpy(tpd.GetPoints().GetData()).astype(np.float64, copy=True)
   norm_vtk = tpd.GetPointData().GetNormals()
@@ -763,6 +806,297 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
         if (id_list.GetNumberOfIds() == 3):
           tris_list.append((id_list.GetId(0), id_list.GetId(1), id_list.GetId(2)))
       F = np.array(tris_list, dtype=np.int32)
+  return (tpd, V, N, F)
+
+
+def _build_cell_cert_query(grid_att, box_spec, rho_3d=None, any_pbc=False, pbc=(False, False, False), ushape=None):
+  if (grid_att is None) or (box_spec is None):
+    return None
+  nx, ny, nz = grid_att.shape
+  has_r3d = (rho_3d is not None) and (rho_3d.shape == grid_att.shape)
+  _cell_cert_box = [False, None]
+
+  def _get_cell_cert():
+    if _cell_cert_box[0]:
+      return _cell_cert_box[1]
+    _cell_cert_box[0] = True
+    if (nx >= 2) and (ny >= 2) and (nz >= 2):
+      g000 = grid_att[:-1, :-1, :-1]
+      unanim8 = (
+        (g000 >= 0)
+        & (grid_att[1:, :-1, :-1] == g000)
+        & (grid_att[:-1, 1:, :-1] == g000)
+        & (grid_att[1:, 1:, :-1] == g000)
+        & (grid_att[:-1, :-1, 1:] == g000)
+        & (grid_att[1:, :-1, 1:] == g000)
+        & (grid_att[:-1, 1:, 1:] == g000)
+        & (grid_att[1:, 1:, 1:] == g000)
+      )
+      if has_r3d:
+        r_min8 = np.minimum.reduce([
+          rho_3d[:-1, :-1, :-1], rho_3d[1:, :-1, :-1],
+          rho_3d[:-1, 1:, :-1], rho_3d[1:, 1:, :-1],
+          rho_3d[:-1, :-1, 1:], rho_3d[1:, :-1, 1:],
+          rho_3d[:-1, 1:, 1:], rho_3d[1:, 1:, 1:],
+        ])
+        c_ok = unanim8 & (r_min8 >= 1.2e-2)
+      else:
+        v_ero_att = np.full((nx, ny, nz), -1, dtype=np.int32)
+        if (nx >= 4) and (ny >= 4) and (nz >= 4):
+          center_ga = grid_att[1:-1, 1:-1, 1:-1]
+          same27 = (center_ga >= 0)
+          for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+              for dk in (-1, 0, 1):
+                if (di == 0) and (dj == 0) and (dk == 0):
+                  continue
+                same27 &= (grid_att[1 + di:nx - 1 + di, 1 + dj:ny - 1 + dj, 1 + dk:nz - 1 + dk] == center_ga)
+          v_ero_att[1:-1, 1:-1, 1:-1] = np.where(same27, center_ga, -1)
+        c_ok = (
+          (v_ero_att[:-1, :-1, :-1] >= 0) & (v_ero_att[1:, :-1, :-1] >= 0)
+          & (v_ero_att[:-1, 1:, :-1] >= 0) & (v_ero_att[1:, 1:, :-1] >= 0)
+          & (v_ero_att[:-1, :-1, 1:] >= 0) & (v_ero_att[1:, :-1, 1:] >= 0)
+          & (v_ero_att[:-1, 1:, 1:] >= 0) & (v_ero_att[1:, 1:, 1:] >= 0)
+        )
+      _cell_cert_box[1] = np.where(c_ok, g000, -1)
+    return _cell_cert_box[1]
+
+  def _query_cell_cert(pts):
+    cell_cert = _get_cell_cert()
+    if (cell_cert is None):
+      return np.full(pts.shape[0], -1, dtype=np.int32)
+    sc = np.dot(pts - box_spec['r0'][None, :], box_spec['J'].T)
+    if any_pbc:
+      for d_ax in range(3):
+        if pbc[d_ax]:
+          sc[:, d_ax] = np.mod(sc[:, d_ax], float(ushape[d_ax]))
+    ib = (
+      (sc[:, 0] >= 0.0) & (sc[:, 0] <= nx - 1.001) &
+      (sc[:, 1] >= 0.0) & (sc[:, 1] <= ny - 1.001) &
+      (sc[:, 2] >= 0.0) & (sc[:, 2] <= nz - 1.001)
+    )
+    i0 = np.clip(np.floor(sc[:, 0]).astype(np.int32), 0, max(0, nx - 2))
+    j0 = np.clip(np.floor(sc[:, 1]).astype(np.int32), 0, max(0, ny - 2))
+    k0 = np.clip(np.floor(sc[:, 2]).astype(np.int32), 0, max(0, nz - 2))
+    out_c = cell_cert[i0, j0, k0]
+    return np.where(ib, out_c, -1)
+
+  return _query_cell_cert
+
+
+def _make_surface_attractor_tracer(field, cps, att_entries, box_spec=None, grid_att=None,
+                                   rho_3d=None, ts_query_fn=None, min_h=0.35, max_h=0.35,
+                                   pbc_info=None, query_cell_cert=None, interrupt_fn=None):
+  def _check_interrupt():
+    if (interrupt_fn is not None) and interrupt_fn():
+      raise _SplitInterrupted()
+
+  if (pbc_info is None):
+    any_pbc_sp, pbc_sp, _, _, _, ushape_sp, _ = _field_pbc_info(field, box_spec=box_spec)
+  else:
+    any_pbc_sp, pbc_sp, ushape_sp = pbc_info
+
+  att_global_base = np.array([i for i, _ in att_entries], dtype=np.int32)
+  att_xyz_base = np.array([xyz for _, xyz in att_entries], dtype=np.float64)
+  bcp_xyz_base = np.array([cp['xyz'] for cp in cps if cp['type'] == 'BCP'], dtype=np.float64)
+  non_att_xyz_base = np.array([cp['xyz'] for cp in cps if cp['type'] not in ('NCP', 'NNA')], dtype=np.float64)
+  if any_pbc_sp:
+    bcp_xyz = _expand_periodic_targets(bcp_xyz_base, field=field, max_shell=1, box_spec=box_spec)[0] if (bcp_xyz_base.shape[0] > 0) else bcp_xyz_base
+    non_att_xyz = _expand_periodic_targets(non_att_xyz_base, field=field, max_shell=1, box_spec=box_spec)[0] if (non_att_xyz_base.shape[0] > 0) else non_att_xyz_base
+  else:
+    bcp_xyz = bcp_xyz_base
+    non_att_xyz = non_att_xyz_base
+  if (bcp_xyz.shape[0] > 0):
+    d_min_bcp = np.min(np.linalg.norm(att_xyz_base[:, None, :] - bcp_xyz[None, :, :], axis=2), axis=1)
+    r_trap_base = np.clip(0.45 * d_min_bcp, 0.14, 0.35)
+  elif (att_xyz_base.shape[0] > 1):
+    dm_aa = np.linalg.norm(att_xyz_base[:, None, :] - att_xyz_base[None, :, :], axis=2)
+    np.fill_diagonal(dm_aa, np.inf)
+    r_trap_base = np.clip(0.18 * np.min(dm_aa, axis=1), 0.14, 0.34 if field.is_analytical else 0.40)
+  else:
+    r_trap_base = np.full(att_xyz_base.shape[0], 0.30, dtype=np.float64)
+  if (non_att_xyz.shape[0] > 0):
+    d_min_crit = np.min(np.linalg.norm(att_xyz_base[:, None, :] - non_att_xyz[None, :, :], axis=2), axis=1)
+    r_core_base = np.maximum(r_trap_base, np.clip(0.68 * d_min_crit, 0.16, 0.88))
+  else:
+    r_core_base = r_trap_base.copy()
+  if any_pbc_sp:
+    att_xyz, att_global_ids, r_trap = _expand_periodic_targets(
+      att_xyz_base, att_global_base, extras=r_trap_base, field=field, max_shell=1, box_spec=box_spec
+    )
+    _, _, r_core = _expand_periodic_targets(
+      att_xyz_base, att_global_base, extras=r_core_base, field=field, max_shell=1, box_spec=box_spec
+    )
+  else:
+    att_xyz, att_global_ids, r_trap, r_core = (att_xyz_base, att_global_base, r_trap_base, r_core_base)
+
+  has_ga = (grid_att is not None) and (box_spec is not None)
+  if (query_cell_cert is None) and has_ga:
+    query_cell_cert = _build_cell_cert_query(
+      grid_att, box_spec, rho_3d=rho_3d, any_pbc=any_pbc_sp, pbc=pbc_sp, ushape=ushape_sp
+    )
+  safe_cert_ias = max(0.38, 0.70 * max_h)
+
+  r_trap2 = r_trap * r_trap
+  att_xyz_c = np.ascontiguousarray(att_xyz, dtype=np.float64)
+  att_norm2_sp = np.sum(att_xyz_c * att_xyz_c, axis=1)[None, :]
+  att_ids_c = np.ascontiguousarray(att_global_ids, dtype=np.int32)
+  r_trap2_c = np.ascontiguousarray(r_trap2, dtype=np.float64)
+  r_core_c = np.ascontiguousarray(r_core, dtype=np.float64)
+  hot_sp_fns = _get_qtaim_hot_numba_fns() if isinstance(field, SplineGridDensityField) else None
+
+  def _trace_attractors(pts, max_steps=64):
+    _check_interrupt()
+    pts_in = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
+    n_p = pts_in.shape[0]
+    if (n_p == 0):
+      return np.zeros(0, dtype=np.int32)
+    if (hot_sp_fns is not None):
+      nb_att = hot_sp_fns['trace_spline_attractors']
+      r0_c = np.ascontiguousarray(field.r0, dtype=np.float64)
+      J_c = np.ascontiguousarray(field.J, dtype=np.float64)
+      fnx, fny, fnz = int(field.ngrid[0]), int(field.ngrid[1]), int(field.ngrid[2])
+      fpx, fpy, fpz = bool(field.pbc[0]), bool(field.pbc[1]), bool(field.pbc[2])
+      out_res = np.full(n_p, -1, dtype=np.int32)
+      threads = _config['threads']
+
+      def _run_sp_range(s0, s1):
+        nb_att(
+          pts_in, int(s0), int(s1),
+          field.coeffs, r0_c, J_c, fnx, fny, fnz, fpx, fpy, fpz, bool(field._use_log), float(field._eps0),
+          att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), out_res
+        )
+
+      if (interrupt_fn is not None):
+        wave = max(256, max(1, threads) * 128)
+        for w0 in range(0, n_p, wave):
+          _check_interrupt()
+          w1 = min(n_p, w0 + wave)
+          nw = w1 - w0
+          if (nw <= 256) or (threads <= 1):
+            _run_sp_range(w0, w1)
+          else:
+            blk = max(256, (nw + max(1, threads) - 1) // max(1, threads))
+            _run_numpy_slices(nw, threads, lambda s0, s1, _off=w0: _run_sp_range(_off + s0, _off + s1), blk=blk, use_blas=False)
+        _check_interrupt()
+      elif (n_p <= 256) or (threads <= 1):
+        _run_sp_range(0, n_p)
+      else:
+        blk = max(256, (n_p + max(1, threads) - 1) // max(1, threads))
+        _run_numpy_slices(n_p, threads, _run_sp_range, blk=blk, use_blas=False)
+      return out_res
+
+    if isinstance(field, AnalyticalDensityField) and (field.occups.size > 0) and (field.active_idx.size > 0):
+      nb_att_res = trace_analytical_attractors_numba(
+        field.orb, field.active_bf, field.coeffs_nz, field.occups, pts_in,
+        att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps),
+        interrupt_fn=interrupt_fn,
+      )
+      _check_interrupt()
+      if (nb_att_res is not None):
+        return nb_att_res
+
+    cur = pts_in.copy()
+    res = np.full(n_p, -1, dtype=np.int32)
+    act = np.arange(n_p, dtype=np.int32)
+    for step_i in range(max_steps):
+      _check_interrupt()
+      if (act.size == 0):
+        break
+      d2_mat = np.maximum(0.0, np.sum(cur * cur, axis=1, keepdims=True) + att_norm2_sp - 2.0 * np.dot(cur, att_xyz_c.T))
+      bl = np.argmin(d2_mat, axis=1)
+      md2 = d2_mat[np.arange(act.size), bl]
+      hit = (md2 <= r_trap2[bl])
+      done = hit.copy()
+      if np.any(hit):
+        res[act[hit]] = att_global_ids[bl[hit]]
+      if (query_cell_cert is not None) and (step_i >= 20):
+        rem_mask = ~done
+        if np.any(rem_mask):
+          ri_all = np.flatnonzero(rem_mask)
+          disp_d = cur[ri_all] - pts_in[act[ri_all]]
+          min_disp = max(0.80, 1.35 * min_h)
+          far_ok = (np.sum(disp_d * disp_d, axis=1) >= (min_disp * min_disp))
+          if np.any(far_ok):
+            ci_idx = ri_all[far_ok]
+            cc_vals = query_cell_cert(cur[ci_idx])
+            ok_c = (cc_vals >= 0)
+            if np.any(ok_c) and (ts_query_fn is not None):
+              ok_sub = np.flatnonzero(ok_c)
+              dq_c = ts_query_fn(cur[ci_idx[ok_sub]])
+              ok_c[ok_sub] = (dq_c >= safe_cert_ias)
+            if np.any(ok_c):
+              hit_ci = ci_idx[ok_c]
+              res[act[hit_ci]] = cc_vals[ok_c]
+              done[hit_ci] = True
+      if np.any(done):
+        keep = ~done
+        act = act[keep]
+        cur = cur[keep]
+        bl = bl[keep]
+        md2 = md2[keep]
+        if (act.size == 0):
+          break
+      md = np.sqrt(md2)
+      if (step_i < 10):
+        ds_cap = 0.036
+      elif (step_i < 22):
+        ds_cap = 0.080
+      elif (step_i < 44):
+        ds_cap = 0.145
+      else:
+        ds_cap = 0.200
+      ds = np.minimum(ds_cap, np.maximum(0.018, 0.32 * md))
+      _, g1 = field.evaluate(cur, need_hess=False)
+      gn1 = np.linalg.norm(g1, axis=1, keepdims=True)
+      stall = (gn1[:, 0] < 1e-8)
+      if np.any(stall):
+        res[act[stall]] = att_global_ids[bl[stall]]
+        keep_s = ~stall
+        act, cur, bl, md, ds, g1, gn1 = act[keep_s], cur[keep_s], bl[keep_s], md[keep_s], ds[keep_s], g1[keep_s], gn1[keep_s]
+        if (act.size == 0):
+          break
+      u1 = g1 / np.maximum(gn1, 1e-30)
+      if (step_i >= 6):
+        in_core = (md <= r_core[bl])
+        if np.any(in_core):
+          ic_idx = np.flatnonzero(in_core)
+          to_nuc = att_xyz[bl[ic_idx]] - cur[ic_idx]
+          radial_cos = np.sum(u1[ic_idx] * to_nuc, axis=1) / np.maximum(md[ic_idx], 1e-30)
+          radial_ok = (radial_cos >= 0.92)
+          if np.any(radial_ok):
+            hit_rc = ic_idx[radial_ok]
+            res[act[hit_rc]] = att_global_ids[bl[hit_rc]]
+            keep_rc = np.ones(act.size, dtype=np.bool_)
+            keep_rc[hit_rc] = False
+            act, cur, ds, u1 = act[keep_rc], cur[keep_rc], ds[keep_rc], u1[keep_rc]
+            if (act.size == 0):
+              break
+      _, g2 = field.evaluate(cur + (0.5 * ds)[:, None] * u1, need_hess=False)
+      u2 = g2 / np.maximum(np.linalg.norm(g2, axis=1, keepdims=True), 1e-30)
+      cur = cur + ds[:, None] * u2
+    if (act.size > 0):
+      d2_end = np.maximum(0.0, np.sum(cur * cur, axis=1, keepdims=True) + att_norm2_sp - 2.0 * np.dot(cur, att_xyz_c.T))
+      res[act] = att_global_ids[np.argmin(d2_end, axis=1)]
+    return res
+
+  return _trace_attractors
+
+
+def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
+                                         grid_att=None, box_spec=None, cached_vert_att=None,
+                                         basin_surfaces=None, ias_obb=None, target_ias_obb=None,
+                                         rho_3d=None, accuracy='Medium', rough=False,
+                                         sheet_query_cache=None, progress_fn=None, interrupt_fn=None):
+  def _check_interrupt():
+    if (interrupt_fn is not None) and interrupt_fn():
+      raise _SplitInterrupted()
+
+  _check_interrupt()
+  tpd, V, N, F = _triangulate_polydata_arrays(surf_pd)
+  if (V is None) or (F is None):
+    return (None, None, None)
+  n_pts0 = V.shape[0]
 
   att_entries = [(i, cp['xyz']) for i, cp in enumerate(cps) if cp['type'] in ('NCP', 'NNA')]
   if (not att_entries):
@@ -798,39 +1132,6 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
     return (pd_in, pd_out, None)
 
   any_pbc_sp, pbc_sp, _, _, _, ushape_sp, L_sp = _field_pbc_info(field, box_spec=box_spec)
-  att_global_base = np.array([i for i, _ in att_entries], dtype=np.int32)
-  att_xyz_base = np.array([xyz for _, xyz in att_entries], dtype=np.float64)
-  bcp_xyz_base = np.array([cp['xyz'] for cp in cps if cp['type'] == 'BCP'], dtype=np.float64)
-  non_att_xyz_base = np.array([cp['xyz'] for cp in cps if cp['type'] not in ('NCP', 'NNA')], dtype=np.float64)
-  if any_pbc_sp:
-    bcp_xyz = _expand_periodic_targets(bcp_xyz_base, field=field, max_shell=1, box_spec=box_spec)[0] if (bcp_xyz_base.shape[0] > 0) else bcp_xyz_base
-    non_att_xyz = _expand_periodic_targets(non_att_xyz_base, field=field, max_shell=1, box_spec=box_spec)[0] if (non_att_xyz_base.shape[0] > 0) else non_att_xyz_base
-  else:
-    bcp_xyz = bcp_xyz_base
-    non_att_xyz = non_att_xyz_base
-  if (bcp_xyz.shape[0] > 0):
-    d_min_bcp = np.min(np.linalg.norm(att_xyz_base[:, None, :] - bcp_xyz[None, :, :], axis=2), axis=1)
-    r_trap_base = np.clip(0.45 * d_min_bcp, 0.14, 0.35)
-  elif (att_xyz_base.shape[0] > 1):
-    dm_aa = np.linalg.norm(att_xyz_base[:, None, :] - att_xyz_base[None, :, :], axis=2)
-    np.fill_diagonal(dm_aa, np.inf)
-    r_trap_base = np.clip(0.18 * np.min(dm_aa, axis=1), 0.14, 0.34 if field.is_analytical else 0.40)
-  else:
-    r_trap_base = np.full(att_xyz_base.shape[0], 0.30, dtype=np.float64)
-  if (non_att_xyz.shape[0] > 0):
-    d_min_crit = np.min(np.linalg.norm(att_xyz_base[:, None, :] - non_att_xyz[None, :, :], axis=2), axis=1)
-    r_core_base = np.maximum(r_trap_base, np.clip(0.68 * d_min_crit, 0.16, 0.88))
-  else:
-    r_core_base = r_trap_base.copy()
-  if any_pbc_sp:
-    att_xyz, att_global_ids, r_trap = _expand_periodic_targets(
-      att_xyz_base, att_global_base, extras=r_trap_base, field=field, max_shell=1, box_spec=box_spec
-    )
-    _, _, r_core = _expand_periodic_targets(
-      att_xyz_base, att_global_base, extras=r_core_base, field=field, max_shell=1, box_spec=box_spec
-    )
-  else:
-    att_xyz, att_global_ids, r_trap, r_core = (att_xyz_base, att_global_base, r_trap_base, r_core_base)
 
   # Build or reuse OBB locator strictly for target_cp_idx's own bounding IAS patches (never unrelated sheets or outer fins)
   med_edge0 = float(np.median(np.linalg.norm(V[F[:, 1]] - V[F[:, 0]], axis=1))) if (F.shape[0] > 0) else 0.35
@@ -960,6 +1261,7 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
   oth_ck = (id(basin_surfaces), t_id, 'oth', round(float(other_rad), 3)) if (can_cache_sq and is_merged_ias) else None
   other_query_fn = _make_sheet_dist_query(other_merged_sheets, other_rad, cache_key=oth_ck) if is_merged_ias else None
 
+  query_cell_cert = None
   if has_ga:
     nx, ny, nz = grid_att.shape
     n_ero = max(2, min(6, int(math.ceil(0.95 / min_h))))
@@ -1000,73 +1302,9 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
         dil_wide[tuple(s0_p)] |= dil_wide[tuple(sN_p)]
         dil_wide[tuple(sN_p)] = dil_wide[tuple(s0_p)]
 
-    has_r3d = (rho_3d is not None) and (rho_3d.shape == grid_att.shape)
-    _cell_cert_box = [False, None]
-
-    def _get_cell_cert():
-      if _cell_cert_box[0]:
-        return _cell_cert_box[1]
-      _cell_cert_box[0] = True
-      if (nx >= 2) and (ny >= 2) and (nz >= 2):
-        g000 = grid_att[:-1, :-1, :-1]
-        unanim8 = (
-          (g000 >= 0)
-          & (grid_att[1:, :-1, :-1] == g000)
-          & (grid_att[:-1, 1:, :-1] == g000)
-          & (grid_att[1:, 1:, :-1] == g000)
-          & (grid_att[:-1, :-1, 1:] == g000)
-          & (grid_att[1:, :-1, 1:] == g000)
-          & (grid_att[:-1, 1:, 1:] == g000)
-          & (grid_att[1:, 1:, 1:] == g000)
-        )
-        if has_r3d:
-          r_min8 = np.minimum.reduce([
-            rho_3d[:-1, :-1, :-1], rho_3d[1:, :-1, :-1],
-            rho_3d[:-1, 1:, :-1], rho_3d[1:, 1:, :-1],
-            rho_3d[:-1, :-1, 1:], rho_3d[1:, :-1, 1:],
-            rho_3d[:-1, 1:, 1:], rho_3d[1:, 1:, 1:],
-          ])
-          c_ok = unanim8 & (r_min8 >= 1.2e-2)
-        else:
-          v_ero_att = np.full((nx, ny, nz), -1, dtype=np.int32)
-          if (nx >= 4) and (ny >= 4) and (nz >= 4):
-            center_ga = grid_att[1:-1, 1:-1, 1:-1]
-            same27 = (center_ga >= 0)
-            for di in (-1, 0, 1):
-              for dj in (-1, 0, 1):
-                for dk in (-1, 0, 1):
-                  if (di == 0) and (dj == 0) and (dk == 0):
-                    continue
-                  same27 &= (grid_att[1 + di:nx - 1 + di, 1 + dj:ny - 1 + dj, 1 + dk:nz - 1 + dk] == center_ga)
-            v_ero_att[1:-1, 1:-1, 1:-1] = np.where(same27, center_ga, -1)
-          c_ok = (
-            (v_ero_att[:-1, :-1, :-1] >= 0) & (v_ero_att[1:, :-1, :-1] >= 0)
-            & (v_ero_att[:-1, 1:, :-1] >= 0) & (v_ero_att[1:, 1:, :-1] >= 0)
-            & (v_ero_att[:-1, :-1, 1:] >= 0) & (v_ero_att[1:, :-1, 1:] >= 0)
-            & (v_ero_att[:-1, 1:, 1:] >= 0) & (v_ero_att[1:, 1:, 1:] >= 0)
-          )
-        _cell_cert_box[1] = np.where(c_ok, g000, -1)
-      return _cell_cert_box[1]
-
-    def _query_cell_cert(pts):
-      cell_cert = _get_cell_cert()
-      if (cell_cert is None):
-        return np.full(pts.shape[0], -1, dtype=np.int32)
-      sc = np.dot(pts - box_spec['r0'][None, :], box_spec['J'].T)
-      if any_pbc_sp:
-        for d_ax in range(3):
-          if pbc_sp[d_ax]:
-            sc[:, d_ax] = np.mod(sc[:, d_ax], float(ushape_sp[d_ax]))
-      ib = (
-        (sc[:, 0] >= 0.0) & (sc[:, 0] <= nx - 1.001) &
-        (sc[:, 1] >= 0.0) & (sc[:, 1] <= ny - 1.001) &
-        (sc[:, 2] >= 0.0) & (sc[:, 2] <= nz - 1.001)
-      )
-      i0 = np.clip(np.floor(sc[:, 0]).astype(np.int32), 0, max(0, nx - 2))
-      j0 = np.clip(np.floor(sc[:, 1]).astype(np.int32), 0, max(0, ny - 2))
-      k0 = np.clip(np.floor(sc[:, 2]).astype(np.int32), 0, max(0, nz - 2))
-      out_c = cell_cert[i0, j0, k0]
-      return np.where(ib, out_c, -1)
+    query_cell_cert = _build_cell_cert_query(
+      grid_att, box_spec, rho_3d=rho_3d, any_pbc=any_pbc_sp, pbc=pbc_sp, ushape=ushape_sp
+    )
 
     def _voxel_masks(pts):
       sc = np.dot(pts - box_spec['r0'][None, :], box_spec['J'].T)
@@ -1096,150 +1334,12 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
       )
       return (din, near, near_wide)
 
-  safe_cert_ias = max(0.38, 0.70 * max_h)
-
-  r_trap2 = r_trap * r_trap
-  att_xyz_c = np.ascontiguousarray(att_xyz, dtype=np.float64)
-  att_norm2_sp = np.sum(att_xyz_c * att_xyz_c, axis=1)[None, :]
-  att_ids_c = np.ascontiguousarray(att_global_ids, dtype=np.int32)
-  r_trap2_c = np.ascontiguousarray(r_trap2, dtype=np.float64)
-  r_core_c = np.ascontiguousarray(r_core, dtype=np.float64)
-  hot_sp_fns = _get_qtaim_hot_numba_fns() if isinstance(field, SplineGridDensityField) else None
-
-  def _trace_attractors(pts, max_steps=64):
-    _check_interrupt()
-    pts_in = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
-    n_p = pts_in.shape[0]
-    if (n_p == 0):
-      return np.zeros(0, dtype=np.int32)
-    if (hot_sp_fns is not None):
-      nb_att = hot_sp_fns['trace_spline_attractors']
-      r0_c = np.ascontiguousarray(field.r0, dtype=np.float64)
-      J_c = np.ascontiguousarray(field.J, dtype=np.float64)
-      fnx, fny, fnz = int(field.ngrid[0]), int(field.ngrid[1]), int(field.ngrid[2])
-      fpx, fpy, fpz = bool(field.pbc[0]), bool(field.pbc[1]), bool(field.pbc[2])
-      out_res = np.full(n_p, -1, dtype=np.int32)
-      threads = _config['threads']
-
-      def _run_sp_range(s0, s1):
-        nb_att(
-          pts_in, int(s0), int(s1),
-          field.coeffs, r0_c, J_c, fnx, fny, fnz, fpx, fpy, fpz, bool(field._use_log), float(field._eps0),
-          att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps), out_res
-        )
-
-      if (interrupt_fn is not None):
-        wave = max(256, max(1, threads) * 128)
-        for w0 in range(0, n_p, wave):
-          _check_interrupt()
-          w1 = min(n_p, w0 + wave)
-          nw = w1 - w0
-          if (nw <= 256) or (threads <= 1):
-            _run_sp_range(w0, w1)
-          else:
-            blk = max(256, (nw + max(1, threads) - 1) // max(1, threads))
-            _run_numpy_slices(nw, threads, lambda s0, s1, _off=w0: _run_sp_range(_off + s0, _off + s1), blk=blk, use_blas=False)
-        _check_interrupt()
-      elif (n_p <= 256) or (threads <= 1):
-        _run_sp_range(0, n_p)
-      else:
-        blk = max(256, (n_p + max(1, threads) - 1) // max(1, threads))
-        _run_numpy_slices(n_p, threads, _run_sp_range, blk=blk, use_blas=False)
-      return out_res
-
-    if isinstance(field, AnalyticalDensityField) and (field.occups.size > 0) and (field.active_idx.size > 0):
-      nb_att_res = trace_analytical_attractors_numba(
-        field.orb, field.active_bf, field.coeffs_nz, field.occups, pts_in,
-        att_xyz_c, att_ids_c, r_trap2_c, r_core_c, int(max_steps),
-        interrupt_fn=interrupt_fn,
-      )
-      _check_interrupt()
-      if (nb_att_res is not None):
-        return nb_att_res
-
-    cur = pts_in.copy()
-    res = np.full(n_p, -1, dtype=np.int32)
-    act = np.arange(n_p, dtype=np.int32)
-    for step_i in range(max_steps):
-      _check_interrupt()
-      if (act.size == 0):
-        break
-      d2_mat = np.maximum(0.0, np.sum(cur * cur, axis=1, keepdims=True) + att_norm2_sp - 2.0 * np.dot(cur, att_xyz_c.T))
-      bl = np.argmin(d2_mat, axis=1)
-      md2 = d2_mat[np.arange(act.size), bl]
-      hit = (md2 <= r_trap2[bl])
-      done = hit.copy()
-      if np.any(hit):
-        res[act[hit]] = att_global_ids[bl[hit]]
-      if has_ga and (step_i >= 20):
-        rem_mask = ~done
-        if np.any(rem_mask):
-          ri_all = np.flatnonzero(rem_mask)
-          disp_d = cur[ri_all] - pts_in[act[ri_all]]
-          min_disp = max(0.80, 1.35 * min_h)
-          far_ok = (np.sum(disp_d * disp_d, axis=1) >= (min_disp * min_disp))
-          if np.any(far_ok):
-            ci_idx = ri_all[far_ok]
-            cc_vals = _query_cell_cert(cur[ci_idx])
-            ok_c = (cc_vals >= 0)
-            if np.any(ok_c) and (ts_query_fn is not None):
-              ok_sub = np.flatnonzero(ok_c)
-              dq_c = ts_query_fn(cur[ci_idx[ok_sub]])
-              ok_c[ok_sub] = (dq_c >= safe_cert_ias)
-            if np.any(ok_c):
-              hit_ci = ci_idx[ok_c]
-              res[act[hit_ci]] = cc_vals[ok_c]
-              done[hit_ci] = True
-      if np.any(done):
-        keep = ~done
-        act = act[keep]
-        cur = cur[keep]
-        bl = bl[keep]
-        md2 = md2[keep]
-        if (act.size == 0):
-          break
-      md = np.sqrt(md2)
-      if (step_i < 10):
-        ds_cap = 0.036
-      elif (step_i < 22):
-        ds_cap = 0.080
-      elif (step_i < 44):
-        ds_cap = 0.145
-      else:
-        ds_cap = 0.200
-      ds = np.minimum(ds_cap, np.maximum(0.018, 0.32 * md))
-      _, g1 = field.evaluate(cur, need_hess=False)
-      gn1 = np.linalg.norm(g1, axis=1, keepdims=True)
-      stall = (gn1[:, 0] < 1e-8)
-      if np.any(stall):
-        res[act[stall]] = att_global_ids[bl[stall]]
-        keep_s = ~stall
-        act, cur, bl, md, ds, g1, gn1 = act[keep_s], cur[keep_s], bl[keep_s], md[keep_s], ds[keep_s], g1[keep_s], gn1[keep_s]
-        if (act.size == 0):
-          break
-      u1 = g1 / np.maximum(gn1, 1e-30)
-      if (step_i >= 6):
-        in_core = (md <= r_core[bl])
-        if np.any(in_core):
-          ic_idx = np.flatnonzero(in_core)
-          to_nuc = att_xyz[bl[ic_idx]] - cur[ic_idx]
-          radial_cos = np.sum(u1[ic_idx] * to_nuc, axis=1) / np.maximum(md[ic_idx], 1e-30)
-          radial_ok = (radial_cos >= 0.92)
-          if np.any(radial_ok):
-            hit_rc = ic_idx[radial_ok]
-            res[act[hit_rc]] = att_global_ids[bl[hit_rc]]
-            keep_rc = np.ones(act.size, dtype=np.bool_)
-            keep_rc[hit_rc] = False
-            act, cur, ds, u1 = act[keep_rc], cur[keep_rc], ds[keep_rc], u1[keep_rc]
-            if (act.size == 0):
-              break
-      _, g2 = field.evaluate(cur + (0.5 * ds)[:, None] * u1, need_hess=False)
-      u2 = g2 / np.maximum(np.linalg.norm(g2, axis=1, keepdims=True), 1e-30)
-      cur = cur + ds[:, None] * u2
-    if (act.size > 0):
-      d2_end = np.maximum(0.0, np.sum(cur * cur, axis=1, keepdims=True) + att_norm2_sp - 2.0 * np.dot(cur, att_xyz_c.T))
-      res[act] = att_global_ids[np.argmin(d2_end, axis=1)]
-    return res
+  _trace_attractors = _make_surface_attractor_tracer(
+    field, cps, att_entries, box_spec=box_spec, grid_att=grid_att, rho_3d=rho_3d,
+    ts_query_fn=ts_query_fn, min_h=min_h, max_h=max_h,
+    pbc_info=(any_pbc_sp, pbc_sp, ushape_sp), query_cell_cert=query_cell_cert,
+    interrupt_fn=interrupt_fn,
+  )
 
   def _suppress_merged_tail(pts_chk, in_chk, d_ts_chk):
     if (other_query_fn is None) or (d_ts_chk is None) or (not np.any(in_chk)):
@@ -1779,6 +1879,596 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
   return (pd_in, pd_out, vert_att_out)
 
 
+def _compute_unanimous_27_grid(grid_att, pbc_sp=(False, False, False), ushape_sp=None):
+  nx, ny, nz = grid_att.shape
+  if (nx < 3) or (ny < 3) or (nz < 3):
+    return np.zeros((nx, ny, nz), dtype=np.bool_)
+  ux = int(ushape_sp[0]) if (pbc_sp[0] and (ushape_sp is not None) and (int(ushape_sp[0]) <= nx)) else nx
+  uy = int(ushape_sp[1]) if (pbc_sp[1] and (ushape_sp is not None) and (int(ushape_sp[1]) <= ny)) else ny
+  uz = int(ushape_sp[2]) if (pbc_sp[2] and (ushape_sp is not None) and (int(ushape_sp[2]) <= nz)) else nz
+  if (ux < 3) or (uy < 3) or (uz < 3):
+    return np.zeros((nx, ny, nz), dtype=np.bool_)
+  core = grid_att[:ux, :uy, :uz]
+  same = (core >= 0)
+  for ax in range(3):
+    if pbc_sp[ax]:
+      c_prev = np.roll(core, 1, axis=ax)
+      c_next = np.roll(core, -1, axis=ax)
+      s_prev = np.roll(same, 1, axis=ax)
+      s_next = np.roll(same, -1, axis=ax)
+      same = same & s_prev & s_next & (c_prev == core) & (c_next == core)
+    else:
+      sl_c = [slice(None)] * 3
+      sl_p = [slice(None)] * 3
+      sl_n = [slice(None)] * 3
+      sl_c[ax] = slice(1, -1)
+      sl_p[ax] = slice(0, -2)
+      sl_n[ax] = slice(2, None)
+      nxt = np.zeros_like(same)
+      t_c, t_p, t_n = tuple(sl_c), tuple(sl_p), tuple(sl_n)
+      nxt[t_c] = same[t_c] & same[t_p] & same[t_n] & (core[t_p] == core[t_c]) & (core[t_n] == core[t_c])
+      same = nxt
+  if (ux == nx) and (uy == ny) and (uz == nz):
+    return same
+  out = np.zeros((nx, ny, nz), dtype=np.bool_)
+  out[:ux, :uy, :uz] = same
+  if (ux < nx):
+    out[ux:, :uy, :uz] = out[0:1, :uy, :uz]
+  if (uy < ny):
+    out[:, uy:, :uz] = out[:, 0:1, :uz]
+  if (uz < nz):
+    out[:, :, uz:] = out[:, :, 0:1]
+  return out
+
+
+def _assemble_multibasin_triangles(V, N, F, att_v, edge_map, cut_u=None, cut_v=None, t_star=None):
+  if (t_star is not None) and (len(t_star) > 0):
+    v_cut = (1.0 - t_star)[:, None] * V[cut_u] + t_star[:, None] * V[cut_v]
+    V_base = np.vstack([V, v_cut])
+    if (N is not None):
+      n_cut = (1.0 - t_star)[:, None] * N[cut_u] + t_star[:, None] * N[cut_v]
+      n_len = np.maximum(np.linalg.norm(n_cut, axis=1, keepdims=True), 1e-30)
+      N_base = np.vstack([N, n_cut / n_len])
+    else:
+      N_base = None
+  else:
+    V_base, N_base = V, N
+
+  a0 = att_v[F[:, 0]]
+  a1 = att_v[F[:, 1]]
+  a2 = att_v[F[:, 2]]
+  unif_mask = (a0 == a1) & (a1 == a2)
+  mixed_idx = np.flatnonzero(~unif_mask)
+
+  tris_list = []
+  att_list = []
+  if np.any(unif_mask):
+    tris_list.append(F[unif_mask])
+    att_list.append(a0[unif_mask].astype(np.int32, copy=False))
+
+  extra_tris = []
+  extra_att = []
+  extra_V = []
+  extra_N = []
+  seam_edges = []
+  seam_pairs = []
+  next_pt = V_base.shape[0]
+
+  for ti in mixed_idx:
+    i0, i1, i2 = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
+    b0, b1, b2 = int(att_v[i0]), int(att_v[i1]), int(att_v[i2])
+    if (b1 == b2) or (b2 == b0) or (b0 == b1):
+      if (b1 == b2):
+        u, v, w = i0, i1, i2
+        ba, bb = b0, b1
+      elif (b2 == b0):
+        u, v, w = i1, i2, i0
+        ba, bb = b1, b2
+      else:
+        u, v, w = i2, i0, i1
+        ba, bb = b2, b0
+      c_uv = edge_map[(u, v) if (u < v) else (v, u)]
+      c_uw = edge_map[(u, w) if (u < w) else (w, u)]
+      extra_tris.append((u, c_uv, c_uw))
+      extra_att.append(ba)
+      extra_tris.append((c_uv, v, w))
+      extra_att.append(bb)
+      extra_tris.append((c_uv, w, c_uw))
+      extra_att.append(bb)
+      seam_edges.append((c_uv, c_uw))
+      seam_pairs.append((ba, bb) if (ba < bb) else (bb, ba))
+    else:
+      c01 = edge_map[(i0, i1) if (i0 < i1) else (i1, i0)]
+      c12 = edge_map[(i1, i2) if (i1 < i2) else (i2, i1)]
+      c20 = edge_map[(i2, i0) if (i2 < i0) else (i0, i2)]
+      p_tri = next_pt
+      next_pt += 1
+      extra_V.append((V_base[c01] + V_base[c12] + V_base[c20]) / 3.0)
+      if (N_base is not None):
+        nt = N_base[c01] + N_base[c12] + N_base[c20]
+        nl = float(np.linalg.norm(nt))
+        if (nl < 1e-12):
+          nt = N_base[i0] + N_base[i1] + N_base[i2]
+          nl = float(np.linalg.norm(nt))
+        extra_N.append(nt / max(nl, 1e-30))
+      extra_tris.append((i0, c01, p_tri))
+      extra_att.append(b0)
+      extra_tris.append((i0, p_tri, c20))
+      extra_att.append(b0)
+      extra_tris.append((i1, c12, p_tri))
+      extra_att.append(b1)
+      extra_tris.append((i1, p_tri, c01))
+      extra_att.append(b1)
+      extra_tris.append((i2, c20, p_tri))
+      extra_att.append(b2)
+      extra_tris.append((i2, p_tri, c12))
+      extra_att.append(b2)
+      seam_edges.append((c01, p_tri))
+      seam_pairs.append((b0, b1) if (b0 < b1) else (b1, b0))
+      seam_edges.append((c12, p_tri))
+      seam_pairs.append((b1, b2) if (b1 < b2) else (b2, b1))
+      seam_edges.append((c20, p_tri))
+      seam_pairs.append((b2, b0) if (b2 < b0) else (b0, b2))
+
+  if extra_V:
+    V_all = np.vstack([V_base, np.asarray(extra_V, dtype=np.float64)])
+    N_all = np.vstack([N_base, np.asarray(extra_N, dtype=np.float64)]) if (N_base is not None) else None
+  else:
+    V_all, N_all = V_base, N_base
+
+  if extra_tris:
+    tris_list.append(np.array(extra_tris, dtype=np.int32))
+    att_list.append(np.array(extra_att, dtype=np.int32))
+
+  if tris_list:
+    F_all = np.vstack(tris_list)
+    F_att = np.concatenate(att_list)
+  else:
+    F_all = np.zeros((0, 3), dtype=np.int32)
+    F_att = np.zeros(0, dtype=np.int32)
+
+  if seam_edges:
+    seam_edge_arr = np.array(seam_edges, dtype=np.int32)
+    seam_pair_arr = np.array(seam_pairs, dtype=np.int32)
+  else:
+    seam_edge_arr = np.zeros((0, 2), dtype=np.int32)
+    seam_pair_arr = np.zeros((0, 2), dtype=np.int32)
+
+  return (V_all, N_all, F_all, F_att, seam_edge_arr, seam_pair_arr)
+
+
+def _partition_isosurface_by_basins(surf_pd, field, cps, grid_att=None, box_spec=None,
+                                    cached_vert_att=None, rho_3d=None, accuracy='Medium',
+                                    rough=False, progress_fn=None, interrupt_fn=None):
+  try:
+    return _partition_isosurface_by_basins_impl(
+      surf_pd, field, cps, grid_att=grid_att, box_spec=box_spec,
+      cached_vert_att=cached_vert_att, rho_3d=rho_3d, accuracy=accuracy,
+      rough=rough, progress_fn=progress_fn, interrupt_fn=interrupt_fn,
+    )
+  except _SplitInterrupted:
+    return (None, None)
+
+
+def _partition_isosurface_by_basins_impl(surf_pd, field, cps, grid_att=None, box_spec=None,
+                                         cached_vert_att=None, rho_3d=None, accuracy='Medium',
+                                         rough=False, progress_fn=None, interrupt_fn=None):
+  def _check_interrupt():
+    if (interrupt_fn is not None) and interrupt_fn():
+      raise _SplitInterrupted()
+
+  _check_interrupt()
+  _, V, N, F = _triangulate_polydata_arrays(surf_pd)
+  if (V is None) or (F is None):
+    return (None, None)
+  n_pts0 = V.shape[0]
+
+  att_entries = [(i, cp['xyz']) for i, cp in enumerate(cps) if cp['type'] in ('NCP', 'NNA')]
+  if (not att_entries):
+    return (None, None)
+
+  has_ga = (grid_att is not None) and (box_spec is not None)
+  any_pbc_sp, pbc_sp, _, _, _, ushape_sp, _ = _field_pbc_info(field, box_spec=box_spec)
+
+  # Fast interactive preview mode: vectorized 8-corner trilinear grid_att weights (zero field evaluations)
+  if rough:
+    if (not has_ga):
+      return (None, None)
+    nx, ny, nz = grid_att.shape
+    if (nx < 2) or (ny < 2) or (nz < 2):
+      return (None, None)
+    sc = np.dot(V - box_spec['r0'][None, :], box_spec['J'].T)
+    if any_pbc_sp:
+      for d_ax in range(3):
+        if pbc_sp[d_ax]:
+          sc[:, d_ax] = np.mod(sc[:, d_ax], float(ushape_sp[d_ax]))
+    x = np.clip(sc[:, 0], 0.0, float(nx - 1))
+    y = np.clip(sc[:, 1], 0.0, float(ny - 1))
+    z = np.clip(sc[:, 2], 0.0, float(nz - 1))
+    i0 = np.minimum(np.floor(x).astype(np.int32), nx - 2)
+    j0 = np.minimum(np.floor(y).astype(np.int32), ny - 2)
+    k0 = np.minimum(np.floor(z).astype(np.int32), nz - 2)
+    tx = x - i0
+    ty = y - j0
+    tz = z - k0
+    wx0, wx1 = 1.0 - tx, tx
+    wy0, wy1 = 1.0 - ty, ty
+    wz0, wz1 = 1.0 - tz, tz
+    G8 = np.stack([
+      grid_att[i0,     j0,     k0    ],
+      grid_att[i0 + 1, j0,     k0    ],
+      grid_att[i0,     j0 + 1, k0    ],
+      grid_att[i0 + 1, j0 + 1, k0    ],
+      grid_att[i0,     j0,     k0 + 1],
+      grid_att[i0 + 1, j0,     k0 + 1],
+      grid_att[i0,     j0 + 1, k0 + 1],
+      grid_att[i0 + 1, j0 + 1, k0 + 1],
+    ], axis=1).astype(np.int32)
+    W8 = np.stack([
+      wx0 * wy0 * wz0, wx1 * wy0 * wz0,
+      wx0 * wy1 * wz0, wx1 * wy1 * wz0,
+      wx0 * wy0 * wz1, wx1 * wy0 * wz1,
+      wx0 * wy1 * wz1, wx1 * wy1 * wz1,
+    ], axis=1)
+    W8_eff = np.where(G8 >= 0, W8, 0.0)
+    all_same = np.all(G8 == G8[:, :1], axis=1) & (G8[:, 0] >= 0)
+    att_v = np.where(all_same, G8[:, 0], -1).astype(np.int32)
+    mix_v = np.flatnonzero(~all_same)
+    if (mix_v.size > 0):
+      gm = G8[mix_v]
+      wm = W8_eff[mix_v]
+      eq_m = (gm[:, :, None] == gm[:, None, :]) & (gm[:, :, None] >= 0)
+      s8 = np.sum(wm[:, None, :] * eq_m, axis=2)
+      best_c = np.argmax(s8, axis=1)
+      best_w = s8[np.arange(mix_v.size), best_c]
+      att_v[mix_v] = np.where(best_w > 0.0, gm[np.arange(mix_v.size), best_c], -1)
+    bad_v = np.flatnonzero(att_v < 0)
+    if (bad_v.size > 0):
+      att_xyz_b = np.array([xyz for _, xyz in att_entries], dtype=np.float64)
+      att_ids_b = np.array([i for i, _ in att_entries], dtype=np.int32)
+      if any_pbc_sp:
+        att_xyz_b, att_ids_b = _expand_periodic_targets(att_xyz_b, att_ids_b, field=field, max_shell=1, box_spec=box_spec)[:2]
+      vb = V[bad_v]
+      d2 = np.sum((vb[:, None, :] - att_xyz_b[None, :, :]) ** 2, axis=2)
+      att_v[bad_v] = att_ids_b[np.argmin(d2, axis=1)]
+
+    a0, a1, a2 = att_v[F[:, 0]], att_v[F[:, 1]], att_v[F[:, 2]]
+    mixed_idx = np.flatnonzero((a0 != a1) | (a1 != a2))
+    edge_map = {}
+    u_list = []
+    v_list = []
+    for ti in mixed_idx:
+      i0_t, i1_t, i2_t = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
+      for u, v in ((i0_t, i1_t), (i1_t, i2_t), (i2_t, i0_t)):
+        if (att_v[u] != att_v[v]):
+          key = (u, v) if (u < v) else (v, u)
+          if (key not in edge_map):
+            edge_map[key] = n_pts0 + len(u_list)
+            u_list.append(key[0])
+            v_list.append(key[1])
+    if u_list:
+      cut_u = np.array(u_list, dtype=np.int32)
+      cut_v = np.array(v_list, dtype=np.int32)
+      au = att_v[cut_u]
+      av = att_v[cut_v]
+      w_au_u = np.sum(np.where(G8[cut_u] == au[:, None], W8_eff[cut_u], 0.0), axis=1)
+      w_av_u = np.sum(np.where(G8[cut_u] == av[:, None], W8_eff[cut_u], 0.0), axis=1)
+      w_au_v = np.sum(np.where(G8[cut_v] == au[:, None], W8_eff[cut_v], 0.0), axis=1)
+      w_av_v = np.sum(np.where(G8[cut_v] == av[:, None], W8_eff[cut_v], 0.0), axis=1)
+      du = w_au_u - w_av_u
+      dv = w_au_v - w_av_v
+      t_star = np.clip(du / np.maximum(du - dv, 1e-6), 0.02, 0.98)
+    else:
+      cut_u = cut_v = t_star = None
+    mesh_data = _assemble_multibasin_triangles(V, N, F, att_v, edge_map, cut_u=cut_u, cut_v=cut_v, t_star=t_star)
+    return (mesh_data, None)
+
+  # Exact mode: reuse cached_vert_att, trace boundary band, red-green refine mixed triangles, bisect mixed edges
+  med_edge0 = float(np.median(np.linalg.norm(V[F[:, 1]] - V[F[:, 0]], axis=1))) if (F.shape[0] > 0) else 0.35
+  if has_ga:
+    step_norms0 = np.linalg.norm(box_spec['A'], axis=0)
+    min_h = max(float(np.min(step_norms0)), 1e-3)
+    max_h = max(float(np.max(step_norms0)), 1e-3)
+  else:
+    min_h = med_edge0
+    max_h = med_edge0
+
+  _trace_attractors = _make_surface_attractor_tracer(
+    field, cps, att_entries, box_spec=box_spec, grid_att=grid_att, rho_3d=rho_3d,
+    ts_query_fn=None, min_h=min_h, max_h=max_h,
+    pbc_info=(any_pbc_sp, pbc_sp, ushape_sp), interrupt_fn=interrupt_fn,
+  )
+
+  if (progress_fn is not None):
+    progress_fn('tracing surface')
+
+  if (cached_vert_att is not None) and (cached_vert_att.shape[0] == n_pts0):
+    vert_att_out = cached_vert_att.astype(np.int32, copy=True)
+  else:
+    vert_att_out = np.full(n_pts0, -1, dtype=np.int32)
+
+  if has_ga:
+    nx, ny, nz = grid_att.shape
+    sc0 = np.dot(V - box_spec['r0'][None, :], box_spec['J'].T)
+    if any_pbc_sp:
+      for d_ax in range(3):
+        if pbc_sp[d_ax]:
+          sc0[:, d_ax] = np.mod(sc0[:, d_ax], float(ushape_sp[d_ax]))
+    gi0 = np.clip(np.rint(sc0[:, 0]).astype(np.int32), 0, nx - 1)
+    gj0 = np.clip(np.rint(sc0[:, 1]).astype(np.int32), 0, ny - 1)
+    gk0 = np.clip(np.rint(sc0[:, 2]).astype(np.int32), 0, nz - 1)
+    att_v = grid_att[gi0, gj0, gk0].astype(np.int32, copy=True)
+    known_v = (vert_att_out >= 0)
+    if np.any(known_v):
+      att_v[known_v] = vert_att_out[known_v]
+
+    same27 = _compute_unanimous_27_grid(grid_att, pbc_sp=pbc_sp, ushape_sp=ushape_sp)
+    if (rho_3d is not None) and (rho_3d.shape == grid_att.shape):
+      same27 = same27 & (rho_3d >= 1.2e-2)
+    ib = (
+      (sc0[:, 0] >= 0.0) & (sc0[:, 0] <= nx - 1.001) &
+      (sc0[:, 1] >= 0.0) & (sc0[:, 1] <= ny - 1.001) &
+      (sc0[:, 2] >= 0.0) & (sc0[:, 2] <= nz - 1.001)
+    )
+    i0 = np.clip(np.floor(sc0[:, 0]).astype(np.int32), 0, max(0, nx - 2))
+    j0 = np.clip(np.floor(sc0[:, 1]).astype(np.int32), 0, max(0, ny - 2))
+    k0 = np.clip(np.floor(sc0[:, 2]).astype(np.int32), 0, max(0, nz - 2))
+    deep_int = (
+      ib
+      & same27[i0, j0, k0] & same27[i0 + 1, j0, k0]
+      & same27[i0, j0 + 1, k0] & same27[i0 + 1, j0 + 1, k0]
+      & same27[i0, j0, k0 + 1] & same27[i0 + 1, j0, k0 + 1]
+      & same27[i0, j0 + 1, k0 + 1] & same27[i0 + 1, j0 + 1, k0 + 1]
+    )
+    a0_i, a1_i, a2_i = att_v[F[:, 0]], att_v[F[:, 1]], att_v[F[:, 2]]
+    mix_t0 = (a0_i != a1_i) | (a1_i != a2_i)
+    if np.any(mix_t0):
+      deep_int[F[mix_t0].ravel()] = False
+    need_tr_idx = np.flatnonzero((~deep_int) & (~known_v))
+    if (need_tr_idx.size > 0):
+      traced_v = _trace_attractors(V[need_tr_idx])
+      att_v[need_tr_idx] = traced_v
+      vert_att_out[need_tr_idx] = traced_v
+
+    # Ensure every vertex touching any newly-discovered mixed triangle is also traced
+    a0_i, a1_i, a2_i = att_v[F[:, 0]], att_v[F[:, 1]], att_v[F[:, 2]]
+    mix_t1 = (a0_i != a1_i) | (a1_i != a2_i)
+    if np.any(mix_t1):
+      touch_mix = np.zeros(n_pts0, dtype=np.bool_)
+      touch_mix[F[mix_t1].ravel()] = True
+      extra_idx = np.flatnonzero(touch_mix & (vert_att_out < 0))
+      if (extra_idx.size > 0):
+        traced_e = _trace_attractors(V[extra_idx])
+        att_v[extra_idx] = traced_e
+        vert_att_out[extra_idx] = traced_e
+  else:
+    need_tr_idx = np.flatnonzero(vert_att_out < 0)
+    if (need_tr_idx.size > 0):
+      vert_att_out[need_tr_idx] = _trace_attractors(V[need_tr_idx])
+    att_v = vert_att_out.copy()
+
+  # Adaptive red-green subdivision on all mixed triangles
+  acc_key = str(accuracy or 'Medium').split()[0]
+  target_strad_h = {'Low': 0.26, 'Medium': 0.185, 'High': 0.13, 'Ultra': 0.095}.get(acc_key, 0.185)
+  n_sub = {'Low': 1, 'Medium': 2, 'High': 3, 'Ultra': 3}.get(acc_key, 2)
+  for sub_i in range(n_sub):
+    _check_interrupt()
+    if (progress_fn is not None):
+      progress_fn('refining boundaries {0}/{1}'.format(sub_i + 1, n_sub))
+    a0_s, a1_s, a2_s = att_v[F[:, 0]], att_v[F[:, 1]], att_v[F[:, 2]]
+    is_mixed = (a0_s != a1_s) | (a1_s != a2_s)
+    if (not np.any(is_mixed)):
+      break
+    e01_2 = np.sum((V[F[:, 1]] - V[F[:, 0]]) ** 2, axis=1)
+    e12_2 = np.sum((V[F[:, 2]] - V[F[:, 1]]) ** 2, axis=1)
+    e20_2 = np.sum((V[F[:, 0]] - V[F[:, 2]]) ** 2, axis=1)
+    max_e2_tri = np.maximum(e01_2, np.maximum(e12_2, e20_2))
+    band = is_mixed & (max_e2_tri > (target_strad_h * target_strad_h))
+    if (not np.any(band)):
+      break
+    n_prev = V.shape[0]
+    V, N, F, edge_parents, _ = _red_green_subdivide_band(V, N, F, band)
+    if (V.shape[0] > n_prev):
+      att_new = _trace_attractors(V[n_prev:])
+      att_v = np.concatenate([att_v, att_new])
+
+  # Cut all remaining mixed edges via vectorized batched bisection
+  a0, a1, a2 = att_v[F[:, 0]], att_v[F[:, 1]], att_v[F[:, 2]]
+  mixed_idx = np.flatnonzero((a0 != a1) | (a1 != a2))
+  n_pts = V.shape[0]
+  edge_map = {}
+  u_list = []
+  v_list = []
+  for ti in mixed_idx:
+    i0_t, i1_t, i2_t = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
+    for u, v in ((i0_t, i1_t), (i1_t, i2_t), (i2_t, i0_t)):
+      if (att_v[u] != att_v[v]):
+        key = (u, v) if (u < v) else (v, u)
+        if (key not in edge_map):
+          edge_map[key] = n_pts + len(u_list)
+          u_list.append(key[0])
+          v_list.append(key[1])
+
+  cut_u = cut_v = t_star = None
+  if u_list:
+    _check_interrupt()
+    if (progress_fn is not None):
+      progress_fn('cutting basin boundaries')
+    cut_u = np.array(u_list, dtype=np.int32)
+    cut_v = np.array(v_list, dtype=np.int32)
+    va = V[cut_u]
+    vb = V[cut_v]
+    att_u = att_v[cut_u]
+    lo_b = np.zeros(cut_u.size, dtype=np.float64)
+    hi_b = np.ones(cut_u.size, dtype=np.float64)
+    n_bi_steps = 4 if (acc_key in ('High', 'Ultra')) else 3
+    for _ in range(n_bi_steps):
+      tm = 0.5 * (lo_b + hi_b)
+      pm = (1.0 - tm)[:, None] * va + tm[:, None] * vb
+      att_m = _trace_attractors(pm)
+      same_u = (att_m == att_u)
+      lo_b = np.where(same_u, tm, lo_b)
+      hi_b = np.where(same_u, hi_b, tm)
+    t_star = np.clip(0.5 * (lo_b + hi_b), 0.001, 0.999)
+
+  mesh_data = _assemble_multibasin_triangles(V, N, F, att_v, edge_map, cut_u=cut_u, cut_v=cut_v, t_star=t_star)
+  return (mesh_data, vert_att_out)
+
+
+def _attach_point_rgb_colors(pd, pt_att, color_map):
+  if (pd is None) or (pt_att.shape[0] == 0):
+    return pd
+  max_id = max(int(np.max(pt_att)), max(color_map.keys()) if color_map else 0)
+  lut_u8 = np.empty((max_id + 1, 3), dtype=np.uint8)
+  def_u8 = np.array([int(round(max(0.0, min(1.0, c)) * 255.0)) for c in _DENSITY_SURF_COLOR], dtype=np.uint8)
+  lut_u8[:] = def_u8
+  for cid, rgb in color_map.items():
+    if (0 <= int(cid) <= max_id):
+      lut_u8[int(cid)] = [int(round(max(0.0, min(1.0, c)) * 255.0)) for c in rgb]
+  safe_att = np.where((pt_att >= 0) & (pt_att <= max_id), pt_att, -1)
+  rgb_arr = np.where(safe_att[:, None] >= 0, lut_u8[np.maximum(safe_att, 0)], def_u8[None, :])
+  vtk_col = numpy_support.numpy_to_vtk(np.ascontiguousarray(rgb_arr, dtype=np.uint8), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
+  vtk_col.SetName('BasinColors')
+  pd.GetPointData().SetScalars(vtk_col)
+  return pd
+
+
+def _build_colored_basin_polydata(V_all, N_all, F_sub, F_att_sub, color_map):
+  if (F_sub is None) or (F_sub.shape[0] == 0):
+    return None
+  # Duplicate only vertices lying on basin boundaries so each basin patch gets crisp
+  # per-vertex RGB colors (PointData direct scalars, avoiding OpenGL CellData TBO issues)
+  # while keeping interior vertices shared and normals smooth across seams.
+  n_v = V_all.shape[0]
+  v_flat = F_sub.ravel().astype(np.int64)
+  a_flat = np.repeat(F_att_sub.astype(np.int64), 3)
+  keys = (a_flat + 1) * np.int64(n_v) + v_flat
+  uniq_keys, inv = np.unique(keys, return_inverse=True)
+  uniq_v = (uniq_keys % np.int64(n_v)).astype(np.int32)
+  uniq_a = (uniq_keys // np.int64(n_v) - 1).astype(np.int32)
+  V_out = V_all[uniq_v]
+  N_out = N_all[uniq_v] if (N_all is not None) else None
+  F_out = inv.reshape(-1, 3).astype(np.int32)
+  pd = _build_polydata_with_normals(V_out, F_out, normals_arr=N_out)
+  _attach_point_rgb_colors(pd, uniq_a, color_map)
+  return pd
+
+
+def _build_seam_polydata(V_all, seam_edges):
+  if (seam_edges is None) or (seam_edges.shape[0] == 0):
+    return None
+  uniq_ids, inv = np.unique(seam_edges.ravel(), return_inverse=True)
+  pts_s = np.ascontiguousarray(V_all[uniq_ids], dtype=np.float64)
+  edges_c = inv.reshape(-1, 2)
+  pd = vtk.vtkPolyData()
+  pts = vtk.vtkPoints()
+  pts.SetData(numpy_support.numpy_to_vtk(pts_s, deep=True))
+  pd.SetPoints(pts)
+  n_seg = edges_c.shape[0]
+  lines = vtk.vtkCellArray()
+  if hasattr(lines, 'ImportLegacyFormat'):
+    conn = np.empty((n_seg, 3), dtype=np.int64)
+    conn[:, 0] = 2
+    conn[:, 1:] = edges_c
+    lines.ImportLegacyFormat(numpy_support.numpy_to_vtkIdTypeArray(conn.ravel(), deep=True))
+  else:
+    for u, v in edges_c:
+      ln = vtk.vtkLine()
+      ln.GetPointIds().SetId(0, int(u))
+      ln.GetPointIds().SetId(1, int(v))
+      lines.InsertNextCell(ln)
+  pd.SetLines(lines)
+  return pd
+
+
+def _build_basin_colored_surface_polydatas(mesh_data, color_map, highlight_cp_idx=None):
+  """Build colored VTK surface and same-color seam PolyData from cached partition mesh_data.
+
+  Returns ``(pd_main, pd_rest, pd_seam_main, pd_seam_rest)``.
+  When ``highlight_cp_idx`` is None, ``pd_main`` holds the entire colored surface,
+  ``pd_rest`` is None, ``pd_seam_main`` holds all same-color seams, and ``pd_seam_rest`` is None.
+  When ``highlight_cp_idx`` is set, ``pd_main``/``pd_seam_main`` hold the selected basin
+  (and its touching same-color seams) while ``pd_rest``/``pd_seam_rest`` hold all other basins.
+  """
+  if (mesh_data is None):
+    return (None, None, None, None)
+  V_all, N_all, F_all, F_att, seam_edge_idx, seam_pairs = mesh_data
+  if (F_all.shape[0] == 0):
+    return (None, None, None, None)
+
+  # Keep only seam segments separating two distinct basins with identical RGB colors
+  same_col_edges = None
+  same_col_pairs = None
+  if (seam_edge_idx is not None) and (seam_edge_idx.shape[0] > 0):
+    pair_cache = {}
+    keep_s = np.zeros(seam_pairs.shape[0], dtype=np.bool_)
+    for k in range(seam_pairs.shape[0]):
+      pa = int(seam_pairs[k, 0])
+      pb = int(seam_pairs[k, 1])
+      if (pa == pb):
+        continue
+      pkey = (pa, pb) if (pa < pb) else (pb, pa)
+      same = pair_cache.get(pkey)
+      if (same is None):
+        ca = color_map.get(pa, _DENSITY_SURF_COLOR)
+        cb = color_map.get(pb, _DENSITY_SURF_COLOR)
+        same = _same_basin_color(ca, cb)
+        pair_cache[pkey] = same
+      keep_s[k] = same
+    if np.any(keep_s):
+      same_col_edges = seam_edge_idx[keep_s]
+      same_col_pairs = seam_pairs[keep_s]
+
+  if (highlight_cp_idx is None):
+    pd_main = _build_colored_basin_polydata(V_all, N_all, F_all, F_att, color_map)
+    pd_seam_main = _build_seam_polydata(V_all, same_col_edges)
+    return (pd_main, None, pd_seam_main, None)
+
+  hl = int(highlight_cp_idx)
+  in_mask = (F_att == hl)
+  out_mask = ~in_mask
+  pd_main = _build_colored_basin_polydata(V_all, N_all, F_all[in_mask], F_att[in_mask], color_map) if np.any(in_mask) else None
+  pd_rest = _build_colored_basin_polydata(V_all, N_all, F_all[out_mask], F_att[out_mask], color_map) if np.any(out_mask) else None
+
+  pd_seam_main = None
+  pd_seam_rest = None
+  if (same_col_edges is not None) and (same_col_edges.shape[0] > 0):
+    touch_hl = (same_col_pairs[:, 0] == hl) | (same_col_pairs[:, 1] == hl)
+    if np.any(touch_hl):
+      pd_seam_main = _build_seam_polydata(V_all, same_col_edges[touch_hl])
+    if np.any(~touch_hl):
+      pd_seam_rest = _build_seam_polydata(V_all, same_col_edges[~touch_hl])
+  return (pd_main, pd_rest, pd_seam_main, pd_seam_rest)
+
+
+def _make_colored_surface_actor(pd, opacity):
+  m = vtk.vtkPolyDataMapper()
+  _set_vtk_input(m, pd)
+  m.ScalarVisibilityOn()
+  m.SetScalarModeToUsePointData()
+  m.SetColorModeToDirectScalars()
+  act = vtk.vtkActor()
+  act.SetMapper(m)
+  _apply_sheet_material(act, (1.0, 1.0, 1.0), opacity)
+  return act
+
+
+def _make_basin_seam_actor(pd_seams, opacity, line_scale=1.0):
+  m = vtk.vtkPolyDataMapper()
+  _set_vtk_input(m, pd_seams)
+  m.ScalarVisibilityOff()
+  m.SetResolveCoincidentTopologyToPolygonOffset()
+  m.SetRelativeCoincidentTopologyLineOffsetParameters(-2.0, -4.0)
+  act = vtk.vtkActor()
+  act.SetMapper(m)
+  prop = act.GetProperty()
+  prop.SetColor(*_BASIN_SEAM_COLOR)
+  prop.LightingOff()
+  prop.SetLineWidth(max(1.0, _BASIN_SEAM_WIDTH * float(line_scale)))
+  set_opacity_wrapper(act, opacity)
+  return act
+
+
 
 def write_qtaim_csv(filename, cps, basin_electrons=None):
   """Write critical points and attractor basin populations to a CSV file."""
@@ -2069,11 +2759,11 @@ def make_qtaim_gradient_actor(img, tr, centers, accuracy='Medium', direction='bo
 def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, box_spec=None,
                        quad_data=None, accuracy='Medium', cps=True, paths=True, basins=False,
                        clip_basins=True, basin_opacity=0.40, highlight_basin=None,
-                       cp_labels=False, glyph_scale=1.0, surface=True, isovalue=0.05,
-                       opacity=0.40, gradient=False, appearance=None, size=(800, 600),
-                       transparent=False, view='z', rotate=None, zoom=1.0, camera=None,
-                       box=None, cells=(1, 1, 1), pbc=(False, False, False), lattice=None,
-                       unique_shape=None, panel=False):
+                       color_by_basin=False, cp_labels=False, glyph_scale=1.0, surface=True,
+                       isovalue=0.05, opacity=0.40, gradient=False, appearance=None,
+                       size=(800, 600), transparent=False, view='z', rotate=None, zoom=1.0,
+                       camera=None, box=None, cells=(1, 1, 1), pbc=(False, False, False),
+                       lattice=None, unique_shape=None, panel=False):
   """Render a 3D QTAIM scene offscreen to a PNG file (matching ``QTAIMWindow``)."""
   app = appearance if (appearance is not None) else Appearance()
   fonts = resolve_fonts()
@@ -2149,6 +2839,7 @@ def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, b
         hl_flags.append((hl_cp_idx in a_set) if a_set else bool(b_set & sel_bcps))
     any_hl = any(hl_flags)
     dim_b_opac = max(0.08, 0.45 * b_opac) if any_hl else b_opac
+    hl_ias_color = attractor_basin_color(cp_list[hl_cp_idx], centers) if (color_by_basin and (hl_cp_idx is not None)) else _BASIN_HIGHLIGHT_COLOR
     has_grid_rho = (vol is not None) and (box_spec is not None)
     for s, is_hl in zip(basin_surfs, hl_flags):
       r_clip = _ias_clip_scalars(s, vol if has_grid_rho else None, box_spec)
@@ -2167,12 +2858,12 @@ def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, b
         act_b = vtk.vtkActor()
         act_b.SetMapper(m_b)
         if is_hl:
-          _apply_sheet_material(act_b, _BASIN_HIGHLIGHT_COLOR, min(0.95, b_opac + 0.30))
+          _apply_sheet_material(act_b, hl_ias_color, min(0.95, b_opac + 0.30))
         else:
           _apply_sheet_material(act_b, _IAS_BASE_COLOR, dim_b_opac)
         _add_with_clones(act_b)
 
-  # 3. Outer electron-density isosurface (or red-green subdivided basin-highlighted patches)
+  # 3. Outer electron-density isosurface (or basin-colored / basin-highlighted patches)
   if surface and (surf_opac > 0.0):
     cf = make_image_contour_filter()
     cf.SetInputData(img)
@@ -2190,7 +2881,36 @@ def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, b
     nf.Update()
     surf_pd = nf.GetOutput()
     if (surf_pd is not None) and (surf_pd.GetNumberOfPolys() > 0):
-      if (hl_cp_idx is not None) and (field is not None):
+      if color_by_basin and (field is not None) and cp_list:
+        mesh_data, _ = _partition_isosurface_by_basins(
+          surf_pd, field, cp_list,
+          grid_att=qtaim_raw.get('grid_att'), box_spec=box_spec,
+          rho_3d=vol, accuracy=accuracy, rough=False,
+        )
+        color_map = build_attractor_color_table(cp_list, centers)
+        pd_main, pd_rest, pd_seam_main, pd_seam_rest = _build_basin_colored_surface_polydatas(
+          mesh_data, color_map, highlight_cp_idx=hl_cp_idx,
+        )
+        if (hl_cp_idx is None):
+          if (pd_main is not None) and (pd_main.GetNumberOfPolys() > 0):
+            _add_with_clones(_make_colored_surface_actor(pd_main, surf_opac))
+          if (pd_seam_main is not None) and (pd_seam_main.GetNumberOfLines() > 0):
+            _add_with_clones(_make_basin_seam_actor(pd_seam_main, _basin_seam_opacity(surf_opac), line_scale=scale_px))
+        else:
+          hl_opac = min(0.95, surf_opac + 0.30)
+          rest_opac = max(0.08, 0.45 * surf_opac)
+          base_seam_opac = _basin_seam_opacity(surf_opac)
+          hl_seam_opac = _basin_seam_opacity(hl_opac)
+          rest_seam_opac = 0.0 if (base_seam_opac <= 1e-6) else max(0.12, 0.45 * base_seam_opac)
+          if (pd_main is not None) and (pd_main.GetNumberOfPolys() > 0):
+            _add_with_clones(_make_colored_surface_actor(pd_main, hl_opac))
+          if (pd_rest is not None) and (pd_rest.GetNumberOfPolys() > 0):
+            _add_with_clones(_make_colored_surface_actor(pd_rest, rest_opac))
+          if (pd_seam_main is not None) and (pd_seam_main.GetNumberOfLines() > 0):
+            _add_with_clones(_make_basin_seam_actor(pd_seam_main, hl_seam_opac, line_scale=scale_px))
+          if (pd_seam_rest is not None) and (pd_seam_rest.GetNumberOfLines() > 0):
+            _add_with_clones(_make_basin_seam_actor(pd_seam_rest, rest_seam_opac, line_scale=scale_px))
+      elif (hl_cp_idx is not None) and (field is not None):
         ias_obb = None
         target_ias_obb = None
         all_bs = qtaim_raw.get('basin_surfaces')

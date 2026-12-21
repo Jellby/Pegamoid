@@ -421,7 +421,7 @@
          </widget>
         </item>
         <item>
-         <layout class="QHBoxLayout" name="densityRowLayout" stretch="0,0,0,2,0,0,1,0">
+         <layout class="QHBoxLayout" name="densityRowLayout" stretch="0,0,0,0,2,0,0,1,0">
           <property name="spacing">
            <number>8</number>
           </property>
@@ -448,6 +448,19 @@
             </property>
             <property name="checked">
              <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="colorByBasinBox">
+            <property name="toolTip">
+             <string>Color the density isosurface by atomic/NNA basin using default element colors, with thin lines separating adjacent basins of the same color</string>
+            </property>
+            <property name="whatsThis">
+             <string>When checked, the entire electron density isosurface is partitioned by QTAIM atomic/NNA basins and colored using default element colors (magenta for non-nuclear attractors), with thin dark lines separating adjacent basins of the same color. Selected attractor basins and their displayed basin boundaries use the same basin color.</string>
+            </property>
+            <property name="text">
+             <string>Color by basin</string>
             </property>
            </widget>
           </item>

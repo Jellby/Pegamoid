@@ -1938,10 +1938,10 @@ class QTAIMResult(dict):
 
   def render_png(self, filepath, cps=True, paths=True, basins=None, clip_basins=True,
                  basin_opacity=0.40, merge_basins=None, highlight_basin=None,
-                 cp_labels=False, glyph_scale=1.0, surface=True, isovalue=0.05,
-                 opacity=0.40, gradient=False, size=(800, 600), transparent=False,
-                 view='z', rotate=None, zoom=1.0, camera=None, box=None,
-                 cells=(1, 1, 1), panel=False, appearance=None, use_settings=True):
+                 color_by_basin=False, cp_labels=False, glyph_scale=1.0, surface=True,
+                 isovalue=0.05, opacity=0.40, gradient=False, size=(800, 600),
+                 transparent=False, view='z', rotate=None, zoom=1.0, camera=None,
+                 box=None, cells=(1, 1, 1), panel=False, appearance=None, use_settings=True):
     """Render the 3D QTAIM topology and density/basin surfaces to a PNG file (offscreen)."""
     from pegamoid.qtaim_vtk import render_qtaim_scene, normalize_qtaim_cp_types, normalize_qtaim_path_types
     try:
@@ -1965,7 +1965,8 @@ class QTAIMResult(dict):
         field=self._field, box_spec=self._box_spec, quad_data=self._quad_data,
         accuracy=self._accuracy, cps=vis_cps, paths=vis_paths, basins=show_basins,
         clip_basins=clip_basins, basin_opacity=basin_opacity,
-        highlight_basin=highlight_basin, cp_labels=cp_labels, glyph_scale=glyph_scale,
+        highlight_basin=highlight_basin, color_by_basin=bool(color_by_basin),
+        cp_labels=cp_labels, glyph_scale=glyph_scale,
         surface=surface, isovalue=isovalue, opacity=opacity, gradient=gradient,
         appearance=app, size=size, transparent=transparent, view=view, rotate=rotate,
         zoom=zoom, camera=cam_parsed, box=box, cells=cells, pbc=self._pbc,

@@ -2152,3 +2152,147 @@ def test_qtaim_ecp_core_warning_and_filtering():
   assert q_o2['ecp_atoms'] == []
   assert q_o2['filtered_ecp_cps'] == 0
   assert q_o2['warnings'] == []
+
+
+def test_qtaim_color_by_basin(tmp_path, can_render):
+  from pegamoid.vtk_tools import vtk, make_image_contour_filter
+  from pegamoid.render import _image_from_grid, _set_scalars
+  from pegamoid.qtaim_vtk import (
+    _CP_COLORS, _DENSITY_SURF_COLOR, attractor_basin_color, build_attractor_color_table,
+    _assemble_multibasin_triangles, _partition_isosurface_by_basins,
+    _build_basin_colored_surface_polydatas,
+  )
+
+  # 1) Element & NNA color lookup matches vtkPeriodicTable
+  pt = vtk.vtkPeriodicTable()
+  centers_demo = [{'Z': 1}, {'Z': 6}, {'Z': 7}, {'Z': 8}, {'Z': 0}]
+  cps_demo = [
+    {'type': 'NCP', 'atom_idx': 0},
+    {'type': 'NCP', 'atom_idx': 1},
+    {'type': 'NCP', 'atom_idx': 2},
+    {'type': 'NCP', 'atom_idx': 3},
+    {'type': 'NCP', 'atom_idx': 4},
+    {'type': 'NNA', 'atom_idx': None},
+    {'type': 'BCP', 'atom_idx': None},
+  ]
+  cmap_demo = build_attractor_color_table(cps_demo, centers_demo)
+  assert set(cmap_demo.keys()) == {0, 1, 2, 3, 4, 5}
+  for idx, z_val in ((0, 1), (1, 6), (2, 7), (3, 8)):
+    rgb_ref = [0.0, 0.0, 0.0]
+    pt.GetDefaultRGBTuple(z_val, rgb_ref)
+    assert np.allclose(cmap_demo[idx], rgb_ref, atol=1e-6)
+  assert cmap_demo[4] == _DENSITY_SURF_COLOR
+  assert cmap_demo[5] == _CP_COLORS['NNA']
+  assert attractor_basin_color(None, centers_demo) == _DENSITY_SURF_COLOR
+
+  # 2) Triple-junction triangle splitting emits 6 positively oriented sub-triangles & 3 seam edges
+  V_t = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+  N_t = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+  F_t = np.array([[0, 1, 2]], dtype=np.int32)
+  att_t = np.array([0, 1, 2], dtype=np.int32)
+  emap_t = {(0, 1): 3, (1, 2): 4, (0, 2): 5}
+  cu_t = np.array([0, 1, 0], dtype=np.int32)
+  cv_t = np.array([1, 2, 2], dtype=np.int32)
+  ts_t = np.array([0.4, 0.5, 0.6], dtype=np.float64)
+  V_all, N_all, F_all, F_att, s_edges, s_pairs = _assemble_multibasin_triangles(
+    V_t, N_t, F_t, att_t, emap_t, cut_u=cu_t, cut_v=cv_t, t_star=ts_t,
+  )
+  assert V_all.shape == (7, 3) and N_all.shape == (7, 3)
+  assert F_all.shape == (6, 3) and list(np.sort(F_att)) == [0, 0, 1, 1, 2, 2]
+  assert s_edges.shape == (3, 2) and s_pairs.shape == (3, 2)
+  cross_z = np.cross(V_all[F_all[:, 1]] - V_all[F_all[:, 0]], V_all[F_all[:, 2]] - V_all[F_all[:, 0]])[:, 2]
+  assert np.all(cross_z > 0.0)
+  assert abs(0.5 * float(np.sum(cross_z)) - 0.5) < 1e-12
+
+  def _extract_surf_pd(q_res, iso_val=0.05):
+    vol = np.asarray(q_res._rho_3d, dtype=np.float64)
+    img, tr = _image_from_grid(vol, q_res._grid)
+    _set_scalars(img, vol.ravel(order='F'))
+    cf = make_image_contour_filter()
+    cf.SetInputData(img)
+    cf.SetValue(0, iso_val)
+    tpf = vtk.vtkTransformPolyDataFilter()
+    tpf.SetTransform(tr)
+    tpf.SetInputConnection(cf.GetOutputPort())
+    nf = vtk.vtkPolyDataNormals()
+    nf.SetInputConnection(tpf.GetOutputPort())
+    nf.SplittingOff()
+    nf.ComputePointNormalsOn()
+    nf.Update()
+    return nf.GetOutput()
+
+  # 3) Homonuclear O2: both rough & exact partition produce 2 same-color O basins + O-O seam
+  s_o2 = pg.load(sample('O2.scf.h5'), use_settings=False)
+  q_o2 = s_o2.qtaim(s_o2.grid(points=24), accuracy='Low', paths=False)
+  surf_o2 = _extract_surf_pd(q_o2, iso_val=0.05)
+  cps_o2 = q_o2['raw']['cps']
+  cmap_o2 = build_attractor_color_table(cps_o2, q_o2._centers)
+  att_o2 = [i for i, cp in enumerate(cps_o2) if cp['type'] in ('NCP', 'NNA')]
+  assert len(att_o2) == 2
+
+  for rough_flag in (True, False):
+    mesh_o2, va_o2 = _partition_isosurface_by_basins(
+      surf_o2, q_o2._field, cps_o2,
+      grid_att=q_o2['raw'].get('grid_att'), box_spec=q_o2._box_spec,
+      rho_3d=q_o2._rho_3d, accuracy='Low', rough=rough_flag,
+    )
+    assert mesh_o2 is not None
+    assert (va_o2 is None) if rough_flag else (va_o2.shape[0] == surf_o2.GetNumberOfPoints())
+    assert set(int(x) for x in np.unique(mesh_o2[3])) == set(att_o2)
+    pd_m, pd_r, pd_sm, pd_sr = _build_basin_colored_surface_polydatas(mesh_o2, cmap_o2, highlight_cp_idx=None)
+    assert pd_m is not None and pd_m.GetNumberOfPolys() == mesh_o2[2].shape[0]
+    assert pd_r is None and pd_sr is None
+    assert pd_sm is not None and pd_sm.GetNumberOfLines() > 10
+    assert pd_m.GetPointData().GetScalars().GetNumberOfComponents() == 3
+
+    # Highlighting basin 0 splits surface into 2 parts and keeps the O-O seam on pd_seam_main
+    pd_in, pd_out, pd_sh, pd_so = _build_basin_colored_surface_polydatas(mesh_o2, cmap_o2, highlight_cp_idx=att_o2[0])
+    assert pd_in is not None and pd_out is not None
+    assert pd_in.GetNumberOfPolys() + pd_out.GetNumberOfPolys() == mesh_o2[2].shape[0]
+    assert pd_sh is not None and pd_sh.GetNumberOfLines() == pd_sm.GetNumberOfLines()
+    assert pd_so is None
+
+    # Giving distinct colors suppresses all seam lines
+    diff_cmap = {att_o2[0]: (1.0, 0.0, 0.0), att_o2[1]: (0.0, 0.0, 1.0)}
+    _, _, pd_sm_diff, _ = _build_basin_colored_surface_polydatas(mesh_o2, diff_cmap, highlight_cp_idx=None)
+    assert pd_sm_diff is None
+
+  # 4) Multi-element uracil: seams emitted ONLY between same-color pairs (e.g. C-C), never heteronuclear pairs
+  s_ur = pg.load(sample('uracil.rasscf.h5'), use_settings=False)
+  s_ur.select('State', 1)
+  q_ur = s_ur.qtaim(s_ur.grid(points=24), accuracy='Low', paths=False)
+  surf_ur = _extract_surf_pd(q_ur, iso_val=0.05)
+  cps_ur = q_ur['raw']['cps']
+  cmap_ur = build_attractor_color_table(cps_ur, q_ur._centers)
+  mesh_ur, _ = _partition_isosurface_by_basins(
+    surf_ur, q_ur._field, cps_ur,
+    grid_att=q_ur['raw'].get('grid_att'), box_spec=q_ur._box_spec,
+    rho_3d=q_ur._rho_3d, accuracy='Low', rough=False,
+  )
+  assert mesh_ur is not None
+  seam_pairs_ur = mesh_ur[5]
+  z_by_cp = {
+    i: int(q_ur._centers[cp['atom_idx']]['Z'])
+    for i, cp in enumerate(cps_ur)
+    if (cp['type'] == 'NCP') and (cp.get('atom_idx') is not None)
+  }
+  pair_elems = {(min(z_by_cp[a], z_by_cp[b]), max(z_by_cp[a], z_by_cp[b])) for a, b in seam_pairs_ur if (a in z_by_cp) and (b in z_by_cp)}
+  assert (6, 6) in pair_elems  # C-C boundary exists
+  assert (6, 7) in pair_elems or (6, 8) in pair_elems  # heteronuclear boundaries exist too
+  _, _, pd_sm_ur, _ = _build_basin_colored_surface_polydatas(mesh_ur, cmap_ur, highlight_cp_idx=None)
+  same_z_cnt = sum(1 for a, b in seam_pairs_ur if (a != b) and (z_by_cp.get(int(a)) == z_by_cp.get(int(b))))
+  assert pd_sm_ur is not None and pd_sm_ur.GetNumberOfLines() == same_z_cnt < seam_pairs_ur.shape[0]
+
+  # 5) Headless PNG renders: color_by_basin standalone and combined with highlight_basin + IAS sheets
+  fn_plain = tmp_path / 'o2_plain.png'
+  fn_color = tmp_path / 'o2_color.png'
+  fn_hl_gold = tmp_path / 'o2_hl_gold.png'
+  fn_hl_color = tmp_path / 'o2_hl_color.png'
+  q_o2.render_png(str(fn_plain), cps=False, paths=False, basins=False, color_by_basin=False, size=(140, 100), use_settings=False)
+  q_o2.render_png(str(fn_color), cps=False, paths=False, basins=False, color_by_basin=True, size=(140, 100), use_settings=False)
+  q_o2.render_png(str(fn_hl_gold), cps=False, paths=False, basins=True, highlight_basin=1, color_by_basin=False, size=(140, 100), use_settings=False)
+  q_o2.render_png(str(fn_hl_color), cps=False, paths=False, basins=True, highlight_basin=1, color_by_basin=True, size=(140, 100), use_settings=False)
+  for p in (fn_plain, fn_color, fn_hl_gold, fn_hl_color):
+    assert p.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+  assert fn_plain.read_bytes() != fn_color.read_bytes()
+  assert fn_hl_gold.read_bytes() != fn_hl_color.read_bytes()

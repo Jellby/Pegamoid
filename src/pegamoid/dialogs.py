@@ -240,6 +240,8 @@ class TakeScreenshot(BaseScreenshotDialog):
     orig_lapl_lw = None
     orig_lapl_ps = None
     orig_grad_lw = None
+    orig_seam_lw = None
+    orig_seam_rest_lw = None
     orig_box_lw = None
     orig_bar_tfs = None
     orig_bar_lfs = None
@@ -287,6 +289,14 @@ class TakeScreenshot(BaseScreenshotDialog):
         if (grad_act is not None):
           orig_grad_lw = grad_act.GetProperty().GetLineWidth()
           grad_act.GetProperty().SetLineWidth(max(1.0, orig_grad_lw * scale))
+        seam_act = getattr(main, '_surf_seam_actor', None)
+        if (seam_act is not None):
+          orig_seam_lw = seam_act.GetProperty().GetLineWidth()
+          seam_act.GetProperty().SetLineWidth(max(1.0, orig_seam_lw * scale))
+        seam_rest_act = getattr(main, '_surf_seam_rest_actor', None)
+        if (seam_rest_act is not None):
+          orig_seam_rest_lw = seam_rest_act.GetProperty().GetLineWidth()
+          seam_rest_act.GetProperty().SetLineWidth(max(1.0, orig_seam_rest_lw * scale))
         if (main.box is not None):
           orig_box_lw = main.box.GetProperty().GetLineWidth()
           main.box.GetProperty().SetLineWidth(max(1.0, orig_box_lw * scale))
@@ -371,6 +381,14 @@ class TakeScreenshot(BaseScreenshotDialog):
         grad_act = getattr(main, 'gradient', None)
         if (grad_act is not None):
           grad_act.GetProperty().SetLineWidth(orig_grad_lw)
+      if (orig_seam_lw is not None):
+        seam_act = getattr(main, '_surf_seam_actor', None)
+        if (seam_act is not None):
+          seam_act.GetProperty().SetLineWidth(orig_seam_lw)
+      if (orig_seam_rest_lw is not None):
+        seam_rest_act = getattr(main, '_surf_seam_rest_actor', None)
+        if (seam_rest_act is not None):
+          seam_rest_act.GetProperty().SetLineWidth(orig_seam_rest_lw)
       if (orig_box_lw is not None):
         main.box.GetProperty().SetLineWidth(orig_box_lw)
       if (orig_bar_tfs is not None):

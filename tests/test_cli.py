@@ -442,17 +442,28 @@ def test_mosaic_and_qtaim_cli(tmp_path, can_render, capsys):
   assert w_nto > 2 * 80 and h_nto == 2 * 80
   assert (w_o2, h_o2) == (2 * 72, 72)
 
-  # 3) --qtaim --png and --orbital qtaim --png (with IAS basins, highlight, labels, gradient)
+  # 3) --qtaim --png and --orbital qtaim --png (with IAS basins, highlight, color-basins, labels, gradient)
   q_png1 = str(tmp_path / 'qtaim1.png')
   q_png2 = str(tmp_path / 'qtaim2.png')
+  q_png3 = str(tmp_path / 'qtaim3_color.png')
+  q_png4 = str(tmp_path / 'qtaim4_color_hl.png')
   assert run(['--qtaim', '--accuracy', 'Low', '--points', '20', '--qtaim-basins',
               '--qtaim-highlight', '1', '--qtaim-labels', '--gradient', 'down',
               '--size', '140x100', '--panel', '--png', q_png1, '--defaults', '-q', o2]) == 0
   assert run(['--root', '1', '--orbital', 'qtaim', '--accuracy', 'Low', '--points', '18',
               '--qtaim-cps', 'ncp,bcp', '--qtaim-paths', 'bond', '--no-surface',
               '--size', '140x100', '--png', q_png2, '--defaults', '-q', ur]) == 0
-  assert open(q_png1, 'rb').read().startswith(b'\x89PNG\r\n\x1a\n')
-  assert open(q_png2, 'rb').read().startswith(b'\x89PNG\r\n\x1a\n')
+  assert run(['--qtaim-color-basins', '--accuracy', 'Low', '--points', '20',
+              '--size', '140x100', '--png', q_png3, '--defaults', '-q', o2]) == 0
+  assert run(['--qtaim-color-basins', '--qtaim-basins', '--qtaim-highlight', '1',
+              '--accuracy', 'Low', '--points', '20', '--size', '140x100',
+              '--png', q_png4, '--defaults', '-q', o2]) == 0
+  b1 = open(q_png1, 'rb').read()
+  b2 = open(q_png2, 'rb').read()
+  b3 = open(q_png3, 'rb').read()
+  b4 = open(q_png4, 'rb').read()
+  assert all(b.startswith(b'\x89PNG\r\n\x1a\n') for b in (b1, b2, b3, b4))
+  assert b3 != b4
 
   # 4) Validation error when combining --orbital qtaim with --cube
   assert run(['--orbital', 'qtaim', '--cube', str(tmp_path / 'bad.cube'), '--defaults', '-q', o2]) == 1

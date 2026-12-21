@@ -168,6 +168,9 @@ def build_parser():
                    help='opacity of IAS basin boundary surfaces (default: 0.4)')
   qtm.add_argument('--qtaim-highlight', metavar='TARGET', default=None,
                    help='highlight attractor basin by 1-based CP index or label, e.g. "C3", "10" or "NNA1"')
+  qtm.add_argument('--qtaim-color-basins', action='store_true',
+                   help='color the density isosurface by atomic/NNA basin using default element colors, '
+                        'with thin lines separating adjacent same-color basins')
   qtm.add_argument('--qtaim-labels', action='store_true', help='show critical point labels in QTAIM rendering')
   qtm.add_argument('--qtaim-scale', type=float, default=1.0, metavar='S',
                    help='critical point and path size scale factor (default: 1.0)')
@@ -511,7 +514,7 @@ def run(argv=None):
       session.shift_cell(args.cell_shift)
 
     want_qtaim_flag = bool(
-      args.qtaim or args.qtaim_csv or args.qtaim_basins or (args.qtaim_highlight is not None)
+      args.qtaim or args.qtaim_csv or args.qtaim_basins or args.qtaim_color_basins or (args.qtaim_highlight is not None)
     )
     want_omega_flag = bool(
       args.omega or args.omega_csv or args.omega_png or (args.list and (args.fragments is not None))
@@ -692,7 +695,9 @@ def run(argv=None):
             fn, cps=args.qtaim_cps, paths=args.qtaim_paths,
             basins=bool(args.qtaim_basins or (args.qtaim_highlight is not None)),
             clip_basins=args.qtaim_clip, basin_opacity=args.basin_opacity,
-            highlight_basin=args.qtaim_highlight, cp_labels=args.qtaim_labels,
+            highlight_basin=args.qtaim_highlight,
+            color_by_basin=bool(args.qtaim_color_basins),
+            cp_labels=args.qtaim_labels,
             glyph_scale=args.qtaim_scale, surface=(not args.no_surface),
             isovalue=(0.05 if (args.isovalue is None) else args.isovalue),
             opacity=(0.40 if (args.opacity is None) else args.opacity),
