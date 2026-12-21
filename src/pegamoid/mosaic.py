@@ -391,6 +391,7 @@ class MosaicTile(QFrame):
       self.update_style(force=True)
       self.mosaic.sync_tile_live_properties(self)
       self.render_live()
+      self.mosaic.schedule_live_render()
       try:
         self.mosaic.parent().vtkWidget.GetRenderWindow().MakeCurrent()
       except:
@@ -621,7 +622,17 @@ class MosaicTile(QFrame):
               dst_lights.GetItemAsObject(i).DeepCopy(src_lights.GetItemAsObject(i))
         if (bounds is not None):
           ren.ResetCameraClippingRange(*bounds)
-        w.GetRenderWindow().Render()
+        rw = w.GetRenderWindow()
+        if (not getattr(w, '_offscreen_noop', False)):
+          scale = w._getPixelRatio() if hasattr(w, '_getPixelRatio') else 1.0
+          pw = int(round(scale * w.width()))
+          ph = int(round(scale * w.height()))
+          if (pw > 0) and (ph > 0) and (tuple(rw.GetSize()) != (pw, ph)):
+            rw.SetDPI(int(round(72 * scale)))
+            vtk.vtkRenderWindow.SetSize(rw, pw, ph)
+            w._Iren.SetSize(pw, ph)
+            w._Iren.ConfigureEvent()
+        rw.Render()
 
   def _handle_left_press(self, global_pos, ctrl=False, shift=False):
     self._left_press_pos = global_pos
@@ -1115,6 +1126,11 @@ class MosaicWindow(QDialog):
     self.cap_rw = None
     self.cap_ren = None
     self.cap_data = None
+    self._gl_surface_anchor = None
+    self._live_render_pending = False
+    self._live_render_all = False
+    self._dirty_live_tiles = set()
+    self._drag_thumb_rect = None
     self.init_UI()
 
   def _make_prop_holder(self, prop):
@@ -1127,6 +1143,19 @@ class MosaicWindow(QDialog):
     self.setObjectName('PegamoidMosaicWindow')
     self.setWindowRole('mosaic')
     self.setWindowFlags(Qt.Window)
+    # On Qt 6.4+, dynamically adding the first QOpenGLWidget child to an already
+    # shown RasterSurface window destroys and recreates the native top-level
+    # window (hiding MosaicWindow and invalidating the first live tile). Keep a
+    # hidden 0x0 QOpenGLWidget child so QWidgetWindow starts with OpenGLSurface.
+    for cls in SimpleVTK.__mro__:
+      if (cls.__name__ == 'QOpenGLWidget'):
+        anchor = cls(self)
+        anchor.setFixedSize(0, 0)
+        anchor.setFocusPolicy(Qt.NoFocus)
+        anchor.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        anchor.hide()
+        self._gl_surface_anchor = anchor
+        break
     p = self.parent()
     if (p is not None) and hasattr(p, 'settings'):
       sz = qt_to_qsize(p.settings.value('Mosaic/size'))
@@ -1177,6 +1206,8 @@ class MosaicWindow(QDialog):
     self.closeWShortcut = QShortcut(QKeySequence(QKeySequence.Close), self)
     self.closeWShortcut.activated.connect(self.close)
     self.scroll.setFocusPolicy(Qt.ClickFocus)
+    self.scroll.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
+    self.scroll.horizontalScrollBar().valueChanged.connect(self._on_scroll_changed)
     set_tab_order([
       self.scroll,
       self.allButton, self.activeButton, self.selectSubsetsButton,
@@ -2215,16 +2246,40 @@ class MosaicWindow(QDialog):
       self._drag_thumb.setPixmap(pix)
       self._drag_thumb.setFixedSize(pix.size())
       pos = QCursor.pos()
-      self._drag_thumb.move(pos.x() + 14, pos.y() + 14)
+      gx, gy = pos.x() + 14, pos.y() + 14
+      self._drag_thumb.move(gx, gy)
+      self._drag_thumb_rect = (gx, gy, pix.width(), pix.height())
       self._drag_thumb.show()
       self._drag_thumb.raise_()
+
+  def _mark_live_tiles_overlapping_rect(self, rect):
+    if (rect is None):
+      return False
+    rx, ry, rw, rh = rect
+    hit = False
+    for idx, tile in self.tiles.items():
+      if ((idx not in self.hidden_orbs) and tile.is_live and tile.isVisible()):
+        tl = tile.mapToGlobal(tile.rect().topLeft())
+        if (rx < tl.x() + tile.width()) and (rx + rw > tl.x()) and (ry < tl.y() + tile.height()) and (ry + rh > tl.y()):
+          self._dirty_live_tiles.add(idx)
+          hit = True
+    return hit
 
   def update_reorder_drag(self, global_pos):
     src = self._reorder_dragging_idx
     if (src is None):
       return
     if ((self._drag_thumb is not None) and self._drag_thumb.isVisible()):
-      self._drag_thumb.move(global_pos.x() + 14, global_pos.y() + 14)
+      old_rect = self._drag_thumb_rect
+      gx, gy = global_pos.x() + 14, global_pos.y() + 14
+      new_rect = (gx, gy, self._drag_thumb.width(), self._drag_thumb.height())
+      self._drag_thumb.move(gx, gy)
+      self._drag_thumb_rect = new_rect
+      if (old_rect != new_rect):
+        h1 = self._mark_live_tiles_overlapping_rect(old_rect)
+        h2 = self._mark_live_tiles_overlapping_rect(new_rect)
+        if (h1 or h2):
+          self.schedule_live_render(dirty_only=True)
     dst = self.tile_at_global_pos(global_pos)
     if ((dst is None) or (dst == src)):
       return
@@ -2239,9 +2294,12 @@ class MosaicWindow(QDialog):
 
   def end_reorder_drag(self):
     self._reorder_dragging_idx = None
+    self._drag_thumb_rect = None
     if (self._drag_thumb is not None):
       self._drag_thumb.hide()
     self.unsetCursor()
+    if any(((idx not in self.hidden_orbs) and tile.is_live and tile.isVisible()) for idx, tile in self.tiles.items()):
+      self.schedule_live_render()
 
   def update_selected_actions(self):
     visible_selected = [idx for idx in self.selected_orbs if ((idx not in self.hidden_orbs) and (idx in self.tiles))]
@@ -2277,8 +2335,14 @@ class MosaicWindow(QDialog):
 
   def toggle_selected_live(self):
     targets = [idx for idx in self.get_display_indices() if ((idx in self.selected_orbs) and (idx not in self.hidden_orbs))]
-    for idx in targets:
-      self.tiles[idx].liveButton.toggle()
+    if (not targets):
+      return
+    QApplication.setOverrideCursor(Qt.WaitCursor)
+    try:
+      for idx in targets:
+        self.tiles[idx].liveButton.toggle()
+    finally:
+      QApplication.restoreOverrideCursor()
 
   def keep_selected_tiles(self):
     visible_selected = [idx for idx in self.selected_orbs if ((idx not in self.hidden_orbs) and (idx in self.tiles))]
@@ -2616,6 +2680,15 @@ class MosaicWindow(QDialog):
         self.gridWidget.setUpdatesEnabled(True)
     self.gridWidget.update()
     self.scroll.viewport().update()
+    if any((self.tiles[idx].is_live and self.tiles[idx].isVisible()) for idx in visible):
+      for idx in visible:
+        t = self.tiles[idx]
+        if t.is_live:
+          t.update()
+      if (self._reorder_dragging_idx is not None):
+        self._live_render_all = True
+        self._flush_live_render(from_timer=False)
+      self.schedule_live_render()
 
   def sync(self, live_only=False):
     main = self.parent()
@@ -2943,10 +3016,57 @@ class MosaicWindow(QDialog):
     if (tile.is_live and tile.paired and (tile.ren2 is not None) and (tile.live_data2 is not None)):
       self._sync_renderer_data(tile.ren2, tile.live_data2)
 
-  def render_live_views(self):
+  def _on_scroll_changed(self, _value=0):
+    if any(((idx not in self.hidden_orbs) and tile.is_live and tile.isVisible()) for idx, tile in self.tiles.items()):
+      self.schedule_live_render()
+
+  def schedule_live_render(self, dirty_only=False):
+    if (not dirty_only):
+      self._live_render_all = True
+    if (not self._live_render_pending):
+      self._live_render_pending = True
+      QTimer.singleShot(0, self._flush_live_render_timer)
+
+  def _flush_live_render_timer(self):
+    self._flush_live_render(from_timer=True)
+
+  def _flush_live_render(self, from_timer=False):
+    if from_timer:
+      self._live_render_pending = False
+    render_all = self._live_render_all
+    self._live_render_all = False
+    dirty = set(self._dirty_live_tiles)
+    self._dirty_live_tiles.clear()
+    if (not self.isVisible()):
+      return
+    if hasattr(QApplication, 'sync'):
+      try:
+        QApplication.sync()
+      except Exception:
+        pass
+    if render_all:
+      self.render_live_views()
+    elif dirty:
+      self.render_live_views(indices=dirty)
+    if ((self._drag_thumb is not None) and self._drag_thumb.isVisible()):
+      self._drag_thumb.raise_()
+
+  def _tile_in_viewport(self, tile):
+    vp = self.scroll.viewport()
+    if (vp is None) or (vp.width() <= 0) or (vp.height() <= 0):
+      return True
+    tl = tile.mapTo(vp, tile.rect().topLeft())
+    br = tile.mapTo(vp, tile.rect().bottomRight())
+    return (br.x() >= 0) and (br.y() >= 0) and (tl.x() < vp.width()) and (tl.y() < vp.height())
+
+  def render_live_views(self, indices=None):
     rendered = False
-    for tile in self.tiles.values():
-      if (tile.is_live and tile.isVisible()):
+    if (indices is None):
+      tiles = self.tiles.values()
+    else:
+      tiles = [self.tiles[i] for i in indices if (i in self.tiles)]
+    for tile in tiles:
+      if (tile.is_live and tile.isVisible() and self._tile_in_viewport(tile)):
         tile.render_live()
         rendered = True
     if (rendered):
