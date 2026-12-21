@@ -1882,6 +1882,12 @@ def test_orca_nto_json_and_molden(tmp_path):
       s.dipole()
     with pytest.raises(pg.PegamoidError):
       s.charge_transfer()
+    from pegamoid.analysis import list_state_densities
+    assert list_state_densities(s.data, is_grid=False) == []
+    with pytest.raises(pg.PegamoidError):
+      s.qtaim()
+    with pytest.raises(pg.PegamoidError):
+      s._field_for_molecule_graph()
     info = s.info().to_dict()
     assert 'Electrons' not in info['sections']['System']
     assert info['sections']['Wavefunction & Densities']['Wavefunction'] == 'NTO'
@@ -1996,6 +2002,12 @@ def test_qchem_and_theodore_signed_molden_ntos(tmp_path):
   assert 'conditional_hole' in s_q.density_kinds()
   assert abs(s_q.orbitals[0].occupation - 0.957146) < 1e-5
   assert abs(s_q.orbitals[1].occupation - 0.040842) < 1e-5
+  from pegamoid.analysis import list_state_densities
+  assert list_state_densities(s_q.data, is_grid=False) == []
+  with pytest.raises(pg.PegamoidError):
+    s_q.qtaim()
+  with pytest.raises(pg.PegamoidError):
+    s_q._field_for_molecule_graph()
 
   dip = s_q.dipole()
   assert dip.kind == 'transition'
@@ -2107,6 +2119,12 @@ def test_gaussian_and_qchem_fchk_tddft_and_savento(tmp_path):
   assert s_sn.sets == ['Transition', 'Transition (alpha)', 'Transition (beta)', 'AO', 'Löwdin AO']
   assert s_sn.has_charge_transfer() is False
   assert s_sn.dipole_modes() == ()
+  from pegamoid.analysis import list_state_densities
+  assert list_state_densities(s_sn.data, is_grid=False) == []
+  with pytest.raises(pg.PegamoidError):
+    s_sn.qtaim()
+  with pytest.raises(pg.PegamoidError):
+    s_sn._field_for_molecule_graph()
   assert abs(s_sn.orbitals[0].occupation - 0.9873225) < 1e-5
   assert abs(s_sn.orbitals[1].occupation - 0.0177465) < 1e-5
   s_sn.select(set='Transition (alpha)', spin='hole')

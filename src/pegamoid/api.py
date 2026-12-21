@@ -931,6 +931,8 @@ class Session(object):
         raise PegamoidError('No electron density volume found in this grid file')
       return SplineGridDensityField.from_grid_object(self.data, selected_idx=int(choices[0][1]))
     choices = list_state_densities(self.data, is_grid=False)
+    if (not choices):
+      raise PegamoidError('No state electron density available in this file')
     base, is_so = parse_density_label(self._set)
     mode = 'State (SO)' if (is_so and (base == 'State')) else base
     for m, key, lbl in choices:

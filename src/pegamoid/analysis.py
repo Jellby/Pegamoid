@@ -2148,22 +2148,30 @@ def list_state_densities(orb, is_grid=False):
   has_so = bool(getattr(orb, 'has_so', False))
   so_roots = getattr(orb, 'so_roots', None)
   wf = getattr(orb, 'wf', '') or ''
-  if roots and (len(roots) > 1):
-    prefix = 'State (SF)' if has_so else ('State' if (wf in ('PT2', 'SI')) else 'Root')
-    for r_id, r_lbl in roots:
-      if (r_id != 0):
-        items.append(('State', int(r_id), '{0} {1}'.format(prefix, r_lbl)))
-  else:
-    base_mo = getattr(orb, 'base_MO', None)
-    if isinstance(base_mo, dict):
-      mo_lists = (base_mo.get(0) or (), base_mo.get('a') or (), base_mo.get('b') or ())
+  if (not getattr(orb, 'nto_only', False)):
+    if roots and (len(roots) > 1):
+      prefix = 'State (SF)' if has_so else ('State' if (wf in ('PT2', 'SI')) else 'Root')
+      for r_id, r_lbl in roots:
+        if (r_id != 0):
+          items.append(('State', int(r_id), '{0} {1}'.format(prefix, r_lbl)))
     else:
-      mo_lists = (getattr(orb, 'MO', None) or (), getattr(orb, 'MO_a', None) or (), getattr(orb, 'MO_b', None) or ())
-    occ_sum = sum(float(m.get('occup', 0.0)) for lst in mo_lists for m in lst if (abs(float(m.get('occup', 0.0))) > orb.eps))
-    if (occ_sum > orb.eps):
-      e_val = getattr(orb, 'energy', None)
-      scf_lbl = 'SCF: {0:.6f}'.format(float(e_val)) if (e_val is not None) else 'SCF'
-      items.append(('SCF', 0, scf_lbl))
+      base_mo = getattr(orb, 'base_MO', None)
+      if isinstance(base_mo, dict):
+        mo_0 = base_mo.get(0) or ()
+        mo_a = base_mo.get('a') or ()
+        mo_b = base_mo.get('b') or ()
+      else:
+        mo_0 = getattr(orb, 'MO', None) or ()
+        mo_a = getattr(orb, 'MO_a', None) or ()
+        mo_b = getattr(orb, 'MO_b', None) or ()
+      is_spin_only = (not bool(mo_b)) and any((float(m.get('occup', 0.0)) < -1e-4) for m in mo_0)
+      if (not is_spin_only):
+        mo_lists = (mo_0, mo_a, mo_b)
+        occ_sum = sum(float(m.get('occup', 0.0)) for lst in mo_lists for m in lst if (abs(float(m.get('occup', 0.0))) > orb.eps))
+        if (occ_sum > orb.eps):
+          e_val = getattr(orb, 'energy', None)
+          scf_lbl = 'SCF: {0:.6f}'.format(float(e_val)) if (e_val is not None) else 'SCF'
+          items.append(('SCF', 0, scf_lbl))
 
   if has_so and so_roots:
     for r_id, r_lbl in so_roots:
@@ -2258,6 +2266,8 @@ class AnalyticalDensityField(object):
     self.centers = orb.centers
     self.label = label
     if ((occups is None) or (coeffs_sorted is None)):
+      if getattr(orb, 'nto_only', False):
+        raise ValueError('No state electron density available for transition-only NTO files')
       occups, coeffs_sorted = orb.extract_density_mos(mask=mask)
       spin_channels = orb.extract_spin_density_mos(mask=mask)
       if ((occups.size == 0) and ((mask is None) or all(mask)) and getattr(orb, 'roots', None)):
@@ -2295,6 +2305,8 @@ class AnalyticalDensityField(object):
 
   @classmethod
   def from_state_choice(cls, orb, mode, key, label=None, mask=None):
+    if getattr(orb, 'nto_only', False) and (mode in ('SCF', 'State')):
+      raise ValueError('No state electron density available for transition-only NTO files')
     saved = (orb.MO, orb.MO_a, orb.MO_b, getattr(orb, 'current_orbs', None))
     try:
       if (mode in ('State', 'State (SO)')):
