@@ -20,7 +20,7 @@ import numpy as np
 
 from pegamoid import __appname__, __author__, __copyright__, __version__
 from pegamoid.importqt import (
-  Qt, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap, QColor, QPalette,
+  Qt, QEvent, QThread, QSettings, QTimer, QSize, QCursor, QIcon, QKeySequence, QPixmap, QColor, QPalette,
   QApplication, QMainWindow, QDialog, QDockWidget, QAction, QShortcut, QWhatsThis,
   QLabel, QPushButton, QCheckBox, QComboBox, QVBoxLayout, QFileDialog, QInputDialog, QMessageBox, QSizePolicy, QStyle,
   QtVersion, uic, exec_qt, qt_to_qsize, ensure_c_numeric_locale,
@@ -63,7 +63,7 @@ from pegamoid.compute import (
   set_compute_options, compute_summary,
 )
 from pegamoid.threads import FileRead, ComputeVolume
-from pegamoid.widgets import SimpleVTK, ScrollMessageBox
+from pegamoid.widgets import SimpleVTK, ScrollMessageBox, set_tab_order
 from pegamoid.docks import ListDock, TransformDock, TextureDock
 from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog, ComputeDialog, FileInfoDialog
 
@@ -85,6 +85,7 @@ class MainWindow(QMainWindow):
     self.init_UI()
     self.init_properties()
     self.init_VTK()
+    self._setup_tab_order()
     self.set_scale()
 
     self.settings = QSettings('Pegamoid', 'Pegamoid')
@@ -437,6 +438,7 @@ class MainWindow(QMainWindow):
 
     self.filterBox.setButton(u'×')
     self.filterBox.button.setToolTip('Clear orbital composition filter')
+    self.filterBox.button.setWhatsThis('Clear the Löwdin composition filter text and show all orbitals.')
 
     try:
       self.espSourceButton.view().setTextElideMode(Qt.ElideRight)
@@ -515,6 +517,7 @@ class MainWindow(QMainWindow):
     self.clearAction.setShortcut(QKeySequence(QKeySequence.Close)) # Ctrl+W
     self.quitAction.setShortcut(QKeySequence(QKeySequence.Quit)) # Ctrl+Q
     self.keysAction.setShortcut(QKeySequence(QKeySequence.HelpContents)) # F1
+    self.widgetHelpAction.setShortcuts([QKeySequence('Ctrl+Shift+W'), QKeySequence('Shift+F1')])
     self.addAction(self.fitBoxAction)
 
     self.prevDensShortcut = QShortcut(QKeySequence('Alt+PgUp'), self)
@@ -649,6 +652,77 @@ class MainWindow(QMainWindow):
     self.cancelButton.clicked.connect(self.cancel)
 
     self.fitBoxAction.triggered.connect(partial(self.new_box, True))
+
+    for cb in self.findChildren(QComboBox):
+      if (not cb.isEditable()):
+        cb.installEventFilter(self)
+
+  def _setup_tab_order(self):
+    order = [
+      self.vtkWidget,
+      self.fileButton, self.collapseButton,
+      self.densityTypeButton, self.rootButton,
+      self.omegaButton, self.qtaimButton, self.mosaicButton, self.listButton,
+      self.irrepButton, self.orbitalButton, self.spinButton, self.sortedBox,
+      self.lowdinBox, self.filterBox, self.filterMinSpin,
+      self.moleculeButton, self.namesBox, self.dipoleButton,
+      self.frozenButton, self.inactiveButton, self.RAS1Button, self.RAS2Button,
+      self.RAS3Button, self.secondaryButton, self.deletedButton, self.resetButton,
+      self.espSourceButton, self.espPaletteButton, self.espInvertBox,
+      self.espMinBox, self.espMaxBox, self.espAutoBox, self.espBarBox,
+      self.condAtomsBox, self.condInvertButton, self.condClearButton,
+      self.isovalueSlider, self.isovalueBox,
+      self.opacitySlider, self.opacityBox, self.textureButton,
+      self.surfaceBox, self.signButton, self.nodesBox, self.boxBox,
+      self.boxSizeBox, self.transformButton, self.gridPointsBox,
+      self.cellsABox, self.cellsBBox, self.cellsCBox,
+      self.cellShiftASlider, self.cellShiftBSlider, self.cellShiftCSlider,
+      self.cellsResetButton,
+    ]
+    if (self.listDock.window() is self):
+      order.extend([
+        self.listDock.lowdinBox, self.listDock.filterBox, self.listDock.filterMinSpin,
+        self.listDock.allButton, self.listDock.activeButton,
+        self.listDock.filteredButton, self.listDock.noneButton,
+      ])
+    order.append(self.cancelButton)
+    set_tab_order(order)
+
+  def eventFilter(self, obj, event):
+    if isinstance(obj, QComboBox) and (not obj.isEditable()):
+      etype = event.type()
+      if (etype == QEvent.Wheel) and (obj is self.moleculeButton) and (self._qtaim_mol_data is None):
+        if obj.isEnabled() and (not obj.view().isVisible()):
+          dy = 0
+          if hasattr(event, 'angleDelta'):
+            dy = event.angleDelta().y()
+            if (dy == 0) and hasattr(event, 'pixelDelta'):
+              dy = event.pixelDelta().y()
+          elif hasattr(event, 'delta'):
+            dy = event.delta()
+          if (dy != 0):
+            self._step_molecule(-1 if (dy > 0) else 1, wrap=False)
+            event.accept()
+            return True
+      elif (etype == QEvent.KeyPress) and (not obj.view().isVisible()):
+        key = event.key()
+        mods = event.modifiers()
+        no_cmd_mod = not bool(mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+        if (obj is self.moleculeButton) and (self._qtaim_mol_data is None) and no_cmd_mod:
+          if key in (Qt.Key_Up, Qt.Key_PageUp):
+            self._step_molecule(-1, wrap=False)
+            event.accept()
+            return True
+          if key in (Qt.Key_Down, Qt.Key_PageDown):
+            self._step_molecule(1, wrap=False)
+            event.accept()
+            return True
+        if no_cmd_mod and event.text() and (key not in (
+          Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape, Qt.Key_Tab, Qt.Key_Backtab,
+        )):
+          event.ignore()
+          return True
+    return super().eventFilter(obj, event)
 
   def init_VTK(self):
     framelayout = QVBoxLayout()
@@ -6093,31 +6167,37 @@ class MainWindow(QMainWindow):
     index = (index+1) % self.signButton.count()
     self.signButton.setCurrentIndex(index)
 
-  def prev_molecule(self):
+  def _step_molecule(self, delta, wrap=True):
     if (not self.moleculeButton.isEnabled()):
       return
     cnt = self.moleculeButton.count()
     cur = self.moleculeButton.currentIndex()
     model = self.moleculeButton.model()
-    for step in range(1, cnt + 1):
-      idx = (cur - step) % cnt
-      it = model.item(idx) if (model is not None) else None
-      if (it is None) or it.isEnabled():
-        self.moleculeButton.setCurrentIndex(idx)
-        break
+    skip_qtaim = (self._qtaim_mol_data is None)
+    if wrap:
+      for step in range(1, cnt + 1):
+        idx = (cur + delta * step) % cnt
+        if skip_qtaim and (idx == 2):
+          continue
+        it = model.item(idx) if (model is not None) else None
+        if (it is None) or it.isEnabled():
+          self.moleculeButton.setCurrentIndex(idx)
+          break
+    else:
+      idx = cur + delta
+      while (0 <= idx < cnt):
+        if (not (skip_qtaim and (idx == 2))):
+          it = model.item(idx) if (model is not None) else None
+          if (it is None) or it.isEnabled():
+            self.moleculeButton.setCurrentIndex(idx)
+            break
+        idx += delta
+
+  def prev_molecule(self):
+    self._step_molecule(-1, wrap=True)
 
   def next_molecule(self):
-    if (not self.moleculeButton.isEnabled()):
-      return
-    cnt = self.moleculeButton.count()
-    cur = self.moleculeButton.currentIndex()
-    model = self.moleculeButton.model()
-    for step in range(1, cnt + 1):
-      idx = (cur + step) % cnt
-      it = model.item(idx) if (model is not None) else None
-      if (it is None) or it.isEnabled():
-        self.moleculeButton.setCurrentIndex(idx)
-        break
+    self._step_molecule(1, wrap=True)
 
   def show_file_info(self):
     if (self.orbitals is None):

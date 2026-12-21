@@ -12,7 +12,7 @@ import numpy as np
 
 from pegamoid.importqt import (
   Qt, QTimer, QRectF, QSize, QColor, QCursor, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap,
-  QApplication, QWidget, QFrame, QLabel, QToolButton, QDialog, QDialogButtonBox, QFileDialog,
+  QApplication, QWidget, QFrame, QLabel, QToolButton, QDialog, QDialogButtonBox, QFileDialog, QShortcut,
   QHBoxLayout, QVBoxLayout, QSizePolicy, uic, exec_qt, qt_to_qsize,
 )
 from pegamoid.functions import background_color, qt_to_py, qt_to_bool, snap, common_phase, classify_common_phase
@@ -23,7 +23,7 @@ from pegamoid.vtk_tools import (
   clone_translated_actors, set_actor_group_visibility, clone_intercell_bond_actors,
   vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter, build_phase_sign_lut,
 )
-from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox
+from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox, set_tab_order
 from pegamoid.qtaim import make_qtaim_representation_actors
 
 class MosaicActionButton(QToolButton):
@@ -36,6 +36,7 @@ class MosaicActionButton(QToolButton):
     self.is_active = False
     self.setFixedSize(20, 20)
     self.setCursor(Qt.ArrowCursor)
+    self.setFocusPolicy(Qt.NoFocus)
     self.setStyleSheet('QToolButton { border: none; background: transparent; padding: 0px; margin: 0px; }')
 
   def paintEvent(self, event):
@@ -771,6 +772,10 @@ class MosaicScreenshot(QDialog):
     self.fileButton.clicked.connect(self.select_file)
     self.bbox.accepted.connect(self.save_screenshot)
     self.bbox.rejected.connect(self.close)
+    set_tab_order([
+      self.fileBox, self.fileButton, self.heightBox,
+      self.transparentBox, self.panelBox, self.bbox,
+    ])
 
   @property
   def tile_height(self):
@@ -957,6 +962,7 @@ class OrbitalSelectionDialog(QDialog):
       self.bgroup.setId(self.rbComp, self.comp_id)
       self.compBox.setButton(u'×')
       self.compBox.button.setToolTip('Clear composition query')
+      self.compBox.button.setWhatsThis('Clear the Löwdin composition query text.')
       init_ftxt = str(getattr(main_win, '_comp_filter_text', '') or '').strip()
       init_fpct = int(getattr(main_win, '_comp_filter_min_pct', 20))
       self.compBox.setText(init_ftxt)
@@ -986,6 +992,13 @@ class OrbitalSelectionDialog(QDialog):
       self.compBox.textChanged.connect(lambda _: self.update_range_ui())
       self.compMinSpin.valueChanged.connect(lambda _: self.update_range_ui())
     self.update_range_ui()
+    set_tab_order([
+      self.nSlider, self.nSpin,
+      self.rbActive, self.rbOccup, self.rbLowest, self.rbZero,
+      self.rbRange, self.minBox, self.maxBox,
+      self.rbComp, self.compBox, self.compMinSpin,
+      self.rbAll, self.bbox,
+    ])
 
     self.bbox.accepted.connect(self.accept)
     if (allow_cancel):
@@ -1192,6 +1205,19 @@ class MosaicWindow(QDialog):
     self.refreshButton.clicked.connect(self.refresh_snapshots)
     self.saveImageButton.clicked.connect(self.show_screenshot)
     self.helpButton.clicked.connect(self.show_help)
+    self.helpShortcut = QShortcut(QKeySequence(QKeySequence.HelpContents), self)
+    self.helpShortcut.activated.connect(self.show_help)
+    self.closeShortcut = QShortcut(QKeySequence('Shift+L'), self)
+    self.closeShortcut.activated.connect(self.close)
+    self.closeWShortcut = QShortcut(QKeySequence(QKeySequence.Close), self)
+    self.closeWShortcut.activated.connect(self.close)
+    self.scroll.setFocusPolicy(Qt.ClickFocus)
+    set_tab_order([
+      self.scroll,
+      self.allButton, self.activeButton, self.selectSubsetsButton,
+      self.addCombo, self.selectedButton, self.cycleCombo,
+      self.cancelButton, self.refreshButton, self.saveImageButton, self.helpButton,
+    ])
     self.update_selected_actions()
 
   def is_transition(self):
@@ -2487,7 +2513,8 @@ class MosaicWindow(QDialog):
                      &nbsp;&nbsp;<b>Cycle</b>: Switch between <i>Simple</i> (<b>I, 2, S</b>) and <i>Full</i> (<b>F, I, 1, 2, 3, S, D</b>) orbital type cycling (defaults to <i>Simple</i> when the orbital set only contains <b>I</b>, <b>2</b>, and <b>S</b> orbitals)<br>
                      &nbsp;&nbsp;<b>Cancel</b> (or <b>Esc</b>): Stop ongoing snapshot generation; already rendered tiles are kept, and remaining tiles can be generated selectively<br>
                      &nbsp;&nbsp;<b>Refresh</b>: Generate or refresh static snapshots from the main window's current view (refreshes only selected tiles when any are selected, or all visible tiles otherwise)<br>
-                     &nbsp;&nbsp;<b>Save image</b>: Save all displayed orbitals in the mosaic (including scrolled rows) as a PNG image with optional transparent background and text labels</p>
+                     &nbsp;&nbsp;<b>Save image</b> (<b>Ctrl+P</b>): Save all displayed orbitals in the mosaic (including scrolled rows) as a PNG image with optional transparent background and text labels<br>
+                     &nbsp;&nbsp;<b>Help</b> (<b>F1</b>): Show this help window (press <b>Shift+L</b> or <b>Ctrl+W</b> to close the mosaic)</p>
                      '''
       self.helpmess = ScrollMessageBox(self, title='Orbitals mosaic help', html=help_html, min_size=(480, 380))
     self.helpmess.show()

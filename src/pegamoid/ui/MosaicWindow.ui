@@ -34,6 +34,9 @@
    </property>
    <item>
     <widget class="QScrollArea" name="scroll">
+     <property name="focusPolicy">
+      <enum>Qt::ClickFocus</enum>
+     </property>
      <property name="frameShape">
       <enum>QFrame::Panel</enum>
      </property>
@@ -110,7 +113,7 @@
         <string>Open the initial orbital selection dialog</string>
        </property>
        <property name="whatsThis">
-        <string>Re-open the orbital selection dialog to choose which subset of orbitals to display in the mosaic (active, occupied, lowest N, around zero energy / 1.0 occupation, energy range, or all).</string>
+        <string>Re-open the orbital selection dialog to choose which subset of orbitals to display in the mosaic (active, occupied, lowest N, around zero energy / 1.0 occupation, energy range, Löwdin composition, or all).</string>
        </property>
        <property name="text">
         <string>Select...</string>
@@ -265,7 +268,7 @@
         <string>Cancel ongoing snapshot generation (Esc)</string>
        </property>
        <property name="whatsThis">
-        <string>Stop generating the remaining orbital snapshots. Already rendered tiles are kept, and unrendered tiles can be generated later by selecting them or clicking Refresh.</string>
+        <string>Stop generating the remaining orbital snapshots. Already rendered tiles are kept, and unrendered tiles can be generated later by selecting them or clicking Refresh.&lt;br&gt;Key: &lt;b&gt;Esc&lt;/b&gt;</string>
        </property>
        <property name="text">
         <string>Cancel</string>
@@ -294,10 +297,13 @@
         <string>Save the mosaic of displayed orbitals as a PNG image</string>
        </property>
        <property name="whatsThis">
-        <string>Save all currently displayed orbitals in the mosaic (including rows scrolled out of view) to a PNG image file, with options for transparent background and orbital text labels.</string>
+        <string>Save all currently displayed orbitals in the mosaic (including rows scrolled out of view) to a PNG image file, with options for transparent background and orbital text labels.&lt;br&gt;Key: &lt;b&gt;Ctrl+P&lt;/b&gt;</string>
        </property>
        <property name="text">
         <string>Save image</string>
+       </property>
+       <property name="shortcut">
+        <string>Ctrl+P</string>
        </property>
       </widget>
      </item>
@@ -307,7 +313,7 @@
         <string>Show help for the orbitals mosaic window</string>
        </property>
        <property name="whatsThis">
-        <string>Open a help window explaining the mouse and toolbar controls in the orbitals mosaic.</string>
+        <string>Open a help window explaining the mouse and toolbar controls in the orbitals mosaic.&lt;br&gt;Key: &lt;b&gt;F1&lt;/b&gt;</string>
        </property>
        <property name="text">
         <string>Help</string>

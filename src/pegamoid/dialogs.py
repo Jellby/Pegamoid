@@ -17,7 +17,7 @@ from pegamoid.importqt import (
 )
 from pegamoid.functions import def_background_color, background_color
 from pegamoid.compute import get_available_backends, resolve_backend, is_gpu_backend
-from pegamoid.widgets import ScrollMessageBox
+from pegamoid.widgets import ScrollMessageBox, set_tab_order
 from pegamoid.fileinfo import collect_file_info
 
 
@@ -48,6 +48,10 @@ class TakeScreenshot(QDialog):
     self.fileButton.clicked.connect(self.select_file)
     self.bbox.accepted.connect(self.save_screenshot)
     self.bbox.rejected.connect(self.close)
+    set_tab_order([
+      self.fileBox, self.fileButton, self.widthBox, self.heightBox,
+      self.transparentBox, self.panelBox, self.bbox,
+    ])
     self.sync_default_size(force=True)
 
   @property
@@ -448,6 +452,13 @@ class BGColorDialog(QDialog):
     self.bbox.rejected.connect(self.close)
     self.typeBox.toggled.connect(self.toggle_type)
     self.presetButton.clicked.connect(self.set_defaults)
+    set_tab_order([
+      self.mainColorButton, self.typeBox,
+      self.FColorButton, self.IColorButton,
+      self.R1ColorButton, self.R2ColorButton, self.R3ColorButton,
+      self.SColorButton, self.DColorButton,
+      self.bbox,
+    ])
 
   def toggle_type(self):
     enabled = self.typeBox.isChecked()
@@ -483,6 +494,12 @@ class LightsDialog(QDialog):
     self.bbox.rejected.connect(self.close)
     self.preset1Button.clicked.connect(partial(self.set_defaults, 1))
     self.preset2Button.clicked.connect(partial(self.set_defaults, 2))
+    set_tab_order([
+      self.light1e, self.light1a, self.light1w,
+      self.light2e, self.light2a, self.light2w,
+      self.light3e, self.light3a, self.light3w,
+      self.preset1Button, self.preset2Button, self.bbox,
+    ])
 
     light = self.parent().ren.GetLights().GetItemAsObject(0)
     (e, a) = self.parent().light_invpos(*light.GetPosition())
@@ -535,6 +552,7 @@ class ScratchDialog(QDialog):
     self.stringLabel.setText(main.scratchstring())
     self.bbox.accepted.connect(partial(main.set_scratch, self))
     self.bbox.rejected.connect(self.close)
+    set_tab_order([self.scratchBox, self.sizeBox, self.bbox])
 
 
 class ComputeDialog(QDialog):
@@ -577,12 +595,14 @@ class ComputeDialog(QDialog):
     self.defaultButton = self.bbox.button(QDialogButtonBox.RestoreDefaults)
     self.defaultButton.setText('&Default')
     self.defaultButton.setToolTip('Restore default backend and thread count')
+    self.defaultButton.setWhatsThis('Reset the compute backend to Auto and CPU threads to the default count.')
     self.defaultButton.clicked.connect(self.set_defaults)
 
     self.backendBox.currentIndexChanged.connect(self.update_status)
     self.threadsBox.valueChanged.connect(self.update_status)
     self.bbox.accepted.connect(partial(main.set_compute, self))
     self.bbox.rejected.connect(self.close)
+    set_tab_order([self.backendBox, self.threadsBox, self.bbox])
     self.update_status()
 
   def selected_backend(self):
@@ -626,7 +646,9 @@ class FileInfoDialog(ScrollMessageBox):
     self._plain_text = ''
     self.copyButton = self.bbox.addButton('&Copy', QDialogButtonBox.ActionRole)
     self.copyButton.setToolTip('Copy file info as plain text to clipboard')
+    self.copyButton.setWhatsThis('Copy the plain-text summary of the loaded input file to the system clipboard.')
     self.copyButton.clicked.connect(self.copy_text)
+    set_tab_order([self.scroll, self.bbox])
 
   def set_info(self, data):
     if (data is None):

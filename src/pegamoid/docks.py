@@ -16,6 +16,7 @@ from pegamoid.importqt import (
 )
 from pegamoid.functions import fix_box
 from pegamoid.gridspec import align_transform
+from pegamoid.widgets import set_tab_order
 
 
 class ListDock(QDockWidget):
@@ -27,6 +28,7 @@ class ListDock(QDockWidget):
   def init_UI(self):
     uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'ListDock.ui'), self)
     self.vbox.setAlignment(Qt.AlignTop)
+    self.scroll.setFocusPolicy(Qt.NoFocus)
     self.ready = True
     self.modified = False
     self._list_dirty = False
@@ -42,6 +44,7 @@ class ListDock(QDockWidget):
     self.lowdinBox.toggled.connect(self._on_lowdin_toggled)
     self.filterBox.setButton(u'×')
     self.filterBox.button.setToolTip('Clear orbital composition filter')
+    self.filterBox.button.setWhatsThis('Clear the Löwdin composition filter text and show all orbitals.')
     self.filterBox.editingFinished.connect(self._on_filter_edited)
     self.filterBox.button.clicked.connect(self._on_filter_cleared)
     self.filterMinSpin.valueChanged.connect(self._on_filter_min_changed)
@@ -50,6 +53,15 @@ class ListDock(QDockWidget):
     self.activeButton.clicked.connect(self.select_active)
     self.filteredButton.clicked.connect(self.select_filtered)
     self.noneButton.clicked.connect(self.select_none)
+    self._update_tab_order()
+
+  def _update_tab_order(self):
+    order = [self.lowdinBox, self.filterBox, self.filterMinSpin]
+    for c, e in zip(self.orbCheckBoxes, self.orbNotes):
+      order.append(c)
+      order.append(e)
+    order.extend([self.allButton, self.activeButton, self.filteredButton, self.noneButton])
+    set_tab_order(order)
 
   def _on_lowdin_toggled(self, checked):
     p = self.parent()
@@ -255,7 +267,7 @@ class ListDock(QDockWidget):
           e.setText(orb['note'])
           e.editingFinished.connect(partial(self.note, i))
           e.setToolTip('Add free custom note to the orbital')
-          e.setWhatsThis('You can write any text as an annotation for the orbital, but this will not be saved.')
+          e.setWhatsThis('You can write any text as an annotation for the orbital. Notes are saved when exporting to HDF5 format.')
           self.orbNotes.append(e)
           row = i + 1
           self.grid.addWidget(l, row, 0)
@@ -263,6 +275,7 @@ class ListDock(QDockWidget):
           self.grid.addWidget(c, row, 2, align_center)
           self.grid.addWidget(e, row, 3)
       self.grid.addWidget(self.spacer, len(self.orbLabels) + 1, 0)
+      self._update_tab_order()
       self.apply_filter()
     finally:
       if was_en:
@@ -393,6 +406,13 @@ class TransformDock(QDockWidget):
     self.alignButton.clicked.connect(self.align)
     self.resetButton.clicked.connect(self.reset)
     self.cancelButton.clicked.connect(self.set_boxes)
+    set_tab_order([
+      self.rotXXBox, self.rotXYBox, self.rotXZBox,
+      self.rotYXBox, self.rotYYBox, self.rotYZBox,
+      self.rotZXBox, self.rotZYBox, self.rotZZBox,
+      self.transXBox, self.transYBox, self.transZBox,
+      self.applyButton, self.alignButton, self.resetButton, self.cancelButton,
+    ])
 
   def set_pos(self):
     if (not self.pos):
@@ -573,6 +593,24 @@ class TextureDock(QDockWidget):
     self.sizeBox.setValue(1)
     self.preset('metal')
     self.color_preset('GBS')
+    set_tab_order([
+      self.ambientSlider, self.ambientBox,
+      self.diffuseSlider, self.diffuseBox,
+      self.dpowerSlider, self.dpowerBox,
+      self.specularSlider, self.specularBox,
+      self.powerSlider, self.powerBox,
+      self.transparencySlider, self.transparencyBox,
+      self.fresnelSlider, self.fresnelBox,
+      self.shiftSlider, self.shiftBox,
+      self.matteButton, self.metalButton, self.cartoonButton,
+      self.plasticButton, self.cloudButton, self.ghostButton,
+      self.IBV1Button, self.IBV2Button, self.IBV3Button,
+      self.interpolationButton, self.representationButton, self.sizeBox,
+      self.negColorButton, self.zeroColorButton, self.posColorButton,
+      self.negiColorButton, self.posiColorButton, self.specColorButton,
+      self.invertButton, self.conjugateButton,
+      self.GBSButton, self.BWButton, self.RGBButton, self.CMYButton,
+    ])
 
   def set_pos(self):
     if (not self.pos):

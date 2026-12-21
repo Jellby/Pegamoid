@@ -23,6 +23,9 @@
      <property name="readOnly">
       <bool>true</bool>
      </property>
+     <property name="tabChangesFocus">
+      <bool>true</bool>
+     </property>
     </widget>
    </item>
    <item>

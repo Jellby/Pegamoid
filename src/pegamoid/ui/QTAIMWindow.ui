@@ -144,10 +144,10 @@
              </size>
             </property>
             <property name="toolTip">
-             <string>Select state-specific electron density for analysis</string>
+             <string>Select state-specific electron density for analysis (Shift+PgUp / Shift+PgDown)</string>
             </property>
             <property name="whatsThis">
-             <string>Select which state-specific electron density is analyzed and displayed (average, spin, difference, and transition densities are excluded).</string>
+             <string>Select which state-specific electron density is analyzed and displayed (average, spin, difference, and transition densities are excluded).&lt;br&gt;Keys: &lt;b&gt;Shift+PgUp&lt;/b&gt;, &lt;b&gt;Shift+PgDown&lt;/b&gt;</string>
             </property>
             <property name="sizeAdjustPolicy">
              <enum>QComboBox::AdjustToContents</enum>
@@ -235,7 +235,10 @@
           <item>
            <widget class="QToolButton" name="collapseButton">
             <property name="toolTip">
-             <string>Collapse/expand options</string>
+             <string>Collapse or expand the options panel</string>
+            </property>
+            <property name="whatsThis">
+             <string>Toggle between the collapsed and expanded views of the options panel.&lt;br&gt;Key: &lt;b&gt;Ctrl+_&lt;/b&gt;</string>
             </property>
             <property name="text">
              <string>Collapse</string>
@@ -262,6 +265,9 @@
            <widget class="QPushButton" name="recomputeButton">
             <property name="toolTip">
              <string>Force recomputation of currently enabled analysis elements</string>
+            </property>
+            <property name="whatsThis">
+             <string>Discard cached results for the current state and recompute all currently enabled analysis elements from scratch.</string>
             </property>
             <property name="text">
              <string>Recompute</string>
@@ -431,8 +437,14 @@
             <property name="toolTip">
              <string>Show/hide electron density isosurface</string>
             </property>
+            <property name="whatsThis">
+             <string>If checked, the electron density isosurface at the selected value ρ is displayed.&lt;br&gt;Key: &lt;b&gt;Ctrl+S&lt;/b&gt;</string>
+            </property>
             <property name="text">
              <string/>
+            </property>
+            <property name="shortcut">
+             <string>Ctrl+S</string>
             </property>
             <property name="checked">
              <bool>true</bool>
@@ -488,6 +500,9 @@
             <property name="toolTip">
              <string>Electron density isovalue ρ (a.u.)</string>
             </property>
+            <property name="whatsThis">
+             <string>Electron density value ρ (a.u.) for the displayed density isosurface and, when selected, for clipping zero-flux basin boundaries.&lt;br&gt;Key: &lt;b&gt;Alt+V&lt;/b&gt;</string>
+            </property>
             <property name="text">
              <string>0.05</string>
             </property>
@@ -507,6 +522,9 @@
            <widget class="QSlider" name="opacitySlider">
             <property name="toolTip">
              <string>Set opacity of the electron density isosurface</string>
+            </property>
+            <property name="whatsThis">
+             <string>Change the opacity of the electron density isosurface. Lower opacity makes the surface more transparent.&lt;br&gt;Keys: &lt;b&gt;(Shift+)O&lt;/b&gt; (oh), &lt;b&gt;(Shift+)T&lt;/b&gt;</string>
             </property>
             <property name="maximum">
              <number>1000</number>
@@ -535,6 +553,9 @@
             </property>
             <property name="toolTip">
              <string>Opacity of the electron density isosurface (0–1)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Opacity of the electron density isosurface (0–1). Lower opacity makes the surface more transparent.&lt;br&gt;Key: &lt;b&gt;Alt+O&lt;/b&gt;</string>
             </property>
             <property name="text">
              <string>0.40</string>
@@ -595,10 +616,10 @@
           <item>
            <widget class="QCheckBox" name="laplacianBox">
             <property name="toolTip">
-             <string>Compute and display the selected secondary field (Laplacian, 1-RDM ELF, or LOL) isosurface</string>
+             <string>Compute and display the selected secondary field (Laplacian, 1-RDM ELF, LOL, NCI, or IRI) isosurface</string>
             </property>
             <property name="whatsThis">
-             <string>Compute on demand and display the selected secondary scalar field (Laplacian ∇²ρ, 1-RDM ELF, or LOL) isosurface, using colors and shading synced from the main window's Texture settings. When Laplacian is selected, press &lt;b&gt;Ctrl+Shift+L&lt;/b&gt; to toggle between analytical and numerical evaluation.&lt;br&gt;Key: &lt;b&gt;Ctrl+N&lt;/b&gt;</string>
+             <string>Compute on demand and display the selected secondary scalar field (Laplacian ∇²ρ, 1-RDM ELF, LOL, NCI/RDG, or IRI) isosurface, using colors and shading synced from the main window's Texture settings. When Laplacian is selected, press &lt;b&gt;Ctrl+Shift+L&lt;/b&gt; to toggle between analytical and numerical evaluation.&lt;br&gt;Key: &lt;b&gt;Ctrl+N&lt;/b&gt;</string>
             </property>
             <property name="text">
              <string/>
@@ -620,7 +641,7 @@
              <string>Set which sign(s) of the Laplacian isosurface are displayed</string>
             </property>
             <property name="whatsThis">
-             <string>Select whether positive (+), negative (−, valence-shell charge concentration), or both (+ &amp;amp; −) parts of the Laplacian isosurface are displayed (enabled for Laplacian only; 1-RDM ELF and LOL are non-negative).&lt;br&gt;Keys: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
+             <string>Select whether positive (+), negative (−, valence-shell charge concentration), or both (+ &amp;amp; −) parts of the Laplacian isosurface are displayed (enabled for Laplacian only; 1-RDM ELF, LOL, NCI, and IRI are non-negative).&lt;br&gt;Keys: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
             </property>
             <property name="sizeAdjustPolicy">
              <enum>QComboBox::AdjustToContentsOnFirstShow</enum>
@@ -640,7 +661,7 @@
              <string>Set isovalue for the selected secondary scalar field</string>
             </property>
             <property name="whatsThis">
-             <string>Change the isovalue for the selected secondary scalar field: inverse log scale of |∇²ρ| (a.u.) for Laplacian, or linear [0, 1] scale for 1-RDM ELF and LOL.</string>
+             <string>Change the isovalue for the selected secondary scalar field: inverse log scale of |∇²ρ| (a.u.) for Laplacian, linear [0, 1] scale for 1-RDM ELF and LOL, or reduced gradient / IRI scale for NCI and IRI.</string>
             </property>
             <property name="maximum">
              <number>1000</number>
@@ -673,6 +694,9 @@
             <property name="toolTip">
              <string>Isovalue of the selected secondary field</string>
             </property>
+            <property name="whatsThis">
+             <string>Numeric isovalue for the currently selected secondary scalar field.</string>
+            </property>
             <property name="text">
              <string>0.5</string>
             </property>
@@ -689,6 +713,9 @@
            <widget class="QSlider" name="laplacianOpacitySlider">
             <property name="toolTip">
              <string>Set opacity of the secondary field isosurface</string>
+            </property>
+            <property name="whatsThis">
+             <string>Change the opacity of the displayed secondary field isosurface.</string>
             </property>
             <property name="maximum">
              <number>1000</number>
@@ -717,6 +744,9 @@
             </property>
             <property name="toolTip">
              <string>Opacity of the secondary field isosurface (0–1)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Numeric opacity (0–1) of the displayed secondary field isosurface.</string>
             </property>
             <property name="text">
              <string>1.00</string>
@@ -812,6 +842,9 @@
              <property name="toolTip">
               <string>Lower bound of sign(λ₂)ρ Blue–Green–Red color scale (a.u.)</string>
              </property>
+             <property name="whatsThis">
+              <string>Lower (negative/attractive) bound of the sign(λ₂)ρ Blue–Green–Red color scale for NCI and IRI isosurfaces (a.u.).</string>
+             </property>
              <property name="text">
               <string>-0.05</string>
              </property>
@@ -841,6 +874,9 @@
              <property name="toolTip">
               <string>Upper bound of sign(λ₂)ρ Blue–Green–Red color scale (a.u.)</string>
              </property>
+             <property name="whatsThis">
+              <string>Upper (positive/repulsive) bound of the sign(λ₂)ρ Blue–Green–Red color scale for NCI and IRI isosurfaces (a.u.).</string>
+             </property>
              <property name="text">
               <string>0.05</string>
              </property>
@@ -850,6 +886,9 @@
             <widget class="QCheckBox" name="nciLegendBox">
              <property name="toolTip">
               <string>Show/hide sign(λ₂)ρ color scale legend bar</string>
+             </property>
+             <property name="whatsThis">
+              <string>If checked, a color bar legend for the sign(λ₂)ρ color scale is shown in the 3D view.</string>
              </property>
              <property name="text">
               <string>Legend</string>
@@ -905,6 +944,9 @@
              <property name="toolTip">
               <string>High-density cutoff ρ max (a.u.) for NCI (RDG)</string>
              </property>
+             <property name="whatsThis">
+              <string>Electron density cutoff ρ max (a.u.) above which grid points are masked out of the NCI (RDG) isosurface when the cutoff is enabled.</string>
+             </property>
              <property name="text">
               <string>0.05</string>
              </property>
@@ -937,6 +979,9 @@
             <property name="toolTip">
              <string>Compute and display (3,-3) nuclear and non-nuclear attractors</string>
             </property>
+            <property name="whatsThis">
+             <string>Compute and display (3,−3) local maxima of the electron density: nuclear critical points (NCP) and non-nuclear attractors (NNA).</string>
+            </property>
             <property name="text">
              <string>NCP/NNA</string>
             </property>
@@ -946,6 +991,9 @@
            <widget class="QCheckBox" name="bcpBox">
             <property name="toolTip">
              <string>Compute and display (3,-1) bond critical points</string>
+            </property>
+            <property name="whatsThis">
+             <string>Compute and display (3,−1) bond critical points (BCPs) along interatomic interactions.</string>
             </property>
             <property name="text">
              <string>BCP</string>
@@ -957,6 +1005,9 @@
             <property name="toolTip">
              <string>Compute and display (3,+1) ring critical points</string>
             </property>
+            <property name="whatsThis">
+             <string>Compute and display (3,+1) ring critical points (RCPs) at the centers of molecular rings.</string>
+            </property>
             <property name="text">
              <string>RCP</string>
             </property>
@@ -966,6 +1017,9 @@
            <widget class="QCheckBox" name="ccpBox">
             <property name="toolTip">
              <string>Compute and display (3,+3) cage critical points</string>
+            </property>
+            <property name="whatsThis">
+             <string>Compute and display (3,+3) cage critical points (CCPs) inside enclosed molecular cages.</string>
             </property>
             <property name="text">
              <string>CCP</string>
@@ -996,6 +1050,9 @@
             <property name="toolTip">
              <string>Scale critical point ellipsoids and critical path tube radii</string>
             </property>
+            <property name="whatsThis">
+             <string>Adjust the displayed size of critical point ellipsoids and the tube radius of critical paths.</string>
+            </property>
             <property name="minimum">
              <number>30</number>
             </property>
@@ -1014,6 +1071,9 @@
            <widget class="QCheckBox" name="cpLabelsBox">
             <property name="toolTip">
              <string>Show labels on visible critical points</string>
+            </property>
+            <property name="whatsThis">
+             <string>If checked, text labels are shown next to all currently visible critical points in the 3D view.</string>
             </property>
             <property name="text">
              <string>Labels</string>
@@ -1045,6 +1105,9 @@
             <property name="toolTip">
              <string>Compute and display bond paths connecting (3,-3) attractors and (3,-1) BCPs</string>
             </property>
+            <property name="whatsThis">
+             <string>Compute and display gradient bond paths connecting (3,−1) bond critical points to their neighboring (3,−3) attractors.</string>
+            </property>
             <property name="text">
              <string>Bond</string>
             </property>
@@ -1055,6 +1118,9 @@
             <property name="toolTip">
              <string>Compute and display ring paths connecting (3,-1) BCPs and (3,+1) RCPs</string>
             </property>
+            <property name="whatsThis">
+             <string>Compute and display gradient ring paths connecting (3,+1) ring critical points to neighboring (3,−1) bond critical points.</string>
+            </property>
             <property name="text">
              <string>Ring</string>
             </property>
@@ -1064,6 +1130,9 @@
            <widget class="QCheckBox" name="cagePathsBox">
             <property name="toolTip">
              <string>Compute and display cage paths connecting (3,+1) RCPs and (3,+3) CCPs</string>
+            </property>
+            <property name="whatsThis">
+             <string>Compute and display gradient cage paths connecting (3,+3) cage critical points to neighboring (3,+1) ring critical points.</string>
             </property>
             <property name="text">
              <string>Cage</string>
@@ -1088,6 +1157,9 @@
            <widget class="QCheckBox" name="basinsBox">
             <property name="toolTip">
              <string>Compute and display interatomic zero-flux surfaces (∇ρ · n = 0)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Compute and display QTAIM interatomic zero-flux surfaces (IAS, ∇ρ · n = 0) separating atomic basins.</string>
             </property>
             <property name="text">
              <string/>
@@ -1121,6 +1193,9 @@
            <widget class="QComboBox" name="boundModeCombo">
             <property name="toolTip">
              <string>Choose whether displayed basin boundary surfaces are clipped at the isodensity surface (Value) or shown up to the grid box</string>
+            </property>
+            <property name="whatsThis">
+             <string>Select whether interatomic zero-flux basin surfaces are clipped at the displayed electron density isosurface (Value) or extended out to the grid box boundary.</string>
             </property>
             <property name="sizeAdjustPolicy">
              <enum>QComboBox::AdjustToContents</enum>
@@ -1168,6 +1243,9 @@
             <property name="toolTip">
              <string>Set opacity of zero-flux basin boundary surfaces</string>
             </property>
+            <property name="whatsThis">
+             <string>Change the opacity of the displayed interatomic zero-flux basin boundary surfaces.</string>
+            </property>
             <property name="minimum">
              <number>5</number>
             </property>
@@ -1198,6 +1276,9 @@
             </property>
             <property name="toolTip">
              <string>Opacity of zero-flux basin boundary surfaces (0.05–1.00)</string>
+            </property>
+            <property name="whatsThis">
+             <string>Numeric opacity (0.05–1.00) of the displayed interatomic zero-flux basin boundary surfaces.</string>
             </property>
             <property name="text">
              <string>0.40</string>
@@ -1365,6 +1446,12 @@
        </item>
        <item>
         <widget class="QComboBox" name="filterCombo">
+         <property name="toolTip">
+          <string>Filter critical points table by critical point type</string>
+         </property>
+         <property name="whatsThis">
+          <string>Restrict the critical points table to all critical points or only a specific type (NCP/NNA, BCP, RCP, or CCP).</string>
+         </property>
          <property name="sizeAdjustPolicy">
           <enum>QComboBox::AdjustToContents</enum>
          </property>
@@ -1410,6 +1497,12 @@
        </item>
        <item>
         <widget class="QPushButton" name="clearSelButton">
+         <property name="toolTip">
+          <string>Clear current critical point selection</string>
+         </property>
+         <property name="whatsThis">
+          <string>Clear the currently selected critical point and remove any basin or path highlighting in the 3D view.</string>
+         </property>
          <property name="text">
           <string>Clear selection</string>
          </property>
@@ -1420,6 +1513,9 @@
          <property name="toolTip">
           <string>Export critical points table and properties to a CSV file</string>
          </property>
+         <property name="whatsThis">
+          <string>Save all computed critical points, coordinates, topological descriptors, and energy densities to a comma-separated (CSV) file.</string>
+         </property>
          <property name="text">
           <string>Export CSV...</string>
          </property>
@@ -1429,8 +1525,17 @@
      </item>
      <item>
       <widget class="QTableWidget" name="cpTable">
+       <property name="toolTip">
+        <string>Computed critical points and their topological properties (click a row to highlight in 3D)</string>
+       </property>
+       <property name="whatsThis">
+        <string>Table of QTAIM critical points showing type, connected atoms, electron density ρ, Laplacian ∇²ρ, basin electron count N(Ω), ellipticity ε, and Hessian eigenvalues. Clicking a row highlights that critical point (and its atomic basin for NCP/NNA) in the 3D view.</string>
+       </property>
        <property name="editTriggers">
         <set>QAbstractItemView::NoEditTriggers</set>
+       </property>
+       <property name="tabKeyNavigation">
+        <bool>false</bool>
        </property>
        <property name="alternatingRowColors">
         <bool>true</bool>
@@ -1534,7 +1639,7 @@
   </action>
   <action name="exportCsvAction">
    <property name="text">
-    <string>Export &amp;CSV...</string>
+    <string>&amp;Export CSV...</string>
    </property>
    <property name="toolTip">
     <string>Export critical points table to a CSV file</string>
@@ -1570,12 +1675,15 @@
     <string>Save a PNG image of the 3D analysis view</string>
    </property>
    <property name="shortcut">
-    <string>Ctrl+S</string>
+    <string>Ctrl+P</string>
    </property>
   </action>
   <action name="closeAction">
    <property name="text">
     <string>&amp;Close</string>
+   </property>
+   <property name="toolTip">
+    <string>Close the electron density analysis window</string>
    </property>
    <property name="shortcut">
     <string>Shift+D</string>
@@ -1609,7 +1717,7 @@
     <string>Toggle between perspective and orthographic projection</string>
    </property>
    <property name="shortcut">
-    <string>Ctrl+P</string>
+    <string>P</string>
    </property>
   </action>
   <action name="fitViewAction">
@@ -1620,7 +1728,7 @@
     <string>Adjust zoom to fit the displayed objects</string>
    </property>
    <property name="shortcut">
-    <string>Ctrl+R</string>
+    <string>R</string>
    </property>
   </action>
   <action name="resetCameraAction">
@@ -1631,7 +1739,7 @@
     <string>Reset camera orientation and fit view</string>
    </property>
    <property name="shortcut">
-    <string>Ctrl+Shift+R</string>
+    <string>Shift+R</string>
    </property>
   </action>
   <action name="copyCameraAction">
@@ -1666,6 +1774,9 @@
    <property name="text">
     <string>A&amp;ntialiasing</string>
    </property>
+   <property name="toolTip">
+    <string>Toggle antialiasing (reduce pixelation)</string>
+   </property>
    <property name="shortcut">
     <string>Shift+A</string>
    </property>
@@ -1691,10 +1802,16 @@
    <property name="text">
     <string>Analysis &amp;Help</string>
    </property>
+   <property name="toolTip">
+    <string>Show help and shortcuts for the electron density analysis window</string>
+   </property>
   </action>
   <action name="widgetHelpAction">
    <property name="text">
     <string>&amp;What's This?</string>
+   </property>
+   <property name="toolTip">
+    <string>Show more help about a particular interface item</string>
    </property>
    <property name="shortcut">
     <string>Shift+F1</string>

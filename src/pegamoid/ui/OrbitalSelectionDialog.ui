@@ -31,6 +31,12 @@
      </item>
      <item>
       <widget class="QSlider" name="nSlider">
+       <property name="toolTip">
+        <string>Number of orbitals N for the "lowest N" and "around zero" subsets</string>
+       </property>
+       <property name="whatsThis">
+        <string>Set the number of orbitals N used by the "lowest N" and "around zero energy / 1.0 occupation" selection options.</string>
+       </property>
        <property name="minimumSize">
         <size>
          <width>140</width>
@@ -47,6 +53,12 @@
      </item>
      <item>
       <widget class="QSpinBox" name="nSpin">
+       <property name="toolTip">
+        <string>Number of orbitals N for the "lowest N" and "around zero" subsets</string>
+       </property>
+       <property name="whatsThis">
+        <string>Numeric value of N for the "lowest N" and "around zero energy / 1.0 occupation" selection options.</string>
+       </property>
        <property name="minimum">
         <number>1</number>
        </property>
@@ -56,6 +68,12 @@
    </item>
    <item>
     <widget class="QRadioButton" name="rbActive">
+     <property name="toolTip">
+      <string>Show only active (RAS1, RAS2, RAS3) orbitals</string>
+     </property>
+     <property name="whatsThis">
+      <string>Display only orbitals marked as active (RAS1, RAS2, or RAS3) in the mosaic.</string>
+     </property>
      <property name="text">
       <string>Display only active orbitals</string>
      </property>
@@ -66,6 +84,12 @@
    </item>
    <item>
     <widget class="QRadioButton" name="rbOccup">
+     <property name="toolTip">
+      <string>Show only occupied orbitals</string>
+     </property>
+     <property name="whatsThis">
+      <string>Display only orbitals with non-zero occupation in the mosaic.</string>
+     </property>
      <property name="text">
       <string>Display only occupied orbitals</string>
      </property>
@@ -76,6 +100,12 @@
    </item>
    <item>
     <widget class="QRadioButton" name="rbLowest">
+     <property name="toolTip">
+      <string>Show the N orbitals with the lowest energy (or highest occupation)</string>
+     </property>
+     <property name="whatsThis">
+      <string>Display the first N orbitals ordered by lowest energy (or highest occupation/weight when energies are unavailable).</string>
+     </property>
      <property name="text">
       <string>Display only lowest N orbitals</string>
      </property>
@@ -86,6 +116,12 @@
    </item>
    <item>
     <widget class="QRadioButton" name="rbZero">
+     <property name="toolTip">
+      <string>Show N frontier orbitals around zero energy (or occupation 1.0)</string>
+     </property>
+     <property name="whatsThis">
+      <string>Display N orbitals centered around zero energy (or around occupation 1.0 when energies are not available).</string>
+     </property>
      <property name="text">
       <string>Display N orbitals around zero energy</string>
      </property>
@@ -96,6 +132,12 @@
    </item>
    <item>
     <widget class="QRadioButton" name="rbRange">
+     <property name="toolTip">
+      <string>Show orbitals whose energy falls within the specified range</string>
+     </property>
+     <property name="whatsThis">
+      <string>Display orbitals with energy between the minimum and maximum values specified below (in a.u.).</string>
+     </property>
      <property name="text">
       <string>Display orbitals in energy range:</string>
      </property>
@@ -128,6 +170,12 @@
       </item>
       <item>
        <widget class="QLineEdit" name="minBox">
+        <property name="toolTip">
+         <string>Lower energy bound (a.u.)</string>
+        </property>
+        <property name="whatsThis">
+         <string>Lower energy bound (in hartree) for selecting orbitals in an energy range.</string>
+        </property>
         <property name="minimumSize">
          <size>
           <width>90</width>
@@ -167,6 +215,12 @@
       </item>
       <item>
        <widget class="QLineEdit" name="maxBox">
+        <property name="toolTip">
+         <string>Upper energy bound (a.u.)</string>
+        </property>
+        <property name="whatsThis">
+         <string>Upper energy bound (in hartree) for selecting orbitals in an energy range.</string>
+        </property>
         <property name="minimumSize">
          <size>
           <width>90</width>
@@ -199,6 +253,12 @@
    </item>
    <item>
     <widget class="QRadioButton" name="rbComp">
+     <property name="toolTip">
+      <string>Show orbitals matching a Löwdin atomic/l-shell composition query</string>
+     </property>
+     <property name="whatsThis">
+      <string>Display orbitals whose Löwdin atomic and/or angular-momentum composition matches the query below.</string>
+     </property>
      <property name="text">
       <string>Display orbitals matching Löwdin composition:</string>
      </property>
@@ -233,6 +293,9 @@
         <property name="toolTip">
          <string>Löwdin atomic/l-shell query (e.g. &quot;Ni d&quot;, &quot;C1-C4 p&quot;, &quot;O &gt;= 30%&quot;)</string>
         </property>
+        <property name="whatsThis">
+         <string>Query expression for filtering orbitals by Löwdin atomic and/or angular-momentum composition (e.g. &lt;code&gt;Ni d&lt;/code&gt;, &lt;code&gt;C1-C4 p&lt;/code&gt;, &lt;code&gt;O &amp;gt;= 30%&lt;/code&gt;).</string>
+        </property>
         <property name="placeholderText">
          <string>e.g. Ni d, C1-4 p</string>
         </property>
@@ -242,6 +305,9 @@
        <widget class="QSpinBox" name="compMinSpin">
         <property name="toolTip">
          <string>Default minimum Löwdin composition percentage</string>
+        </property>
+        <property name="whatsThis">
+         <string>Minimum Löwdin composition percentage required when no inline threshold is given in the query box.</string>
         </property>
         <property name="suffix">
          <string>%</string>
@@ -281,6 +347,12 @@
    </item>
    <item>
     <widget class="QRadioButton" name="rbAll">
+     <property name="toolTip">
+      <string>Show all eligible orbitals in the mosaic</string>
+     </property>
+     <property name="whatsThis">
+      <string>Display all orbitals across all irreps in the mosaic.</string>
+     </property>
      <property name="text">
       <string>Display all orbitals</string>
      </property>

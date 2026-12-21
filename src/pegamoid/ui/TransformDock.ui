@@ -126,7 +126,7 @@
       <item row="5" column="1">
        <widget class="QLineEdit" name="transYBox">
         <property name="toolTip">
-         <string>Element 2 of translation vectortrix</string>
+         <string>Element 2 of the translation vector</string>
         </property>
         <property name="whatsThis">
          <string>These elements define the translation vector applied to the grid box.</string>
@@ -136,7 +136,7 @@
       <item row="5" column="2">
        <widget class="QLineEdit" name="transZBox">
         <property name="toolTip">
-         <string>Element 3 of translation vectortrix</string>
+         <string>Element 3 of the translation vector</string>
         </property>
         <property name="whatsThis">
          <string>These elements define the translation vector applied to the grid box.</string>
@@ -179,7 +179,7 @@
          <string>Align box axes with the molecule</string>
         </property>
         <property name="whatsThis">
-         <string>Set the transformation to align the box axes with the principal axes of the molecule</string>
+         <string>Set the transformation to align the box axes with the principal axes of the molecule.</string>
         </property>
         <property name="text">
          <string>Align</string>

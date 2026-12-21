@@ -43,6 +43,9 @@
          <property name="toolTip">
           <string>Show/hide Löwdin orbital compositions (synchronized with the main window)</string>
          </property>
+         <property name="whatsThis">
+          <string>If checked, per-orbital Löwdin atomic and angular-momentum compositions are shown in an extra column of the orbital list (synchronized with the main window).</string>
+         </property>
          <property name="layoutDirection">
           <enum>Qt::RightToLeft</enum>
          </property>
@@ -79,6 +82,9 @@
          <property name="toolTip">
           <string>Filter orbitals by Löwdin atomic/l-shell composition (synchronized with the main window)</string>
          </property>
+         <property name="whatsThis">
+          <string>Filter the orbital list by Löwdin atomic and/or angular-momentum composition (synchronized with the main window). Examples: &lt;code&gt;Ni d&lt;/code&gt;, &lt;code&gt;C1-C4 p&lt;/code&gt;, &lt;code&gt;O &amp;gt;= 30%&lt;/code&gt;.</string>
+         </property>
          <property name="placeholderText">
           <string>e.g. Ni d, C1-4 p</string>
          </property>
@@ -88,6 +94,9 @@
         <widget class="QSpinBox" name="filterMinSpin">
          <property name="toolTip">
           <string>Default minimum Löwdin composition percentage</string>
+         </property>
+         <property name="whatsThis">
+          <string>Minimum Löwdin composition percentage required for orbitals to match the filter when no inline threshold is specified (synchronized with the main window).</string>
          </property>
          <property name="suffix">
           <string>%</string>
@@ -114,6 +123,9 @@
     </item>
     <item>
      <widget class="QScrollArea" name="scroll">
+      <property name="focusPolicy">
+       <enum>Qt::NoFocus</enum>
+      </property>
       <property name="frameShape">
        <enum>QFrame::NoFrame</enum>
       </property>

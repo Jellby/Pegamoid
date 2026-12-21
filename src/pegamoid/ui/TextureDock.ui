@@ -62,6 +62,9 @@
            <property name="toolTip">
             <string>Amount of &quot;ambient&quot; illumination, independent of lighting</string>
            </property>
+           <property name="whatsThis">
+            <string>This gives the amount of the surface color that will show up regardless of its orientation with respect to the light sources.</string>
+           </property>
           </widget>
          </item>
          <item row="1" column="0">
@@ -107,6 +110,9 @@
            <property name="toolTip">
             <string>Amount of &quot;diffuse&quot; illumination, basic light and shadows</string>
            </property>
+           <property name="whatsThis">
+            <string>This gives the amount of surface color due to diffuse light reflection, it is brighter where the surface faces the light sources.</string>
+           </property>
           </widget>
          </item>
          <item row="2" column="0">
@@ -150,7 +156,10 @@
             </size>
            </property>
            <property name="toolTip">
-            <string>Size of the highlights: the higher, the smaller</string>
+            <string>Size of the colored areas: the higher, the smaller</string>
+           </property>
+           <property name="whatsThis">
+            <string>This controls the size of the diffuse color areas: the higher the power the smaller and brighter the areas.</string>
            </property>
           </widget>
          </item>
@@ -197,6 +206,9 @@
            <property name="toolTip">
             <string>Amount of &quot;specular&quot; illumination, which gives the highlights</string>
            </property>
+           <property name="whatsThis">
+            <string>This gives the amount of specular color that shows in the highlights.</string>
+           </property>
           </widget>
          </item>
          <item row="4" column="0">
@@ -241,6 +253,9 @@
            </property>
            <property name="toolTip">
             <string>Size of the highlights: the higher, the smaller</string>
+           </property>
+           <property name="whatsThis">
+            <string>This controls the size of the highlights, the higher the power the smaller and brighter the highlights.</string>
            </property>
           </widget>
          </item>
@@ -287,6 +302,9 @@
            <property name="toolTip">
             <string>Amount of transparency for the &quot;ambient&quot; and &quot;diffuse&quot; components</string>
            </property>
+           <property name="whatsThis">
+            <string>This controls the transparency of the surface, unlike the main &quot;opacity&quot; slider, it does not affect the highlights.</string>
+           </property>
           </widget>
          </item>
          <item row="6" column="0">
@@ -332,6 +350,9 @@
            <property name="toolTip">
             <string>Amount of Fresnel (angle-dependent) transparency</string>
            </property>
+           <property name="whatsThis">
+            <string>This controls the angle-dependent transparency, positive values make the &quot;edges&quot; more opaque, negative values make the &quot;center&quot; more opaque.</string>
+           </property>
           </widget>
          </item>
          <item row="7" column="0">
@@ -350,7 +371,7 @@
             <string>Model interpolation between 0 (Pegamoid) and 1 (IboView)</string>
            </property>
            <property name="whatsThis">
-            <string>This controls the type of texturing model between, 0 is the standar Pegamoid model, 1 simulates IboView's behvior.</string>
+            <string>This controls the type of texturing model between 0 and 1: 0 is the standard Pegamoid model, 1 simulates IboView's behavior.</string>
            </property>
            <property name="maximum">
             <number>100</number>
@@ -376,6 +397,9 @@
            </property>
            <property name="toolTip">
             <string>Model interpolation between 0 (Pegamoid) and 1 (IboView)</string>
+           </property>
+           <property name="whatsThis">
+            <string>This controls the type of texturing model between 0 and 1: 0 is the standard Pegamoid model, 1 simulates IboView's behavior.</string>
            </property>
           </widget>
          </item>
@@ -527,7 +551,7 @@
          <string>Choose interpolation method for the surface normals</string>
         </property>
         <property name="whatsThis">
-         <string>Selects between different types on interpolation for the surface normal: flat (no interpolation), smooth (interpolated normals).</string>
+         <string>Selects between different types of interpolation for the surface normal: flat (no interpolation), smooth (interpolated normals).</string>
         </property>
         <item>
          <property name="text">

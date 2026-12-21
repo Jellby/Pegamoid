@@ -10,7 +10,7 @@ import os.path
 import sys
 from pegamoid.importqt import (
   Qt, QEvent, QTimer, QKeySequence, QColor, QPalette,
-  QApplication, QWidget, QFrame, QHBoxLayout, QLineEdit, QToolButton, QMenu, QDialog,
+  QApplication, QWidget, QFrame, QHBoxLayout, QLineEdit, QToolButton, QMenu, QDialog, QDialogButtonBox,
   QStyle, QToolTip, QColorDialog, uic, QVTKRenderWindowInteractor, exec_qt,
 )
 from pegamoid.vtk_tools import vtk, check_vtk_opengl, format_opengl_error
@@ -25,6 +25,35 @@ def group_widgets(*args, **kwargs):
   group = QFrame()
   group.setLayout(layout)
   return group
+
+
+def set_tab_order(widgets):
+  """Chain QWidget.setTabOrder across widgets in visual order.
+
+  Keeps LineEditWithButton's inline button right after its edit box and
+  expands QDialogButtonBox into its child buttons in layout order.
+  """
+  chain = []
+  for w in widgets:
+    if (w is None):
+      continue
+    if isinstance(w, QDialogButtonBox):
+      chain.append(w)
+      lay = w.layout()
+      if (lay is not None):
+        for i in range(lay.count()):
+          btn = lay.itemAt(i).widget()
+          if (btn is not None):
+            chain.append(btn)
+      else:
+        chain.extend(w.buttons())
+    else:
+      chain.append(w)
+      if isinstance(w, LineEditWithButton):
+        chain.append(w.button)
+  for a, b in zip(chain, chain[1:]):
+    if (a.window() is b.window()):
+      QWidget.setTabOrder(a, b)
 
 
 class SimpleVTK(QVTKRenderWindowInteractor):
@@ -44,6 +73,7 @@ class SimpleVTK(QVTKRenderWindowInteractor):
           pass
       kwargs['rw'] = _OffscreenRW()
     super().__init__(*args, **kwargs)
+    self.setFocusPolicy(Qt.ClickFocus)
     if self._offscreen_noop:
       self.Initialize = lambda: None
     elif (not custom_rw):
@@ -116,7 +146,7 @@ class LineEditWithButton(QLineEdit):
     super().__init__(*args, **kwargs)
     self.button = QToolButton(self)
     self.button.setCursor(Qt.ArrowCursor)
-    self.button.setStyleSheet('QToolButton {border: none; padding: 0;}')
+    self.button.setStyleSheet('QToolButton {border: none; padding: 0;} QToolButton:focus {border: 1px dotted palette(text);}')
     self.button.hide()
     frameWidth = self.style().pixelMetric(QStyle.PM_DefaultFrameWidth)
     self.setStyleSheet('QLineEdit {{padding-right: {0}px;}}'.format(self.button.sizeHint().width() + frameWidth + 1))
@@ -186,7 +216,9 @@ class ScrollMessageBox(QDialog):
     super().__init__(*args, **kwargs)
     uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'ScrollMessageBox.ui'), self)
     self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+    self.scroll.setTabChangesFocus(True)
     self.scroll.viewport().setAutoFillBackground(False)
+    set_tab_order([self.scroll, self.bbox])
     if title is not None:
       self.setWindowTitle(title)
     if min_size is not None:
@@ -220,6 +252,8 @@ class ScrollMessageBox(QDialog):
              <p><b>{1}</b>: Clear orbitals</p>
              <p><b>{2}</b>: Quit</p>
              <p><b>{3}</b>: Show this window</p>
+             <p><b>Ctrl+Shift+W</b> / <b>Shift+F1</b>: Widget help (&ldquo;What&rsquo;s This?&rdquo;)</p>
+             <p><b>Esc</b>: Interrupt current calculation</p>
              <p><b>Ctrl+_</b>: Collapse/expand options panel</p>
              <p><b>PgUp</b>/<b>PgDown</b>: Switch to previous/next orbital</p>
              <p><b>Alt+PgUp</b>/<b>Alt+PgDown</b>: Switch to previous/next orbital set</p>
@@ -252,8 +286,9 @@ class ScrollMessageBox(QDialog):
              <p><b>Ctrl+B</b>: Toggle grid box display</p>
              <p><b>Alt+B</b>: Set focus to box size</p>
              <p><b>Ctrl+T</b>: Show/hide grid box transform editor</p>
-             <p><b>Ctrl+F</b>: Fit the box to the molecule (aling and resize)</p>
+             <p><b>Ctrl+F</b>: Fit the box to the molecule (align and resize)</p>
              <p><b>Alt+G</b>: Set focus to grid points</p>
+             <p><b>Alt+C</b>: Set focus to periodic cells (when viewing a periodic grid)</p>
              <p><b>X</b>: Show/hide texture and color settings</p>
              '''.format(
                  QKeySequence(QKeySequence.Open).toString(),

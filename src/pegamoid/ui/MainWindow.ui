@@ -226,7 +226,7 @@
                <property name="sizePolicy"><sizepolicy hsizetype="Preferred" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property>
                <property name="minimumSize"><size><width>120</width><height>0</height></size></property>
                <property name="toolTip"><string>Select orbital or density set</string></property>
-               <property name="whatsThis"><string>Select the set of orbitals to display (state, spin, difference, transition, WFA, atomic orbitals, or Löwdin-orthonormalized atomic orbitals).&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string></property>
+               <property name="whatsThis"><string>Select the set of orbitals to display (state, spin, unpaired, difference, transition, WFA, atomic orbitals, or Löwdin-orthonormalized atomic orbitals).&lt;br&gt;Keys: &lt;b&gt;Alt+PgUp&lt;/b&gt;, &lt;b&gt;Alt+PgDown&lt;/b&gt;</string></property>
                <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
               </widget>
              </item>
@@ -246,8 +246,8 @@
               <widget class="QComboBox" name="rootButton">
                <property name="sizePolicy"><sizepolicy hsizetype="Preferred" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property>
                <property name="minimumSize"><size><width>130</width><height>0</height></size></property>
-               <property name="toolTip"><string>Select root for natural active orbitals</string></property>
-               <property name="whatsThis"><string>Select a root to compute the natural active orbitals for, if the file contains root-specific density matrices.&lt;br&gt;Keys: &lt;b&gt;Shift+PgUp&lt;/b&gt;, &lt;b&gt;Shift+PgDown&lt;/b&gt;</string></property>
+               <property name="toolTip"><string>Select state/root for natural orbitals</string></property>
+               <property name="whatsThis"><string>Select a root or spin-orbit state to compute the natural orbitals for, if the file contains state-specific density matrices.&lt;br&gt;Keys: &lt;b&gt;Shift+PgUp&lt;/b&gt;, &lt;b&gt;Shift+PgDown&lt;/b&gt;</string></property>
                <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
               </widget>
              </item>
@@ -271,7 +271,7 @@
            <widget class="QPushButton" name="qtaimButton">
             <property name="enabled"><bool>false</bool></property>
             <property name="toolTip"><string>Show/hide electron density analysis window</string></property>
-            <property name="whatsThis"><string>Open or close a window for real-space electron density analysis (QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, LOL, and gradient stream lines).&lt;br&gt;Key: &lt;b&gt;Shift+D&lt;/b&gt;</string></property>
+            <property name="whatsThis"><string>Open or close a window for real-space electron density analysis (QTAIM critical points, paths, and zero-flux basin boundaries, Laplacian, 1-RDM ELF, LOL, NCI/RDG, IRI, and gradient stream lines).&lt;br&gt;Key: &lt;b&gt;Shift+D&lt;/b&gt;</string></property>
             <property name="text"><string>Analysis</string></property>
             <property name="shortcut"><string>Shift+D</string></property>
             <property name="checkable"><bool>true</bool></property>
@@ -335,15 +335,15 @@
                <property name="sizePolicy"><sizepolicy hsizetype="Preferred" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property>
                <property name="minimumSize"><size><width>200</width><height>0</height></size></property>
                <property name="toolTip"><string>Select orbital to display</string></property>
-               <property name="whatsThis"><string>This shows all the orbitals available in the file, belonging to the selected irrep and spin if applicable. If no irrep is selected (&quot;All&quot;) and if the file is not a precomputed grid, the electron density, the spin density and the Laplacian of the electron density may also be available. Selecting an orbital displays it in the 3D view above.&lt;br&gt;Keys: &lt;b&gt;PgUp&lt;/b&gt;, &lt;b&gt;PgDown&lt;/b&gt;</string></property>
+               <property name="whatsThis"><string>This shows all the orbitals available in the file, belonging to the selected irrep and spin if applicable. If no irrep is selected (&quot;All&quot;) and if the file is not a precomputed grid, total, spin, unpaired, difference, transition, or conditional densities and the Laplacian of the electron density may also be available. Selecting an orbital displays it in the 3D view above.&lt;br&gt;Keys: &lt;b&gt;PgUp&lt;/b&gt;, &lt;b&gt;PgDown&lt;/b&gt;</string></property>
                <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
               </widget>
              </item>
              <item>
               <widget class="QComboBox" name="spinButton">
                <property name="minimumSize"><size><width>80</width><height>0</height></size></property>
-               <property name="toolTip"><string>Select spin for the orbital list</string></property>
-               <property name="whatsThis"><string>Select alpha or beta orbitals. This list is only visible if the file contains spin-orbitals.&lt;br&gt;Keys: &lt;b&gt;A&lt;/b&gt;, &lt;b&gt;B&lt;/b&gt;</string></property>
+               <property name="toolTip"><string>Select orbital spin/component (alpha, beta, natural, hole, or particle)</string></property>
+               <property name="whatsThis"><string>Select alpha/hole, beta/particle, or natural orbitals when available in the current orbital set.&lt;br&gt;Keys: &lt;b&gt;A&lt;/b&gt;, &lt;b&gt;B&lt;/b&gt;, &lt;b&gt;E&lt;/b&gt;</string></property>
                <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToContents</enum></property>
               </widget>
              </item>
@@ -518,7 +518,7 @@
                 <string>Set molecule representation</string>
                </property>
                <property name="whatsThis">
-                <string>Select the type of representation used for the molecule: balls and sticks, sticks only, QTAIM critical points and paths (never saved as default), smaller nuclei, or none.&lt;br&gt;Key: &lt;b&gt;Ctrl+A&lt;/b&gt;</string>
+                <string>Select the type of representation used for the molecule: balls and sticks, sticks only, QTAIM critical points and paths (never saved as default, skipped by Ctrl+A and mouse wheel until a QTAIM graph has been computed or exported), smaller nuclei, or none.&lt;br&gt;Key: &lt;b&gt;Ctrl+A&lt;/b&gt;</string>
                </property>
                <item>
                 <property name="text">
@@ -961,7 +961,7 @@
                 <string>Color the density isosurface by electrostatic potential or an external grid file</string>
                </property>
                <property name="whatsThis">
-                <string>Select whether to color the electron density isosurface uniformly (None), by its electrostatic potential (ESP), or by volumetric values interpolated from an external cube, grid, or luscus file.</string>
+                <string>Select whether to color the electron density isosurface uniformly (None), by its electrostatic potential (ESP), or by volumetric values interpolated from an external volumetric grid file (e.g. cube, grid, luscus, xsf, CHGCAR).</string>
                </property>
               </widget>
              </item>
@@ -1423,7 +1423,7 @@
              <string>Set which parts of the isosurfaces are displayed</string>
             </property>
             <property name="whatsThis">
-             <string>Controls whether the positive, negative or both parts of the isosurface are displayed.&lt;br&gt;Key: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
+             <string>Controls whether the positive, negative, or both parts of the isosurface are displayed (or for complex orbitals, |φ| colored by phase, real part, imaginary part, or rotated phase).&lt;br&gt;Keys: &lt;b&gt;Ctrl+Shift+PgUp&lt;/b&gt;, &lt;b&gt;Ctrl+Shift+PgDown&lt;/b&gt;</string>
             </property>
            </widget></item>
           <item><widget class="QCheckBox" name="nodesBox">
@@ -2104,7 +2104,7 @@
     <bool>true</bool>
    </property>
    <property name="text">
-    <string>&amp;Antialiasing</string>
+    <string>A&amp;ntialiasing</string>
    </property>
    <property name="toolTip">
     <string>Toggle antialiasing (reduce pixelation)</string>
@@ -2157,6 +2157,9 @@
   <action name="fitBoxAction">
    <property name="text">
     <string>Fit box</string>
+   </property>
+   <property name="toolTip">
+    <string>Fit the grid box to the molecule (align and resize)</string>
    </property>
    <property name="shortcut">
     <string>Ctrl+F</string>

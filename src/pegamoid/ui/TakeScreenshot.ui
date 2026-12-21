@@ -89,7 +89,7 @@
         <string>Width (in pixels) of the saved image</string>
        </property>
        <property name="whatsThis">
-        <string>Specify the width in pixels of the exported PNG image. This affects only the saved image, not the main window.</string>
+        <string>Specify the width in pixels of the exported PNG image. This affects only the saved image, not the display window.</string>
        </property>
       </widget>
      </item>
@@ -137,7 +137,7 @@
         <string>Height (in pixels) of the saved image</string>
        </property>
        <property name="whatsThis">
-        <string>Specify the height in pixels of the exported PNG image. This affects only the saved image, not the main window.</string>
+        <string>Specify the height in pixels of the exported PNG image. This affects only the saved image, not the display window.</string>
        </property>
       </widget>
      </item>
@@ -164,7 +164,7 @@
         <string>Make the background transparent, or show its current color</string>
        </property>
        <property name="whatsThis">
-        <string>If checked, the saved image will have transparent background.</string>
+        <string>If checked, the saved image will have a transparent background.</string>
        </property>
        <property name="layoutDirection">
         <enum>Qt::RightToLeft</enum>
@@ -200,7 +200,7 @@
         <string>Show or hide the text panel</string>
        </property>
        <property name="whatsThis">
-        <string>If checked, the text panel with orbital information will be included in the saved image.</string>
+        <string>If checked, the text panel with orbital or analysis information will be included in the saved image.</string>
        </property>
        <property name="layoutDirection">
         <enum>Qt::RightToLeft</enum>

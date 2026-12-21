@@ -21,7 +21,7 @@ from pegamoid.orbitals import (
   OMEGA_PALETTES, omega_palette_rgb, write_omega_csv, format_ct_summary,
   list_transition_choices, format_atom_selection,
 )
-from pegamoid.widgets import LineEditWithButton, MenuTT, ScrollMessageBox
+from pegamoid.widgets import LineEditWithButton, MenuTT, ScrollMessageBox, set_tab_order
 
 
 def _fmt_minus(txt):
@@ -102,7 +102,10 @@ or element symbols (e.g. <code>Ring = 1-6; Carbonyl = O7, O8</code>). Any unassi
 &nbsp;&nbsp;<b>Click Particle column B</b> (or <b>q<sub>p</sub></b> bar): Preview <b>Hole density</b> in 3D with particle restricted to B<br>
 &nbsp;&nbsp;<b>Ctrl+Click</b> / <b>Shift+Click</b>: Toggle or range-select multiple rows or columns (synchronized with atom selection in the 3D window); click empty space or clear all to return to unconditional density<br>
 &nbsp;&nbsp;<b>Shift+PgUp</b> / <b>Shift+PgDown</b>: Switch to previous / next transition (<b>Root</b>)<br>
-&nbsp;&nbsp;<b>Alt+PgUp</b> / <b>Alt+PgDown</b>: Switch to previous / next transition <b>Set</b> (when multiple sets are available)</p>
+&nbsp;&nbsp;<b>Alt+PgUp</b> / <b>Alt+PgDown</b>: Switch to previous / next transition <b>Set</b> (when multiple sets are available)<br>
+&nbsp;&nbsp;<b>Ctrl+P</b>: Save &Omega;<sub>AB</sub> plot as PNG image<br>
+&nbsp;&nbsp;<b>Shift+C</b> / <b>Ctrl+W</b>: Close this window<br>
+&nbsp;&nbsp;<b>F1</b> / <b>Shift+F1</b>: Show this help window / &ldquo;What&rsquo;s This?&rdquo; widget help</p>
 '''
 
 
@@ -693,10 +696,11 @@ class OmegaWindow(QMainWindow):
     self.exportCsvAction = QAction('Export &CSV...', self)
     self.exportCsvAction.setToolTip(u'Export Ω_AB matrix to CSV')
     self.screenshotAction = QAction('&Save PNG image...', self)
-    self.screenshotAction.setShortcut(QKeySequence('Ctrl+S'))
+    self.screenshotAction.setShortcut(QKeySequence('Ctrl+P'))
     self.screenshotAction.setToolTip(u'Save Ω_AB plot as PNG')
     self.closeAction = QAction('&Close', self)
-    self.closeAction.setShortcut(QKeySequence('Shift+C'))
+    self.closeAction.setShortcuts([QKeySequence('Shift+C'), QKeySequence(QKeySequence.Close)])
+    self.closeAction.setToolTip(u'Close the Ω_AB charge-transfer matrix window')
     self.fileMenu.addAction(self.exportCsvAction)
     self.fileMenu.addAction(self.screenshotAction)
     self.fileMenu.addSeparator()
@@ -706,8 +710,10 @@ class OmegaWindow(QMainWindow):
     self.helpMenu = MenuTT('&Help', main_menu)
     self.helpAction = QAction(u'Ω_AB &Help', self)
     self.helpAction.setShortcut(QKeySequence(QKeySequence.HelpContents))
+    self.helpAction.setToolTip(u'Show help and descriptor definitions for the Ω_AB matrix')
     self.widgetHelpAction = QAction("&What's This?", self)
-    self.widgetHelpAction.setShortcut(QKeySequence('Shift+F1'))
+    self.widgetHelpAction.setShortcuts([QKeySequence('Shift+F1'), QKeySequence('Ctrl+Shift+W')])
+    self.widgetHelpAction.setToolTip('Show more help about a particular interface item')
     self.helpMenu.addAction(self.helpAction)
     self.helpMenu.addAction(self.widgetHelpAction)
     main_menu.addMenu(self.helpMenu)
@@ -725,6 +731,7 @@ class OmegaWindow(QMainWindow):
     self.setLabel = QLabel('Set:', self)
     self.setCombo = QComboBox(self)
     self.setCombo.setToolTip('Select transition set (Alt+PgUp / Alt+PgDown)')
+    self.setCombo.setWhatsThis('Select which transition density set is analyzed when multiple transition sets are available.<br>Keys: <b>Alt+PgUp</b>, <b>Alt+PgDown</b>')
     self.setCombo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     self.setLabel.hide()
     self.setCombo.hide()
@@ -734,6 +741,7 @@ class OmegaWindow(QMainWindow):
     self.rootLabel = QLabel('Root:', self)
     self.rootCombo = QComboBox(self)
     self.rootCombo.setToolTip('Select transition (Shift+PgUp / Shift+PgDown)')
+    self.rootCombo.setWhatsThis('Select which electronic transition (root pair or excited state) to display in the Ω_AB charge-transfer matrix.<br>Keys: <b>Shift+PgUp</b>, <b>Shift+PgDown</b>')
     self.rootCombo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
     top_row.addWidget(self.rootLabel)
     top_row.addWidget(self.rootCombo)
@@ -744,12 +752,14 @@ class OmegaWindow(QMainWindow):
     self.scaleCombo.addItem(u'% of Ω', True)
     self.scaleCombo.addItem(u'Ω_AB', False)
     self.scaleCombo.setToolTip(u'Show % of Ω or raw Ω_AB weights')
+    self.scaleCombo.setWhatsThis('Toggle whether matrix cells and marginal bars show normalized percentages (% of Ω) or raw Löwdin Ω_AB weights.')
     top_row.addWidget(self.scaleCombo)
 
     self.paletteCombo = QComboBox(self)
     for p_name in OMEGA_PALETTES:
       self.paletteCombo.addItem(p_name, p_name)
     self.paletteCombo.setToolTip('Color palette')
+    self.paletteCombo.setWhatsThis('Select the color palette used to shade the Ω_AB heatmap cells and marginal population bars.')
     top_row.addWidget(self.paletteCombo)
 
     main_layout.addLayout(top_row)
@@ -764,6 +774,7 @@ class OmegaWindow(QMainWindow):
     self.groupingCombo.addItem('Elements', 'elements')
     self.groupingCombo.addItem('Custom', 'custom')
     self.groupingCombo.setToolTip('Atom or fragment grouping')
+    self.groupingCombo.setWhatsThis('Choose how basis-bearing atoms are grouped into rows (hole A) and columns (particle B): individual atoms, heavy atoms with bonded hydrogens, chemical elements, or custom user-defined fragments.')
     grp_row.addWidget(self.groupingCombo)
 
     self.customRowWidget = QWidget(self)
@@ -774,9 +785,11 @@ class OmegaWindow(QMainWindow):
     self.customBox = LineEditWithButton(self.customRowWidget)
     self.customBox.setButton(u'×')
     self.customBox.button.setToolTip('Clear custom fragments')
+    self.customBox.button.setWhatsThis('Clear the custom fragment specification.')
     self.customBox.setMinimumWidth(70)
     self.customBox.setPlaceholderText('e.g. CO = C1, O2; H2 = H3, H4')
     self.customBox.setToolTip('Custom fragments (e.g. CO = C1, O2; H2 = H3, H4)')
+    self.customBox.setWhatsThis('Semicolon-separated custom fragment definitions using 1-based indices, ranges, atom labels, or element symbols (e.g. <code>CO = C1, O2; H2 = H3, H4</code>). Any unassigned basis-bearing atoms are collected into <b>Rest</b>.')
     cust_row.addWidget(self.customBox, 1)
     self.customRowWidget.hide()
     grp_row.addWidget(self.customRowWidget, 1)
@@ -789,6 +802,7 @@ class OmegaWindow(QMainWindow):
     self.valuesBox.setLayoutDirection(Qt.RightToLeft)
     self.valuesBox.setChecked(True)
     self.valuesBox.setToolTip('Show values inside cells')
+    self.valuesBox.setWhatsThis('If checked, numeric Ω_AB weights (or % of Ω) are drawn inside the heatmap cells.')
     grp_row.addWidget(self.valuesBox)
 
     main_layout.addLayout(grp_row)
@@ -802,11 +816,13 @@ class OmegaWindow(QMainWindow):
     self.summaryLabel.setWordWrap(True)
     self.summaryLabel.setMinimumWidth(80)
     self.summaryLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    self.summaryLabel.setWhatsThis('Summary charge-transfer and exciton descriptors for the selected transition (Ω, CT, net CT, PR_NTO, PR, COH, d(h→e), and d_exc). Press <b>F1</b> for definitions.')
     desc_layout.addWidget(self.summaryLabel)
     main_layout.addWidget(desc_frame)
 
     # Central interactive heatmap canvas
     self.canvas = OmegaCanvas(self, self)
+    self.canvas.setWhatsThis('Interactive Ω_AB correlation matrix. Click a Hole row (or q_h bar) to preview the conditional particle density in 3D, or a Particle column (or q_p bar) to preview the conditional hole density. Use Ctrl+Click or Shift+Click to select multiple rows or columns; click empty space to return to unconditional density.')
     main_layout.addWidget(self.canvas, 1)
 
     # Dedicated eliding status line in the status bar so long messages never force window width
@@ -823,6 +839,11 @@ class OmegaWindow(QMainWindow):
     self.prevSetShortcut.activated.connect(lambda: self._step_combo(self.setCombo, -1))
     self.nextSetShortcut = QShortcut(QKeySequence('Alt+PgDown'), self)
     self.nextSetShortcut.activated.connect(lambda: self._step_combo(self.setCombo, +1))
+
+    set_tab_order([
+      self.setCombo, self.rootCombo, self.scaleCombo, self.paletteCombo,
+      self.groupingCombo, self.customBox, self.valuesBox,
+    ])
 
     # Restore saved preferences
     p = self.parent()

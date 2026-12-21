@@ -50,7 +50,7 @@
         <string>Default background color</string>
        </property>
        <property name="whatsThis">
-        <string>Choose background color for densities, orbitals of uknown/mixed type, or if color by type is disabled</string>
+        <string>Choose background color for densities, orbitals of unknown/mixed type, or if color by type is disabled.</string>
        </property>
       </widget>
      </item>

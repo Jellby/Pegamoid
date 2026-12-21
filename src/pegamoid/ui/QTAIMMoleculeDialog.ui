@@ -76,6 +76,9 @@
         <property name="toolTip">
          <string>Select the state-specific electron density to use for the QTAIM molecular graph</string>
         </property>
+        <property name="whatsThis">
+         <string>Select which state-specific electron density is used to locate attractors, bond critical points, and bond paths for the QTAIM molecule representation.</string>
+        </property>
         <property name="sizeAdjustPolicy">
          <enum>QComboBox::AdjustToContents</enum>
         </property>

@@ -46,7 +46,7 @@ from pegamoid.render import (
   format_camera, apply_camera_to_vtk, esp_palette_stops, fill_continuous_lut,
   update_scalar_bar_labels, make_scalar_bar_actor, sync_scalar_bar_position, resolve_fonts,
 )
-from pegamoid.widgets import SimpleVTK, ScrollMessageBox
+from pegamoid.widgets import SimpleVTK, ScrollMessageBox, set_tab_order
 from pegamoid.dialogs import TakeScreenshot
 
 _Signal = getattr(QtCore, 'Signal', None) or getattr(QtCore, 'pyqtSignal')
@@ -672,6 +672,7 @@ class QTAIMMoleculeDialog(QDialog):
       self.densityWidget.hide()
     self.bbox.accepted.connect(self.accept)
     self.bbox.rejected.connect(self.reject)
+    set_tab_order([self.densityCombo, self.bbox])
     self.adjustSize()
 
   def selected_choice(self):
@@ -878,6 +879,7 @@ class QTAIMWindow(QMainWindow):
     self.tableDock.hide()
 
     self.cpTable.verticalHeader().setVisible(False)
+    self.cpTable.setTabKeyNavigation(False)
     hdr = self.cpTable.horizontalHeader()
     hdr.setStretchLastSection(False)
     try:
@@ -901,6 +903,7 @@ class QTAIMWindow(QMainWindow):
     self.cancelButton.hide()
     self.cancelButton.setShortcut('Esc')
     self.cancelButton.setToolTip('Interrupt current calculation (Esc)')
+    self.cancelButton.setWhatsThis('Interrupt the current analysis calculation as soon as possible.<br>Key: <b>Esc</b>')
     self.statusBar().addWidget(self.statusLabel)
     self.statusBar().addPermanentWidget(self.cancelButton)
     self.statusBar().setStyleSheet('QStatusBar::item{border:0};')
@@ -922,6 +925,7 @@ class QTAIMWindow(QMainWindow):
     self.gradDirectionGroup.setId(self.gradUpButton, vtk.vtkStreamTracer.FORWARD)
 
     self._init_vtk(initialize_gl=False)
+    self._setup_tab_order()
     self._connect_signals()
     self._sync_isovalue_widgets()
     self._sync_opacity_widgets()
@@ -934,6 +938,34 @@ class QTAIMWindow(QMainWindow):
       if (raw_col is None):
         raw_col = parent.settings.value('QTAIM/collapsed_options', 'false')
       self.collapseButton.setChecked(qt_to_bool(raw_col))
+
+  def _setup_tab_order(self):
+    order = [
+      self.vtkWidget,
+      self.densityCombo, self.accuracyCombo, self.useInMainButton, self.collapseButton,
+      self.recomputeButton, self.tableButton,
+      self.filterEcpBox,
+      self.surfaceBox, self.isovalueSlider, self.isovalueBox,
+      self.opacitySlider, self.opacityBox,
+      self.secondaryFieldCombo, self.laplacianBox, self.laplacianSignCombo,
+      self.laplacianValueSlider, self.laplacianValueBox,
+      self.laplacianOpacitySlider, self.laplacianOpacityBox,
+      self.nciColorBox, self.nciMinBox, self.nciMaxBox, self.nciLegendBox,
+      self.nciCutoffBox, self.nciCutoffEdit,
+      self.ncpBox, self.bcpBox, self.rcpBox, self.ccpBox,
+      self.glyphScaleSlider, self.cpLabelsBox,
+      self.bondPathsBox, self.ringPathsBox, self.cagePathsBox,
+      self.basinsBox, self.mergeBasinsBox, self.boundModeCombo,
+      self.basinOpacitySlider, self.basinOpacityBox,
+      self.gradientBox, self.gradDownButton, self.gradBothButton, self.gradUpButton,
+    ]
+    table_order = [self.filterCombo, self.clearSelButton, self.exportCsvButton, self.cpTable]
+    if (self.tableDock.window() is self):
+      order.extend(table_order)
+    else:
+      set_tab_order(table_order)
+    order.append(self.cancelButton)
+    set_tab_order(order)
 
   @property
   def panel(self):
@@ -1253,8 +1285,13 @@ class QTAIMWindow(QMainWindow):
   def _connect_signals(self):
     # Menu & window actions
     self.helpAction.setShortcut(QKeySequence(QKeySequence.HelpContents))
+    self.widgetHelpAction.setShortcuts([QKeySequence('Shift+F1'), QKeySequence('Ctrl+Shift+W')])
     self.closeWShortcut = QShortcut(QKeySequence(QKeySequence.Close), self)
     self.closeWShortcut.activated.connect(self.close)
+    self.prevDensityShortcut = QShortcut(QKeySequence('Shift+PgUp'), self)
+    self.prevDensityShortcut.activated.connect(partial(self._cycle_density, -1))
+    self.nextDensityShortcut = QShortcut(QKeySequence('Shift+PgDown'), self)
+    self.nextDensityShortcut.activated.connect(partial(self._cycle_density, +1))
 
     self.useInMainAction.triggered.connect(self.apply_to_main_window)
     self.exportCsvAction.triggered.connect(self.export_csv)
@@ -2229,6 +2266,15 @@ class QTAIMWindow(QMainWindow):
     except Exception:
       pass
     fix_box(self.nciCutoffEdit, '{0:.4g}'.format(self._nci_rho_cutoff))
+
+  def _cycle_density(self, step):
+    cnt = self.densityCombo.count()
+    if (cnt <= 1) or (not self.densityCombo.isEnabled()):
+      return
+    cur = self.densityCombo.currentIndex()
+    nxt = (cur + step) % cnt
+    if (nxt != cur):
+      self.densityCombo.setCurrentIndex(nxt)
 
   def _cycle_secondary_field(self, step):
     cnt = self.secondaryFieldCombo.count()
@@ -5460,8 +5506,14 @@ class QTAIMWindow(QMainWindow):
       &nbsp;&nbsp;• <b>Set in main view</b> (or <b>File → Set as main molecule</b>): Uses the currently displayed QTAIM critical points, paths, and basin boundaries as the <i>QTAIM</i> molecule representation in the main window.</p>
       <p><b>Gradient Lines</b>:<br>
       &nbsp;&nbsp;• <b>Gradient</b> (<b>Ctrl+G</b>): Displays ∇ρ stream lines (<i>Down</i> <b>Ctrl+Shift+D</b>, <i>Both</i> <b>Ctrl+Shift+B</b>, <i>Up</i> <b>Ctrl+Shift+U</b>), with seed density and RK45 integration parameters controlled by <b>Accuracy</b>.</p>
-      <p><b>Camera View</b>:<br>
-      &nbsp;&nbsp;• <b>Copy / Paste camera</b> (<b>Ctrl+Shift+C</b> / <b>Ctrl+Shift+V</b>): Copies or applies the exact camera view via the clipboard (interchangeable with the main window and the <code>--camera</code> CLI option).</p>
+      <p><b>Camera View &amp; Shortcuts</b>:<br>
+      &nbsp;&nbsp;• <b>P</b>: Toggle orthographic projection &nbsp;|&nbsp; <b>R</b>: Fit view &nbsp;|&nbsp; <b>Shift+R</b>: Reset camera &nbsp;|&nbsp; <b>Ctrl+I</b>: Auto-align<br>
+      &nbsp;&nbsp;• <b>Ctrl+Shift+C</b> / <b>Ctrl+Shift+V</b>: Copy / paste camera view (interchangeable with the main window and <code>--camera</code>)<br>
+      &nbsp;&nbsp;• <b>Shift+A</b>: Antialiasing &nbsp;|&nbsp; <b>Shift+X</b>: Axis widget &nbsp;|&nbsp; <b>Ctrl+P</b>: Save PNG image<br>
+      &nbsp;&nbsp;• <b>Ctrl+S</b>: Toggle density surface &nbsp;|&nbsp; <b>+</b>/<b>-</b> (<b>Shift+</b>): Density value &nbsp;|&nbsp; <b>O</b>/<b>T</b> (<b>Shift+</b>): Density opacity &nbsp;|&nbsp; <b>Alt+V</b> / <b>Alt+O</b>: Focus Value / Opacity<br>
+      &nbsp;&nbsp;• <b>Shift+PgUp</b> / <b>Shift+PgDown</b>: Previous / next state density &nbsp;|&nbsp; <b>Ctrl+L</b>: CP table &nbsp;|&nbsp; <b>Ctrl+_</b>: Collapse options<br>
+      &nbsp;&nbsp;• <b>Filter ECP cores</b> (shown automatically when ECP/pseudopotential atoms are detected): Filters spurious inner-shell pseudodensity critical points<br>
+      &nbsp;&nbsp;• <b>Esc</b>: Cancel computation &nbsp;|&nbsp; <b>Shift+D</b> / <b>Ctrl+W</b>: Close &nbsp;|&nbsp; <b>F1</b> / <b>Shift+F1</b>: Help / &ldquo;What&rsquo;s This?&rdquo;</p>
       '''
       self.helpDialog = ScrollMessageBox(self, title='Electron Density Analysis Help', html=html, min_size=(540, 420))
     self.helpDialog.show()
