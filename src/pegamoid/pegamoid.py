@@ -5208,27 +5208,19 @@ class MainWindow(QMainWindow):
     self._qtaimMolWorker.start()
 
   def set_representation(self, rep):
-    if (rep == 2):
-      set_actor_group_visibility(self.mol, self._mol_clones, False)
-      set_actor_group_visibility(None, self._mol_interbond_actors, False)
-      set_actor_group_visibility(self.mol_nb, self._mol_nb_clones, False)
-      set_actor_group_visibility(None, self._qtaim_mol_actors, True)
-      set_actor_group_visibility(None, self._qtaim_mol_clones, True)
-      self._update_cond_highlight()
-      return
-
-    set_actor_group_visibility(None, self._qtaim_mol_actors, False)
-    set_actor_group_visibility(None, self._qtaim_mol_clones, False)
+    in_qtaim = (rep == 2)
+    set_actor_group_visibility(None, self._qtaim_mol_actors, in_qtaim)
+    set_actor_group_visibility(None, self._qtaim_mol_clones, in_qtaim)
     if (rep == 4):
       set_actor_group_visibility(self.mol, self._mol_clones, False)
       set_actor_group_visibility(None, self._mol_interbond_actors, False)
       set_actor_group_visibility(self.mol_nb, self._mol_nb_clones, False)
+      self._update_cond_highlight()
     else:
-      set_actor_group_visibility(self.mol, self._mol_clones, True)
+      set_actor_group_visibility(self.mol, self._mol_clones, not in_qtaim)
       set_actor_group_visibility(None, self._mol_interbond_actors, rep in (0, 1))
-      self.toggleMM(self.hideMMAction.isChecked())
       set_molecule_mappers(self.mol, self.mol_nb, rep)
-    self._update_cond_highlight()
+      self.toggleMM(self.hideMMAction.isChecked())
 
   def update_names(self):
     if ((self.names is None) or (self.orbitals is None)):
@@ -5447,7 +5439,9 @@ class MainWindow(QMainWindow):
       if (self._qtaim_mol_data is None):
         return
       attrs = self._qtaim_mol_data.get('attractors') or []
-      if (not attrs):
+      hide_mm = self.hideMMAction.isChecked()
+      has_nb = (not hide_mm) and (self._atom_xyz is not None) and (self._atom_has_basis is not None) and bool(np.any(~self._atom_has_basis))
+      if (not attrs) and (not has_nb):
         return
       ren.SetDisplayPoint(x, y, 0.0)
       ren.DisplayToWorld()
@@ -5472,9 +5466,16 @@ class MainWindow(QMainWindow):
         nna_show = {}
         self._qtaim_mol_data['nna_show'] = nna_show
 
+      nb_radii = None
+      if has_nb:
+        nb_radii = np.where(self._atom_has_basis, 0.0, self._atom_r_nuc)
+        if self.is_conditional_density_mode():
+          nb_radii = np.where(self._atom_has_basis, 0.0, np.maximum(self._atom_r_nuc, 0.24))
+
       best_t = np.inf
       best_cell = None
       best_attr = None
+      best_nb_idx = None
       for c_key, t_vec in zip(cells, t_vecs):
         cell_shows = self._show_names if (c_key == (0, 0, 0)) else self._cell_atom_names.get(c_key, self._show_names)
         for attr in attrs:
@@ -5507,8 +5508,39 @@ class MainWindow(QMainWindow):
               best_t = t_hit
               best_cell = c_key
               best_attr = attr
+              best_nb_idx = None
 
-      if (best_attr is not None) and (best_cell is not None):
+        if (nb_radii is not None):
+          v = (self._atom_xyz + t_vec[None, :]) - p0
+          t_proj = np.dot(v, d)
+          b2 = np.einsum('ij,ij->i', v, v) - t_proj**2
+          r2 = nb_radii**2
+          hit = (nb_radii > 0.0) & (b2 <= r2) & (t_proj >= 0.0)
+          if np.any(hit):
+            delta = np.sqrt(np.maximum(0.0, r2 - b2))
+            t_near = t_proj - delta
+            t_hit = np.where(hit, np.where(t_near >= 0.0, t_near, t_proj + delta), np.inf)
+            idx = int(np.argmin(t_hit))
+            t_val = float(t_hit[idx])
+            if (0.0 <= t_val < best_t):
+              best_t = t_val
+              best_cell = c_key
+              best_attr = None
+              best_nb_idx = idx
+
+      if (best_nb_idx is not None) and (best_cell is not None):
+        if self.is_conditional_density_mode():
+          self._toggle_cond_atom(best_nb_idx)
+          return
+        if (best_cell == (0, 0, 0)):
+          self._show_names[best_nb_idx] = not self._show_names[best_nb_idx]
+          self._cell_atom_names[(0, 0, 0)] = list(self._show_names)
+        else:
+          cur_list = list(self._cell_atom_names.get(best_cell, self._show_names))
+          cur_list[best_nb_idx] = not cur_list[best_nb_idx]
+          self._cell_atom_names[best_cell] = cur_list
+        self.update_names()
+      elif (best_attr is not None) and (best_cell is not None):
         a_idx = best_attr.get('atom_idx')
         if self.is_conditional_density_mode():
           if (best_attr['type'] == 'NCP') and (a_idx is not None) and (0 <= int(a_idx) < len(self._show_names)):
@@ -6395,7 +6427,7 @@ class MainWindow(QMainWindow):
     return True
 
   def toggleMM(self, value):
-    show_nb = not (value or (self.moleculeButton.currentIndex() in (2, 4)))
+    show_nb = not (value or (self.moleculeButton.currentIndex() == 4))
     set_actor_group_visibility(self.mol_nb, self._mol_nb_clones, show_nb)
     self._update_cond_highlight()
     self.update_names()

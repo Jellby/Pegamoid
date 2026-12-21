@@ -987,6 +987,8 @@ def set_molecule_mappers(mol_actor, mol_nb_actor, rep):
     mm.SetAtomicRadiusScaleFactor(0.075)
     mm.SetRenderBonds(True)
     mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+  elif (rep == 2):
+    mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
   elif (rep == 3):
     mm.SetAtomicRadiusTypeToCustomArrayRadius()
     mm.SetRenderBonds(False)
@@ -1560,6 +1562,12 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
       ren.AddActor(act)
       for cl in clone_translated_actors(act, t_vecs):
         ren.AddActor(cl)
+    if centers and any(not b for b in has_basis):
+      mol, mol_nb, _ = build_molecule_actors(centers, has_basis)
+      set_molecule_mappers(mol, mol_nb, 2)
+      ren.AddActor(mol_nb)
+      for cl in clone_translated_actors(mol_nb, t_vecs):
+        ren.AddActor(cl)
   elif centers and (rep != 4):
     eff_rep = 0 if (rep == 2) else rep
     mol, mol_nb, interbond = build_molecule_actors(centers, has_basis, pbc=pbc, lattice=lattice)
@@ -1575,12 +1583,21 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
     pts = []
     lbls = []
     if (rep == 2) and (qtaim_mol_data is not None) and qtaim_mol_data.get('attractors'):
+      att_atoms = {
+        int(att['atom_idx'])
+        for att in qtaim_mol_data['attractors']
+        if (att.get('atom_idx') is not None) and (0 <= int(att['atom_idx']) < len(centers))
+      }
       for v in [np.zeros(3)] + list(t_vecs):
         for att in qtaim_mol_data['attractors']:
           a_idx = att.get('atom_idx')
           nm = centers[a_idx]['name'] if ((a_idx is not None) and (0 <= a_idx < len(centers))) else att.get('label', '')
           pts.append(np.asarray(att['xyz']) + v)
           lbls.append(nm)
+        for idx_c, (c, has_b) in enumerate(zip(centers, has_basis)):
+          if (not has_b) and (idx_c not in att_atoms):
+            pts.append(np.asarray(c['xyz']) + v)
+            lbls.append(c['name'])
     elif centers:
       for v in [np.zeros(3)] + list(t_vecs):
         for c in centers:
@@ -1814,6 +1831,12 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
       ren.AddActor(act)
       for cl in clone_translated_actors(act, t_vecs):
         ren.AddActor(cl)
+    if centers and any(not b for b in has_basis):
+      mol, mol_nb, _ = build_molecule_actors(centers, has_basis)
+      set_molecule_mappers(mol, mol_nb, 2)
+      ren.AddActor(mol_nb)
+      for cl in clone_translated_actors(mol_nb, t_vecs):
+        ren.AddActor(cl)
   elif centers and (rep != 4):
     eff_rep = 0 if (rep == 2) else rep
     mol, mol_nb, interbond = build_molecule_actors(centers, has_basis, pbc=pbc, lattice=lattice)
@@ -1830,12 +1853,21 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
     pts = []
     lbls = []
     if (rep == 2) and (qtaim_mol_data is not None) and qtaim_mol_data.get('attractors'):
+      att_atoms = {
+        int(att['atom_idx'])
+        for att in qtaim_mol_data['attractors']
+        if (att.get('atom_idx') is not None) and (0 <= int(att['atom_idx']) < len(centers))
+      }
       for v in [np.zeros(3)] + list(t_vecs):
         for att in qtaim_mol_data['attractors']:
           a_idx = att.get('atom_idx')
           nm = centers[a_idx]['name'] if ((a_idx is not None) and (0 <= a_idx < len(centers))) else att.get('label', '')
           pts.append(np.asarray(att['xyz']) + v)
           lbls.append(nm)
+        for idx_c, (c, has_b) in enumerate(zip(centers, has_basis)):
+          if (not has_b) and (idx_c not in att_atoms):
+            pts.append(np.asarray(c['xyz']) + v)
+            lbls.append(c['name'])
     elif centers:
       for v in [np.zeros(3)] + list(t_vecs):
         for c in centers:

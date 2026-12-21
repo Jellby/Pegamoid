@@ -2973,7 +2973,8 @@ class MosaicWindow(QDialog):
     if (rep == 2):
       set_actor_group_visibility(data['mol'], data['mol_clones'], False)
       set_actor_group_visibility(None, data['mol_interbond_actors'], False)
-      set_actor_group_visibility(data['mol_nb'], data['mol_nb_clones'], False)
+      set_actor_group_visibility(data['mol_nb'], data['mol_nb_clones'], not hide_mm)
+      data['mol_nb'].GetMapper().SetAtomicRadiusTypeToCustomArrayRadius()
       qdata = getattr(main, '_qtaim_mol_data', None)
       qid = id(qdata) if (qdata is not None) else None
       if (qid != data.get('qtaim_data_id')):
