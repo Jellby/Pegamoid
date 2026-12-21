@@ -132,8 +132,22 @@ ensure_c_numeric_locale()
 _qt_msg_handler = None
 
 
+def _write_qt_message(text):
+  try:
+    if isinstance(text, bytes):
+      text = text.decode('utf-8', 'replace')
+    sys.stderr.write('{0}\n'.format(text))
+    sys.stderr.flush()
+  except Exception:
+    pass
+
+
 def configure_qt_diagnostics(debug=False):
-  """Hide non-error Qt messages (Debug/Info/Warning) unless ``debug`` is True."""
+  """Hide non-error Qt messages (Debug/Info/Warning) unless ``debug`` is True.
+
+  Messages are always written to stderr by our own handler: Qt's default one
+  may send them to the system log (e.g. journald) when stderr is not a console.
+  """
   global _qt_msg_handler
   msg_enum = getattr(QtCore, 'QtMsgType', QtCore)
   err_types = tuple(
@@ -143,36 +157,27 @@ def configure_qt_diagnostics(debug=False):
     )
     if (t is not None)
   )
+  fmt = getattr(QtCore, 'qFormatLogMessage', None)
   if hasattr(QtCore, 'qInstallMessageHandler'):
-    if debug:
-      QtCore.qInstallMessageHandler(None)
-      _qt_msg_handler = None
-    else:
-      def _handler(msg_type, context, message):
-        if (msg_type in err_types):
+    def _handler(msg_type, context, message):
+      if debug or (msg_type in err_types):
+        text = message
+        if (fmt is not None):
           try:
-            sys.stderr.write('{0}\n'.format(message))
-            sys.stderr.flush()
+            text = fmt(msg_type, context, message)
           except Exception:
             pass
-      _qt_msg_handler = _handler
-      QtCore.qInstallMessageHandler(_qt_msg_handler)
+        _write_qt_message(text)
+    # Install before dropping the old reference, so Qt never holds a freed callback
+    QtCore.qInstallMessageHandler(_handler)
+    _qt_msg_handler = _handler
   elif hasattr(QtCore, 'qInstallMsgHandler'):
-    if debug:
-      QtCore.qInstallMsgHandler(None)
-      _qt_msg_handler = None
-    else:
-      def _handler(msg_type, message):
-        if (msg_type in err_types):
-          try:
-            if isinstance(message, bytes):
-              message = message.decode('utf-8', 'replace')
-            sys.stderr.write('{0}\n'.format(message))
-            sys.stderr.flush()
-          except Exception:
-            pass
-      _qt_msg_handler = _handler
-      QtCore.qInstallMsgHandler(_qt_msg_handler)
+    def _handler(msg_type, message):
+      if debug or (msg_type in err_types):
+        _write_qt_message(message)
+    # Install before dropping the old reference, so Qt never holds a freed callback
+    QtCore.qInstallMsgHandler(_handler)
+    _qt_msg_handler = _handler
 
 
 configure_qt_diagnostics(debug=_pegamoid_is_debug())
