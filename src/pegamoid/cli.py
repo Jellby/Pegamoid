@@ -8,7 +8,9 @@
 import argparse
 import os
 import sys
+import warnings
 
+import pegamoid as _pegamoid
 from pegamoid import __appname__, __version__
 
 _EXPORT_OPTIONS = ('--cube', '--png', '--mosaic', '--qtaim-csv', '--omega', '--omega-csv', '--omega-png', '--list', '--info')
@@ -194,6 +196,8 @@ def build_parser():
   misc.add_argument('--threads', type=int, metavar='N', help='number of threads')
   misc.add_argument('--defaults', action='store_true', help='ignore the settings saved by the GUI')
   misc.add_argument('-q', '--quiet', action='store_true', help='do not print progress information')
+  misc.add_argument('--debug', action='store_true',
+                    help='show non-error diagnostic messages from Qt, VTK and Python (also works in GUI mode)')
   return p
 
 
@@ -485,6 +489,13 @@ def run(argv=None):
 
   use_settings = not args.defaults
   log = (lambda *a: None) if args.quiet else (lambda *a: print(*a, file=sys.stderr))
+  prev_debug = _pegamoid._DEBUG_MODE
+  eff_debug = bool(args.debug) or _pegamoid.is_debug()
+  _pegamoid.set_debug(eff_debug)
+  warn_ctx = warnings.catch_warnings()
+  warn_ctx.__enter__()
+  if (not eff_debug):
+    warnings.filterwarnings('ignore')
   try:
     cam_parsed = pg.parse_camera(args.camera) if (args.camera is not None) else None
     grid_parsed = pg.parse_grid(args.grid) if (args.grid is not None) else None
@@ -713,6 +724,9 @@ def run(argv=None):
   except (pg.PegamoidError, ValueError, FileNotFoundError, KeyError, IndexError) as e:
     print('pegamoid: error: {0}'.format(e), file=sys.stderr)
     return 1
+  finally:
+    warn_ctx.__exit__(None, None, None)
+    _pegamoid.set_debug(prev_debug)
   return 0
 
 

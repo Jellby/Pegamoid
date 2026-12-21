@@ -6251,7 +6251,7 @@ class MainWindow(QMainWindow):
     python_version = sys.version
     vtk_version = vtk.vtkVersion.GetVTKVersion()
     env = []
-    for var in ['PEGAMOID_NO_QGL', 'PEGAMOID_MAXSCRATCH', 'PEGAMOID_THREADS', 'PEGAMOID_BACKEND', 'PEGAMOID_DISABLE_OPACITY', 'PEGAMOID_NUMERICAL_LAPLACIAN']:
+    for var in ['PEGAMOID_NO_QGL', 'PEGAMOID_MAXSCRATCH', 'PEGAMOID_THREADS', 'PEGAMOID_BACKEND', 'PEGAMOID_DISABLE_OPACITY', 'PEGAMOID_NUMERICAL_LAPLACIAN', 'PEGAMOID_DEBUG']:
       val = os.environ.get(var, None)
       if val:
         env.append('{0}={1}'.format(var, val))

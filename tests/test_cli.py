@@ -554,3 +554,89 @@ def test_grid_cli(tmp_path, capsys):
   assert run(['--grid', 'origin=0,0,0:shape=10,10,10', '--cube', str(tmp_path / 'bad2.cube'),
               '--defaults', '-q', sample('O2.scf.h5')]) == 1
   assert capsys.readouterr().err.strip() != ''
+
+
+def test_debug_flag_and_diagnostic_filtering(tmp_path, capsys):
+  from pegamoid.__main__ import _parse_gui_argv
+
+  # GUI argv parsing strips --debug before -- while preserving files (and -- --debug as filename)
+  assert not is_headless(['--debug', 'a.h5'])
+  assert is_headless(['--debug', '--list', 'a.h5'])
+  assert _parse_gui_argv(['pegamoid', '--debug', 'a.h5', 'b.inporb']) == (True, ['pegamoid', 'a.h5', 'b.inporb'], ['a.h5', 'b.inporb'])
+  assert _parse_gui_argv(['pegamoid', 'a.h5', '--debug']) == (True, ['pegamoid', 'a.h5'], ['a.h5'])
+  assert _parse_gui_argv(['pegamoid', 'a.h5']) == (False, ['pegamoid', 'a.h5'], ['a.h5'])
+  assert _parse_gui_argv(['pegamoid', '--', '--debug']) == (False, ['pegamoid', '--debug'], ['--debug'])
+
+  # Headless CLI accepts --debug
+  assert run(['--debug', '--info', '--defaults', '-q', sample('O2.scf.h5')]) == 0
+  assert 'OpenMolcas HDF5' in capsys.readouterr().out
+
+  src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'src')
+  env = dict(os.environ)
+  env['PYTHONPATH'] = src_dir + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+  env['XDG_CONFIG_HOME'] = str(tmp_path)
+  env['QT_QPA_PLATFORM'] = 'offscreen'
+  env.pop('PEGAMOID_DEBUG', None)
+
+  # Subprocess check: VTK hides non-error warnings by default and shows them with debug=True, keeping errors always
+  vtk_script = (
+    'import sys, pegamoid\n'
+    'pegamoid.set_debug(sys.argv[1] == "1")\n'
+    'from pegamoid.vtk_tools import vtk\n'
+    'ren = vtk.vtkRenderer()\n'
+    'cam = ren.GetActiveCamera()\n'
+    'cam.SetPosition(0, 1, 0)\n'
+    'cam.SetFocalPoint(0, 0, 0)\n'
+    'cam.SetViewUp(0, 1, 0)\n'
+    'ren.ResetCamera(0, 1, 0, 1, 0, 1)\n'
+    'ap = vtk.vtkAppendPolyData()\n'
+    'ap.Update()\n'
+  )
+  r_quiet = subprocess.run([sys.executable, '-c', vtk_script, '0'], env=env, capture_output=True, text=True)
+  assert r_quiet.returncode == 0, r_quiet.stderr
+  assert 'Resetting view-up' not in r_quiet.stderr
+  assert 'has 0 connections' in r_quiet.stderr
+
+  r_dbg = subprocess.run([sys.executable, '-c', vtk_script, '1'], env=env, capture_output=True, text=True)
+  assert r_dbg.returncode == 0, r_dbg.stderr
+  assert 'Resetting view-up' in r_dbg.stderr
+  assert 'has 0 connections' in r_dbg.stderr
+
+  # Subprocess check: Qt hides QPainter::begin and non-error messages by default, keeps critical errors, shows all with debug=True
+  qt_script = (
+    'import sys, pegamoid\n'
+    'try:\n'
+    '  import qtpy\n'
+    'except Exception:\n'
+    '  try:\n'
+    '    import PyQt5\n'
+    '  except Exception:\n'
+    '    try:\n'
+    '      import PyQt6\n'
+    '    except Exception:\n'
+    '      sys.exit(77)\n'
+    'pegamoid.set_debug(sys.argv[1] == "1")\n'
+    'from pegamoid.importqt import QtCore, QApplication, QWidget, QPainter, Qt\n'
+    'app = QApplication([])\n'
+    'class NoEngine(QWidget):\n'
+    '  def paintEngine(self):\n'
+    '    return None\n'
+    'w = NoEngine()\n'
+    'w.setAttribute(Qt.WA_PaintOnScreen)\n'
+    'p = QPainter(w)\n'
+    'p.end()\n'
+    'QtCore.qWarning("test-qt-warning")\n'
+    'QtCore.qCritical("test-qt-critical")\n'
+  )
+  q_quiet = subprocess.run([sys.executable, '-c', qt_script, '0'], env=env, capture_output=True, text=True)
+  if (q_quiet.returncode != 77):
+    assert q_quiet.returncode == 0, q_quiet.stderr
+    assert 'Paint device returned engine == 0' not in q_quiet.stderr
+    assert 'test-qt-warning' not in q_quiet.stderr
+    assert 'test-qt-critical' in q_quiet.stderr
+
+    q_dbg = subprocess.run([sys.executable, '-c', qt_script, '1'], env=env, capture_output=True, text=True)
+    assert q_dbg.returncode == 0, q_dbg.stderr
+    assert 'Paint device returned engine == 0' in q_dbg.stderr
+    assert 'test-qt-warning' in q_dbg.stderr
+    assert 'test-qt-critical' in q_dbg.stderr

@@ -10,7 +10,7 @@ import locale
 import os
 import sys
 import traceback
-from pegamoid import __appname__
+from pegamoid import __appname__, is_debug as _pegamoid_is_debug
 
 # VTK & Qt not supported on Wayland yet (including WSLg, where XDG_SESSION_TYPE is unset)...
 if (not os.environ.get('QT_QPA_PLATFORM')) and (
@@ -128,6 +128,54 @@ def ensure_c_numeric_locale():
 
 
 ensure_c_numeric_locale()
+
+_qt_msg_handler = None
+
+
+def configure_qt_diagnostics(debug=False):
+  """Hide non-error Qt messages (Debug/Info/Warning) unless ``debug`` is True."""
+  global _qt_msg_handler
+  msg_enum = getattr(QtCore, 'QtMsgType', QtCore)
+  err_types = tuple(
+    t for t in (
+      getattr(msg_enum, name, getattr(QtCore, name, None))
+      for name in ('QtCriticalMsg', 'QtFatalMsg')
+    )
+    if (t is not None)
+  )
+  if hasattr(QtCore, 'qInstallMessageHandler'):
+    if debug:
+      QtCore.qInstallMessageHandler(None)
+      _qt_msg_handler = None
+    else:
+      def _handler(msg_type, context, message):
+        if (msg_type in err_types):
+          try:
+            sys.stderr.write('{0}\n'.format(message))
+            sys.stderr.flush()
+          except Exception:
+            pass
+      _qt_msg_handler = _handler
+      QtCore.qInstallMessageHandler(_qt_msg_handler)
+  elif hasattr(QtCore, 'qInstallMsgHandler'):
+    if debug:
+      QtCore.qInstallMsgHandler(None)
+      _qt_msg_handler = None
+    else:
+      def _handler(msg_type, message):
+        if (msg_type in err_types):
+          try:
+            if isinstance(message, bytes):
+              message = message.decode('utf-8', 'replace')
+            sys.stderr.write('{0}\n'.format(message))
+            sys.stderr.flush()
+          except Exception:
+            pass
+      _qt_msg_handler = _handler
+      QtCore.qInstallMsgHandler(_qt_msg_handler)
+
+
+configure_qt_diagnostics(debug=_pegamoid_is_debug())
 
 
 def exec_qt(obj, *args):

@@ -39,6 +39,34 @@ def _init_thread_env():
 
 _init_thread_env()
 
+_DEBUG_MODE = None
+
+
+def _env_debug():
+  val = _os.environ.get('PEGAMOID_DEBUG', '').strip().lower()
+  return bool(val) and (val not in ('0', 'false', 'no', 'off'))
+
+
+def is_debug():
+  if (_DEBUG_MODE is not None):
+    return bool(_DEBUG_MODE)
+  return _env_debug()
+
+
+def set_debug(enabled):
+  global _DEBUG_MODE
+  _DEBUG_MODE = None if (enabled is None) else bool(enabled)
+  eff = is_debug()
+  import sys as _sys
+  vtk_mod = _sys.modules.get('pegamoid.vtk_tools')
+  if (vtk_mod is not None) and hasattr(vtk_mod, 'configure_vtk_diagnostics'):
+    vtk_mod.configure_vtk_diagnostics(debug=eff)
+  qt_mod = _sys.modules.get('pegamoid.importqt')
+  if (qt_mod is not None) and hasattr(qt_mod, 'configure_qt_diagnostics'):
+    qt_mod.configure_qt_diagnostics(debug=eff)
+  return eff
+
+
 __appname__ = 'Pegamoid'
 __author__ = 'Ignacio Fdez. Galván'
 __copyright__ = 'Copyright © 2018–2020,2022–2026'

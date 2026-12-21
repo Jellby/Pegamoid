@@ -85,6 +85,86 @@ def _build_vtk_namespace():
 
 vtk, numpy_support = _build_vtk_namespace()
 
+_vtk_orig_output_window = None
+_vtk_err_observer_tag = None
+_vtk_err_observer_win = None
+_vtk_err_callback = None
+
+
+def configure_vtk_diagnostics(debug=False):
+  """Hide non-error VTK diagnostics unless ``debug`` is True, keeping VTK errors visible."""
+  global _vtk_orig_output_window, _vtk_err_observer_tag, _vtk_err_observer_win, _vtk_err_callback
+  try:
+    vtk.vtkObject.GlobalWarningDisplayOn()
+  except Exception:
+    pass
+  if hasattr(vtk, 'vtkLogger'):
+    try:
+      level = vtk.vtkLogger.VERBOSITY_INFO if debug else vtk.vtkLogger.VERBOSITY_ERROR
+      vtk.vtkLogger.SetStderrVerbosity(level)
+    except Exception:
+      pass
+    try:
+      ow = vtk.vtkOutputWindow.GetInstance()
+      if (ow is not None):
+        if debug and hasattr(ow, 'SetDisplayModeToDefault'):
+          ow.SetDisplayModeToDefault()
+        elif (not debug) and hasattr(ow, 'SetDisplayModeToNever'):
+          ow.SetDisplayModeToNever()
+    except Exception:
+      pass
+    return
+
+  # Legacy VTK (without vtkLogger): keep only ErrorEvent messages on stderr when not debugging
+  try:
+    ow = vtk.vtkOutputWindow.GetInstance()
+    if debug:
+      if (_vtk_err_observer_win is not None) and (_vtk_err_observer_tag is not None):
+        try:
+          _vtk_err_observer_win.RemoveObserver(_vtk_err_observer_tag)
+        except Exception:
+          pass
+      _vtk_err_observer_tag = None
+      _vtk_err_observer_win = None
+      _vtk_err_callback = None
+      if (_vtk_orig_output_window is not None):
+        vtk.vtkOutputWindow.SetInstance(_vtk_orig_output_window)
+        ow = _vtk_orig_output_window
+        _vtk_orig_output_window = None
+      if (ow is not None) and hasattr(ow, 'SetDisplayModeToDefault'):
+        ow.SetDisplayModeToDefault()
+    else:
+      if (_vtk_err_observer_win is not None) and (_vtk_err_observer_tag is not None):
+        return
+      if (ow is not None) and hasattr(ow, 'SetDisplayModeToNever'):
+        target_ow = ow
+        target_ow.SetDisplayModeToNever()
+      else:
+        _vtk_orig_output_window = ow
+        target_ow = vtk.vtkStringOutputWindow()
+        vtk.vtkOutputWindow.SetInstance(target_ow)
+
+      def _on_vtk_error(obj, ev, calldata=''):
+        if calldata:
+          try:
+            sys.stderr.write(str(calldata))
+            if (not str(calldata).endswith('\n')):
+              sys.stderr.write('\n')
+            sys.stderr.flush()
+          except Exception:
+            pass
+
+      cb = vtk.calldata_type(vtk.VTK_STRING)(_on_vtk_error) if hasattr(vtk, 'calldata_type') else _on_vtk_error
+      _vtk_err_callback = cb
+      _vtk_err_observer_win = target_ow
+      _vtk_err_observer_tag = target_ow.AddObserver('ErrorEvent', cb)
+  except Exception:
+    pass
+
+
+from pegamoid import is_debug as _pegamoid_is_debug
+configure_vtk_diagnostics(debug=_pegamoid_is_debug())
+
 IMAGE_CONTOUR_TYPES = (
   (vtk.vtkFlyingEdges3D, vtk.vtkContourFilter)
   if hasattr(vtk, 'vtkFlyingEdges3D')
