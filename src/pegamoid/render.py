@@ -23,7 +23,7 @@ from pegamoid.vtk_tools import (
   vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
   vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter, build_cyclic_phase_lut, build_phase_sign_lut,
   clone_translated_actors, build_periodic_intercell_bond_mappers, clone_intercell_bond_actors,
-  check_vtk_opengl, format_opengl_error,
+  check_vtk_opengl, format_opengl_error, gui_opengl_in_use,
 )
 
 # Molecule representations (indices as in the GUI combo box)
@@ -1408,19 +1408,72 @@ def make_panel_actor(text, mono_font=None, scale=1.0):
 #===============================================================================
 # Offscreen rendering
 
-# Render window for offscreen use; without a display server prefer EGL directly
-# (avoids a failed X connection attempt) when VTK supports it
-def _offscreen_render_window():
-  env_key = 'VTK_DEFAULT_OPENGL_WINDOW'
-  if (not os.environ.get('DISPLAY')) and (not os.environ.get('WAYLAND_DISPLAY')) and (env_key not in os.environ):
-    os.environ[env_key] = 'vtkEGLRenderWindow'
-    try:
-      rw = vtk.vtkRenderWindow()
-    finally:
-      os.environ.pop(env_key, None)
+def _display_is_remote():
+  # 'host:N' (e.g. SSH X forwarding 'localhost:10.0') vs. local ':N', 'unix:N'
+  # or a socket path ('/private/tmp/.../org.xquartz:0')
+  host = os.environ.get('DISPLAY', '').rpartition(':')[0]
+  return bool(host) and (host != 'unix') and (not host.startswith('/'))
+
+
+# EGL avoids a failed X connection without a display server, and GLX over a
+# forwarded X connection (very slow: every frame travels over the network).
+# Never mixed with an interactive GLX window: VTK renders garbage with both.
+def _prefer_egl_offscreen():
+  if ('VTK_DEFAULT_OPENGL_WINDOW' in os.environ) or os.environ.get('WAYLAND_DISPLAY') or gui_opengl_in_use():
+    return False
+  return (not os.environ.get('DISPLAY')) or _display_is_remote()
+
+
+# Initialized vtkEGLRenderWindow, or None if unavailable. EGL_PLATFORM=device
+# (unless set by the user) keeps libEGL from contacting the X server; the
+# default platform is tried if that fails.
+def _new_egl_render_window():
+  platforms = ('device', None) if (os.environ.get('EGL_PLATFORM') is None) else (os.environ['EGL_PLATFORM'],)
+  for platform in platforms:
+    rw = _try_egl_render_window(platform)
+    if (rw is not None):
+      return rw
+  return None
+
+
+def _try_egl_render_window(platform):
+  saved = {k: os.environ.get(k) for k in ('VTK_DEFAULT_OPENGL_WINDOW', 'EGL_PLATFORM')}
+  os.environ['VTK_DEFAULT_OPENGL_WINDOW'] = 'vtkEGLRenderWindow'
+  if (platform is not None):
+    os.environ['EGL_PLATFORM'] = platform
+  rw = None
+  try:
+    rw = vtk.vtkRenderWindow()
     if (rw.GetClassName() != 'vtkEGLRenderWindow'):
-      rw = vtk.vtkRenderWindow()
-  else:
+      return None
+    rw.SetOffScreenRendering(1)
+    rw.SetAlphaBitPlanes(1)
+    rw.SetMultiSamples(0)
+    rw.SetSize(1, 1)
+    rw.Initialize()
+    if rw.SupportsOpenGL():
+      return rw
+  except Exception:
+    pass
+  finally:
+    for k, v in saved.items():
+      if (v is None):
+        os.environ.pop(k, None)
+      else:
+        os.environ[k] = v
+  if (rw is not None):
+    try:
+      rw.Finalize()
+    except Exception:
+      pass
+  return None
+
+
+# Render window for offscreen use (EGL when preferable and available),
+# checked for a usable OpenGL context
+def _offscreen_render_window():
+  rw = _new_egl_render_window() if _prefer_egl_offscreen() else None
+  if (rw is None):
     rw = vtk.vtkRenderWindow()
   ok, reason = check_vtk_opengl(rw, require_window=False)
   if (not ok):

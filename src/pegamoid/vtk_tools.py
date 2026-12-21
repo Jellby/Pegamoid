@@ -1036,6 +1036,11 @@ def build_phase_sign_lut(lut, phase_lut, theta, zerocolor):
 _GUI_OPENGL_VERIFIED = False
 
 
+# An interactive (window-system) OpenGL window exists in this process
+def gui_opengl_in_use():
+  return _GUI_OPENGL_VERIFIED
+
+
 def check_vtk_opengl(rw, require_window=False):
   """Verify that `rw` has a usable OpenGL 3.2+ rendering context.
 
@@ -1049,6 +1054,9 @@ def check_vtk_opengl(rw, require_window=False):
     return (False, 'VTK failed to create a render window.')
   cls_name = rw.GetClassName()
   if isinstance(rw, getattr(vtk, 'vtkGenericOpenGLRenderWindow', ())):
+    # QOpenGLWidget-based interactive window (PyQt6/PySide6)
+    if require_window:
+      _GUI_OPENGL_VERIFIED = True
     return (True, '')
   if require_window and (cls_name in ('vtkEGLRenderWindow', 'vtkOSOpenGLRenderWindow')):
     return (
