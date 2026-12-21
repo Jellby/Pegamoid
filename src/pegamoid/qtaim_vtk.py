@@ -21,9 +21,10 @@ from pegamoid.vtk_tools import (
   clone_translated_actors, vtkPeriodicGradientNormalsFilter,
 )
 from pegamoid.render import (
-  Appearance, _VIEWS, resolve_fonts, make_lights, set_renderer_lights,
-  apply_camera_to_vtk, make_panel_actor, transparent_image,
-  _image_from_grid, _set_scalars, _offscreen_render_window,
+  Appearance, resolve_fonts, make_lights, set_renderer_lights,
+  make_panel_actor, compute_periodic_translations, make_box_outline_filter,
+  make_box_outline_actor, configure_offscreen_camera, capture_renderer_to_png,
+  _image_from_grid, _set_scalars,
 )
 
 _CP_COLORS = {
@@ -648,6 +649,68 @@ def _split_isosurface_for_attractor(surf_pd, field, cps, target_cp_idx,
     return (None, None, None)
 
 
+def _collect_mixed_edges(F, inside, mixed_idx, n_pts):
+  edge_map = {}
+  a_in_list = []
+  b_out_list = []
+  for ti in mixed_idx:
+    i0, i1, i2 = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
+    for u, v in ((i0, i1), (i1, i2), (i2, i0)):
+      if (inside[u] != inside[v]):
+        key = (u, v) if (u < v) else (v, u)
+        if (key not in edge_map):
+          edge_map[key] = n_pts + len(a_in_list)
+          if inside[u]:
+            a_in_list.append(u)
+            b_out_list.append(v)
+          else:
+            a_in_list.append(v)
+            b_out_list.append(u)
+  return edge_map, a_in_list, b_out_list
+
+
+def _assemble_split_triangles(V, N, F, inside, cnt, mixed_idx, edge_map,
+                              a_arr=None, b_arr=None, t_star=None):
+  if (t_star is not None) and (len(t_star) > 0):
+    v_cut = (1.0 - t_star)[:, None] * V[a_arr] + t_star[:, None] * V[b_arr]
+    V_all = np.vstack([V, v_cut])
+    if (N is not None):
+      n_cut_vec = (1.0 - t_star)[:, None] * N[a_arr] + t_star[:, None] * N[b_arr]
+      n_len = np.maximum(np.linalg.norm(n_cut_vec, axis=1, keepdims=True), 1e-30)
+      N_all = np.vstack([N, n_cut_vec / n_len])
+    else:
+      N_all = None
+  else:
+    V_all, N_all = V, N
+  tris_in = [F[cnt == 3]]
+  tris_out = [F[cnt == 0]]
+  extra_in = []
+  extra_out = []
+  for ti in mixed_idx:
+    i0, i1, i2 = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
+    if (int(cnt[ti]) == 1):
+      u, v, w = (i0, i1, i2) if inside[i0] else ((i1, i2, i0) if inside[i1] else (i2, i0, i1))
+      c_uv = edge_map[(u, v) if (u < v) else (v, u)]
+      c_uw = edge_map[(u, w) if (u < w) else (w, u)]
+      extra_in.append((u, c_uv, c_uw))
+      extra_out.append((c_uv, v, w))
+      extra_out.append((c_uv, w, c_uw))
+    else:
+      u, v, w = (i0, i1, i2) if (not inside[i2]) else ((i1, i2, i0) if (not inside[i0]) else (i2, i0, i1))
+      c_vw = edge_map[(v, w) if (v < w) else (w, v)]
+      c_uw = edge_map[(u, w) if (u < w) else (w, u)]
+      extra_in.append((u, v, c_vw))
+      extra_in.append((u, c_vw, c_uw))
+      extra_out.append((c_uw, c_vw, w))
+  if extra_in:
+    tris_in.append(np.array(extra_in, dtype=np.int32))
+  if extra_out:
+    tris_out.append(np.array(extra_out, dtype=np.int32))
+  F_in = np.vstack([a for a in tris_in if a.shape[0] > 0]) if any(a.shape[0] > 0 for a in tris_in) else np.zeros((0, 3), dtype=np.int32)
+  F_out = np.vstack([a for a in tris_out if a.shape[0] > 0]) if any(a.shape[0] > 0 for a in tris_out) else np.zeros((0, 3), dtype=np.int32)
+  return V_all, N_all, F_in, F_out
+
+
 def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
                                          grid_att=None, box_spec=None, cached_vert_att=None,
                                          basin_surfaces=None, ias_obb=None, target_ias_obb=None,
@@ -718,63 +781,18 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
       return (tpd, None, None)
     cnt = inside[F[:, 0]].astype(np.int32) + inside[F[:, 1]].astype(np.int32) + inside[F[:, 2]].astype(np.int32)
     mixed_idx = np.flatnonzero((cnt == 1) | (cnt == 2))
-    edge_map = {}
-    a_in_list = []
-    b_out_list = []
-    for ti in mixed_idx:
-      i0, i1, i2 = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
-      for u, v in ((i0, i1), (i1, i2), (i2, i0)):
-        if (inside[u] != inside[v]):
-          key = (u, v) if (u < v) else (v, u)
-          if (key not in edge_map):
-            edge_map[key] = n_pts0 + len(a_in_list)
-            if inside[u]:
-              a_in_list.append(u)
-              b_out_list.append(v)
-            else:
-              a_in_list.append(v)
-              b_out_list.append(u)
+    edge_map, a_in_list, b_out_list = _collect_mixed_edges(F, inside, mixed_idx, n_pts0)
     if a_in_list:
       a_arr = np.array(a_in_list, dtype=np.int32)
       b_arr = np.array(b_out_list, dtype=np.int32)
       fa = f_val[a_arr]
       fb = f_val[b_arr]
       t_star = np.clip((fa - 0.5) / np.maximum(fa - fb, 1e-6), 0.02, 0.98)
-      v_cut = (1.0 - t_star)[:, None] * V[a_arr] + t_star[:, None] * V[b_arr]
-      V_all = np.vstack([V, v_cut])
-      if (N is not None):
-        n_cut_vec = (1.0 - t_star)[:, None] * N[a_arr] + t_star[:, None] * N[b_arr]
-        N_all = np.vstack([N, n_cut_vec / np.maximum(np.linalg.norm(n_cut_vec, axis=1, keepdims=True), 1e-30)])
-      else:
-        N_all = None
     else:
-      V_all, N_all = V, N
-    tris_in = [F[cnt == 3]]
-    tris_out = [F[cnt == 0]]
-    extra_in = []
-    extra_out = []
-    for ti in mixed_idx:
-      i0, i1, i2 = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
-      if (int(cnt[ti]) == 1):
-        u, v, w = (i0, i1, i2) if inside[i0] else ((i1, i2, i0) if inside[i1] else (i2, i0, i1))
-        c_uv = edge_map[(u, v) if (u < v) else (v, u)]
-        c_uw = edge_map[(u, w) if (u < w) else (w, u)]
-        extra_in.append((u, c_uv, c_uw))
-        extra_out.append((c_uv, v, w))
-        extra_out.append((c_uv, w, c_uw))
-      else:
-        u, v, w = (i0, i1, i2) if (not inside[i2]) else ((i1, i2, i0) if (not inside[i0]) else (i2, i0, i1))
-        c_vw = edge_map[(v, w) if (v < w) else (w, v)]
-        c_uw = edge_map[(u, w) if (u < w) else (w, u)]
-        extra_in.append((u, v, c_vw))
-        extra_in.append((u, c_vw, c_uw))
-        extra_out.append((c_uw, c_vw, w))
-    if extra_in:
-      tris_in.append(np.array(extra_in, dtype=np.int32))
-    if extra_out:
-      tris_out.append(np.array(extra_out, dtype=np.int32))
-    F_in = np.vstack([a for a in tris_in if a.shape[0] > 0]) if any(a.shape[0] > 0 for a in tris_in) else np.zeros((0, 3), dtype=np.int32)
-    F_out = np.vstack([a for a in tris_out if a.shape[0] > 0]) if any(a.shape[0] > 0 for a in tris_out) else np.zeros((0, 3), dtype=np.int32)
+      a_arr = b_arr = t_star = None
+    V_all, N_all, F_in, F_out = _assemble_split_triangles(
+      V, N, F, inside, cnt, mixed_idx, edge_map, a_arr=a_arr, b_arr=b_arr, t_star=t_star,
+    )
     pd_in = _build_polydata_with_normals(V_all, F_in, normals_arr=N_all) if (F_in.shape[0] > 0) else None
     pd_out = _build_polydata_with_normals(V_all, F_out, normals_arr=N_all) if (F_out.shape[0] > 0) else None
     return (pd_in, pd_out, None)
@@ -1615,24 +1633,10 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
   cnt = in0.astype(np.int32) + in1.astype(np.int32) + in2.astype(np.int32)
   mixed_idx = np.flatnonzero((cnt == 1) | (cnt == 2))
 
-  edge_map = {}
-  a_in_list = []
-  b_out_list = []
-  for ti in mixed_idx:
-    i0, i1, i2 = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
-    for u, v in ((i0, i1), (i1, i2), (i2, i0)):
-      if (inside[u] != inside[v]):
-        key = (u, v) if (u < v) else (v, u)
-        if (key not in edge_map):
-          edge_map[key] = n_pts + len(a_in_list)
-          if inside[u]:
-            a_in_list.append(u)
-            b_out_list.append(v)
-          else:
-            a_in_list.append(v)
-            b_out_list.append(u)
+  edge_map, a_in_list, b_out_list = _collect_mixed_edges(F, inside, mixed_idx, n_pts)
 
   n_cut = len(a_in_list)
+  a_arr = b_arr = t_star = None
   if (n_cut > 0):
     _check_interrupt()
     if (progress_fn is not None):
@@ -1713,58 +1717,9 @@ def _split_isosurface_for_attractor_impl(surf_pd, field, cps, target_cp_idx,
           hi_b = np.where(in_m, hi_b, tm)
         t_star[b_eis] = np.clip(0.5 * (lo_b + hi_b), 0.001, 0.999)
 
-    v_cut = (1.0 - t_star)[:, None] * va + t_star[:, None] * vb
-    V_all = np.vstack([V, v_cut])
-    if (N is not None):
-      n_cut_vec = (1.0 - t_star)[:, None] * N[a_arr] + t_star[:, None] * N[b_arr]
-      n_len = np.maximum(np.linalg.norm(n_cut_vec, axis=1, keepdims=True), 1e-30)
-      N_all = np.vstack([N, n_cut_vec / n_len])
-    else:
-      N_all = None
-  else:
-    V_all = V
-    N_all = N
-
-  tris_in = [F[cnt == 3]]
-  tris_out = [F[cnt == 0]]
-  extra_in = []
-  extra_out = []
-
-  for ti in mixed_idx:
-    i0, i1, i2 = int(F[ti, 0]), int(F[ti, 1]), int(F[ti, 2])
-    c_val = int(cnt[ti])
-    if (c_val == 1):
-      if inside[i0]:
-        u, v, w = i0, i1, i2
-      elif inside[i1]:
-        u, v, w = i1, i2, i0
-      else:
-        u, v, w = i2, i0, i1
-      c_uv = edge_map[(u, v) if (u < v) else (v, u)]
-      c_uw = edge_map[(u, w) if (u < w) else (w, u)]
-      extra_in.append((u, c_uv, c_uw))
-      extra_out.append((c_uv, v, w))
-      extra_out.append((c_uv, w, c_uw))
-    else:
-      if (not inside[i2]):
-        u, v, w = i0, i1, i2
-      elif (not inside[i0]):
-        u, v, w = i1, i2, i0
-      else:
-        u, v, w = i2, i0, i1
-      c_vw = edge_map[(v, w) if (v < w) else (w, v)]
-      c_uw = edge_map[(u, w) if (u < w) else (w, u)]
-      extra_in.append((u, v, c_vw))
-      extra_in.append((u, c_vw, c_uw))
-      extra_out.append((c_uw, c_vw, w))
-
-  if extra_in:
-    tris_in.append(np.array(extra_in, dtype=np.int32))
-  if extra_out:
-    tris_out.append(np.array(extra_out, dtype=np.int32))
-
-  F_in = np.vstack([a for a in tris_in if a.shape[0] > 0]) if any(a.shape[0] > 0 for a in tris_in) else np.zeros((0, 3), dtype=np.int32)
-  F_out = np.vstack([a for a in tris_out if a.shape[0] > 0]) if any(a.shape[0] > 0 for a in tris_out) else np.zeros((0, 3), dtype=np.int32)
+  V_all, N_all, F_in, F_out = _assemble_split_triangles(
+    V, N, F, inside, cnt, mixed_idx, edge_map, a_arr=a_arr, b_arr=b_arr, t_star=t_star,
+  )
 
   # Transfer sub-threshold detached pinch-tip micro-slivers cleanly into F_out so pd_in U pd_out stays watertight
   if (F_in.shape[0] > 1):
@@ -2013,28 +1968,21 @@ def make_qtaim_cp_labels_actor(cps, visible_cp_types, bold_font=None, scale=1.0,
   return act
 
 
-def make_qtaim_gradient_actor(img, tr, centers, accuracy='Medium', direction='both', line_scale=1.0):
-  if (not centers):
-    return None
-  dir_low = 'both' if (direction is True) else str(direction or 'both').strip().lower()
-  if (dir_low in ('false', 'none', '0', '')):
-    return None
-  dir_map = {
-    'both': vtk.vtkStreamTracer.BOTH,
-    'down': vtk.vtkStreamTracer.BACKWARD,
-    'backward': vtk.vtkStreamTracer.BACKWARD,
-    'up': vtk.vtkStreamTracer.FORWARD,
-    'forward': vtk.vtkStreamTracer.FORWARD,
-  }
-  if (dir_low not in dir_map):
-    raise ValueError("Invalid gradient direction {0!r} (expected 'both', 'down', 'up', or False)".format(direction))
+def build_qtaim_gradient_seeds(centers, line_dens, start_rad):
+  """Build spherical streamline seed points around each atomic center."""
+  seeds = vtk.vtkAppendPolyData()
+  for c_item in centers:
+    s = vtk.vtkSphereSource()
+    s.SetCenter(c_item['xyz'])
+    s.SetThetaResolution(int(line_dens))
+    s.SetPhiResolution(int(line_dens))
+    s.SetRadius(float(start_rad))
+    seeds.AddInputConnection(s.GetOutputPort())
+  return seeds
 
-  params = get_accuracy_params(accuracy)
-  line_dens = int(params['grad_line_density'])
-  start_rad = float(params['grad_start_radius'])
-  init_step = float(params['grad_init_step'])
-  max_steps = int(params['grad_max_steps'])
 
+def build_qtaim_gradient_actor(img, tr, line_scale=1.0):
+  """Build the base VTK gradient streamline actor and stream tracer for a density image."""
   tf = vtk.vtkTransformFilter()
   tf.SetTransform(tr)
   _set_vtk_input(tf, img)
@@ -2052,27 +2000,13 @@ def make_qtaim_gradient_actor(img, tr, centers, accuracy='Medium', direction='bo
   b.SetReplacementValue(0.0)
   b.Update()
 
-  seeds = vtk.vtkAppendPolyData()
-  for c_item in centers:
-    s = vtk.vtkSphereSource()
-    s.SetCenter(c_item['xyz'])
-    s.SetThetaResolution(line_dens)
-    s.SetPhiResolution(line_dens)
-    s.SetRadius(start_rad)
-    seeds.AddInputConnection(s.GetOutputPort())
-
   sl = vtk.vtkStreamTracer()
   sl.SetInputConnection(b.GetOutputPort())
-  sl.SetSourceConnection(seeds.GetOutputPort())
   sl.SetIntegratorTypeToRungeKutta45()
   sl.SetMinimumIntegrationStep(1e-6)
   sl.SetTerminalSpeed(1e-8)
   sl.SetMaximumPropagation(100.0)
   sl.SetComputeVorticity(False)
-  sl.SetInitialIntegrationStep(init_step)
-  sl.SetMaximumNumberOfSteps(max_steps)
-  sl.SetIntegrationDirection(dir_map[dir_low])
-  sl.Update()
 
   lut = vtk.vtkLookupTable()
   lut.SetAlphaRange(0.2, 0.8)
@@ -2097,6 +2031,38 @@ def make_qtaim_gradient_actor(img, tr, centers, accuracy='Medium', direction='bo
   act.SetMapper(slm)
   set_opacity_wrapper(act, 0.1)
   act.GetProperty().SetLineWidth(max(1.0, 3.0 * float(line_scale)))
+  return act, sl
+
+
+def make_qtaim_gradient_actor(img, tr, centers, accuracy='Medium', direction='both', line_scale=1.0):
+  if (not centers):
+    return None
+  dir_low = 'both' if (direction is True) else str(direction or 'both').strip().lower()
+  if (dir_low in ('false', 'none', '0', '')):
+    return None
+  dir_map = {
+    'both': vtk.vtkStreamTracer.BOTH,
+    'down': vtk.vtkStreamTracer.BACKWARD,
+    'backward': vtk.vtkStreamTracer.BACKWARD,
+    'up': vtk.vtkStreamTracer.FORWARD,
+    'forward': vtk.vtkStreamTracer.FORWARD,
+  }
+  if (dir_low not in dir_map):
+    raise ValueError("Invalid gradient direction {0!r} (expected 'both', 'down', 'up', or False)".format(direction))
+
+  params = get_accuracy_params(accuracy)
+  line_dens = int(params['grad_line_density'])
+  start_rad = float(params['grad_start_radius'])
+  init_step = float(params['grad_init_step'])
+  max_steps = int(params['grad_max_steps'])
+
+  act, sl = build_qtaim_gradient_actor(img, tr, line_scale=line_scale)
+  seeds = build_qtaim_gradient_seeds(centers, line_dens, start_rad)
+  sl.SetSourceConnection(seeds.GetOutputPort())
+  sl.SetInitialIntegrationStep(init_step)
+  sl.SetMaximumNumberOfSteps(max_steps)
+  sl.SetIntegrationDirection(dir_map[dir_low])
+  sl.Update()
   return act
 
 
@@ -2135,16 +2101,7 @@ def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, b
     vol = np.reshape(vol, grid.shape, order='F')
   img, tr = _image_from_grid(vol, grid)
   _set_scalars(img, vol.ravel(order='F'))
-
-  t_vecs = []
-  if any(pbc) and (lattice is not None):
-    counts = tuple(max(1, int(c)) if pbc[d] else 1 for d, c in enumerate(cells))
-    L = np.asarray(lattice, dtype=np.float64)
-    for ia in range(counts[0]):
-      for ib in range(counts[1]):
-        for ic in range(counts[2]):
-          if ((ia, ib, ic) != (0, 0, 0)):
-            t_vecs.append(ia * L[:, 0] + ib * L[:, 1] + ic * L[:, 2])
+  _, t_vecs = compute_periodic_translations(cells, pbc, lattice)
 
   ren = vtk.vtkRenderer()
   ren.UseDepthPeelingOn()
@@ -2286,19 +2243,7 @@ def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, b
       ren.AddViewProp(lbl_act)
 
   if (box if (box is not None) else app.box):
-    o = vtk.vtkImageDataOutlineFilter() if hasattr(vtk, 'vtkImageDataOutlineFilter') else vtk.vtkOutlineFilter()
-    o.SetInputData(img)
-    to = vtk.vtkTransformPolyDataFilter()
-    to.SetTransform(tr)
-    to.SetInputConnection(o.GetOutputPort())
-    bm = vtk.vtkPolyDataMapper()
-    bm.SetInputConnection(to.GetOutputPort())
-    ba = vtk.vtkActor()
-    ba.SetMapper(bm)
-    ba.GetProperty().SetColor(1, 1, 1)
-    ba.GetProperty().SetLineWidth(max(1.0, float(scale_px)))
-    set_opacity_wrapper(ba, 0.5)
-    _add_with_clones(ba)
+    _add_with_clones(make_box_outline_actor(img, tr, line_width=max(1.0, float(scale_px))))
 
   if panel:
     if (panel is True):
@@ -2314,76 +2259,13 @@ def render_qtaim_scene(qtaim_raw, rho_3d, grid, centers, filename, field=None, b
     ren.AddViewProp(make_panel_actor(panel_txt, fonts[2], scale=scale_px))
 
   # 5. Camera framing (always ensure non-empty scene bounds even when all actors are hidden)
-  cam = ren.GetActiveCamera()
-  if (camera is not None):
-    apply_camera_to_vtk(cam, camera, default_orthographic=app.orthographic)
-    if rotate:
-      cam.Azimuth(float(rotate[0]))
-      cam.Elevation(float(rotate[1]))
-      cam.OrthogonalizeViewUp()
-    if (zoom is not None) and (float(zoom) != 1.0):
-      cam.Zoom(float(zoom))
-  else:
-    direction, up = _VIEWS.get(str(view), _VIEWS['z'])
-    cam.SetFocalPoint(0, 0, 0)
-    cam.SetPosition(*direction)
-    cam.SetViewUp(*up)
-    if (ren.GetActors().GetNumberOfItems() == 0):
-      o_tmp = vtk.vtkImageDataOutlineFilter() if hasattr(vtk, 'vtkImageDataOutlineFilter') else vtk.vtkOutlineFilter()
-      o_tmp.SetInputData(img)
-      to_tmp = vtk.vtkTransformPolyDataFilter()
-      to_tmp.SetTransform(tr)
-      to_tmp.SetInputConnection(o_tmp.GetOutputPort())
-      to_tmp.Update()
-      ren.ResetCamera(*to_tmp.GetOutput().GetBounds())
-    else:
-      ren.ResetCamera()
-    if rotate:
-      cam.Azimuth(float(rotate[0]))
-      cam.Elevation(float(rotate[1]))
-      cam.OrthogonalizeViewUp()
-      ren.ResetCamera()
-    if app.orthographic:
-      cam.ParallelProjectionOn()
-      ren.ResetCamera()
-    if (zoom is not None) and (float(zoom) != 1.0):
-      cam.Zoom(float(zoom))
-
-  rw = _offscreen_render_window()
-  rw.SetOffScreenRendering(1)
-  rw.SetAlphaBitPlanes(1)
-  rw.SetMultiSamples(0)
-  rw.SetSize(width, height)
-  rw.AddRenderer(ren)
-  ren.ResetCameraClippingRange()
-
-  w2i = vtk.vtkWindowToImageFilter()
-  w2i.SetInput(rw)
-  w2i.SetInputBufferTypeToRGB()
-  w2i.ReadFrontBufferOff()
-
-  def _grab():
-    rw.Render()
-    w2i.Modified()
-    w2i.Update()
-    out = vtk.vtkImageData()
-    out.DeepCopy(w2i.GetOutput())
-    return out
-
-  if transparent:
-    c = ren.GetBackground()
-    ren.SetBackground(0, 0, 0)
-    black = _grab()
-    ren.SetBackground(1, 1, 1)
-    white = _grab()
-    ren.SetBackground(c)
-    image = transparent_image(white, black)
-  else:
-    image = _grab()
-  writer = vtk.vtkPNGWriter()
-  writer.SetFileName(str(filename))
-  writer.SetCompressionLevel(5)
-  writer.SetInputData(image)
-  writer.Write()
-  rw.Finalize()
-  return filename
+  reset_bounds = None
+  if (camera is None) and (ren.GetActors().GetNumberOfItems() == 0):
+    to_tmp = make_box_outline_filter(img, tr)
+    to_tmp.Update()
+    reset_bounds = to_tmp.GetOutput().GetBounds()
+  configure_offscreen_camera(
+    ren, camera=camera, view=view, rotate=rotate, zoom=zoom,
+    orthographic=app.orthographic, reset_bounds=reset_bounds,
+  )
+  return capture_renderer_to_png(ren, filename, (width, height), transparent=transparent)

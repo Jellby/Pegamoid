@@ -21,7 +21,51 @@ from pegamoid.widgets import ScrollMessageBox, set_tab_order
 from pegamoid.fileinfo import collect_file_info
 
 
-class TakeScreenshot(QDialog):
+class BaseScreenshotDialog(QDialog):
+  """Shared status, file picker, and Save button handling for screenshot dialogs."""
+
+  def _init_screenshot_common(self):
+    self.saveButton = self.bbox.button(QDialogButtonBox.Save)
+    self.saveButton.setEnabled(False)
+    self._status_timer = QTimer(self)
+    self._status_timer.setSingleShot(True)
+    self._status_timer.timeout.connect(self.clear_status)
+    self.fileBox.textChanged.connect(self.toggle_state)
+    self.transparentBox.toggled.connect(lambda _: self.clear_status())
+    self.panelBox.toggled.connect(lambda _: self.clear_status())
+    self.fileButton.clicked.connect(self.select_file)
+    self.bbox.accepted.connect(self.save_screenshot)
+    self.bbox.rejected.connect(self.close)
+
+  def clear_status(self):
+    self._status_timer.stop()
+    self.statusLabel.setText('')
+
+  def show_saving_status(self):
+    self._status_timer.stop()
+    self.statusLabel.setText('Saving image...')
+    QApplication.processEvents()
+
+  def show_saved_status(self):
+    self.statusLabel.setText('Image saved.')
+    self._status_timer.start(2500)
+
+  def toggle_state(self, text):
+    self.clear_status()
+    self.saveButton.setEnabled(bool(text))
+
+  def select_file(self):
+    result = QFileDialog.getSaveFileName(self, 'Save image')
+    try:
+      filename, _ = result
+    except ValueError:
+      filename = result
+    if (not filename):
+      return
+    self.fileBox.setText(filename)
+
+
+class TakeScreenshot(BaseScreenshotDialog):
 
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
@@ -30,24 +74,14 @@ class TakeScreenshot(QDialog):
     uic.loadUi(os.path.join(os.path.dirname(__file__), 'ui', 'TakeScreenshot.ui'), self)
     self.widthBox.setButton('↺')
     self.heightBox.setButton('↺')
-    self.saveButton = self.bbox.button(QDialogButtonBox.Save)
-    self.saveButton.setEnabled(False)
-    self._status_timer = QTimer(self)
-    self._status_timer.setSingleShot(True)
-    self._status_timer.timeout.connect(self.clear_status)
+    self._init_screenshot_common()
 
-    self.fileBox.textChanged.connect(self.toggle_state)
     self.widthBox.textChanged.connect(lambda _: self.clear_status())
     self.widthBox.editingFinished.connect(self.widthBox_changed)
     self.widthBox.button.clicked.connect(self.reset_width)
     self.heightBox.textChanged.connect(lambda _: self.clear_status())
     self.heightBox.editingFinished.connect(self.heightBox_changed)
     self.heightBox.button.clicked.connect(self.reset_height)
-    self.transparentBox.toggled.connect(lambda _: self.clear_status())
-    self.panelBox.toggled.connect(lambda _: self.clear_status())
-    self.fileButton.clicked.connect(self.select_file)
-    self.bbox.accepted.connect(self.save_screenshot)
-    self.bbox.rejected.connect(self.close)
     set_tab_order([
       self.fileBox, self.fileButton, self.widthBox, self.heightBox,
       self.transparentBox, self.panelBox, self.bbox,
@@ -171,33 +205,6 @@ class TakeScreenshot(QDialog):
     self.heightBox.blockSignals(True)
     self.heightBox.setText('{0}'.format(h))
     self.heightBox.blockSignals(False)
-
-  def clear_status(self):
-    self._status_timer.stop()
-    self.statusLabel.setText('')
-
-  def show_saving_status(self):
-    self._status_timer.stop()
-    self.statusLabel.setText('Saving image...')
-    QApplication.processEvents()
-
-  def show_saved_status(self):
-    self.statusLabel.setText('Image saved.')
-    self._status_timer.start(2500)
-
-  def toggle_state(self, text):
-    self.clear_status()
-    self.saveButton.setEnabled(bool(text))
-
-  def select_file(self):
-    result = QFileDialog.getSaveFileName(self, 'Save image')
-    try:
-      filename, _ = result
-    except ValueError:
-      filename = result
-    if (not filename):
-      return
-    self.fileBox.setText(filename)
 
   def save_screenshot(self):
     self.widthBox_changed()

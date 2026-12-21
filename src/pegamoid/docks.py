@@ -490,6 +490,7 @@ class TransformDock(QDockWidget):
     self.cancelButton.setEnabled(value)
 
   def showEvent(self, *args):
+    getattr(self.parent(), '_default_float_docks', set()).discard(self)
     self.parent().transformButton.setChecked(True)
     super().showEvent(*args)
 
@@ -1323,6 +1324,7 @@ class TextureDock(QDockWidget):
     self.parent().vtk_update()
 
   def showEvent(self, *args):
+    getattr(self.parent(), '_default_float_docks', set()).discard(self)
     self.parent().textureButton.setChecked(True)
     super().showEvent(*args)
 

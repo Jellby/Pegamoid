@@ -27,10 +27,11 @@ from pegamoid.importqt import (
 )
 from pegamoid.gridspec import GridSpec, default_box, box_grid_shape, parse_grid, format_grid, grid_to_box_transform
 from pegamoid.render import (
-  resolve_fonts, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
+  resolve_fonts, light_pos, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
   fill_continuous_lut, update_scalar_bar_labels, make_scalar_bar_actor, set_scalar_bar_title,
   sync_scalar_bar_position, build_molecule_actors, set_molecule_mappers, build_dipole_actor,
-  IsosurfacePipeline, make_surface_actor, make_nodes_actor, format_camera, apply_camera_to_vtk,
+  IsosurfacePipeline, attach_aoi_shader_mapper, make_surface_actor, make_nodes_actor,
+  set_camera_orthographic, reset_vtk_camera, make_axis_orientation_widget,
 )
 from pegamoid.functions import (
   background_color, qt_to_py, qt_to_bool, wrap_list, parse_size,
@@ -38,7 +39,7 @@ from pegamoid.functions import (
   _ESP_ORB_BASE,
 )
 from pegamoid.vtk_tools import (
-  vtk, numpy_support, IMAGE_CONTOUR_TYPES, AOIShader, set_opacity_wrapper, get_input_type,
+  vtk, numpy_support, IMAGE_CONTOUR_TYPES, set_opacity_wrapper, get_input_type,
   clone_translated_actors, set_actor_group_visibility, clone_intercell_bond_actors,
   vtkPeriodicProbeCoordsFilter, vtkRestoreProbedGeometryFilter, build_phase_sign_lut,
 )
@@ -63,7 +64,10 @@ from pegamoid.compute import (
   set_compute_options, compute_summary,
 )
 from pegamoid.threads import FileRead, ComputeVolume
-from pegamoid.widgets import SimpleVTK, ScrollMessageBox, set_tab_order
+from pegamoid.widgets import (
+  SimpleVTK, ScrollMessageBox, set_tab_order, window_size_for_save, toggle_options_collapse,
+  copy_camera_to_clipboard, paste_camera_from_clipboard,
+)
 from pegamoid.docks import ListDock, TransformDock, TextureDock
 from pegamoid.dialogs import TakeScreenshot, BGColorDialog, LightsDialog, ScratchDialog, ComputeDialog, FileInfoDialog
 
@@ -86,7 +90,6 @@ class MainWindow(QMainWindow):
     self.init_properties()
     self.init_VTK()
     self._setup_tab_order()
-    self.set_scale()
 
     self.settings = QSettings('Pegamoid', 'Pegamoid')
     self.restore_settings()
@@ -120,9 +123,13 @@ class MainWindow(QMainWindow):
     self.show()
     self.listButton.setChecked(self.listDock.isVisible())
     self.transformButton.setChecked(self.transformDock.isVisible())
-    self.transformDock.pos = self.transformDock.isVisible()
     self.textureButton.setChecked(self.textureDock.isVisible())
-    self.textureDock.pos = self.textureDock.isVisible()
+    for dock in (self.transformDock, self.textureDock):
+      if getattr(self, '_restored_state', False):
+        g = dock.geometry()
+        dock.pos = dock.isVisible() or (not dock.isFloating()) or (g.x() != 0) or (g.y() != 0)
+      else:
+        dock.pos = dock.isVisible()
     if (self._saved_window_size is None):
       self._saved_window_size = QSize(self.size())
     self.ready = True
@@ -138,11 +145,7 @@ class MainWindow(QMainWindow):
     if getattr(self, '_ready', False) and self.isVisible() and (not self.isMinimized()) and (not self.isMaximized()):
       self._saved_window_size = QSize(self.size())
   def window_size_for_save(self):
-    if self.isMaximized():
-      return qt_to_qsize(self.normalGeometry().size()) or self._saved_window_size or QSize(self.size())
-    if self.isMinimized() and (self._saved_window_size is not None):
-      return QSize(self._saved_window_size)
-    return QSize(self.size())
+    return window_size_for_save(self, self._saved_window_size)
   def closeEvent(self, event):
     self.interrupt.put(True)
     self._cancel_qtaim_mol_worker()
@@ -178,8 +181,22 @@ class MainWindow(QMainWindow):
       except:
         pass
     menu = self.createPopupMenu()
-    for i in menu.actions():
-      if i.text() == self.optionsDock.windowTitle():
+    dock_map = {
+      self.listDock.toggleViewAction(): (self.listDock, self.listButton),
+      self.transformDock.toggleViewAction(): (self.transformDock, self.transformButton),
+      self.textureDock.toggleViewAction(): (self.textureDock, self.textureButton),
+    }
+    for i in list(menu.actions()):
+      if (i in dock_map):
+        dock, btn = dock_map[i]
+        act = QAction(i.text(), menu)
+        act.setCheckable(True)
+        act.setChecked(dock.isVisible())
+        act.setEnabled(i.isEnabled())
+        act.triggered.connect(partial(self._toggle_dock_from_menu, dock, btn))
+        menu.insertAction(i, act)
+        menu.removeAction(i)
+      elif i.text() == self.optionsDock.windowTitle():
         if i.isChecked():
           # This should always be the case and the default (i.e. not closable)
           self.optionsDock.setFeatures(self.optionsDock.features() & ~QDockWidget.DockWidgetClosable)
@@ -220,6 +237,10 @@ class MainWindow(QMainWindow):
       menu.addAction(qtaim_action)
       menu.addAction(mosaic_action)
     exec_qt(menu, event.globalPos())
+
+  def _toggle_dock_from_menu(self, dock, btn, checked):
+    btn.setChecked(bool(checked))
+    self._toggle_dock(dock, bool(checked))
 
   def toggle_omega_from_menu(self, checked):
     self.omegaButton.setChecked(checked)
@@ -476,16 +497,16 @@ class MainWindow(QMainWindow):
     self.transformDock = TransformDock(self)
     self.transformDock.setObjectName('Transform')
     self.addDockWidget(Qt.RightDockWidgetArea, self.transformDock)
-    self.transformDock.setFloating(True)
     self.transformDock.hide()
     self.transformDock.setWhatsThis('This is a detachable window that allows setting a transformation (rotation, scaling, shearing, translation) for the grid box. This is only possible if the current file is not a precomputed grid. The transformation affects the display and any grid saved in the cube format.')
 
     self.textureDock = TextureDock(self)
     self.textureDock.setObjectName('Texture')
     self.addDockWidget(Qt.RightDockWidgetArea, self.textureDock)
-    self.textureDock.setFloating(True)
     self.textureDock.hide()
     self.textureDock.setWhatsThis('This is a detachable window that allows modifying the color and texture/shading properties for the isosurfaces.')
+    self._restored_state = False
+    self._default_float_docks = {self.transformDock, self.textureDock}
 
     self.screenshot = None
     self.keymess = None
@@ -751,22 +772,7 @@ class MainWindow(QMainWindow):
     rw.AddObserver(vtk.vtkCommand.StartEvent, self._sync_esp_bar_position)
     rw.AddObserver(vtk.vtkCommand.EndEvent, self.sync_mosaic_camera)
 
-    try:
-      self.axisWidget = vtk.vtkCameraOrientationWidget()
-      self.axisWidget.SetParentRenderer(self.ren)
-      rep = self.axisWidget.GetRepresentation()
-      col = vtk.vtkPropCollection()
-      rep.GetActors(col)
-      if (col.GetNumberOfItems() > 0):
-        container = col.GetItemAsObject(0)
-        container.ForceOpaqueOn()
-        container.SetPosition(0.0, 0.0, -1.5)
-    except AttributeError:
-      axes = vtk.vtkAxesActor()
-      self.axisWidget = vtk.vtkOrientationMarkerWidget()
-      self.axisWidget.SetOrientationMarker(axes)
-      self.axisWidget.SetInteractor(self.iren)
-      self.axisWidget.SetViewport(0.8, 0.8, 1.0, 1.0)
+    self.axisWidget = make_axis_orientation_widget(self.ren, self.iren)
 
     td = self.textureDock
     self.lut = make_sign_lut(td.negcolor, td.zerocolor, td.poscolor)
@@ -1198,24 +1204,13 @@ class MainWindow(QMainWindow):
         pr.SetSource(vtk_src['img'])
       rf = vtkRestoreProbedGeometryFilter()
       rf.SetInputConnection(pr.GetOutputPort())
-      sh = AOIShader(texture=self.textureDock)
-      if isinstance(sh, vtk.vtkOpenGLPolyDataMapper):
-        cm = sh
-      else:
-        cm = vtk.vtkOpenGLPolyDataMapper()
-      cm.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
-      cm.SetInputConnection(rf.GetOutputPort())
-      cm.SetLookupTable(self.esp_lut)
-      cm.UseLookupTableScalarRangeOn()
+      act = vtk.vtkActor()
+      cm = attach_aoi_shader_mapper(act, rf.GetOutputPort(), self.textureDock, self.esp_lut, shader_property=sh_prop)
       cm.SetScalarModeToUsePointFieldData()
       cm.SelectColorArray('ESP')
       cm.InterpolateScalarsBeforeMappingOn()
       cm.SetScalarVisibility(True)
-      act = vtk.vtkActor()
-      act.SetMapper(cm)
       act.SetProperty(base_prop)
-      if (not isinstance(sh, vtk.vtkOpenGLPolyDataMapper)):
-        act.SetShaderProperty(sh_prop if (sh_prop is not None) else sh)
       act.SetPosition(float(t_vec[0]), float(t_vec[1]), float(t_vec[2]))
       act.SetVisibility(vis)
       self.ren.AddActor(act)
@@ -3112,6 +3107,9 @@ class MainWindow(QMainWindow):
 
   def save_settings(self):
     self.settings.setValue('size', self.window_size_for_save())
+    for dock in list(getattr(self, '_default_float_docks', ())):
+      if (not dock.isVisible()) and (not dock.isFloating()):
+        dock.setFloating(True)
     self.settings.setValue('state', self.saveState())
     if (self.qtaimWindow is not None):
       self.qtaimWindow.save_window_settings()
@@ -3320,18 +3318,20 @@ class MainWindow(QMainWindow):
     if (saved_size is not None):
       self.resize(saved_size)
     state = self.settings.value('state')
+    restored_state = False
     if (state):
       try:
-        self.restoreState(state)
+        restored_state = bool(self.restoreState(state))
       except TypeError:
-        self.restoreState(state.toByteArray())
+        restored_state = bool(self.restoreState(state.toByteArray()))
+    self._restored_state = restored_state
+    if restored_state:
+      self._default_float_docks.clear()
     if (saved_size is not None):
       self.resize(saved_size)
 
   def light_pos(self, elevation, azimuth):
-    e = np.deg2rad(elevation)
-    a = np.deg2rad(azimuth)
-    return [np.cos(e)*np.sin(a), np.sin(e), np.cos(e)*np.cos(a)]
+    return light_pos(elevation, azimuth)
 
   def light_invpos(self, x, y, z):
     v = np.array([x, y, z])
@@ -4782,31 +4782,25 @@ class MainWindow(QMainWindow):
       fix_box(self.opacityBox, '{0:.2f}'.format(self.opacity))
 
   def collapse_options(self):
-    if (self.collapseButton.isChecked()):
-      for widget in self.optionsDock.collapse_list:
-        widget.setMaximumHeight(0)
-        widget.updateGeometry()
-      shortcut = self.collapseButton.shortcut()
-      self.collapseButton.setText('Show options')
-      self.collapseButton.setShortcut(shortcut)
+    toggle_options_collapse(self)
+
+  def _toggle_dock(self, dock, checked):
+    if checked:
+      if (dock in getattr(self, '_default_float_docks', ())):
+        self._default_float_docks.discard(dock)
+        if (not dock.isFloating()):
+          dock.setFloating(True)
+      dock.show()
+      if dock.isFloating():
+        if hasattr(dock, 'set_pos'):
+          dock.set_pos()
+        dock.raise_()
+        dock.activateWindow()
     else:
-      for widget in self.optionsDock.collapse_list:
-        widget.setMaximumHeight(16777215)
-        widget.updateGeometry()
-      shortcut = self.collapseButton.shortcut()
-      self.collapseButton.setText('Collapse')
-      self.collapseButton.setShortcut(shortcut)
-    self.optionsDock.updateGeometry()
-    if (self.layout() is not None):
-      self.layout().activate()
-    if (getattr(self, 'vtkWidget', None) is not None) and hasattr(self.vtkWidget, 'schedule_resize_render'):
-      self.vtkWidget.schedule_resize_render()
+      dock.hide()
 
   def show_list(self):
-    if (self.listButton.isChecked()):
-      self.listDock.show()
-    else:
-      self.listDock.hide()
+    self._toggle_dock(self.listDock, self.listButton.isChecked())
 
   def show_mosaic(self):
     if (self.mosaicButton.isChecked()):
@@ -4882,11 +4876,7 @@ class MainWindow(QMainWindow):
       self.omegaWindow.hide()
 
   def show_texture(self):
-    if (self.textureButton.isChecked()):
-      self.textureDock.set_pos()
-      self.textureDock.show()
-    else:
-      self.textureDock.hide()
+    self._toggle_dock(self.textureDock, self.textureButton.isChecked())
 
   def toggle_surface(self):
     if (self.surface is None):
@@ -5873,11 +5863,7 @@ class MainWindow(QMainWindow):
       self.boxSizeBox.blockSignals(False)
 
   def edit_transform(self):
-    if (self.transformButton.isChecked()):
-      self.transformDock.set_pos()
-      self.transformDock.show()
-    else:
-      self.transformDock.hide()
+    self._toggle_dock(self.transformDock, self.transformButton.isChecked())
 
   def gridPointsBox_changed(self):
     try:
@@ -6298,80 +6284,21 @@ class MainWindow(QMainWindow):
     exec_qt(msg)
     del msg
 
-  def set_scale(self):
-    camera = self.ren.GetActiveCamera()
-    if (camera.GetParallelProjection()):
-      self._prevscale = camera.GetParallelScale()
-    else:
-      self._prevscale = camera.GetDistance()
-
   def orthographic(self, enabled):
-    camera = self.ren.GetActiveCamera()
-    # Set the orthographic or perspective projection, trying to keep the same scale factor
-    if (enabled):
-      # Zooming in perspective projection changes distance
-      scale = camera.GetDistance()/self._prevscale * camera.GetParallelScale()
-      camera.SetParallelScale(scale)
-      camera.ParallelProjectionOn()
-    else:
-      # Zooming in orthographic projection changes parallel scale
-      factor = self._prevscale/camera.GetParallelScale()
-      camera.Dolly(factor)
-      camera.ParallelProjectionOff()
-    self.set_scale()
+    if (self.ren is None):
+      return
+    set_camera_orthographic(self.ren.GetActiveCamera(), enabled)
     self.vtk_update()
 
   def reset_camera(self, restore=False, align=False):
-    if (restore):
-      self.ren.GetActiveCamera().SetFocalPoint(0, 0, 0)
-      if (align):
-        vec = np.reshape(self.transform, (4,4))[0:3,0:3]
-        norm = np.linalg.norm(vec, axis=0)
-        vec = vec/norm
-        self.ren.GetActiveCamera().SetPosition(*vec[:,2])
-        self.ren.GetActiveCamera().SetViewUp(*vec[:,1])
-      else:
-        self.ren.GetActiveCamera().SetPosition(0, 0, 10)
-        self.ren.GetActiveCamera().SetViewUp(0, 1, 0)
-    self.ren.ResetCamera()
-    self.set_scale()
+    reset_vtk_camera(self.ren, restore=restore, align=align, transform=self.transform)
     self.vtk_update()
 
   def copy_camera(self):
-    if (self.ren is None):
-      return None
-    cam_str = format_camera(self.ren.GetActiveCamera())
-    cb = QApplication.clipboard()
-    if (cb is not None):
-      cb.setText(cam_str)
-    self.setStatus('Camera view copied to clipboard.', force=True)
-    return cam_str
+    return copy_camera_to_clipboard(self)
 
   def paste_camera(self, text=None):
-    if (self.ren is None):
-      return False
-    if (not isinstance(text, str)):
-      cb = QApplication.clipboard()
-      text = cb.text() if (cb is not None) else ''
-    text = str(text or '').strip()
-    if (not text):
-      self.show_error('Clipboard does not contain a camera view.')
-      return False
-    try:
-      cam_dict = apply_camera_to_vtk(
-        self.ren.GetActiveCamera(), text,
-        default_orthographic=bool(self.orthographicAction.isChecked()),
-      )
-    except ValueError as e:
-      self.show_error('Invalid camera view in clipboard:\n{0}'.format(e))
-      return False
-    self.orthographicAction.blockSignals(True)
-    self.orthographicAction.setChecked(bool(cam_dict['orthographic']))
-    self.orthographicAction.blockSignals(False)
-    self.set_scale()
-    self.vtk_update()
-    self.setStatus('Camera view applied.', force=True)
-    return True
+    return paste_camera_from_clipboard(self, text=text)
 
   def current_grid_spec(self):
     if (self.orbitals is None):

@@ -9,10 +9,11 @@ import os
 import os.path
 import sys
 from pegamoid.importqt import (
-  Qt, QEvent, QTimer, QKeySequence, QColor, QPalette,
+  Qt, QEvent, QSize, QTimer, QKeySequence, QColor, QPalette,
   QApplication, QWidget, QFrame, QHBoxLayout, QLineEdit, QToolButton, QMenu, QDialog, QDialogButtonBox,
-  QStyle, QToolTip, QColorDialog, uic, QVTKRenderWindowInteractor, exec_qt,
+  QStyle, QToolTip, QColorDialog, uic, QVTKRenderWindowInteractor, exec_qt, qt_to_qsize,
 )
+from pegamoid.render import format_camera, apply_camera_to_vtk
 from pegamoid.vtk_tools import vtk, check_vtk_opengl, format_opengl_error
 
 
@@ -56,6 +57,72 @@ def set_tab_order(widgets):
       QWidget.setTabOrder(a, b)
 
 
+def window_size_for_save(win, saved_size=None):
+  """Return the non-maximized/non-minimized QSize to persist in settings."""
+  if win.isVisible() and (not win.isMinimized()):
+    if win.isMaximized():
+      return qt_to_qsize(win.normalGeometry().size()) or saved_size or QSize(win.size())
+    return QSize(win.size())
+  return QSize(saved_size) if (saved_size is not None) else QSize(win.size())
+
+
+def toggle_options_collapse(window):
+  """Collapse or expand a window's bottom optionsDock while preserving its shortcut."""
+  collapsed = bool(window.collapseButton.isChecked())
+  max_h = 0 if collapsed else 16777215
+  for widget in window.optionsDock.collapse_list:
+    widget.setMaximumHeight(max_h)
+    widget.updateGeometry()
+  shortcut = window.collapseButton.shortcut()
+  window.collapseButton.setText('Show options' if collapsed else 'Collapse')
+  window.collapseButton.setShortcut(shortcut)
+  window.optionsDock.updateGeometry()
+  if (window.layout() is not None):
+    window.layout().activate()
+  vtk_w = getattr(window, 'vtkWidget', None)
+  if (vtk_w is not None) and hasattr(vtk_w, 'schedule_resize_render'):
+    vtk_w.schedule_resize_render()
+
+
+def copy_camera_to_clipboard(window):
+  """Copy ``window.ren``'s active camera specification to the system clipboard."""
+  if (getattr(window, 'ren', None) is None):
+    return None
+  cam_str = format_camera(window.ren.GetActiveCamera())
+  cb = QApplication.clipboard()
+  if (cb is not None):
+    cb.setText(cam_str)
+  window.setStatus('Camera view copied to clipboard.', force=True)
+  return cam_str
+
+
+def paste_camera_from_clipboard(window, text=None):
+  """Apply a camera specification (argument or clipboard) to ``window.ren``."""
+  if (getattr(window, 'ren', None) is None):
+    return False
+  if (not isinstance(text, str)):
+    cb = QApplication.clipboard()
+    text = cb.text() if (cb is not None) else ''
+  text = str(text or '').strip()
+  if (not text):
+    window.show_error('Clipboard does not contain a camera view.')
+    return False
+  try:
+    cam_dict = apply_camera_to_vtk(
+      window.ren.GetActiveCamera(), text,
+      default_orthographic=bool(window.orthographicAction.isChecked()),
+    )
+  except ValueError as e:
+    window.show_error('Invalid camera view in clipboard:\n{0}'.format(e))
+    return False
+  window.orthographicAction.blockSignals(True)
+  window.orthographicAction.setChecked(bool(cam_dict['orthographic']))
+  window.orthographicAction.blockSignals(False)
+  window.vtk_update()
+  window.setStatus('Camera view applied.', force=True)
+  return True
+
+
 class SimpleVTK(QVTKRenderWindowInteractor):
   def __init__(self, *args, **kwargs):
     custom_rw = ('rw' in kwargs)
@@ -85,14 +152,22 @@ class SimpleVTK(QVTKRenderWindowInteractor):
           win.deltmp()
         sys.stderr.write('Error: {0}\n'.format(format_opengl_error(reason, interactive=True)))
         sys.exit(1)
+    self._in_resize_sync = False
+    self._resize_sync_pending = False
     self._resize_render_timer = QTimer(self)
     self._resize_render_timer.setSingleShot(True)
     self._resize_render_timer.timeout.connect(self._sync_render_after_resize)
   def schedule_resize_render(self):
     if (not self._offscreen_noop) and hasattr(self, '_resize_render_timer'):
-      self._resize_render_timer.start(0)
+      if getattr(self, '_in_resize_sync', False):
+        self._resize_sync_pending = True
+      else:
+        self._resize_render_timer.start(0)
   def _sync_render_after_resize(self):
     if self._offscreen_noop or (not self.isVisible()):
+      return
+    if getattr(self, '_in_resize_sync', False):
+      self._resize_sync_pending = True
       return
     win = self.window()
     if getattr(win, '_shutting_down_vtk', False):
@@ -100,24 +175,52 @@ class SimpleVTK(QVTKRenderWindowInteractor):
     rw = self.GetRenderWindow()
     if (rw is None):
       return
-    scale = self._getPixelRatio()
-    w = int(round(scale * self.width()))
-    h = int(round(scale * self.height()))
-    if (w <= 0) or (h <= 0):
-      return
-    if hasattr(QApplication, 'sync'):
-      try:
-        QApplication.sync()
-      except Exception:
-        pass
-    rw.SetDPI(int(round(72 * scale)))
-    vtk.vtkRenderWindow.SetSize(rw, w, h)
-    self._Iren.SetSize(w, h)
-    self._Iren.ConfigureEvent()
-    if hasattr(win, 'vtk_update') and getattr(win, 'ready', False):
-      win.vtk_update()
-    else:
-      rw.Render()
+    self._in_resize_sync = True
+    try:
+      for _ in range(8):
+        self._resize_sync_pending = False
+        if hasattr(QApplication, 'sync'):
+          try:
+            QApplication.sync()
+          except Exception:
+            pass
+        if self._offscreen_noop or (not self.isVisible()) or getattr(win, '_shutting_down_vtk', False):
+          return
+        scale = self._getPixelRatio()
+        w = int(round(scale * self.width()))
+        h = int(round(scale * self.height()))
+        if (w <= 0) or (h <= 0):
+          return
+        rw.SetDPI(int(round(72 * scale)))
+        vtk.vtkRenderWindow.SetSize(rw, w, h)
+        self._Iren.SetSize(w, h)
+        self._Iren.ConfigureEvent()
+        if hasattr(win, 'vtk_update') and getattr(win, 'ready', False):
+          win.vtk_update()
+        else:
+          rw.Render()
+        scale2 = self._getPixelRatio()
+        w2 = int(round(scale2 * self.width()))
+        h2 = int(round(scale2 * self.height()))
+        if (not self._resize_sync_pending) and ((w2, h2) == (w, h)):
+          break
+      if self._resize_sync_pending and hasattr(self, '_resize_render_timer'):
+        self._resize_render_timer.start(0)
+    finally:
+      self._in_resize_sync = False
+  def paintEvent(self, event):
+    if (not self._offscreen_noop) and self.isVisible():
+      rw = self.GetRenderWindow()
+      if (rw is not None):
+        scale = self._getPixelRatio()
+        w = int(round(scale * self.width()))
+        h = int(round(scale * self.height()))
+        if (w > 0) and (h > 0) and (tuple(rw.GetSize()) != (w, h)):
+          rw.SetDPI(int(round(72 * scale)))
+          vtk.vtkRenderWindow.SetSize(rw, w, h)
+          self._Iren.SetSize(w, h)
+          self._Iren.ConfigureEvent()
+    super().paintEvent(event)
   def Finalize(self):
     if hasattr(self, '_resize_render_timer'):
       self._resize_render_timer.stop()

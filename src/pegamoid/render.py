@@ -469,6 +469,68 @@ def apply_camera_to_vtk(vtk_cam, cam_spec, default_orthographic=None):
   return d
 
 
+def set_camera_orthographic(vtk_cam, enabled):
+  """Toggle orthographic/perspective projection on ``vtk_cam``, preserving focal-plane size."""
+  if (vtk_cam is None):
+    return
+  tan_half = math.tan(math.radians(0.5 * vtk_cam.GetViewAngle()))
+  if enabled:
+    if (not vtk_cam.GetParallelProjection()) and (tan_half > 0.0):
+      dist = vtk_cam.GetDistance()
+      if (dist > 0.0):
+        vtk_cam.SetParallelScale(dist * tan_half)
+    vtk_cam.ParallelProjectionOn()
+  else:
+    if vtk_cam.GetParallelProjection() and (tan_half > 0.0):
+      pscale = vtk_cam.GetParallelScale()
+      dist = vtk_cam.GetDistance()
+      if (pscale > 0.0) and (dist > 0.0):
+        vtk_cam.Dolly(dist * tan_half / pscale)
+    vtk_cam.ParallelProjectionOff()
+
+
+def reset_vtk_camera(ren, restore=False, align=False, transform=None):
+  """Fit ``ren`` camera to scene bounds, optionally restoring default or transform-aligned pose."""
+  if (ren is None):
+    return
+  if restore:
+    cam = ren.GetActiveCamera()
+    cam.SetFocalPoint(0.0, 0.0, 0.0)
+    if align and (transform is not None):
+      vec = np.reshape(transform, (4, 4))[0:3, 0:3]
+      nrm = np.linalg.norm(vec, axis=0)
+      nrm = np.where(nrm > 1e-12, nrm, 1.0)
+      vec = vec / nrm
+      cam.SetPosition(*vec[:, 2])
+      cam.SetViewUp(*vec[:, 1])
+    else:
+      cam.SetPosition(0.0, 0.0, 10.0)
+      cam.SetViewUp(0.0, 1.0, 0.0)
+  ren.ResetCamera()
+
+
+def make_axis_orientation_widget(ren, iren):
+  """Create the 3D axis orientation overlay widget (CameraOrientationWidget with AxesActor fallback)."""
+  try:
+    w = vtk.vtkCameraOrientationWidget()
+    w.SetParentRenderer(ren)
+    rep = w.GetRepresentation()
+    col = vtk.vtkPropCollection()
+    rep.GetActors(col)
+    if (col.GetNumberOfItems() > 0):
+      container = col.GetItemAsObject(0)
+      container.ForceOpaqueOn()
+      container.SetPosition(0.0, 0.0, -1.5)
+    return w
+  except AttributeError:
+    axes = vtk.vtkAxesActor()
+    w = vtk.vtkOrientationMarkerWidget()
+    w.SetOrientationMarker(axes)
+    w.SetInteractor(iren)
+    w.SetViewport(0.8, 0.8, 1.0, 1.0)
+    return w
+
+
 DEFAULT_LIGHTS = (
   (light_pos(45, 45), 1.0),
   (light_pos(-30, -60), 0.6),
@@ -1140,6 +1202,51 @@ def build_dipole_actor(dipole_info, scale=3.0, color=None):
   return actor
 
 
+def build_oriented_isosurface_port(input_port, det_neg, invert_normals=False, nonneg=False):
+  """Orient isosurface cells and normals for world-space rendering.
+  Returns ``(last_filter, output_port)``; callers should keep a reference to
+  ``last_filter`` when needed since VTK output ports do not own their producers.
+  """
+  if invert_normals:
+    rv_inv = vtk.vtkReverseSense()
+    rv_inv.SetInputConnection(input_port)
+    rv_inv.ReverseCellsOn()
+    rv_inv.ReverseNormalsOn()
+    fix_inv = vtkRenameArrayFilter()
+    fix_inv.SetInputConnection(rv_inv.GetOutputPort())
+    fix_inv.SetIndex(1)
+    fix_inv.SetName('Normals')
+    rv = vtk.vtkReverseSense()
+    rv.SetInputConnection(fix_inv.GetOutputPort())
+    rv.SetReverseCells(det_neg)
+  elif nonneg:
+    rv = vtk.vtkReverseSense()
+    rv.SetInputConnection(input_port)
+    rv.SetReverseCells(det_neg)
+  else:
+    # split positive and negative parts to get good normals
+    pos = vtk.vtkClipPolyData()
+    pos.SetInputConnection(input_port)
+    neg = vtk.vtkClipPolyData()
+    neg.InsideOutOn()
+    neg.SetInputConnection(input_port)
+    rvneg = vtk.vtkReverseSense()
+    rvneg.SetInputConnection(neg.GetOutputPort())
+    rvneg.ReverseCellsOn()
+    rvneg.ReverseNormalsOn()
+    fix_normals = vtkRenameArrayFilter()
+    fix_normals.SetInputConnection(rvneg.GetOutputPort())
+    fix_normals.SetIndex(1)
+    fix_normals.SetName('Normals')
+    tot = vtk.vtkAppendPolyData()
+    tot.AddInputConnection(pos.GetOutputPort())
+    tot.AddInputConnection(fix_normals.GetOutputPort())
+    rv = vtk.vtkReverseSense()
+    rv.SetInputConnection(tot.GetOutputPort())
+    rv.SetReverseCells(det_neg)
+  return rv, rv.GetOutputPort()
+
+
 class IsosurfacePipeline(object):
   """Isosurface of an image (in grid coordinates) transformed to world coordinates,
   with positive and negative parts split for correct normals, complex phase
@@ -1156,41 +1263,11 @@ class IsosurfacePipeline(object):
     t.SetTransform(transform)
     t.SetInputConnection(self.norm_filter.GetOutputPort())
     det_neg = (transform.GetMatrix().Determinant() < 0)
-    if invert_normals:
-      rv_inv = vtk.vtkReverseSense()
-      rv_inv.SetInputConnection(t.GetOutputPort())
-      rv_inv.ReverseCellsOn()
-      rv_inv.ReverseNormalsOn()
-      fix_inv = vtkRenameArrayFilter()
-      fix_inv.SetInputConnection(rv_inv.GetOutputPort())
-      fix_inv.SetIndex(1)
-      fix_inv.SetName('Normals')
-      rv = vtk.vtkReverseSense()
-      rv.SetInputConnection(fix_inv.GetOutputPort())
-      rv.SetReverseCells(det_neg)
-    else:
-      # split positive and negative parts to get good normals
-      pos = vtk.vtkClipPolyData()
-      pos.SetInputConnection(t.GetOutputPort())
-      neg = vtk.vtkClipPolyData()
-      neg.InsideOutOn()
-      neg.SetInputConnection(t.GetOutputPort())
-      rvneg = vtk.vtkReverseSense()
-      rvneg.SetInputConnection(neg.GetOutputPort())
-      rvneg.ReverseCellsOn()
-      rvneg.ReverseNormalsOn()
-      fix_normals = vtkRenameArrayFilter()
-      fix_normals.SetInputConnection(rvneg.GetOutputPort())
-      fix_normals.SetIndex(1)
-      fix_normals.SetName('Normals')
-      tot = vtk.vtkAppendPolyData()
-      tot.AddInputConnection(pos.GetOutputPort())
-      tot.AddInputConnection(fix_normals.GetOutputPort())
-      rv = vtk.vtkReverseSense()
-      rv.SetInputConnection(tot.GetOutputPort())
-      rv.SetReverseCells(det_neg)
+    self._orient_filter, orient_port = build_oriented_isosurface_port(
+      t.GetOutputPort(), det_neg, invert_normals=invert_normals,
+    )
     self.phase_filter = vtkComplexPhaseFilter()
-    self.phase_filter.SetInputConnection(rv.GetOutputPort())
+    self.phase_filter.SetInputConnection(orient_port)
     self.output_port = self.phase_filter.GetOutputPort()
     # nodal surface
     cn = make_image_contour_filter()
@@ -1204,7 +1281,7 @@ class IsosurfacePipeline(object):
     tn.SetInputConnection(self.nodes_norm_filter.GetOutputPort())
     rvn = vtk.vtkReverseSense()
     rvn.SetInputConnection(tn.GetOutputPort())
-    rvn.SetReverseCells(transform.GetMatrix().Determinant() < 0)
+    rvn.SetReverseCells(det_neg)
     # Keep references to the last filters, output ports do not own their producers
     self.nodes_filter = rvn
     self.nodes_port = rvn.GetOutputPort()
@@ -1219,21 +1296,26 @@ class IsosurfacePipeline(object):
       self.contour.SetValue(i, float(v))
 
 
-# Surface actor with the Pegamoid material; `texture` provides the material
-# attributes (GUI texture dock or Appearance)
-def make_surface_actor(input_port, texture, lut, opacity=1.0):
-  actor = vtk.vtkActor()
+def attach_aoi_shader_mapper(actor, input_port, texture, lut, shader_property=None):
   sh = AOIShader(texture=texture)
   if isinstance(sh, vtk.vtkOpenGLPolyDataMapper):
     m = sh
   else:
     m = vtk.vtkOpenGLPolyDataMapper()
-    actor.SetShaderProperty(sh)
+    actor.SetShaderProperty(shader_property if (shader_property is not None) else sh)
   m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
   m.SetInputConnection(input_port)
   m.UseLookupTableScalarRangeOn()
   m.SetLookupTable(lut)
   actor.SetMapper(m)
+  return m
+
+
+# Surface actor with the Pegamoid material; `texture` provides the material
+# attributes (GUI texture dock or Appearance)
+def make_surface_actor(input_port, texture, lut, opacity=1.0):
+  actor = vtk.vtkActor()
+  attach_aoi_shader_mapper(actor, input_port, texture, lut)
   apply_surface_material(actor, texture, opacity)
   return actor
 
@@ -1413,25 +1495,28 @@ def transparent_image(white_background, black_background):
   return oi
 
 
-def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', signed=True, component='auto',
-                 appearance=None, size=(800, 600), transparent=False, view='z', rotate=None, zoom=1.0,
-                 camera=None, molecule=None, names=None, box=None, nodes=None, opacity=None, color_by=None,
-                 color_range=None, palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1),
-                 pbc=(False, False, False), lattice=None, unique_shape=None, orb_type='?', panel=None,
-                 has_basis=None, dipole=None, invert_normals=False, qtaim_mol_data=None):
-  """Render an isosurface of `values` (3D array on `grid`) with the molecule to a PNG file.
+def compute_periodic_translations(cells, pbc, lattice):
+  """Return ``(counts, t_vecs)`` for periodic cell replication (excluding the origin)."""
+  t_vecs = []
+  if any(pbc) and (lattice is not None):
+    counts = tuple(max(1, int(c)) if pbc[d] else 1 for d, c in enumerate(cells))
+    L = np.asarray(lattice, dtype=np.float64)
+    for ia in range(counts[0]):
+      for ib in range(counts[1]):
+        for ic in range(counts[2]):
+          if (ia, ib, ic) != (0, 0, 0):
+            t_vecs.append(ia * L[:, 0] + ib * L[:, 1] + ic * L[:, 2])
+  else:
+    counts = (1, 1, 1)
+  return counts, t_vecs
 
-  See :func:`pegamoid.api.render_png` for the meaning of the parameters.
+
+def _apply_volume_scalars(img, flat, component='auto'):
+  """Populate ``img`` scalars (and optional ``ComplexReIm`` array) from ``flat``.
+  Returns ``(comp, theta)`` where ``comp`` is one of ``'real'``, ``'re'``,
+  ``'im'``, ``'rot'``, or ``'abs_phase'``.
   """
-  app = appearance if (appearance is not None) else Appearance()
-  fonts = resolve_fonts()
-  vol = np.asarray(values)
-  if (vol.shape != tuple(grid.shape)):
-    vol = np.reshape(vol, grid.shape, order='F')
-  flat = vol.ravel(order='F')
-  img, tr = _image_from_grid(vol, grid)
-
-  # Scalars and coloring mode
+  img.GetPointData().RemoveArray('ComplexReIm')
   is_cplx = bool(np.iscomplexobj(flat) and np.any(np.abs(flat.imag) > np.finfo(float).eps))
   theta = None
   comp = 'real'
@@ -1457,6 +1542,202 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
       _set_scalars(img, flat.real)
   else:
     _set_scalars(img, np.real(flat))
+  return comp, theta
+
+
+def _contour_values_for_sign(isovalue, sign, signed, comp):
+  if (not signed) or (comp == 'abs_phase'):
+    return [isovalue]
+  s_str = str(sign)
+  vals = []
+  if (s_str in ('both', '+', 'pos', '+-', '+&-')):
+    vals.append(isovalue)
+  if (s_str in ('both', '-', 'neg', '+-', '+&-')):
+    vals.append(-isovalue)
+  return vals
+
+
+def _add_offscreen_molecule_and_labels(ren, centers, has_basis, rep, qtaim_mol_data, show_names,
+                                       bold_font, t_vecs, counts, pbc, lattice,
+                                       label_font_size=None):
+  if isinstance(rep, str):
+    rep = MOLECULE_REPRESENTATIONS[rep.strip().lower()]
+  if (has_basis is None):
+    has_basis = [True] * len(centers)
+  if (rep == 2) and (qtaim_mol_data is not None):
+    from pegamoid.qtaim_vtk import make_qtaim_representation_actors
+    for act in make_qtaim_representation_actors(qtaim_mol_data):
+      ren.AddActor(act)
+      for cl in clone_translated_actors(act, t_vecs):
+        ren.AddActor(cl)
+    if centers and any(not b for b in has_basis):
+      mol, mol_nb, _ = build_molecule_actors(centers, has_basis)
+      set_molecule_mappers(mol, mol_nb, 2)
+      ren.AddActor(mol_nb)
+      for cl in clone_translated_actors(mol_nb, t_vecs):
+        ren.AddActor(cl)
+  elif centers and (rep != 4):
+    eff_rep = 0 if (rep == 2) else rep
+    mol, mol_nb, interbond = build_molecule_actors(centers, has_basis, pbc=pbc, lattice=lattice)
+    set_molecule_mappers(mol, mol_nb, eff_rep)
+    for act in [mol, mol_nb]:
+      ren.AddActor(act)
+      for cl in clone_translated_actors(act, t_vecs):
+        ren.AddActor(cl)
+    if (eff_rep in (0, 1)) and interbond:
+      for act in clone_intercell_bond_actors(interbond, counts, pbc, lattice, base_property=mol.GetProperty(), visible=True):
+        ren.AddActor(act)
+  if show_names:
+    pts = []
+    lbls = []
+    if (rep == 2) and (qtaim_mol_data is not None) and qtaim_mol_data.get('attractors'):
+      att_atoms = {
+        int(att['atom_idx'])
+        for att in qtaim_mol_data['attractors']
+        if (att.get('atom_idx') is not None) and (0 <= int(att['atom_idx']) < len(centers))
+      }
+      for v in [np.zeros(3)] + list(t_vecs):
+        for att in qtaim_mol_data['attractors']:
+          a_idx = att.get('atom_idx')
+          nm = centers[a_idx]['name'] if ((a_idx is not None) and (0 <= a_idx < len(centers))) else att.get('label', '')
+          pts.append(np.asarray(att['xyz']) + v)
+          lbls.append(nm)
+        for idx_c, (c, has_b) in enumerate(zip(centers, has_basis)):
+          if (not has_b) and (idx_c not in att_atoms):
+            pts.append(np.asarray(c['xyz']) + v)
+            lbls.append(c['name'])
+    elif centers:
+      for v in [np.zeros(3)] + list(t_vecs):
+        for c in centers:
+          pts.append(np.asarray(c['xyz']) + v)
+          lbls.append(c['name'])
+    if pts:
+      lbl_act = make_labels_actor(pts, lbls, bold_font)
+      if (label_font_size is not None):
+        lbl_act.GetMapper().GetLabelTextProperty().SetFontSize(int(label_font_size))
+      ren.AddViewProp(lbl_act)
+
+
+def make_box_outline_filter(img, tr):
+  o = vtk.vtkImageDataOutlineFilter() if hasattr(vtk, 'vtkImageDataOutlineFilter') else vtk.vtkOutlineFilter()
+  o.SetInputData(img)
+  to = vtk.vtkTransformPolyDataFilter()
+  to.SetTransform(tr)
+  to.SetInputConnection(o.GetOutputPort())
+  return to
+
+
+def make_box_outline_actor(img, tr, line_width=None, outline_filter=None):
+  to = outline_filter if (outline_filter is not None) else make_box_outline_filter(img, tr)
+  bm = vtk.vtkPolyDataMapper()
+  bm.SetInputConnection(to.GetOutputPort())
+  ba = vtk.vtkActor()
+  ba.SetMapper(bm)
+  ba.GetProperty().SetColor(1, 1, 1)
+  if (line_width is not None):
+    ba.GetProperty().SetLineWidth(float(line_width))
+  set_opacity_wrapper(ba, 0.5)
+  return ba
+
+
+def configure_offscreen_camera(ren, camera=None, view='z', rotate=None, zoom=1.0,
+                               orthographic=False, reset_bounds=None):
+  """Configure the active camera of an offscreen renderer."""
+  cam = ren.GetActiveCamera()
+  def _reset():
+    if (reset_bounds is not None):
+      ren.ResetCamera(*reset_bounds)
+    else:
+      ren.ResetCamera()
+  if (camera is not None):
+    apply_camera_to_vtk(cam, camera, default_orthographic=orthographic)
+    if rotate:
+      cam.Azimuth(float(rotate[0]))
+      cam.Elevation(float(rotate[1]))
+      cam.OrthogonalizeViewUp()
+    if (zoom is not None) and (float(zoom) != 1.0):
+      cam.Zoom(float(zoom))
+  else:
+    direction, up = _VIEWS.get(str(view), _VIEWS['z'])
+    cam.SetFocalPoint(0, 0, 0)
+    cam.SetPosition(*direction)
+    cam.SetViewUp(*up)
+    _reset()
+    if rotate:
+      cam.Azimuth(float(rotate[0]))
+      cam.Elevation(float(rotate[1]))
+      cam.OrthogonalizeViewUp()
+      _reset()
+    if orthographic:
+      cam.ParallelProjectionOn()
+      _reset()
+    if (zoom is not None) and (float(zoom) != 1.0):
+      cam.Zoom(float(zoom))
+
+
+def capture_renderer_to_png(ren, filename, size, transparent=False):
+  """Render ``ren`` offscreen at ``size=(width, height)`` and write a PNG file."""
+  width, height = int(size[0]), int(size[1])
+  rw = _offscreen_render_window()
+  rw.SetOffScreenRendering(1)
+  rw.SetAlphaBitPlanes(1)
+  rw.SetMultiSamples(0)
+  rw.SetSize(width, height)
+  rw.AddRenderer(ren)
+  ren.ResetCameraClippingRange()
+
+  w2i = vtk.vtkWindowToImageFilter()
+  w2i.SetInput(rw)
+  w2i.SetInputBufferTypeToRGB()
+  w2i.ReadFrontBufferOff()
+
+  def _grab():
+    rw.Render()
+    w2i.Modified()
+    w2i.Update()
+    out = vtk.vtkImageData()
+    out.DeepCopy(w2i.GetOutput())
+    return out
+
+  if transparent:
+    c = ren.GetBackground()
+    ren.SetBackground(0, 0, 0)
+    black = _grab()
+    ren.SetBackground(1, 1, 1)
+    white = _grab()
+    ren.SetBackground(c)
+    image = transparent_image(white, black)
+  else:
+    image = _grab()
+  writer = vtk.vtkPNGWriter()
+  writer.SetFileName(str(filename))
+  writer.SetCompressionLevel(5)
+  writer.SetInputData(image)
+  writer.Write()
+  rw.Finalize()
+  return filename
+
+
+def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', signed=True, component='auto',
+                 appearance=None, size=(800, 600), transparent=False, view='z', rotate=None, zoom=1.0,
+                 camera=None, molecule=None, names=None, box=None, nodes=None, opacity=None, color_by=None,
+                 color_range=None, palette='Red-White-Blue', invert_palette=False, cells=(1, 1, 1),
+                 pbc=(False, False, False), lattice=None, unique_shape=None, orb_type='?', panel=None,
+                 has_basis=None, dipole=None, invert_normals=False, qtaim_mol_data=None):
+  """Render an isosurface of `values` (3D array on `grid`) with the molecule to a PNG file.
+
+  See :func:`pegamoid.api.render_png` for the meaning of the parameters.
+  """
+  app = appearance if (appearance is not None) else Appearance()
+  fonts = resolve_fonts()
+  vol = np.asarray(values)
+  if (vol.shape != tuple(grid.shape)):
+    vol = np.reshape(vol, grid.shape, order='F')
+  flat = vol.ravel(order='F')
+  img, tr = _image_from_grid(vol, grid)
+
+  # Scalars and coloring mode
+  comp, theta = _apply_volume_scalars(img, flat, component=component)
 
   ren = vtk.vtkRenderer()
   ren.UseDepthPeelingOn()
@@ -1467,16 +1748,7 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
 
   pipe = IsosurfacePipeline(img, tr, invert_normals=bool(invert_normals))
   pipe.configure_periodic(img, pbc, unique_shape)
-  if (not signed) or (comp == 'abs_phase'):
-    vals = [isovalue]
-  else:
-    sign = str(sign)
-    vals = []
-    if (sign in ('both', '+', 'pos', '+-', '+&-')):
-      vals.append(isovalue)
-    if (sign in ('both', '-', 'neg', '+-', '+&-')):
-      vals.append(-isovalue)
-  pipe.set_values(vals)
+  pipe.set_values(_contour_values_for_sign(isovalue, sign, signed, comp))
 
   if (comp == 'abs_phase'):
     lut = make_phase_lut(app)
@@ -1529,17 +1801,7 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
     m.InterpolateScalarsBeforeMappingOn()
     m.SetScalarVisibility(True)
 
-  t_vecs = []
-  if any(pbc) and (lattice is not None):
-    counts = tuple(max(1, int(c)) if pbc[d] else 1 for d, c in enumerate(cells))
-    L = np.asarray(lattice, dtype=np.float64)
-    for ia in range(counts[0]):
-      for ib in range(counts[1]):
-        for ic in range(counts[2]):
-          if (ia, ib, ic) != (0, 0, 0):
-            t_vecs.append(ia * L[:, 0] + ib * L[:, 1] + ic * L[:, 2])
-  else:
-    counts = (1, 1, 1)
+  counts, t_vecs = compute_periodic_translations(cells, pbc, lattice)
 
   ren.AddActor(surf)
   for act in clone_translated_actors(surf, t_vecs):
@@ -1550,73 +1812,15 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
     for act in clone_translated_actors(nd, t_vecs):
       ren.AddActor(act)
 
-  # Molecule
+  # Molecule and labels
   rep = app.molecule if (molecule is None) else molecule
-  if isinstance(rep, str):
-    rep = MOLECULE_REPRESENTATIONS[rep.strip().lower()]
-  if has_basis is None:
-    has_basis = [True] * len(centers)
-  if (rep == 2) and (qtaim_mol_data is not None):
-    from pegamoid.qtaim_vtk import make_qtaim_representation_actors
-    for act in make_qtaim_representation_actors(qtaim_mol_data):
-      ren.AddActor(act)
-      for cl in clone_translated_actors(act, t_vecs):
-        ren.AddActor(cl)
-    if centers and any(not b for b in has_basis):
-      mol, mol_nb, _ = build_molecule_actors(centers, has_basis)
-      set_molecule_mappers(mol, mol_nb, 2)
-      ren.AddActor(mol_nb)
-      for cl in clone_translated_actors(mol_nb, t_vecs):
-        ren.AddActor(cl)
-  elif centers and (rep != 4):
-    eff_rep = 0 if (rep == 2) else rep
-    mol, mol_nb, interbond = build_molecule_actors(centers, has_basis, pbc=pbc, lattice=lattice)
-    set_molecule_mappers(mol, mol_nb, eff_rep)
-    for act in [mol, mol_nb]:
-      ren.AddActor(act)
-      for cl in clone_translated_actors(act, t_vecs):
-        ren.AddActor(cl)
-    if (eff_rep in (0, 1)) and interbond:
-      for act in clone_intercell_bond_actors(interbond, counts, pbc, lattice, base_property=mol.GetProperty(), visible=True):
-        ren.AddActor(act)
-  if (names if (names is not None) else app.names):
-    pts = []
-    lbls = []
-    if (rep == 2) and (qtaim_mol_data is not None) and qtaim_mol_data.get('attractors'):
-      att_atoms = {
-        int(att['atom_idx'])
-        for att in qtaim_mol_data['attractors']
-        if (att.get('atom_idx') is not None) and (0 <= int(att['atom_idx']) < len(centers))
-      }
-      for v in [np.zeros(3)] + list(t_vecs):
-        for att in qtaim_mol_data['attractors']:
-          a_idx = att.get('atom_idx')
-          nm = centers[a_idx]['name'] if ((a_idx is not None) and (0 <= a_idx < len(centers))) else att.get('label', '')
-          pts.append(np.asarray(att['xyz']) + v)
-          lbls.append(nm)
-        for idx_c, (c, has_b) in enumerate(zip(centers, has_basis)):
-          if (not has_b) and (idx_c not in att_atoms):
-            pts.append(np.asarray(c['xyz']) + v)
-            lbls.append(c['name'])
-    elif centers:
-      for v in [np.zeros(3)] + list(t_vecs):
-        for c in centers:
-          pts.append(np.asarray(c['xyz']) + v)
-          lbls.append(c['name'])
-    if pts:
-      ren.AddViewProp(make_labels_actor(pts, lbls, fonts[1]))
+  _add_offscreen_molecule_and_labels(
+    ren, centers, has_basis, rep, qtaim_mol_data,
+    bool(names if (names is not None) else app.names),
+    fonts[1], t_vecs, counts, pbc, lattice,
+  )
   if (box if (box is not None) else app.box):
-    o = vtk.vtkImageDataOutlineFilter() if hasattr(vtk, 'vtkImageDataOutlineFilter') else vtk.vtkOutlineFilter()
-    o.SetInputData(img)
-    to = vtk.vtkTransformPolyDataFilter()
-    to.SetTransform(tr)
-    to.SetInputConnection(o.GetOutputPort())
-    bm = vtk.vtkPolyDataMapper()
-    bm.SetInputConnection(to.GetOutputPort())
-    ba = vtk.vtkActor()
-    ba.SetMapper(bm)
-    ba.GetProperty().SetColor(1, 1, 1)
-    set_opacity_wrapper(ba, 0.5)
+    ba = make_box_outline_actor(img, tr)
     ren.AddActor(ba)
     for cl in clone_translated_actors(ba, t_vecs):
       ren.AddActor(cl)
@@ -1630,71 +1834,10 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
   if panel:
     ren.AddViewProp(make_panel_actor(panel, fonts[2], scale=scale))
 
-  # Camera
-  cam = ren.GetActiveCamera()
-  if (camera is not None):
-    apply_camera_to_vtk(cam, camera, default_orthographic=app.orthographic)
-    if rotate:
-      cam.Azimuth(float(rotate[0]))
-      cam.Elevation(float(rotate[1]))
-      cam.OrthogonalizeViewUp()
-    if (zoom is not None) and (float(zoom) != 1.0):
-      cam.Zoom(float(zoom))
-  else:
-    direction, up = _VIEWS.get(str(view), _VIEWS['z'])
-    cam.SetFocalPoint(0, 0, 0)
-    cam.SetPosition(*direction)
-    cam.SetViewUp(*up)
-    ren.ResetCamera()
-    if rotate:
-      cam.Azimuth(float(rotate[0]))
-      cam.Elevation(float(rotate[1]))
-      cam.OrthogonalizeViewUp()
-      ren.ResetCamera()
-    if app.orthographic:
-      cam.ParallelProjectionOn()
-      ren.ResetCamera()
-    if (zoom is not None) and (float(zoom) != 1.0):
-      cam.Zoom(float(zoom))
-
-  rw = _offscreen_render_window()
-  rw.SetOffScreenRendering(1)
-  rw.SetAlphaBitPlanes(1)
-  rw.SetMultiSamples(0)
-  rw.SetSize(width, height)
-  rw.AddRenderer(ren)
-  ren.ResetCameraClippingRange()
-
-  w2i = vtk.vtkWindowToImageFilter()
-  w2i.SetInput(rw)
-  w2i.SetInputBufferTypeToRGB()
-  w2i.ReadFrontBufferOff()
-
-  def _grab():
-    rw.Render()
-    w2i.Modified()
-    w2i.Update()
-    out = vtk.vtkImageData()
-    out.DeepCopy(w2i.GetOutput())
-    return out
-
-  if transparent:
-    c = ren.GetBackground()
-    ren.SetBackground(0, 0, 0)
-    black = _grab()
-    ren.SetBackground(1, 1, 1)
-    white = _grab()
-    ren.SetBackground(c)
-    image = transparent_image(white, black)
-  else:
-    image = _grab()
-  writer = vtk.vtkPNGWriter()
-  writer.SetFileName(str(filename))
-  writer.SetCompressionLevel(5)
-  writer.SetInputData(image)
-  writer.Write()
-  rw.Finalize()
-  return filename
+  configure_offscreen_camera(
+    ren, camera=camera, view=view, rotate=rotate, zoom=zoom, orthographic=app.orthographic,
+  )
+  return capture_renderer_to_png(ren, filename, (width, height), transparent=transparent)
 
 
 def _rasterize_vtk_string_rgba(text, font_file, font_size, rgb_u8=(0, 0, 0), bold=False):
@@ -1800,18 +1943,7 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
   img_h = rows * tile_h
 
   img, tr = _image_from_grid(np.zeros(grid.shape, dtype=np.float64), grid)
-
-  t_vecs = []
-  if any(pbc) and (lattice is not None):
-    counts = tuple(max(1, int(c)) if pbc[d] else 1 for d, c in enumerate(cells))
-    L = np.asarray(lattice, dtype=np.float64)
-    for ia in range(counts[0]):
-      for ib in range(counts[1]):
-        for ic in range(counts[2]):
-          if (ia, ib, ic) != (0, 0, 0):
-            t_vecs.append(ia * L[:, 0] + ib * L[:, 1] + ic * L[:, 2])
-  else:
-    counts = (1, 1, 1)
+  counts, t_vecs = compute_periodic_translations(cells, pbc, lattice)
 
   ren = vtk.vtkRenderer()
   ren.UseDepthPeelingOn()
@@ -1821,68 +1953,14 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
 
   # Shared molecule, labels, and optional box outline
   rep = app.molecule if (molecule is None) else molecule
-  if isinstance(rep, str):
-    rep = MOLECULE_REPRESENTATIONS[rep.strip().lower()]
-  if has_basis is None:
-    has_basis = [True] * len(centers)
-  if (rep == 2) and (qtaim_mol_data is not None):
-    from pegamoid.qtaim_vtk import make_qtaim_representation_actors
-    for act in make_qtaim_representation_actors(qtaim_mol_data):
-      ren.AddActor(act)
-      for cl in clone_translated_actors(act, t_vecs):
-        ren.AddActor(cl)
-    if centers and any(not b for b in has_basis):
-      mol, mol_nb, _ = build_molecule_actors(centers, has_basis)
-      set_molecule_mappers(mol, mol_nb, 2)
-      ren.AddActor(mol_nb)
-      for cl in clone_translated_actors(mol_nb, t_vecs):
-        ren.AddActor(cl)
-  elif centers and (rep != 4):
-    eff_rep = 0 if (rep == 2) else rep
-    mol, mol_nb, interbond = build_molecule_actors(centers, has_basis, pbc=pbc, lattice=lattice)
-    set_molecule_mappers(mol, mol_nb, eff_rep)
-    for act in [mol, mol_nb]:
-      ren.AddActor(act)
-      for cl in clone_translated_actors(act, t_vecs):
-        ren.AddActor(cl)
-    if (eff_rep in (0, 1)) and interbond:
-      for act in clone_intercell_bond_actors(interbond, counts, pbc, lattice, base_property=mol.GetProperty(), visible=True):
-        ren.AddActor(act)
+  _add_offscreen_molecule_and_labels(
+    ren, centers, has_basis, rep, qtaim_mol_data,
+    bool(names if (names is not None) else app.names),
+    fonts[1], t_vecs, counts, pbc, lattice,
+    label_font_size=max(6, int(round(12.0 * scale))),
+  )
 
-  if (names if (names is not None) else app.names):
-    pts = []
-    lbls = []
-    if (rep == 2) and (qtaim_mol_data is not None) and qtaim_mol_data.get('attractors'):
-      att_atoms = {
-        int(att['atom_idx'])
-        for att in qtaim_mol_data['attractors']
-        if (att.get('atom_idx') is not None) and (0 <= int(att['atom_idx']) < len(centers))
-      }
-      for v in [np.zeros(3)] + list(t_vecs):
-        for att in qtaim_mol_data['attractors']:
-          a_idx = att.get('atom_idx')
-          nm = centers[a_idx]['name'] if ((a_idx is not None) and (0 <= a_idx < len(centers))) else att.get('label', '')
-          pts.append(np.asarray(att['xyz']) + v)
-          lbls.append(nm)
-        for idx_c, (c, has_b) in enumerate(zip(centers, has_basis)):
-          if (not has_b) and (idx_c not in att_atoms):
-            pts.append(np.asarray(c['xyz']) + v)
-            lbls.append(c['name'])
-    elif centers:
-      for v in [np.zeros(3)] + list(t_vecs):
-        for c in centers:
-          pts.append(np.asarray(c['xyz']) + v)
-          lbls.append(c['name'])
-    if pts:
-      lbl_act = make_labels_actor(pts, lbls, fonts[1])
-      lbl_act.GetMapper().GetLabelTextProperty().SetFontSize(max(6, int(round(12.0 * scale))))
-      ren.AddViewProp(lbl_act)
-
-  o_box = vtk.vtkImageDataOutlineFilter() if hasattr(vtk, 'vtkImageDataOutlineFilter') else vtk.vtkOutlineFilter()
-  o_box.SetInputData(img)
-  to_box = vtk.vtkTransformPolyDataFilter()
-  to_box.SetTransform(tr)
-  to_box.SetInputConnection(o_box.GetOutputPort())
+  to_box = make_box_outline_filter(img, tr)
   to_box.Update()
   base_b = list(to_box.GetOutput().GetBounds())
   scene_bounds = list(base_b)
@@ -1901,43 +1979,16 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
         scene_bounds[idx_b + 1] = max(scene_bounds[idx_b + 1], ab[idx_b + 1])
 
   if (box if (box is not None) else app.box):
-    bm = vtk.vtkPolyDataMapper()
-    bm.SetInputConnection(to_box.GetOutputPort())
-    ba = vtk.vtkActor()
-    ba.SetMapper(bm)
-    ba.GetProperty().SetColor(1, 1, 1)
-    ba.GetProperty().SetLineWidth(max(1.0, float(app.size) * scale))
-    set_opacity_wrapper(ba, 0.5)
+    ba = make_box_outline_actor(img, tr, line_width=max(1.0, float(app.size) * scale), outline_filter=to_box)
     ren.AddActor(ba)
     for cl in clone_translated_actors(ba, t_vecs):
       ren.AddActor(cl)
 
   # Configure shared camera across all tiles
-  cam = ren.GetActiveCamera()
-  if (camera is not None):
-    apply_camera_to_vtk(cam, camera, default_orthographic=app.orthographic)
-    if rotate:
-      cam.Azimuth(float(rotate[0]))
-      cam.Elevation(float(rotate[1]))
-      cam.OrthogonalizeViewUp()
-    if (zoom is not None) and (float(zoom) != 1.0):
-      cam.Zoom(float(zoom))
-  else:
-    direction, up = _VIEWS.get(str(view), _VIEWS['z'])
-    cam.SetFocalPoint(0, 0, 0)
-    cam.SetPosition(*direction)
-    cam.SetViewUp(*up)
-    ren.ResetCamera(*scene_bounds)
-    if rotate:
-      cam.Azimuth(float(rotate[0]))
-      cam.Elevation(float(rotate[1]))
-      cam.OrthogonalizeViewUp()
-      ren.ResetCamera(*scene_bounds)
-    if app.orthographic:
-      cam.ParallelProjectionOn()
-      ren.ResetCamera(*scene_bounds)
-    if (zoom is not None) and (float(zoom) != 1.0):
-      cam.Zoom(float(zoom))
+  configure_offscreen_camera(
+    ren, camera=camera, view=view, rotate=rotate, zoom=zoom,
+    orthographic=app.orthographic, reset_bounds=scene_bounds,
+  )
 
   # Reusable isosurface pipeline and actors
   op = app.opacity if (opacity is None) else float(opacity)
@@ -1990,45 +2041,10 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
     if (vol_arr.shape != tuple(grid.shape)):
       vol_arr = np.reshape(vol_arr, grid.shape, order='F')
     flat = vol_arr.ravel(order='F')
-    img.GetPointData().RemoveArray('ComplexReIm')
-
-    is_cplx = bool(np.iscomplexobj(flat) and np.any(np.abs(flat.imag) > np.finfo(float).eps))
-    theta = None
-    comp = 'real'
-    if is_cplx:
-      comp = str(component or 'auto').lower()
-      if (comp in ('auto', 'abs', 'abs_phase', 'phase')):
-        theta = common_phase(flat) if (comp == 'auto') else None
-        comp = classify_common_phase(theta) or 'abs_phase'
-      if (comp == 'abs_phase'):
-        _set_scalars(img, np.abs(flat))
-        re_im = np.empty((flat.size, 2), dtype=np.float32)
-        re_im[:, 0] = flat.real
-        re_im[:, 1] = flat.imag
-        ri = numpy_support.numpy_to_vtk(re_im, deep=1, array_type=vtk.VTK_FLOAT)
-        ri.SetName('ComplexReIm')
-        img.GetPointData().AddArray(ri)
-      elif (comp == 'rot'):
-        _set_scalars(img, flat.real * np.cos(theta) + flat.imag * np.sin(theta))
-      elif (comp == 'im'):
-        _set_scalars(img, flat.imag)
-      else:
-        comp = 're'
-        _set_scalars(img, flat.real)
-    else:
-      _set_scalars(img, np.real(flat))
+    comp, theta = _apply_volume_scalars(img, flat, component=component)
 
     eff_iso = float(isovalue if (t_iso is None) else t_iso)
-    if (not t_signed) or (comp == 'abs_phase'):
-      vals = [eff_iso]
-    else:
-      s_str = str(sign)
-      vals = []
-      if (s_str in ('both', '+', 'pos', '+-', '+&-')):
-        vals.append(eff_iso)
-      if (s_str in ('both', '-', 'neg', '+-', '+&-')):
-        vals.append(-eff_iso)
-    pipe.set_values(vals)
+    pipe.set_values(_contour_values_for_sign(eff_iso, sign, t_signed, comp))
 
     if (comp == 'abs_phase'):
       m.SetLookupTable(phase_lut)

@@ -38,15 +38,20 @@ from pegamoid.importqt import (
 )
 from pegamoid.functions import background_color, fix_box, parse_size, qt_to_py, qt_to_bool
 from pegamoid.vtk_tools import (
-  vtk, numpy_support, AOIShader, vtkRenameArrayFilter, vtkPointScalarEvalFilter, set_opacity_wrapper,
+  vtk, numpy_support, vtkPointScalarEvalFilter, set_opacity_wrapper,
   get_input_type, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
   clone_translated_actors, set_actor_group_visibility, vtkPeriodicGradientNormalsFilter,
 )
 from pegamoid.render import (
-  format_camera, apply_camera_to_vtk, esp_palette_stops, fill_continuous_lut,
+  make_lights, set_renderer_lights, set_camera_orthographic, reset_vtk_camera,
+  make_axis_orientation_widget, build_oriented_isosurface_port, attach_aoi_shader_mapper,
+  esp_palette_stops, fill_continuous_lut,
   update_scalar_bar_labels, make_scalar_bar_actor, sync_scalar_bar_position, resolve_fonts,
 )
-from pegamoid.widgets import SimpleVTK, ScrollMessageBox, set_tab_order
+from pegamoid.widgets import (
+  SimpleVTK, ScrollMessageBox, set_tab_order, window_size_for_save, toggle_options_collapse,
+  copy_camera_to_clipboard, paste_camera_from_clipboard,
+)
 from pegamoid.dialogs import TakeScreenshot
 
 _Signal = getattr(QtCore, 'Signal', None) or getattr(QtCore, 'pyqtSignal')
@@ -383,7 +388,8 @@ from pegamoid.qtaim_vtk import (
   _make_ellipsoid_vtk_matrix, _polyline_list_to_polydata, _build_polydata_with_normals,
   _trilinear_interp_grid, _ias_clip_scalars, _surface_to_polydata, _append_colored_polydata,
   build_qtaim_representation_data, shift_qtaim_representation_data,
-  make_qtaim_representation_actors, _red_green_subdivide_band, _build_ias_obb_locator,
+  make_qtaim_representation_actors, build_qtaim_gradient_seeds, build_qtaim_gradient_actor,
+  _red_green_subdivide_band, _build_ias_obb_locator,
   _split_isosurface_for_attractor, write_qtaim_csv,
 )
 
@@ -1154,34 +1160,11 @@ class QTAIMWindow(QMainWindow):
     self.iren.SetInteractorStyle(style)
 
     # 3-point camera lights (synced from MainWindow) — set BEFORE enabling axisWidget
-    self.ren.AutomaticLightCreationOff()
-    self.ren.RemoveAllLights()
-    for intens, pos in [(1.0, (0.5, 0.70710678, 0.5)), (0.6, (-0.75, -0.5, 0.4330127)), (0.5, (0.75, -0.5, 0.4330127))]:
-      lt = vtk.vtkLight()
-      lt.SetColor(1.0, 1.0, 1.0)
-      lt.SetIntensity(intens)
-      lt.SetPosition(*pos)
-      lt.SetLightTypeToCameraLight()
-      self.ren.AddLight(lt)
+    set_renderer_lights(self.ren, make_lights())
     self.ren.SetBackground(*background_color['?'])
 
     # Independent interactive axis orientation widget (enabled in finish_vtk_show once GL is active)
-    try:
-      self.axisWidget = vtk.vtkCameraOrientationWidget()
-      self.axisWidget.SetParentRenderer(self.ren)
-      rep = self.axisWidget.GetRepresentation()
-      col = vtk.vtkPropCollection()
-      rep.GetActors(col)
-      if (col.GetNumberOfItems() > 0):
-        container = col.GetItemAsObject(0)
-        container.ForceOpaqueOn()
-        container.SetPosition(0.0, 0.0, -1.5)
-    except AttributeError:
-      axes = vtk.vtkAxesActor()
-      self.axisWidget = vtk.vtkOrientationMarkerWidget()
-      self.axisWidget.SetOrientationMarker(axes)
-      self.axisWidget.SetInteractor(self.iren)
-      self.axisWidget.SetViewport(0.8, 0.8, 1.0, 1.0)
+    self.axisWidget = make_axis_orientation_widget(self.ren, self.iren)
 
     # Bottom-left text panel matching MainWindow
     p_act = vtk.vtkTextActor()
@@ -1576,25 +1559,7 @@ class QTAIMWindow(QMainWindow):
           self.detailLabel.setText('Computing critical points and basin populations...')
 
   def collapse_options(self):
-    if (self.collapseButton.isChecked()):
-      for widget in self.optionsDock.collapse_list:
-        widget.setMaximumHeight(0)
-        widget.updateGeometry()
-      shortcut = self.collapseButton.shortcut()
-      self.collapseButton.setText('Show options')
-      self.collapseButton.setShortcut(shortcut)
-    else:
-      for widget in self.optionsDock.collapse_list:
-        widget.setMaximumHeight(16777215)
-        widget.updateGeometry()
-      shortcut = self.collapseButton.shortcut()
-      self.collapseButton.setText('Collapse')
-      self.collapseButton.setShortcut(shortcut)
-    self.optionsDock.updateGeometry()
-    if (self.layout() is not None):
-      self.layout().activate()
-    if (getattr(self, 'vtkWidget', None) is not None) and hasattr(self.vtkWidget, 'schedule_resize_render'):
-      self.vtkWidget.schedule_resize_render()
+    toggle_options_collapse(self)
 
   def _apply_default_size_from_main(self, lock=False):
     if self._has_saved_size or (self.parent() is None):
@@ -2960,59 +2925,18 @@ class QTAIMWindow(QMainWindow):
     t.SetInputConnection(geom_port)
 
     det_neg = (act_tr.GetMatrix().Determinant() < 0)
-    if is_low_inside:
-      rv_inv = vtk.vtkReverseSense()
-      rv_inv.SetInputConnection(t.GetOutputPort())
-      rv_inv.ReverseCellsOn()
-      rv_inv.ReverseNormalsOn()
-      fix_inv = vtkRenameArrayFilter()
-      fix_inv.SetInputConnection(rv_inv.GetOutputPort())
-      fix_inv.SetIndex(1)
-      fix_inv.SetName('Normals')
-      rv = vtk.vtkReverseSense()
-      rv.SetInputConnection(fix_inv.GetOutputPort())
-      rv.SetReverseCells(det_neg)
-    elif is_nonneg:
-      rv = vtk.vtkReverseSense()
-      rv.SetInputConnection(t.GetOutputPort())
-      rv.SetReverseCells(det_neg)
-    else:
-      pos = vtk.vtkClipPolyData()
-      pos.SetInputConnection(t.GetOutputPort())
-      neg = vtk.vtkClipPolyData()
-      neg.InsideOutOn()
-      neg.SetInputConnection(t.GetOutputPort())
-      rvneg = vtk.vtkReverseSense()
-      rvneg.SetInputConnection(neg.GetOutputPort())
-      rvneg.ReverseCellsOn()
-      rvneg.ReverseNormalsOn()
-      fix_normals = vtkRenameArrayFilter()
-      fix_normals.SetInputConnection(rvneg.GetOutputPort())
-      fix_normals.SetIndex(1)
-      fix_normals.SetName('Normals')
-      tot = vtk.vtkAppendPolyData()
-      tot.AddInputConnection(pos.GetOutputPort())
-      tot.AddInputConnection(fix_normals.GetOutputPort())
-      rv = vtk.vtkReverseSense()
-      rv.SetInputConnection(tot.GetOutputPort())
-      rv.SetReverseCells(det_neg)
+    _, orient_port = build_oriented_isosurface_port(
+      t.GetOutputPort(), det_neg, invert_normals=is_low_inside, nonneg=is_nonneg,
+    )
 
     self._sec_color_filter = vtkPointScalarEvalFilter()
-    self._sec_color_filter.SetInputConnection(rv.GetOutputPort())
+    self._sec_color_filter.SetInputConnection(orient_port)
 
     self.laplacian_surface = vtk.vtkActor()
-    sh = AOIShader(texture=tex)
-    if isinstance(sh, vtk.vtkOpenGLPolyDataMapper):
-      m = sh
-    else:
-      m = vtk.vtkOpenGLPolyDataMapper()
-      self.laplacian_surface.SetShaderProperty(sh)
-    m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
-    m.SetInputConnection(self._sec_color_filter.GetOutputPort())
-    m.UseLookupTableScalarRangeOn()
-    m.SetLookupTable(self._lapl_lut)
+    m = attach_aoi_shader_mapper(
+      self.laplacian_surface, self._sec_color_filter.GetOutputPort(), tex, self._lapl_lut,
+    )
     m.SetScalarVisibility(True)
-    self.laplacian_surface.SetMapper(m)
 
     self.sync_laplacian_texture_from_main(render=False)
     self._apply_laplacian_contours(render=False)
@@ -3051,66 +2975,12 @@ class QTAIMWindow(QMainWindow):
     grid_key = (id(self._density_img), id(self._density_transform))
     if (self.gradient is None) or (self._grad_built_sig is None) or (self._grad_built_sig[0] != grid_key):
       self._clear_gradient_actor()
-      tf = vtk.vtkTransformFilter()
-      tf.SetTransform(self._density_transform)
-      _set_vtk_input(tf, self._density_img)
-      g = vtk.vtkGradientFilter()
-      g.SetInputConnection(tf.GetOutputPort())
-      a = vtk.vtkAssignAttribute()
-      a.SetInputConnection(g.GetOutputPort())
-      a.Assign('Gradients', 'VECTORS', 'POINT_DATA')
-      b = vtk.vtkArrayCalculator()
-      b.SetInputConnection(a.GetOutputPort())
-      b.AddScalarArrayName('Values')
-      b.SetFunction('abs(Values)')
-      b.SetResultArrayName('Values')
-      b.ReplaceInvalidValuesOn()
-      b.SetReplacementValue(0.0)
-      b.Update()
-
-      sl = vtk.vtkStreamTracer()
-      sl.SetInputConnection(b.GetOutputPort())
-      sl.SetIntegratorTypeToRungeKutta45()
-      sl.SetMinimumIntegrationStep(1e-6)
-      sl.SetTerminalSpeed(1e-8)
-      sl.SetMaximumPropagation(100.0)
-      sl.SetComputeVorticity(False)
-
-      lut = vtk.vtkLookupTable()
-      lut.SetAlphaRange(0.2, 0.8)
-      lut.SetHueRange(0.75, 0.0)
-      lut.SetScaleToLog10()
-      lut.Build()
-
-      slm = vtk.vtkPolyDataMapper()
-      slm.SetInputConnection(sl.GetOutputPort())
-      slm.InterpolateScalarsBeforeMappingOn()
-      slm.SetLookupTable(lut)
-      sr_min, sr_max = b.GetOutput().GetScalarRange()
-      if (sr_max <= 0.0):
-        sr_min, sr_max = (1e-5, 2.0)
-      else:
-        sr_min = max(1e-6, sr_min)
-        if (sr_max <= sr_min):
-          sr_max = sr_min * 10.0
-      slm.SetScalarRange(sr_min, sr_max)
-
-      self.gradient = vtk.vtkActor()
-      self.gradient.SetMapper(slm)
-      set_opacity_wrapper(self.gradient, 0.1)
-      self.gradient.GetProperty().SetLineWidth(3)
+      self.gradient, sl = build_qtaim_gradient_actor(self._density_img, self._density_transform)
       self.ren.AddActor(self.gradient)
+    else:
+      sl = get_input_type(self.gradient.GetMapper(), vtk.vtkStreamTracer)
 
-    seeds = vtk.vtkAppendPolyData()
-    for c_item in centers:
-      s = vtk.vtkSphereSource()
-      s.SetCenter(c_item['xyz'])
-      s.SetThetaResolution(line_dens)
-      s.SetPhiResolution(line_dens)
-      s.SetRadius(start_rad)
-      seeds.AddInputConnection(s.GetOutputPort())
-
-    sl = get_input_type(self.gradient.GetMapper(), vtk.vtkStreamTracer)
+    seeds = build_qtaim_gradient_seeds(centers, line_dens, start_rad)
     sl.SetSourceConnection(seeds.GetOutputPort())
     sl.SetInitialIntegrationStep(init_step)
     sl.SetMaximumNumberOfSteps(max_steps)
@@ -3146,11 +3016,7 @@ class QTAIMWindow(QMainWindow):
   def _toggle_orthographic(self, checked):
     if (self.ren is None):
       return
-    cam = self.ren.GetActiveCamera()
-    if checked:
-      cam.ParallelProjectionOn()
-    else:
-      cam.ParallelProjectionOff()
+    set_camera_orthographic(self.ren.GetActiveCamera(), checked)
     self.vtk_update()
 
   def _on_reset_camera_action(self):
@@ -3159,57 +3025,16 @@ class QTAIMWindow(QMainWindow):
   def reset_camera(self, restore=False, align=False):
     if (self.ren is None):
       return
-    if restore:
-      cam = self.ren.GetActiveCamera()
-      cam.SetFocalPoint(0.0, 0.0, 0.0)
-      main = self.parent()
-      if align and (main is not None) and (getattr(main, 'transform', None) is not None):
-        vec = np.reshape(main.transform, (4, 4))[0:3, 0:3]
-        nrm = np.linalg.norm(vec, axis=0)
-        nrm = np.where(nrm > 1e-12, nrm, 1.0)
-        vec = vec / nrm
-        cam.SetPosition(*vec[:, 2])
-        cam.SetViewUp(*vec[:, 1])
-      else:
-        cam.SetPosition(0.0, 0.0, 10.0)
-        cam.SetViewUp(0.0, 1.0, 0.0)
-    self.ren.ResetCamera()
+    main = self.parent()
+    tr = getattr(main, 'transform', None) if (main is not None) else None
+    reset_vtk_camera(self.ren, restore=restore, align=align, transform=tr)
     self.vtk_update()
 
   def copy_camera(self):
-    if (self.ren is None):
-      return None
-    cam_str = format_camera(self.ren.GetActiveCamera())
-    cb = QApplication.clipboard()
-    if (cb is not None):
-      cb.setText(cam_str)
-    self.setStatus('Camera view copied to clipboard.', force=True)
-    return cam_str
+    return copy_camera_to_clipboard(self)
 
   def paste_camera(self, text=None):
-    if (self.ren is None):
-      return False
-    if (not isinstance(text, str)):
-      cb = QApplication.clipboard()
-      text = cb.text() if (cb is not None) else ''
-    text = str(text or '').strip()
-    if (not text):
-      self.show_error('Clipboard does not contain a camera view.')
-      return False
-    try:
-      cam_dict = apply_camera_to_vtk(
-        self.ren.GetActiveCamera(), text,
-        default_orthographic=bool(self.orthographicAction.isChecked()),
-      )
-    except ValueError as e:
-      self.show_error('Invalid camera view in clipboard:\n{0}'.format(e))
-      return False
-    self.orthographicAction.blockSignals(True)
-    self.orthographicAction.setChecked(bool(cam_dict['orthographic']))
-    self.orthographicAction.blockSignals(False)
-    self.vtk_update()
-    self.setStatus('Camera view applied.', force=True)
-    return True
+    return paste_camera_from_clipboard(self, text=text)
 
   def _toggle_antialias(self, checked):
     if (self.ren is None):
@@ -5830,11 +5655,7 @@ class QTAIMWindow(QMainWindow):
     self.helpDialog.activateWindow()
 
   def window_size_for_save(self):
-    if self.isVisible() and (not self.isMinimized()):
-      if self.isMaximized():
-        return qt_to_qsize(self.normalGeometry().size()) or self._saved_size or QSize(self.size())
-      return QSize(self.size())
-    return self._saved_size or QSize(self.size())
+    return window_size_for_save(self, self._saved_size)
 
   def save_window_settings(self):
     main = self.parent()

@@ -19,11 +19,12 @@ from pegamoid.functions import background_color, qt_to_py, qt_to_bool, snap, com
 from pegamoid.compute import is_gpu_backend, needs_compilation, ensure_backend_ready
 from pegamoid.orbitals import normalize_density_label
 from pegamoid.vtk_tools import (
-  vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
-  clone_translated_actors, set_actor_group_visibility, clone_intercell_bond_actors,
-  vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter, build_phase_sign_lut,
+  vtk, numpy_support, set_opacity_wrapper, clone_translated_actors,
+  set_actor_group_visibility, clone_intercell_bond_actors, build_phase_sign_lut,
 )
-from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox, set_tab_order
+from pegamoid.render import IsosurfacePipeline, attach_aoi_shader_mapper, set_molecule_mappers
+from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox, set_tab_order, window_size_for_save
+from pegamoid.dialogs import BaseScreenshotDialog
 from pegamoid.qtaim import make_qtaim_representation_actors
 
 class MosaicActionButton(QToolButton):
@@ -746,7 +747,7 @@ class MosaicTile(QFrame):
 
 
 
-class MosaicScreenshot(QDialog):
+class MosaicScreenshot(BaseScreenshotDialog):
 
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
@@ -757,21 +758,11 @@ class MosaicScreenshot(QDialog):
     self.heightBox.setButton('↺')
     self.heightBox.button.setToolTip('Reset tile height to default ({0} px)'.format(self._default_height))
     self.heightBox.button.setWhatsThis('Reset the exported tile height back to the default mosaic tile height ({0} pixels).'.format(self._default_height))
-    self.saveButton = self.bbox.button(QDialogButtonBox.Save)
-    self.saveButton.setEnabled(False)
-    self._status_timer = QTimer(self)
-    self._status_timer.setSingleShot(True)
-    self._status_timer.timeout.connect(self.clear_status)
+    self._init_screenshot_common()
 
-    self.fileBox.textChanged.connect(self.toggle_state)
     self.heightBox.textChanged.connect(lambda _: self.clear_status())
     self.heightBox.editingFinished.connect(self.heightBox_changed)
     self.heightBox.button.clicked.connect(self.reset_height)
-    self.transparentBox.toggled.connect(lambda _: self.clear_status())
-    self.panelBox.toggled.connect(lambda _: self.clear_status())
-    self.fileButton.clicked.connect(self.select_file)
-    self.bbox.accepted.connect(self.save_screenshot)
-    self.bbox.rejected.connect(self.close)
     set_tab_order([
       self.fileBox, self.fileButton, self.heightBox,
       self.transparentBox, self.panelBox, self.bbox,
@@ -810,33 +801,6 @@ class MosaicScreenshot(QDialog):
     self.heightBox.blockSignals(True)
     self.heightBox.setText('{0}'.format(self._tile_height))
     self.heightBox.blockSignals(False)
-
-  def clear_status(self):
-    self._status_timer.stop()
-    self.statusLabel.setText('')
-
-  def show_saving_status(self):
-    self._status_timer.stop()
-    self.statusLabel.setText('Saving image...')
-    QApplication.processEvents()
-
-  def show_saved_status(self):
-    self.statusLabel.setText('Image saved.')
-    self._status_timer.start(2500)
-
-  def toggle_state(self, text):
-    self.clear_status()
-    self.saveButton.setEnabled(bool(text))
-
-  def select_file(self):
-    result = QFileDialog.getSaveFileName(self, 'Save image')
-    try:
-      filename, _ = result
-    except ValueError:
-      filename = result
-    if (not filename):
-      return
-    self.fileBox.setText(filename)
 
   def save_screenshot(self):
     self.heightBox_changed()
@@ -1383,78 +1347,21 @@ class MosaicWindow(QDialog):
     else:
       raw_arr = numpy_support.vtk_to_numpy(raw_or_vtkmo).copy()
     transform = main.xyz.GetTransform()
-    rev_cells = (transform.GetMatrix().Determinant() < 0)
 
     is_per = bool(getattr(main, 'isPeriodicGrid', False))
     pbc_cfg = main.orbitals.pbc if is_per else (False, False, False)
     ushape_cfg = main.orbitals.unique_shape if is_per else None
 
-    c = make_image_contour_filter()
-    try:
-      c.SetInputData(points)
-    except AttributeError:
-      c.SetInput(points)
-    pnorm = vtkPeriodicGradientNormalsFilter()
-    pnorm.configure(points, pbc_cfg, ushape_cfg)
-    pnorm.SetInputConnection(c.GetOutputPort())
-    t = vtk.vtkTransformPolyDataFilter()
-    t.SetTransform(transform)
-    t.SetInputConnection(pnorm.GetOutputPort())
-    pos = vtk.vtkClipPolyData()
-    pos.SetInputConnection(t.GetOutputPort())
-    neg = vtk.vtkClipPolyData()
-    neg.InsideOutOn()
-    neg.SetInputConnection(t.GetOutputPort())
-    rvneg = vtk.vtkReverseSense()
-    rvneg.SetInputConnection(neg.GetOutputPort())
-    rvneg.ReverseCellsOn()
-    rvneg.ReverseNormalsOn()
-    fix_normals = vtkRenameArrayFilter()
-    fix_normals.SetInputConnection(rvneg.GetOutputPort())
-    fix_normals.SetIndex(1)
-    fix_normals.SetName('Normals')
-    tot = vtk.vtkAppendPolyData()
-    tot.AddInputConnection(pos.GetOutputPort())
-    tot.AddInputConnection(fix_normals.GetOutputPort())
-    rv = vtk.vtkReverseSense()
-    rv.SetInputConnection(tot.GetOutputPort())
-    rv.SetReverseCells(rev_cells)
-    phase_flt = vtkComplexPhaseFilter()
-    phase_flt.SetInputConnection(rv.GetOutputPort())
+    pipe = IsosurfacePipeline(points, transform)
+    pipe.configure_periodic(points, pbc_cfg, ushape_cfg)
 
     surf = vtk.vtkActor()
     surf.SetProperty(self.surface_prop)
-    sh = AOIShader(texture=main.textureDock)
-    if (isinstance(sh, vtk.vtkOpenGLPolyDataMapper)):
-      m = sh
-    else:
-      m = vtk.vtkOpenGLPolyDataMapper()
-      surf.SetShaderProperty(sh)
-    m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
-    m.SetInputConnection(phase_flt.GetOutputPort())
-    m.UseLookupTableScalarRangeOn()
-    m.SetLookupTable(main.lut)
-    surf.SetMapper(m)
+    attach_aoi_shader_mapper(surf, pipe.output_port, main.textureDock, main.lut)
     ren.AddActor(surf)
 
-    cn = make_image_contour_filter()
-    try:
-      cn.SetInputData(points)
-    except AttributeError:
-      cn.SetInput(points)
-    cn.SetNumberOfContours(1)
-    cn.SetValue(0, 0.0)
-    pnorm_nodes = vtkPeriodicGradientNormalsFilter()
-    pnorm_nodes.configure(points, pbc_cfg, ushape_cfg)
-    pnorm_nodes.SetInputConnection(cn.GetOutputPort())
-    tn = vtk.vtkTransformPolyDataFilter()
-    tn.SetTransform(transform)
-    tn.SetInputConnection(pnorm_nodes.GetOutputPort())
-    rvn = vtk.vtkReverseSense()
-    rvn.SetInputConnection(tn.GetOutputPort())
-    rvn.SetReverseCells(rev_cells)
     mn = vtk.vtkPolyDataMapper()
-    mn.SetInputConnection(rvn.GetOutputPort())
+    mn.SetInputConnection(pipe.nodes_port)
     mn.ScalarVisibilityOff()
     nodes = vtk.vtkActor()
     nodes.SetMapper(mn)
@@ -1517,10 +1424,11 @@ class MosaicWindow(QDialog):
       'raw_arr': raw_arr,
       'applied_comp': None,
       'is_complex': False,
-      'contour': c,
-      'pnorm': pnorm,
-      'pnorm_nodes': pnorm_nodes,
-      'phase_flt': phase_flt,
+      'iso_pipe': pipe,
+      'contour': pipe.contour,
+      'pnorm': pipe.norm_filter,
+      'pnorm_nodes': pipe.nodes_norm_filter,
+      'phase_flt': pipe.phase_filter,
       'surf': surf,
       'surf_clones': [],
       'nodes': nodes,
@@ -2974,7 +2882,7 @@ class MosaicWindow(QDialog):
       set_actor_group_visibility(data['mol'], data['mol_clones'], False)
       set_actor_group_visibility(None, data['mol_interbond_actors'], False)
       set_actor_group_visibility(data['mol_nb'], data['mol_nb_clones'], not hide_mm)
-      data['mol_nb'].GetMapper().SetAtomicRadiusTypeToCustomArrayRadius()
+      set_molecule_mappers(data['mol'], data['mol_nb'], 2)
       qdata = getattr(main, '_qtaim_mol_data', None)
       qid = id(qdata) if (qdata is not None) else None
       if (qid != data.get('qtaim_data_id')):
@@ -3007,22 +2915,7 @@ class MosaicWindow(QDialog):
         set_actor_group_visibility(data['mol'], data['mol_clones'], True)
         set_actor_group_visibility(None, data['mol_interbond_actors'], rep in (0, 1))
         set_actor_group_visibility(data['mol_nb'], data['mol_nb_clones'], not hide_mm)
-        mm = data['mol'].GetMapper()
-        mm_nb = data['mol_nb'].GetMapper()
-        if (rep == 0):
-          mm.SetAtomicRadiusTypeToVDWRadius()
-          mm.SetAtomicRadiusScaleFactor(0.3)
-          mm.SetRenderBonds(True)
-          mm_nb.SetAtomicRadiusTypeToVDWRadius()
-        elif (rep == 1):
-          mm.SetAtomicRadiusTypeToUnitRadius()
-          mm.SetAtomicRadiusScaleFactor(0.075)
-          mm.SetRenderBonds(True)
-          mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
-        elif (rep == 3):
-          mm.SetAtomicRadiusTypeToCustomArrayRadius()
-          mm.SetRenderBonds(False)
-          mm_nb.SetAtomicRadiusTypeToCustomArrayRadius()
+        set_molecule_mappers(data['mol'], data['mol_nb'], rep)
 
     c = data['contour']
     c.SetNumberOfContours(np.count_nonzero(val))
@@ -3092,11 +2985,7 @@ class MosaicWindow(QDialog):
         tile.liveButton.setChecked(False)
 
   def window_size_for_save(self):
-    if self.isVisible() and (not self.isMinimized()):
-      if self.isMaximized():
-        return qt_to_qsize(self.normalGeometry().size()) or self._saved_size or QSize(self.size())
-      return QSize(self.size())
-    return self._saved_size or QSize(self.size())
+    return window_size_for_save(self, self._saved_size)
 
   def save_window_settings(self):
     main = self.parent()

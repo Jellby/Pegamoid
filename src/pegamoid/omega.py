@@ -21,7 +21,7 @@ from pegamoid.orbitals import (
   OMEGA_PALETTES, omega_palette_rgb, write_omega_csv, format_ct_summary,
   list_transition_choices, format_atom_selection,
 )
-from pegamoid.widgets import LineEditWithButton, MenuTT, ScrollMessageBox, set_tab_order
+from pegamoid.widgets import LineEditWithButton, MenuTT, ScrollMessageBox, set_tab_order, window_size_for_save
 
 
 def _fmt_minus(txt):
@@ -931,7 +931,7 @@ class OmegaWindow(QMainWindow):
     p = self.parent()
     if (p is None) or (not hasattr(p, 'settings')):
       return
-    sz = self._saved_size if (self.isMinimized() or self.isMaximized()) else QSize(self.size())
+    sz = window_size_for_save(self, self._saved_size)
     if (sz is not None) and sz.isValid():
       p.settings.setValue('Omega/size', sz)
     grp = self.current_grouping_mode()
