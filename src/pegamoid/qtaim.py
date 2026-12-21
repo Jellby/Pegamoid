@@ -41,6 +41,7 @@ from pegamoid.vtk_tools import (
   vtk, numpy_support, vtkPointScalarEvalFilter, set_opacity_wrapper,
   get_input_type, IMAGE_CONTOUR_TYPES, make_image_contour_filter,
   clone_translated_actors, set_actor_group_visibility, vtkPeriodicGradientNormalsFilter,
+  sync_aoi_shader,
 )
 from pegamoid.render import (
   make_lights, set_renderer_lights, set_camera_orthographic, reset_vtk_camera,
@@ -2830,6 +2831,7 @@ class QTAIMWindow(QMainWindow):
       prop.SetSpecularColor(tex.specularcolor)
       prop.SetInterpolation(tex.interpolation)
       prop.SetRepresentation(tex.representation)
+      sync_aoi_shader(self.laplacian_surface, tex.representation, tex.interpolation)
       prop.SetLineWidth(tex.size)
       prop.SetPointSize(tex.size)
       set_opacity_wrapper(self.laplacian_surface, self._lapl_opacity)

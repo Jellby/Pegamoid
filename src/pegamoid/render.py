@@ -19,7 +19,8 @@ import numpy as np
 from pegamoid.functions import def_background_color, qt_to_py, qt_to_bool, common_phase, classify_common_phase
 from pegamoid.orbitals import angstrom, OMEGA_PALETTES, omega_palette_rgb, format_ct_summary
 from pegamoid.vtk_tools import (
-  vtk, numpy_support, AOIShader, vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
+  vtk, numpy_support, AOIShader, aoi_shader_supported, sync_aoi_shader,
+  vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
   vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter, build_cyclic_phase_lut, build_phase_sign_lut,
   clone_translated_actors, build_periodic_intercell_bond_mappers, clone_intercell_bond_actors,
   check_vtk_opengl, format_opengl_error,
@@ -1297,13 +1298,25 @@ class IsosurfacePipeline(object):
 
 
 def attach_aoi_shader_mapper(actor, input_port, texture, lut, shader_property=None):
-  sh = AOIShader(texture=texture)
-  if isinstance(sh, vtk.vtkOpenGLPolyDataMapper):
-    m = sh
-  else:
+  enabled = aoi_shader_supported(
+    getattr(texture, 'representation', None),
+    getattr(texture, 'interpolation', None),
+  )
+  if (shader_property is not None) and (not issubclass(AOIShader, vtk.vtkOpenGLPolyDataMapper)):
+    sh = shader_property
     m = vtk.vtkOpenGLPolyDataMapper()
-    actor.SetShaderProperty(shader_property if (shader_property is not None) else sh)
-  m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
+    actor.SetShaderProperty(sh)
+    if isinstance(sh, AOIShader):
+      sh.set_enabled(enabled)
+      m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
+  else:
+    sh = AOIShader(texture=texture, enabled=enabled)
+    if isinstance(sh, vtk.vtkOpenGLPolyDataMapper):
+      m = sh
+    else:
+      m = vtk.vtkOpenGLPolyDataMapper()
+      actor.SetShaderProperty(sh)
+    m.AddObserver(vtk.vtkCommand.UpdateShaderEvent, sh.update_shader)
   m.SetInputConnection(input_port)
   m.UseLookupTableScalarRangeOn()
   m.SetLookupTable(lut)
@@ -1332,6 +1345,7 @@ def apply_surface_material(actor, texture, opacity=None):
   prop.SetSpecularColor(texture.specularcolor)
   prop.SetInterpolation(texture.interpolation)
   prop.SetRepresentation(texture.representation)
+  sync_aoi_shader(actor, texture.representation, texture.interpolation)
   prop.SetLineWidth(texture.size)
   prop.SetPointSize(texture.size)
 

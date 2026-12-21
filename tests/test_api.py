@@ -2308,3 +2308,124 @@ def test_qtaim_color_by_basin(tmp_path, can_render):
     assert p.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
   assert fn_plain.read_bytes() != fn_color.read_bytes()
   assert fn_hl_gold.read_bytes() != fn_hl_color.read_bytes()
+
+
+def test_points_representation_and_aoi_shader_fallback(tmp_path, can_render):
+  from pegamoid.vtk_tools import (
+    vtk, numpy_support, AOIShader, aoi_shader_supported, get_aoi_shader, sync_aoi_shader,
+  )
+  from pegamoid.render import (
+    Appearance, make_lights, set_renderer_lights, make_sign_lut,
+    make_surface_actor, attach_aoi_shader_mapper,
+  )
+
+  # 1) Version & interpolation gating logic
+  for rep in (1, 2):
+    for interp in (0, 1, 2):
+      assert aoi_shader_supported(rep, interp, vtk_major=8) is True
+      assert aoi_shader_supported(rep, interp, vtk_major=9) is True
+  for interp in (0, 1, 2):
+    assert aoi_shader_supported(0, interp, vtk_major=8) is False
+  assert aoi_shader_supported(0, 0, vtk_major=9) is False
+  assert aoi_shader_supported(0, 1, vtk_major=9) is True
+  assert aoi_shader_supported(0, 2, vtk_major=9) is True
+  assert aoi_shader_supported(0, None, vtk_major=9) is False
+  assert aoi_shader_supported(None, 0, vtk_major=8) is True
+
+  # 2) Actor construction, shared ShaderProperty reuse, and dynamic toggling
+  sphere = vtk.vtkSphereSource()
+  sphere.SetThetaResolution(16)
+  sphere.SetPhiResolution(16)
+  sphere.Update()
+  lut = make_sign_lut((0.8, 0.4, 0.2), (0.6, 0.7, 0.8), (0.8, 0.9, 0.2))
+
+  vtk_major = vtk.vtkVersion().GetVTKMajorVersion()
+  app_flat = Appearance(representation=0, interpolation=0, size=3, molecule=4)
+  act_flat = make_surface_actor(sphere.GetOutputPort(), app_flat, lut)
+  sh_flat = get_aoi_shader(act_flat)
+  assert isinstance(sh_flat, AOIShader)
+  assert sh_flat.enabled is False
+
+  app_smooth = Appearance(representation=0, interpolation=1, size=3, molecule=4)
+  act_smooth = make_surface_actor(sphere.GetOutputPort(), app_smooth, lut)
+  sh_smooth = get_aoi_shader(act_smooth)
+  assert isinstance(sh_smooth, AOIShader)
+  assert sh_smooth.enabled is (vtk_major >= 9)
+
+  if hasattr(act_smooth, 'GetShaderProperty'):
+    clone = vtk.vtkActor()
+    attach_aoi_shader_mapper(clone, sphere.GetOutputPort(), app_smooth, lut, shader_property=sh_smooth)
+    assert get_aoi_shader(clone) is sh_smooth
+
+  # 3) Live offscreen toggle sequence produces zero VTK errors and non-empty frames
+  class _Capture(vtk.vtkOutputWindow):
+    def __init__(self):
+      super().__init__()
+      self.msgs = []
+    def DisplayErrorText(self, txt):
+      self.msgs.append(txt)
+    def DisplayWarningText(self, txt):
+      self.msgs.append(txt)
+    def DisplayGenericWarningText(self, txt):
+      self.msgs.append(txt)
+
+  orig_win = vtk.vtkOutputWindow.GetInstance()
+  cap = _Capture()
+  vtk.vtkOutputWindow.SetInstance(cap)
+  try:
+    ren = vtk.vtkRenderer()
+    ren.SetBackground(0, 0, 0)
+    set_renderer_lights(ren, make_lights(app_smooth.lights))
+    ren.AddActor(act_smooth)
+    ren.ResetCamera()
+    rw = vtk.vtkRenderWindow()
+    rw.SetOffScreenRendering(1)
+    rw.SetSize(120, 120)
+    rw.AddRenderer(ren)
+    w2i = vtk.vtkWindowToImageFilter()
+    w2i.SetInput(rw)
+    w2i.SetInputBufferTypeToRGB()
+    w2i.ReadFrontBufferOff()
+
+    prop = act_smooth.GetProperty()
+    frames = {}
+    for label, rep, interp in (
+      ('surf_smooth', 2, 1),
+      ('pts_smooth', 0, 1),
+      ('pts_flat', 0, 0),
+      ('wire_flat', 1, 0),
+      ('pts_smooth_2', 0, 1),
+    ):
+      cap.msgs.clear()
+      prop.SetRepresentation(rep)
+      prop.SetInterpolation(interp)
+      sync_aoi_shader(act_smooth)
+      assert sh_smooth.enabled is aoi_shader_supported(rep, interp)
+      rw.Render()
+      w2i.Modified()
+      w2i.Update()
+      arr = numpy_support.vtk_to_numpy(w2i.GetOutput().GetPointData().GetScalars()).copy()
+      assert cap.msgs == [], f'VTK messages in {label}: {cap.msgs}'
+      assert int(np.count_nonzero(arr.sum(axis=1))) > 100
+      frames[label] = arr
+    assert np.array_equal(frames['pts_smooth'], frames['pts_smooth_2'])
+    if (vtk_major >= 9):
+      assert not np.array_equal(frames['pts_smooth'], frames['pts_flat'])
+  finally:
+    vtk.vtkOutputWindow.SetInstance(orig_win)
+
+  # 4) End-to-end headless PNG renders for Points+Smooth, Points+Flat, and Surface+Smooth
+  s = pg.load(sample('O2.scf.h5'), use_settings=False)
+  vol = s.orbital(8)
+  fn_surf = tmp_path / 'o2_surf.png'
+  fn_ps = tmp_path / 'o2_pts_smooth.png'
+  fn_pf = tmp_path / 'o2_pts_flat.png'
+  vol.render_png(str(fn_surf), appearance=Appearance(representation=2, interpolation=1, size=1, molecule=4), size=(160, 120), panel=False)
+  vol.render_png(str(fn_ps), appearance=app_smooth, size=(160, 120), panel=False)
+  vol.render_png(str(fn_pf), appearance=app_flat, size=(160, 120), panel=False)
+  for p in (fn_surf, fn_ps, fn_pf):
+    assert p.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+  assert fn_surf.read_bytes() != fn_ps.read_bytes()
+  assert fn_surf.read_bytes() != fn_pf.read_bytes()
+  if (vtk_major >= 9):
+    assert fn_ps.read_bytes() != fn_pf.read_bytes()

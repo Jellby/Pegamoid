@@ -16,6 +16,7 @@ from pegamoid.importqt import (
 )
 from pegamoid.functions import fix_box
 from pegamoid.gridspec import align_transform
+from pegamoid.vtk_tools import sync_aoi_shader
 from pegamoid.widgets import set_tab_order
 
 
@@ -532,7 +533,6 @@ class TextureDock(QDockWidget):
     self.colorsLayout.setAlignment(Qt.AlignLeft)
     self.presets2Layout.setAlignment(Qt.AlignLeft)
     self._max_spec = 5
-    self.representationButton.model().item(0).setEnabled(False) # 'Points' doesn't work with custom shader
     self.negColorButton.set_color(self._negcolor)
     self.zeroColorButton.set_color(self._zerocolor)
     self.posColorButton.set_color(self._poscolor)
@@ -1050,6 +1050,11 @@ class TextureDock(QDockWidget):
     if (fix):
       fix_box(self.shiftBox, '{0:.2f}'.format(self.shift))
 
+  def _sync_main_surface_shader(self):
+    sync_aoi_shader(self.parent().surface, self.representation, self.interpolation)
+    for act in getattr(self.parent(), '_surface_clones', ()):
+      sync_aoi_shader(act, self.representation, self.interpolation)
+
   def _interpolation_changed(self, new, old):
     if (new == old):
       return
@@ -1060,6 +1065,7 @@ class TextureDock(QDockWidget):
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetInterpolation(new)
+    self._sync_main_surface_shader()
     self.parent().vtk_update()
 
   def interpolation_changed(self, new):
@@ -1078,6 +1084,7 @@ class TextureDock(QDockWidget):
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetRepresentation(new)
+    self._sync_main_surface_shader()
     self.parent().vtk_update()
 
   def representation_changed(self, new):

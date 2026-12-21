@@ -21,6 +21,7 @@ from pegamoid.orbitals import normalize_density_label
 from pegamoid.vtk_tools import (
   vtk, numpy_support, set_opacity_wrapper, clone_translated_actors,
   set_actor_group_visibility, clone_intercell_bond_actors, build_phase_sign_lut,
+  sync_aoi_shader,
 )
 from pegamoid.render import IsosurfacePipeline, attach_aoi_shader_mapper, set_molecule_mappers
 from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox, set_tab_order, window_size_for_save
@@ -2775,9 +2776,19 @@ class MosaicWindow(QDialog):
     self.surface_prop.SetRepresentation(main.textureDock.representation)
     self.surface_prop.SetLineWidth(main.textureDock.size)
     self.surface_prop.SetPointSize(main.textureDock.size)
+    rep = main.textureDock.representation
+    interp = main.textureDock.interpolation
+    if (self.cap_data is not None) and ('surf' in self.cap_data):
+      sync_aoi_shader(self.cap_data['surf'], rep, interp)
+    for tile in self.tiles.values():
+      for d in (tile.live_data, tile.live_data2):
+        if (d is not None) and ('surf' in d):
+          sync_aoi_shader(d['surf'], rep, interp)
 
   def _sync_renderer_data(self, ren, data, force_iso=False):
     main = self.parent()
+    if ('surf' in data):
+      sync_aoi_shader(data['surf'], main.textureDock.representation, main.textureDock.interpolation)
     self._apply_raw_array_to_data(data)
     comp, pos_on, neg_on = main.get_sign_spec()
     eff_comp = data.get('applied_comp') or comp

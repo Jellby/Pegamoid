@@ -253,17 +253,26 @@ except AttributeError:
   ShaderClass = vtk.vtkOpenGLPolyDataMapper
 
 
+def aoi_shader_supported(representation, interpolation, vtk_major=None):
+  """Return whether AOIShader can shade the given representation/interpolation.
+
+  Point primitives (VTK_POINTS == 0) have no faces to synthesize flat normals
+  under flat shading (VTK_FLAT == 0), and VTK < 9 does not light point
+  primitives at all; fall back to VTK's built-in shading in those cases.
+  """
+  if (representation is None) or (int(representation) != 0):
+    return True
+  if (vtk_major is None):
+    vtk_major = vtk.vtkVersion().GetVTKMajorVersion()
+  if (int(vtk_major) < 9):
+    return False
+  return (interpolation is not None) and (int(interpolation) != 0)
+
+
 class AOIShader(ShaderClass):
-  def __init__(self, *args, **kwargs):
-    self.texture = kwargs.pop('texture', None)
-    super().__init__(*args, **kwargs)
-    self.DiffusePower = 1.0
-    self.SpecularMult = 1.0
-    self.Transparency = 0.0
-    self.Fresnel = 0.0
-    self.ModelShift = 0.0
-    self.AddShaderReplacement(vtk.vtkShader.Fragment,
-      '//VTK::Color::Dec', True, # Before doing standard replacements
+  _SHADER_REPLACEMENTS = (
+    (
+      '//VTK::Color::Dec',
       '''\
 //VTK::Color::Dec
 #define PI2 1.57079632679
@@ -310,10 +319,9 @@ float transparency(in vec3 vNorm, in vec3 vCam) {
   }
 }
 ''',
-      False
-    )
-    self.AddShaderReplacement(vtk.vtkShader.Fragment,
-      '//VTK::Light::Dec', True, # Before doing standard replacements
+    ),
+    (
+      '//VTK::Light::Dec',
       '''\
 //VTK::Light::Dec
 
@@ -347,10 +355,9 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
   return cOut * rgb2luma(cLight); // color ignored, only luminosity matters
 }
 ''',
-      False
-    )
-    self.AddShaderReplacement(vtk.vtkShader.Fragment,
-      '//VTK::Light::Impl', True, # Before doing standard replacements (which are prevented)
+    ),
+    (
+      '//VTK::Light::Impl',
       '''\
 //VTK::Light_Replaced::Impl
   vec3 vCamera = normalize(-vertexVC.xyz);
@@ -386,11 +393,52 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
   }
   fragOutput0 = vec4(color, alpha * opacityUniform);
 ''',
-      False
-    )
+    ),
+  )
+
+  def __init__(self, *args, **kwargs):
+    self.texture = kwargs.pop('texture', None)
+    enabled = kwargs.pop('enabled', True)
+    super().__init__(*args, **kwargs)
+    self.DiffusePower = 1.0
+    self.SpecularMult = 1.0
+    self.Transparency = 0.0
+    self.Fresnel = 0.0
+    self.ModelShift = 0.0
+    self._aoi_enabled = False
+    if enabled:
+      self.set_enabled(True)
+
+  @property
+  def enabled(self):
+    return self._aoi_enabled
+
+  def _apply_replacements(self):
+    for tag, code in self._SHADER_REPLACEMENTS:
+      self.AddShaderReplacement(vtk.vtkShader.Fragment, tag, True, code, False)
+
+  def _clear_replacements(self):
+    if hasattr(self, 'ClearAllShaderReplacements'):
+      self.ClearAllShaderReplacements()
+    else:
+      for tag, _ in self._SHADER_REPLACEMENTS:
+        self.ClearShaderReplacement(vtk.vtkShader.Fragment, tag, True)
+
+  def set_enabled(self, enabled):
+    enabled = bool(enabled)
+    if (enabled == self._aoi_enabled):
+      return
+    if enabled:
+      self._apply_replacements()
+    else:
+      self._clear_replacements()
+    self._aoi_enabled = enabled
+    self.Modified()
 
   @vtk.calldata_type(vtk.VTK_OBJECT)
   def update_shader(self, caller, event, program):
+    if (not self._aoi_enabled):
+      return
     try:
       self.DiffusePower = self.texture.dpower
       self.SpecularMult = max(self.texture.specular, 1.0)
@@ -405,6 +453,33 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
       program.SetUniformf('transparencyUniform', self.Transparency)
       program.SetUniformf('fresnelPowerUniform', self.Fresnel)
       program.SetUniformf('modelShiftUniform', self.ModelShift)
+
+
+def get_aoi_shader(actor):
+  if (actor is None):
+    return None
+  if hasattr(actor, 'GetShaderProperty'):
+    sh = actor.GetShaderProperty()
+    if isinstance(sh, AOIShader):
+      return sh
+  m = actor.GetMapper()
+  if isinstance(m, AOIShader):
+    return m
+  return None
+
+
+def sync_aoi_shader(actor, representation=None, interpolation=None):
+  sh = get_aoi_shader(actor)
+  if (sh is None):
+    return
+  if (representation is None) or (interpolation is None):
+    prop = actor.GetProperty()
+    if (prop is not None):
+      if (representation is None):
+        representation = prop.GetRepresentation()
+      if (interpolation is None):
+        interpolation = prop.GetInterpolation()
+  sh.set_enabled(aoi_shader_supported(representation, interpolation))
 
 
 #===============================================================================
