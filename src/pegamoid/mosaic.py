@@ -17,7 +17,7 @@ from pegamoid.importqt import (
 )
 from pegamoid.functions import background_color, qt_to_py, qt_to_bool, snap, common_phase, classify_common_phase
 from pegamoid.compute import is_gpu_backend, needs_compilation, ensure_backend_ready
-from pegamoid.orbitals import normalize_density_label
+from pegamoid.orbitals import normalize_density_label, parse_density_label
 from pegamoid.vtk_tools import (
   vtk, numpy_support, set_opacity_wrapper, clone_translated_actors,
   set_actor_group_visibility, clone_intercell_bond_actors, build_phase_sign_lut,
@@ -1086,9 +1086,14 @@ class MosaicWindow(QDialog):
     self.max_initial_orbitals = 50
     self.selected_n_orbitals = self.max_initial_orbitals
     self._computing = False
+    self._syncing = False
+    self._prompting = False
     self._mo_signature = None
-    self._prompted_mo_id = None
+    self._selection_orb_token = None
+    self._family_selections = {}
+    self._active_family = None
     self._pending_hidden_orbs = None
+    self._pending_family = None
     self._orbitals_id = None
     self._last_iso = None
     self._cols = 0
@@ -1281,6 +1286,86 @@ class MosaicWindow(QDialog):
     if (self.is_transition()):
       return ('trans', id(main.xyz), id(main.orbitals.MO_b), id(main.orbitals.MO_a), len(main.orbitals.MO_b))
     return ('single', id(main.xyz), id(main.MO), len(main.MO), self.is_diff_or_trans(), main.dens, main.root)
+
+  def _get_orbitals_token(self):
+    main = self.parent()
+    if ((main is None) or (main.orbitals is None)):
+      return None
+    orb = main.orbitals
+    src = getattr(orb, 'source', None)
+    return (id(orb), getattr(orb, 'file', ''), bool(getattr(src, 'is_overlay', False)))
+
+  def _ensure_selection_file(self):
+    tok = self._get_orbitals_token()
+    if (tok != self._selection_orb_token):
+      self._selection_orb_token = tok
+      self._family_selections.clear()
+      self._active_family = None
+      self._pending_hidden_orbs = None
+      self._pending_family = None
+
+  def _get_selection_family(self):
+    main = self.parent()
+    if ((main is None) or (main.orbitals is None)):
+      return None
+    dens = main.dens or ''
+    if (dens in ('AO', u'Löwdin AO')):
+      return ('ao',)
+    base_dens, is_so = parse_density_label(dens)
+    if (base_dens == 'WFA'):
+      if self.is_transition():
+        return ('wfa', 'trans')
+      if self.is_difference():
+        return ('wfa', 'diff')
+      return ('wfa', 'state')
+    if (base_dens.startswith('Transition') or self.is_transition()):
+      return ('trans', bool(is_so))
+    if (base_dens == 'Difference'):
+      return ('diff', bool(is_so))
+    if (base_dens == 'Spin'):
+      return ('spin', bool(is_so))
+    return ('state', bool(is_so))
+
+  def _save_family_selection(self, family=None, all_idx=None, hidden=None, prompted=True, tile_order=None):
+    self._ensure_selection_file()
+    if (family is None):
+      family = self._active_family if (self._active_family is not None) else self._get_selection_family()
+    if (family is None):
+      return
+    if (all_idx is None):
+      all_idx = list(self.tiles.keys()) if self.tiles else self.get_eligible_indices()
+    if (hidden is None):
+      hidden = self.hidden_orbs
+    all_set = set(all_idx)
+    hidden_set = set(hidden) & all_set
+    vis_set = all_set - hidden_set
+    prev = self._family_selections.get(family)
+    if (tile_order is None):
+      if self.tile_order and (family == self._active_family):
+        tile_order = list(self.tile_order)
+      elif (prev is not None):
+        tile_order = prev.get('tile_order')
+    self._family_selections[family] = {
+      'all_shown': (len(hidden_set) == 0),
+      'visible': set(vis_set),
+      'prompted': bool(prompted or ((prev is not None) and prev.get('prompted', False))),
+      'tile_order': list(tile_order) if (tile_order is not None) else None,
+    }
+
+  def _resolve_saved_hidden(self, family, all_idx):
+    entry = self._family_selections.get(family)
+    if (entry is None):
+      return None
+    all_set = set(all_idx)
+    if entry.get('all_shown', False):
+      return set()
+    saved_vis = entry.get('visible', set())
+    if (len(saved_vis) == 0):
+      return set(all_set)
+    kept_vis = saved_vis & all_set
+    if (len(kept_vis) == 0) and (len(all_set) <= self.max_initial_orbitals):
+      return set()
+    return all_set - kept_vis
 
   def _ensure_capture_pipeline(self, render_size=None):
     main = self.parent()
@@ -1528,12 +1613,16 @@ class MosaicWindow(QDialog):
       self.move(self.parent().frameGeometry().topLeft() + self.parent().rect().center() - self.rect().center())
       self.pos = True
 
-  def clear_cache(self):
+  def clear_cache(self, reset_selection=False):
     self._mo_signature = None
-    self._prompted_mo_id = None
-    self._pending_hidden_orbs = None
     self._last_iso = None
     self._auto_generate = True
+    if reset_selection:
+      self._family_selections.clear()
+      self._active_family = None
+      self._pending_hidden_orbs = None
+      self._pending_family = None
+      self._selection_orb_token = None
     for tile in self.tiles.values():
       tile.set_pixmap(None)
 
@@ -1632,6 +1721,8 @@ class MosaicWindow(QDialog):
     }
 
   def prompt_orbital_selection(self, allow_cancel=True, force=False):
+    if self._prompting:
+      return None
     main = self.parent()
     mo_list = self.get_primary_mo_list()
     if ((main.orbitals is None) or (mo_list is None)):
@@ -1643,12 +1734,15 @@ class MosaicWindow(QDialog):
       return set()
     init_n = min(init_n, max(1, len(all_idx)))
 
-    dialog = OrbitalSelectionDialog(self, mo_list, init_n, threshold, allow_cancel=allow_cancel, parent=main)
-    if (exec_qt(dialog) != QDialog.Accepted):
-      return None
-
-    self.selected_n_orbitals = int(dialog.nSpin.value())
-    chosen = dialog.chosen_indices()
+    self._prompting = True
+    try:
+      dialog = OrbitalSelectionDialog(self, mo_list, init_n, threshold, allow_cancel=allow_cancel, parent=main)
+      if (exec_qt(dialog) != QDialog.Accepted):
+        return None
+      self.selected_n_orbitals = int(dialog.nSpin.value())
+      chosen = dialog.chosen_indices()
+    finally:
+      self._prompting = False
     return set(all_idx) - chosen
   def get_comp_filtered_indices(self, spec, min_pct=20, all_idx=None):
     main = self.parent()
@@ -1680,18 +1774,25 @@ class MosaicWindow(QDialog):
     main = self.parent()
     if (main is None) or main.isGrid or (main.orbitals is None) or (not self.tiles):
       return
+    self._ensure_selection_file()
     ftxt = str(getattr(main, '_comp_filter_text', '') or '').strip()
     fpct = int(getattr(main, '_comp_filter_min_pct', 20))
     all_idx = self.get_eligible_indices()
     if (not ftxt):
       if (len(all_idx) <= self.max_initial_orbitals):
-        self.hidden_orbs = set()
+        new_hidden = set()
       else:
         return
     else:
       matched = self.get_comp_filtered_indices(ftxt, fpct, all_idx)
       chosen = set(matched) if (matched is not None) else set()
-      self.hidden_orbs = set(all_idx) - chosen
+      new_hidden = set(all_idx) - chosen
+    family = self._get_selection_family()
+    if (self._active_family is not None) and (family != self._active_family):
+      self._save_family_selection(family=family, all_idx=all_idx, hidden=new_hidden, prompted=True)
+      return
+    self.hidden_orbs = new_hidden
+    self._save_family_selection(family=family, all_idx=all_idx, hidden=self.hidden_orbs, prompted=True)
     self._auto_generate = True
     for idx in self.hidden_orbs:
       self.selected_orbs.discard(idx)
@@ -1716,21 +1817,27 @@ class MosaicWindow(QDialog):
     mo_list = self.get_primary_mo_list()
     if ((main.orbitals is None) or (mo_list is None)):
       return True
+    self._ensure_selection_file()
+    family = self._get_selection_family()
+    if (family in self._family_selections):
+      return True
     all_idx = self.get_eligible_indices()
     ftxt = str(getattr(main, '_comp_filter_text', '') or '').strip() if (not main.isGrid) else ''
     if ftxt:
       matched = self.get_comp_filtered_indices(ftxt, int(getattr(main, '_comp_filter_min_pct', 20)), all_idx)
       if (matched is not None) and (0 < len(matched) <= self.max_initial_orbitals):
-        self._prompted_mo_id = id(mo_list)
-        self._pending_hidden_orbs = set(all_idx) - set(matched)
+        hidden = set(all_idx) - set(matched)
+        self._pending_hidden_orbs = hidden
+        self._pending_family = family
+        self._save_family_selection(family=family, all_idx=all_idx, hidden=hidden, prompted=True)
         return True
-    prompt_key = id(mo_list)
-    if ((len(all_idx) > self.max_initial_orbitals) and (self._prompted_mo_id != prompt_key)):
+    if (len(all_idx) > self.max_initial_orbitals):
       hidden = self.prompt_orbital_selection(allow_cancel=True)
       if (hidden is None):
         return False
-      self._prompted_mo_id = prompt_key
       self._pending_hidden_orbs = hidden
+      self._pending_family = family
+      self._save_family_selection(family=family, all_idx=all_idx, hidden=hidden, prompted=True)
     return True
 
   def get_sorted_indices(self):
@@ -2293,11 +2400,14 @@ class MosaicWindow(QDialog):
       self.update_layout(force=True)
 
   def end_reorder_drag(self):
+    was_dragging = (self._reorder_dragging_idx is not None)
     self._reorder_dragging_idx = None
     self._drag_thumb_rect = None
     if (self._drag_thumb is not None):
       self._drag_thumb.hide()
     self.unsetCursor()
+    if was_dragging:
+      self._save_family_selection()
     if any(((idx not in self.hidden_orbs) and tile.is_live and tile.isVisible()) for idx, tile in self.tiles.items()):
       self.schedule_live_render()
 
@@ -2354,6 +2464,7 @@ class MosaicWindow(QDialog):
       if (self.tiles[idx].is_live):
         self.tiles[idx].liveButton.setChecked(False)
       self.tiles[idx].hide()
+    self._save_family_selection()
     self.update_selected_actions()
     self.update_add_combo()
     self.update_layout(force=True)
@@ -2368,6 +2479,7 @@ class MosaicWindow(QDialog):
         if (self.tiles[idx].is_live):
           self.tiles[idx].liveButton.setChecked(False)
         self.tiles[idx].hide()
+    self._save_family_selection()
     self.update_selected_actions()
     self.update_add_combo()
     self.update_layout(force=True)
@@ -2502,6 +2614,7 @@ class MosaicWindow(QDialog):
       if (self.tiles[idx].is_live):
         self.tiles[idx].liveButton.setChecked(False)
       self.tiles[idx].hide()
+    self._save_family_selection()
     self.update_selected_actions()
     self.update_add_combo()
     self.update_layout(force=True)
@@ -2509,6 +2622,7 @@ class MosaicWindow(QDialog):
   def show_all_orbitals(self):
     self.hidden_orbs.clear()
     self.tile_order = self.get_sorted_indices()
+    self._save_family_selection()
     self._auto_generate = True
     self.update_selected_actions()
     self.update_add_combo()
@@ -2527,6 +2641,7 @@ class MosaicWindow(QDialog):
     all_idx = self.get_eligible_indices()
     active_set = set(self.get_active_indices(all_idx))
     self.hidden_orbs = set(all_idx) - active_set
+    self._save_family_selection(all_idx=all_idx, hidden=self.hidden_orbs)
     self._auto_generate = True
     for idx in self.hidden_orbs:
       self.selected_orbs.discard(idx)
@@ -2551,8 +2666,13 @@ class MosaicWindow(QDialog):
     hidden = self.prompt_orbital_selection(allow_cancel=True, force=True)
     if (hidden is None):
       return
-    self._prompted_mo_id = id(mo_list)
     self.hidden_orbs = set(hidden)
+    self._save_family_selection(
+      family=self._get_selection_family(),
+      all_idx=self.get_eligible_indices(),
+      hidden=self.hidden_orbs,
+      prompted=True,
+    )
     self._auto_generate = True
     for idx in self.hidden_orbs:
       self.selected_orbs.discard(idx)
@@ -2619,6 +2739,7 @@ class MosaicWindow(QDialog):
         pass
     if ((idx is not None) and (idx > 0)):
       self.hidden_orbs.discard(idx)
+      self._save_family_selection()
       self.update_selected_actions()
       self.update_add_combo()
       self.update_layout(force=True)
@@ -2692,149 +2813,187 @@ class MosaicWindow(QDialog):
 
   def sync(self, live_only=False):
     main = self.parent()
-    if (self._computing or ((main._computeVolumeThread is not None) and main._computeVolumeThread.isRunning())):
+    if (self._computing or self._syncing or self._prompting or ((main._computeVolumeThread is not None) and main._computeVolumeThread.isRunning())):
       return
-    mo_list = self.get_primary_mo_list()
-    if ((main.orbitals is None) or (mo_list is None) or (main.xyz is None)):
-      for tile in self.tiles.values():
-        tile.destroy_live_vtk()
-        tile.hide()
-        tile.deleteLater()
-      self.tiles.clear()
-      self.hidden_orbs.clear()
-      self.selected_orbs.clear()
-      self.tile_order = []
-      self._mo_signature = None
-      self._layout_visible = None
-      self.update_selected_actions()
-      self.update_add_combo()
-      return
+    missing = []
+    self._syncing = True
+    try:
+      mo_list = self.get_primary_mo_list()
+      if ((main.orbitals is None) or (mo_list is None) or (main.xyz is None)):
+        for tile in self.tiles.values():
+          tile.destroy_live_vtk()
+          tile.hide()
+          tile.deleteLater()
+        self.tiles.clear()
+        self.hidden_orbs.clear()
+        self.selected_orbs.clear()
+        self.tile_order = []
+        self._mo_signature = None
+        self._active_family = None
+        self._layout_visible = None
+        if (main.orbitals is None):
+          self._ensure_selection_file()
+        self.update_selected_actions()
+        self.update_add_combo()
+        return
 
-    cur_sorted = main.sortedBox.isChecked()
-    if (cur_sorted != self._last_sorted):
-      self._last_sorted = cur_sorted
-      self.tile_order = self.get_sorted_indices()
-      self.update_layout(force=True)
+      self._ensure_selection_file()
 
-    if (id(main.orbitals) != self._orbitals_id):
-      self._orbitals_id = id(main.orbitals)
-      self.simple_cycle = self.detect_default_cycle_mode()
-      self.cycleCombo.blockSignals(True)
-      self.cycleCombo.setCurrentIndex(0 if self.simple_cycle else 1)
-      self.cycleCombo.blockSignals(False)
+      cur_sorted = main.sortedBox.isChecked()
+      if (cur_sorted != self._last_sorted):
+        self._last_sorted = cur_sorted
+        self.tile_order = self.get_sorted_indices()
+        if (self._active_family is not None) and self.tiles:
+          self._save_family_selection()
+        self.update_layout(force=True)
 
-    is_trans = self.is_transition()
-    is_ao = hasattr(main, 'is_ao_view') and main.is_ao_view()
-    can_cycle = (not is_trans) and (not is_ao)
-    self.cycleCombo.setEnabled(can_cycle)
-    self.cycleLabel.setEnabled(can_cycle)
+      if (id(main.orbitals) != self._orbitals_id):
+        self._orbitals_id = id(main.orbitals)
+        self.simple_cycle = self.detect_default_cycle_mode()
+        self.cycleCombo.blockSignals(True)
+        self.cycleCombo.setCurrentIndex(0 if self.simple_cycle else 1)
+        self.cycleCombo.blockSignals(False)
 
-    sig = self._get_mo_signature()
-    if (sig != self._mo_signature):
-      self._sym_counts = {}
-      self._sym_counts_a = {}
-      self._sym_counts_b = {}
-      if (is_trans):
-        cb = {}
-        for i, o in enumerate(main.orbitals.MO_b):
-          s = o.get('sym')
-          cb[s] = cb.get(s, 0) + 1
-          self._sym_counts_b[i + 1] = cb[s]
-        ca = {}
-        for i, o in enumerate(main.orbitals.MO_a):
-          s = o.get('sym')
-          ca[s] = ca.get(s, 0) + 1
-          self._sym_counts_a[i + 1] = ca[s]
-      else:
-        counts_by_sym = {}
-        for i, o in enumerate(mo_list):
-          s = o.get('sym')
-          counts_by_sym[s] = counts_by_sym.get(s, 0) + 1
-          self._sym_counts[i + 1] = counts_by_sym[s]
+      is_trans = self.is_transition()
+      is_ao = hasattr(main, 'is_ao_view') and main.is_ao_view()
+      can_cycle = (not is_trans) and (not is_ao)
+      self.cycleCombo.setEnabled(can_cycle)
+      self.cycleLabel.setEnabled(can_cycle)
 
-      all_idx = self.get_eligible_indices()
-      prompt_key = id(mo_list)
-      ftxt_main = str(getattr(main, '_comp_filter_text', '') or '').strip() if (not main.isGrid) else ''
-      if (self._pending_hidden_orbs is not None):
-        initial_hidden = set(self._pending_hidden_orbs)
-        self._pending_hidden_orbs = None
-      elif ftxt_main:
-        matched = self.get_comp_filtered_indices(ftxt_main, int(getattr(main, '_comp_filter_min_pct', 20)), all_idx)
-        initial_hidden = (set(all_idx) - set(matched)) if (matched is not None) else set(all_idx)
-        self._prompted_mo_id = prompt_key
-      elif ((len(all_idx) > self.max_initial_orbitals) and (self._prompted_mo_id != prompt_key)):
-        hidden = self.prompt_orbital_selection(allow_cancel=False)
-        initial_hidden = set(hidden) if (hidden is not None) else set()
-        self._prompted_mo_id = prompt_key
-      else:
-        initial_hidden = None
+      family = self._get_selection_family()
+      sig = self._get_mo_signature()
+      sig_changed = (sig != self._mo_signature)
+      if sig_changed:
+        if (self._active_family is not None) and (self._active_family != family) and self.tiles:
+          self._save_family_selection(
+            family=self._active_family,
+            all_idx=list(self.tiles.keys()),
+            hidden=self.hidden_orbs,
+            prompted=True,
+            tile_order=self.tile_order,
+          )
+        self._sym_counts = {}
+        self._sym_counts_a = {}
+        self._sym_counts_b = {}
+        if (is_trans):
+          cb = {}
+          for i, o in enumerate(main.orbitals.MO_b):
+            s = o.get('sym')
+            cb[s] = cb.get(s, 0) + 1
+            self._sym_counts_b[i + 1] = cb[s]
+          ca = {}
+          for i, o in enumerate(main.orbitals.MO_a):
+            s = o.get('sym')
+            ca[s] = ca.get(s, 0) + 1
+            self._sym_counts_a[i + 1] = ca[s]
+        else:
+          counts_by_sym = {}
+          for i, o in enumerate(mo_list):
+            s = o.get('sym')
+            counts_by_sym[s] = counts_by_sym.get(s, 0) + 1
+            self._sym_counts[i + 1] = counts_by_sym[s]
 
-      need_rebuild = (set(all_idx) != set(self.tiles.keys())) or any([(t.paired != is_trans) for t in self.tiles.values()])
-      if (need_rebuild):
-        self.gridWidget.setUpdatesEnabled(False)
-        try:
-          for tile in self.tiles.values():
-            tile.destroy_live_vtk()
-            tile.hide()
-            tile.deleteLater()
-          self.tiles.clear()
-          self.hidden_orbs = initial_hidden if (initial_hidden is not None) else set()
-          self.selected_orbs.clear()
-          for idx in all_idx:
-            self.tiles[idx] = MosaicTile(self, idx, self.gridWidget)
-          self.tile_order = self.get_sorted_indices()
-          self.update_layout(force=True)
-        finally:
-          self.gridWidget.setUpdatesEnabled(True)
-      else:
-        if (initial_hidden is not None):
-          self.hidden_orbs = initial_hidden
+        all_idx = self.get_eligible_indices()
+        ftxt_main = str(getattr(main, '_comp_filter_text', '') or '').strip() if (not main.isGrid) else ''
+        saved_entry = self._family_selections.get(family)
+        saved_hidden = self._resolve_saved_hidden(family, all_idx) if (saved_entry is not None) else None
+        switched_family = (self._active_family is not None) and (self._active_family != family)
+
+        if ((self._pending_hidden_orbs is not None) and (self._pending_family == family)):
+          initial_hidden = set(self._pending_hidden_orbs) & set(all_idx)
+          self._pending_hidden_orbs = None
+          self._pending_family = None
+          self._save_family_selection(family=family, all_idx=all_idx, hidden=initial_hidden, prompted=True)
+        elif (saved_hidden is not None):
+          initial_hidden = saved_hidden
+        elif ftxt_main:
+          matched = self.get_comp_filtered_indices(ftxt_main, int(getattr(main, '_comp_filter_min_pct', 20)), all_idx)
+          initial_hidden = (set(all_idx) - set(matched)) if (matched is not None) else set(all_idx)
+          self._save_family_selection(family=family, all_idx=all_idx, hidden=initial_hidden, prompted=True)
+        elif (len(all_idx) > self.max_initial_orbitals):
+          hidden = self.prompt_orbital_selection(allow_cancel=False)
+          initial_hidden = (set(hidden) & set(all_idx)) if (hidden is not None) else set()
+          self._save_family_selection(family=family, all_idx=all_idx, hidden=initial_hidden, prompted=True)
+        else:
+          initial_hidden = set()
+          self._save_family_selection(family=family, all_idx=all_idx, hidden=initial_hidden, prompted=True)
+
+        saved_order = (self._family_selections.get(family) or {}).get('tile_order')
+        need_rebuild = (set(all_idx) != set(self.tiles.keys())) or any([(t.paired != is_trans) for t in self.tiles.values()])
+        if (need_rebuild):
+          self.gridWidget.setUpdatesEnabled(False)
+          try:
+            for tile in self.tiles.values():
+              tile.destroy_live_vtk()
+              tile.hide()
+              tile.deleteLater()
+            self.tiles.clear()
+            self.hidden_orbs = set(initial_hidden)
+            self.selected_orbs.clear()
+            for idx in all_idx:
+              self.tiles[idx] = MosaicTile(self, idx, self.gridWidget)
+            self.tile_order = list(saved_order) if saved_order else self.get_sorted_indices()
+            self.update_layout(force=True)
+          finally:
+            self.gridWidget.setUpdatesEnabled(True)
+        else:
+          self.hidden_orbs = set(initial_hidden)
+          if switched_family:
+            for idx in list(self.selected_orbs):
+              if (idx in self.tiles):
+                self.tiles[idx].set_selected(False)
+            self.selected_orbs.clear()
+            self.tile_order = list(saved_order) if saved_order else self.get_sorted_indices()
           for idx in self.hidden_orbs:
             self.selected_orbs.discard(idx)
             if (idx in self.tiles):
               self.tiles[idx].set_selected(False)
               if (self.tiles[idx].is_live):
                 self.tiles[idx].liveButton.setChecked(False)
-        for idx, tile in self.tiles.items():
-          if (tile.is_live):
-            if (is_trans):
-              arr_h, arr_p = self.compute_pair_orbital(idx)
-              tile.update_live_scalars(arr_h, arr_p)
+          for idx, tile in self.tiles.items():
+            if (tile.is_live):
+              if (is_trans):
+                arr_h, arr_p = self.compute_pair_orbital(idx)
+                tile.update_live_scalars(arr_h, arr_p)
+              else:
+                arr_1 = self.compute_single_orbital(idx)
+                tile.update_live_scalars(arr_1)
             else:
-              arr_1 = self.compute_single_orbital(idx)
-              tile.update_live_scalars(arr_1)
-          else:
-            tile.set_pixmap(None)
-        self.update_layout(force=True)
-      self._mo_signature = sig
-      self._last_iso = None
-      self._auto_generate = True
-      self.update_selected_actions()
-      self.update_add_combo()
-      main.qApp.processEvents()
-      live_only = False
+              tile.set_pixmap(None)
+          self.update_layout(force=True)
+        self._active_family = family
+        self._mo_signature = sig
+        self._last_iso = None
+        self._auto_generate = True
+        self.update_selected_actions()
+        self.update_add_combo()
+        main.qApp.processEvents()
+        live_only = False
 
-    self.sync_shared_properties()
-    self.update_layout()
-    rendered_live = False
-    for tile in self.tiles.values():
-      tile.update_style()
-      if (tile.is_live):
-        self.sync_tile_live_properties(tile)
-        if (tile.isVisible()):
-          tile.render_live()
-          rendered_live = True
-    if (rendered_live):
-      try:
-        main.vtkWidget.GetRenderWindow().MakeCurrent()
-      except:
-        pass
+      self.sync_shared_properties()
+      self.update_layout()
+      rendered_live = False
+      for tile in self.tiles.values():
+        tile.update_style(force=sig_changed)
+        if (tile.is_live):
+          self.sync_tile_live_properties(tile)
+          if (tile.isVisible()):
+            tile.render_live()
+            rendered_live = True
+      if (rendered_live):
+        try:
+          main.vtkWidget.GetRenderWindow().MakeCurrent()
+        except:
+          pass
 
-    if ((not live_only) and self._auto_generate):
-      missing = [idx for idx in self.get_display_indices()
-                 if ((idx not in self.hidden_orbs) and (idx in self.tiles) and (not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static()))]
-      if (len(missing) > 0):
-        self.generate_snapshots(missing)
+      if ((not live_only) and self._auto_generate):
+        missing = [idx for idx in self.get_display_indices()
+                   if ((idx not in self.hidden_orbs) and (idx in self.tiles) and (not self.tiles[idx].is_live) and (not self.tiles[idx].is_complete_static()))]
+    finally:
+      self._syncing = False
+
+    if (len(missing) > 0):
+      self.generate_snapshots(missing)
 
   def sync_shared_properties(self):
     main = self.parent()

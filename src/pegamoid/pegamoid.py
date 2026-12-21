@@ -2363,6 +2363,8 @@ class MainWindow(QMainWindow):
     self._clear_qtaim_mol(revert_combo=True)
     if (self.qtaimWindow is not None):
       self.qtaimWindow.clear_state_cache()
+    if (self.mosaicWindow is not None):
+      self.mosaicWindow.clear_cache(reset_selection=True)
     if (new is None) or (not bool(getattr(getattr(new, 'source', None), 'is_overlay', False))):
       self._cell_counts = (1, 1, 1)
       self._cell_atom_names = {}
@@ -2444,7 +2446,7 @@ class MainWindow(QMainWindow):
       self.update_qtaim_button()
       self.update_omega_button()
       if (self.mosaicWindow is not None):
-        self.mosaicWindow.clear_cache()
+        self.mosaicWindow.clear_cache(reset_selection=True)
         if (self.mosaicWindow.isVisible()):
           self.mosaicWindow.sync()
       if (self.qtaimWindow is not None):
