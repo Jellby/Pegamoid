@@ -193,27 +193,95 @@ def _detect_tagged_sym_pairs(raw_cff_list):
   return None
 
 
+# Per-line parsing of MO coefficient lines `index real [imag]` (lines with fewer
+# than 2 tokens are ignored, an unparsable imaginary part is ignored)
+def _parse_mo_coeff_lines_slow(lines):
+  idx = []
+  vals = []
+  has_im = False
+  for s_ln in lines:
+    toks = s_ln.split()
+    if (len(toks) < 2):
+      continue
+    idx.append(int(toks[0]))
+    val_c = fortran_float(toks[1])
+    if (len(toks) >= 3):
+      try:
+        val_im = fortran_float(toks[2])
+        if (val_im != 0.0):
+          val_c = val_c + 1j * val_im
+          has_im = True
+      except ValueError:
+        pass
+    vals.append(val_c)
+  return (np.array(idx, dtype=np.int64), np.array(vals, dtype=(np.complex128 if has_im else np.float64)))
+
+
+_FORTRAN_EXP = str.maketrans('Dd', 'Ee')
+
+# Blocks of (stripped) lines with exactly 2 or exactly 3 tokens each
+_MO_BLOCK_RE = {
+  ncol: re.compile(r'{0}(?:\n{0})*'.format(r'[ \t]+'.join([r'\S+'] * ncol)))
+  for ncol in (2, 3)
+}
+
+
+# Same result as _parse_mo_coeff_lines_slow, vectorized for the regular case
+# (every line has exactly 2, or exactly 3, numeric tokens)
+def _parse_mo_coeff_lines(lines):
+  if (not lines):
+    return (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64))
+  text = '\n'.join(lines)
+  if ('D' in text) or ('d' in text):
+    text = text.translate(_FORTRAN_EXP)
+  for ncol in (2, 3):
+    if (_MO_BLOCK_RE[ncol].fullmatch(text) is None):
+      continue
+    toks = text.split()
+    try:
+      idx = np.array(toks[0::ncol], dtype=np.int64)
+      vals = np.array(toks[1::ncol], dtype=np.float64)
+      if (ncol == 3):
+        im = np.array(toks[2::ncol], dtype=np.float64)
+        if np.any(im != 0.0):
+          vals = vals + 1j * im
+      return (idx, vals)
+    except ValueError:
+      break
+  return _parse_mo_coeff_lines_slow(lines)
+
+
 def _parse_molden_mo_section(f, pos):
   f.seek(pos)
   raw_mos = []
   max_mo_idx = 0
   cur_hdr = None
-  cur_pairs = []
+  cur_lines = []
+
+  # Returns whether the current orbital had coefficients (and was stored)
+  def _flush():
+    nonlocal max_mo_idx
+    idx, vals = _parse_mo_coeff_lines(cur_lines)
+    del cur_lines[:]
+    if (idx.size == 0):
+      return False
+    max_mo_idx = max(max_mo_idx, int(idx.max()))
+    raw_mos.append((cur_hdr, (idx, vals)))
+    return True
+
   while True:
     ln = f.readline()
-    is_eof_or_sec = (ln == '') or bool(_SECTION_RE.match(ln))
+    is_eof_or_sec = (ln == '') or (('[' in ln) and bool(_SECTION_RE.match(ln)))
     if is_eof_or_sec:
-      if (cur_hdr is not None) and cur_pairs:
-        raw_mos.append((cur_hdr, cur_pairs))
+      if (cur_hdr is not None):
+        _flush()
       break
     s_ln = ln.strip()
     if (not s_ln):
       continue
     if ('=' in s_ln):
-      if (cur_hdr is not None) and cur_pairs:
-        raw_mos.append((cur_hdr, cur_pairs))
+      if (cur_hdr is not None) and cur_lines and _flush():
         cur_hdr = None
-        cur_pairs = []
       if (cur_hdr is None):
         cur_hdr = {'sym': '?', 'ene': 0.0, 'spn': 'a', 'occ': 0.0}
       k_part, v_part = s_ln.split('=', 1)
@@ -231,34 +299,19 @@ def _parse_molden_mo_section(f, pos):
       elif (tag == 'occup'):
         cur_hdr['occ'] = fortran_float(val)
     else:
-      toks = s_ln.split()
-      if (len(toks) >= 2):
-        if (cur_hdr is None):
-          cur_hdr = {'sym': '?', 'ene': 0.0, 'spn': 'a', 'occ': 0.0}
-        idx_1 = int(toks[0])
-        if (idx_1 > max_mo_idx):
-          max_mo_idx = idx_1
-        val_re = fortran_float(toks[1])
-        val_c = val_re
-        if (len(toks) >= 3):
-          try:
-            val_im = fortran_float(toks[2])
-            if (val_im != 0.0):
-              val_c = val_re + 1j * val_im
-          except ValueError:
-            pass
-        cur_pairs.append((idx_1, val_c))
+      # A default header is harmless if these lines turn out to have no coefficients
+      if (cur_hdr is None):
+        cur_hdr = {'sym': '?', 'ene': 0.0, 'spn': 'a', 'occ': 0.0}
+      cur_lines.append(s_ln)
   return (raw_mos, max_mo_idx)
 
 
 def _pairs_to_cff_list(raw_mos, tot_bas):
   out = []
-  for hdr, pairs in raw_mos:
-    has_im = any(np.iscomplexobj(v) for _, v in pairs)
-    cff = np.zeros(tot_bas, dtype=(np.complex128 if has_im else np.float64))
-    for idx_1, val in pairs:
-      if (1 <= idx_1 <= tot_bas):
-        cff[idx_1 - 1] = val
+  for hdr, (idx, vals) in raw_mos:
+    cff = np.zeros(tot_bas, dtype=vals.dtype)
+    ok = (idx >= 1) & (idx <= tot_bas)
+    cff[idx[ok] - 1] = vals[ok]
     out.append((dict(hdr), cff))
   return out
 
@@ -601,7 +654,7 @@ def read_molden(filepath, target=None):
       line = f.readline()
       if (line == ''):
         break
-      m = _SECTION_RE.match(line)
+      m = _SECTION_RE.match(line) if ('[' in line) else None
       if (m is None):
         continue
       sec_name = m.group(1).strip()
