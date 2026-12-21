@@ -46,9 +46,26 @@ _CP_BASE_RADII = {
 _DENSITY_SURF_COLOR = (0.76, 0.79, 0.84)
 _IAS_BASE_COLOR = (0.22, 0.56, 0.70)
 _BASIN_HIGHLIGHT_COLOR = (0.96, 0.68, 0.18)
-_BASIN_SEAM_COLOR = (0.12, 0.12, 0.12)
 _BASIN_SEAM_WIDTH = 1.5
 _PERIODIC_TABLE = None
+
+
+def _basin_seam_color(rgb):
+  """Return a slightly darker (or lighter for dark hues) shade of a basin RGB for seam lines."""
+  r = max(0.0, min(1.0, float(rgb[0])))
+  g = max(0.0, min(1.0, float(rgb[1])))
+  b = max(0.0, min(1.0, float(rgb[2])))
+  luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+  if (luma < 0.22):
+    mix = 0.36
+    scale = 0.92
+    return (
+      scale * (r + mix * (1.0 - r)),
+      scale * (g + mix * (1.0 - g)),
+      scale * (b + mix * (1.0 - b)),
+    )
+  scale = 0.58
+  return (r * scale, g * scale, b * scale)
 
 
 def _basin_seam_opacity(surf_opacity):
@@ -2354,17 +2371,28 @@ def _build_colored_basin_polydata(V_all, N_all, F_sub, F_att_sub, color_map):
   return pd
 
 
-def _build_seam_polydata(V_all, seam_edges):
+def _build_seam_polydata(V_all, seam_edges, seam_rgbs=None):
   if (seam_edges is None) or (seam_edges.shape[0] == 0):
     return None
-  uniq_ids, inv = np.unique(seam_edges.ravel(), return_inverse=True)
+  n_seg = seam_edges.shape[0]
+  if (seam_rgbs is not None):
+    rgb_u8 = np.clip(np.rint(np.asarray(seam_rgbs, dtype=np.float64) * 255.0), 0.0, 255.0).astype(np.int64)
+    col_code = (rgb_u8[:, 0] << 16) | (rgb_u8[:, 1] << 8) | rgb_u8[:, 2]
+    n_v = V_all.shape[0]
+    keys = np.repeat(col_code, 2) * np.int64(n_v) + seam_edges.ravel().astype(np.int64)
+    uniq_k, inv = np.unique(keys, return_inverse=True)
+    uniq_ids = (uniq_k % np.int64(n_v)).astype(np.int32)
+    uniq_c = uniq_k // np.int64(n_v)
+    pt_rgb_u8 = np.column_stack([(uniq_c >> 16) & 255, (uniq_c >> 8) & 255, uniq_c & 255]).astype(np.uint8)
+  else:
+    uniq_ids, inv = np.unique(seam_edges.ravel(), return_inverse=True)
+    pt_rgb_u8 = None
   pts_s = np.ascontiguousarray(V_all[uniq_ids], dtype=np.float64)
   edges_c = inv.reshape(-1, 2)
   pd = vtk.vtkPolyData()
   pts = vtk.vtkPoints()
   pts.SetData(numpy_support.numpy_to_vtk(pts_s, deep=True))
   pd.SetPoints(pts)
-  n_seg = edges_c.shape[0]
   lines = vtk.vtkCellArray()
   if hasattr(lines, 'ImportLegacyFormat'):
     conn = np.empty((n_seg, 3), dtype=np.int64)
@@ -2378,6 +2406,10 @@ def _build_seam_polydata(V_all, seam_edges):
       ln.GetPointIds().SetId(1, int(v))
       lines.InsertNextCell(ln)
   pd.SetLines(lines)
+  if (pt_rgb_u8 is not None):
+    vtk_col = numpy_support.numpy_to_vtk(np.ascontiguousarray(pt_rgb_u8, dtype=np.uint8), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
+    vtk_col.SetName('SeamColors')
+    pd.GetPointData().SetScalars(vtk_col)
   return pd
 
 
@@ -2399,29 +2431,34 @@ def _build_basin_colored_surface_polydatas(mesh_data, color_map, highlight_cp_id
   # Keep only seam segments separating two distinct basins with identical RGB colors
   same_col_edges = None
   same_col_pairs = None
+  same_col_rgbs = None
   if (seam_edge_idx is not None) and (seam_edge_idx.shape[0] > 0):
     pair_cache = {}
     keep_s = np.zeros(seam_pairs.shape[0], dtype=np.bool_)
+    rgb_list = []
     for k in range(seam_pairs.shape[0]):
       pa = int(seam_pairs[k, 0])
       pb = int(seam_pairs[k, 1])
       if (pa == pb):
         continue
       pkey = (pa, pb) if (pa < pb) else (pb, pa)
-      same = pair_cache.get(pkey)
-      if (same is None):
+      s_rgb = pair_cache.get(pkey)
+      if (s_rgb is None):
         ca = color_map.get(pa, _DENSITY_SURF_COLOR)
         cb = color_map.get(pb, _DENSITY_SURF_COLOR)
-        same = _same_basin_color(ca, cb)
-        pair_cache[pkey] = same
-      keep_s[k] = same
+        s_rgb = _basin_seam_color(ca) if _same_basin_color(ca, cb) else False
+        pair_cache[pkey] = s_rgb
+      if s_rgb:
+        keep_s[k] = True
+        rgb_list.append(s_rgb)
     if np.any(keep_s):
       same_col_edges = seam_edge_idx[keep_s]
       same_col_pairs = seam_pairs[keep_s]
+      same_col_rgbs = np.asarray(rgb_list, dtype=np.float64)
 
   if (highlight_cp_idx is None):
     pd_main = _build_colored_basin_polydata(V_all, N_all, F_all, F_att, color_map)
-    pd_seam_main = _build_seam_polydata(V_all, same_col_edges)
+    pd_seam_main = _build_seam_polydata(V_all, same_col_edges, seam_rgbs=same_col_rgbs)
     return (pd_main, None, pd_seam_main, None)
 
   hl = int(highlight_cp_idx)
@@ -2435,9 +2472,9 @@ def _build_basin_colored_surface_polydatas(mesh_data, color_map, highlight_cp_id
   if (same_col_edges is not None) and (same_col_edges.shape[0] > 0):
     touch_hl = (same_col_pairs[:, 0] == hl) | (same_col_pairs[:, 1] == hl)
     if np.any(touch_hl):
-      pd_seam_main = _build_seam_polydata(V_all, same_col_edges[touch_hl])
+      pd_seam_main = _build_seam_polydata(V_all, same_col_edges[touch_hl], seam_rgbs=same_col_rgbs[touch_hl])
     if np.any(~touch_hl):
-      pd_seam_rest = _build_seam_polydata(V_all, same_col_edges[~touch_hl])
+      pd_seam_rest = _build_seam_polydata(V_all, same_col_edges[~touch_hl], seam_rgbs=same_col_rgbs[~touch_hl])
   return (pd_main, pd_rest, pd_seam_main, pd_seam_rest)
 
 
@@ -2456,13 +2493,22 @@ def _make_colored_surface_actor(pd, opacity):
 def _make_basin_seam_actor(pd_seams, opacity, line_scale=1.0):
   m = vtk.vtkPolyDataMapper()
   _set_vtk_input(m, pd_seams)
-  m.ScalarVisibilityOff()
+  has_sc = (pd_seams is not None) and (pd_seams.GetPointData().GetScalars() is not None)
+  if has_sc:
+    m.ScalarVisibilityOn()
+    m.SetScalarModeToUsePointData()
+    m.SetColorModeToDirectScalars()
+  else:
+    m.ScalarVisibilityOff()
   m.SetResolveCoincidentTopologyToPolygonOffset()
   m.SetRelativeCoincidentTopologyLineOffsetParameters(-2.0, -4.0)
   act = vtk.vtkActor()
   act.SetMapper(m)
   prop = act.GetProperty()
-  prop.SetColor(*_BASIN_SEAM_COLOR)
+  if has_sc:
+    prop.SetColor(1.0, 1.0, 1.0)
+  else:
+    prop.SetColor(*_basin_seam_color(_DENSITY_SURF_COLOR))
   prop.LightingOff()
   prop.SetLineWidth(max(1.0, _BASIN_SEAM_WIDTH * float(line_scale)))
   set_opacity_wrapper(act, opacity)

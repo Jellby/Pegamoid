@@ -2155,10 +2155,11 @@ def test_qtaim_ecp_core_warning_and_filtering():
 
 
 def test_qtaim_color_by_basin(tmp_path, can_render):
-  from pegamoid.vtk_tools import vtk, make_image_contour_filter
+  from pegamoid.vtk_tools import vtk, numpy_support, make_image_contour_filter
   from pegamoid.render import _image_from_grid, _set_scalars
   from pegamoid.qtaim_vtk import (
-    _CP_COLORS, _DENSITY_SURF_COLOR, attractor_basin_color, build_attractor_color_table,
+    _CP_COLORS, _DENSITY_SURF_COLOR, _basin_seam_color,
+    attractor_basin_color, build_attractor_color_table,
     _assemble_multibasin_triangles, _partition_isosurface_by_basins,
     _build_basin_colored_surface_polydatas,
   )
@@ -2184,6 +2185,13 @@ def test_qtaim_color_by_basin(tmp_path, can_render):
   assert cmap_demo[4] == _DENSITY_SURF_COLOR
   assert cmap_demo[5] == _CP_COLORS['NNA']
   assert attractor_basin_color(None, centers_demo) == _DENSITY_SURF_COLOR
+  # Seam color derives from surface color: darkened for light/medium hues (C/O/H), lightened for dark hues (N)
+  c_seam = _basin_seam_color(cmap_demo[1])
+  o_seam = _basin_seam_color(cmap_demo[3])
+  n_seam = _basin_seam_color(cmap_demo[2])
+  assert 0.20 < c_seam[0] < cmap_demo[1][0] and abs(c_seam[0] - c_seam[2]) < 1e-6
+  assert o_seam[0] > 5.0 * o_seam[1] and o_seam[0] < cmap_demo[3][0]
+  assert n_seam[0] > cmap_demo[2][0] and n_seam[2] > n_seam[0]
 
   # 2) Triple-junction triangle splitting emits 6 positively oriented sub-triangles & 3 seam edges
   V_t = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
@@ -2244,6 +2252,10 @@ def test_qtaim_color_by_basin(tmp_path, can_render):
     assert pd_r is None and pd_sr is None
     assert pd_sm is not None and pd_sm.GetNumberOfLines() > 10
     assert pd_m.GetPointData().GetScalars().GetNumberOfComponents() == 3
+    sm_sc = pd_sm.GetPointData().GetScalars()
+    assert sm_sc is not None and sm_sc.GetNumberOfComponents() == 3
+    sm_rgb = numpy_support.vtk_to_numpy(sm_sc)[0] / 255.0
+    assert np.allclose(sm_rgb, _basin_seam_color(cmap_o2[att_o2[0]]), atol=0.02)
 
     # Highlighting basin 0 splits surface into 2 parts and keeps the O-O seam on pd_seam_main
     pd_in, pd_out, pd_sh, pd_so = _build_basin_colored_surface_polydatas(mesh_o2, cmap_o2, highlight_cp_idx=att_o2[0])

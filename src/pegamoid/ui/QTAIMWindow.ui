@@ -457,7 +457,7 @@
              <string>Color the density isosurface by atomic/NNA basin using default element colors, with thin lines separating adjacent basins of the same color</string>
             </property>
             <property name="whatsThis">
-             <string>When checked, the entire electron density isosurface is partitioned by QTAIM atomic/NNA basins and colored using default element colors (magenta for non-nuclear attractors), with thin dark lines separating adjacent basins of the same color. Selected attractor basins and their displayed basin boundaries use the same basin color.</string>
+             <string>When checked, the entire electron density isosurface is partitioned by QTAIM atomic/NNA basins and colored using default element colors (magenta for non-nuclear attractors), with thin shaded lines separating adjacent basins of the same color. Selected attractor basins and their displayed basin boundaries use the same basin color.</string>
             </property>
             <property name="text">
              <string>Color by basin</string>
