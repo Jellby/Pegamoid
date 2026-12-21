@@ -4912,18 +4912,26 @@ def eval_dens(orb, x, y, z, cache=None, precomp=None, mask=None, spin=False, tra
           cb.nb_ang_sh_bf, int(cb.max_l), int(cb.max_shells_per_cl), loc_ao
         )
         if trans:
-          ma = np.dot(coeffs_nz, loc_ao[0])
-          mb = np.dot(coeffs_b_nz, loc_ao[0])
+          keep = _nonzero_ao_rows(loc_ao)
+          if (keep is None):
+            ma = np.dot(coeffs_nz, loc_ao[0])
+            mb = np.dot(coeffs_b_nz, loc_ao[0])
+          else:
+            ao0 = loc_ao[0, keep, :]
+            ma = np.dot(coeffs_nz[:, keep], ao0)
+            mb = np.dot(coeffs_b_nz[:, keep], ao0)
           dens_flat[g0:g1] = np.sum(occups[:, np.newaxis] * ma * mb, axis=0)
         elif lapl:
-          m0 = np.dot(coeffs_nz, loc_ao[0])
-          m1 = np.dot(coeffs_nz, loc_ao[1])
-          m2 = np.dot(coeffs_nz, loc_ao[2])
-          m3 = np.dot(coeffs_nz, loc_ao[3])
-          m4 = np.dot(coeffs_nz, loc_ao[4])
+          ao_c, c_c = _drop_zero_ao_rows(loc_ao, coeffs_nz)
+          m0 = np.dot(c_c, ao_c[0])
+          m1 = np.dot(c_c, ao_c[1])
+          m2 = np.dot(c_c, ao_c[2])
+          m3 = np.dot(c_c, ao_c[3])
+          m4 = np.dot(c_c, ao_c[4])
           dens_flat[g0:g1] = np.sum(w_lapl[:, np.newaxis] * (m0 * m4 + m1 * m1 + m2 * m2 + m3 * m3), axis=0)
         else:
-          m0 = np.dot(coeffs_nz, loc_ao[0])
+          ao_c, c_c = _drop_zero_ao_rows(loc_ao, coeffs_nz)
+          m0 = np.dot(c_c, ao_c[0])
           dens_flat[g0:g1] = np.sum(occups[:, np.newaxis] * m0 * m0, axis=0)
       ok = _run_numpy_slices(p1 - p0, threads, _fused_nb_dens_worker, interrupt=interrupt, blk=w_blk)
       if (not ok):
@@ -5078,6 +5086,49 @@ def eval_ao_hess(orb, x, y, z, active_bf, callback=None, interrupt=False):
   return eval_ao(orb, x64, y64, z64, active_bf, cache=None, callback=callback, interrupt=interrupt, der=3)
 
 
+# Basis functions (AO rows) not exactly zero somewhere in the block, or None if
+# that is nearly all of them. Zero rows (screened out at all the block's points)
+# add nothing to coeffs @ ao, and for spatially compact blocks they are most of
+# the GEMM work.
+def _nonzero_ao_rows(ao_act):
+  nbf = ao_act.shape[1]
+  dense = 0.9 * nbf
+  nz = ao_act[0].any(axis=1)
+  for k in range(1, ao_act.shape[0]):
+    if (np.count_nonzero(nz) >= dense):
+      return None
+    nz |= ao_act[k].any(axis=1)
+  keep = np.flatnonzero(nz)
+  return None if (keep.size >= dense) else keep
+
+
+def _drop_zero_ao_rows(ao_act, coeffs_nz):
+  keep = _nonzero_ao_rows(ao_act)
+  if (keep is None):
+    return (ao_act, coeffs_nz)
+  return (ao_act[:, keep, :], coeffs_nz[:, keep])
+
+
+# Point sub-block size for zero-AO-row compaction in the CPU contractions.
+# Large point slices span most of the molecule (nearly all AO rows nonzero);
+# smaller sub-blocks are spatially local, so more rows can be dropped.
+_ZERO_ROW_SUBBLK = 512
+
+
+def _map_subblocks(fn, ao_act, coeffs_nz, *args, **kwargs):
+  # fn(ao_blk, coeffs_blk, *args) -> per-point array or tuple of per-point arrays
+  npts = ao_act.shape[2]
+  blk = _ZERO_ROW_SUBBLK
+  if (blk <= 0) or (npts <= blk + blk // 2):
+    return fn(*_drop_zero_ao_rows(ao_act, coeffs_nz), *args, **kwargs)
+  nb = (npts + blk - 1) // blk
+  edges = [(i * npts) // nb for i in range(nb + 1)]
+  parts = [fn(*_drop_zero_ao_rows(ao_act[:, :, a:b], coeffs_nz), *args, **kwargs) for a, b in zip(edges[:-1], edges[1:])]
+  if isinstance(parts[0], tuple):
+    return tuple(np.concatenate(p) for p in zip(*parts))
+  return np.concatenate(parts)
+
+
 def _contract_qtaim_slice(ao_slice, active_idx, coeffs_nz, occups, need_hess, rho_out, grad_out, hess_out, g_out):
   nbas = ao_slice.shape[1]
   slen = ao_slice.shape[2]
@@ -5085,6 +5136,21 @@ def _contract_qtaim_slice(ao_slice, active_idx, coeffs_nz, occups, need_hess, rh
     return
   nnz = active_idx.size
   ao_act = ao_slice if (nnz == nbas) else ao_slice[:, active_idx, :]
+  blk = _ZERO_ROW_SUBBLK
+  if (blk <= 0) or (slen <= blk + blk // 2):
+    edges = [0, slen]
+  else:
+    nb = (slen + blk - 1) // blk
+    edges = [(i * slen) // nb for i in range(nb + 1)]
+  for a, b in zip(edges[:-1], edges[1:]):
+    ao_c, c_c = _drop_zero_ao_rows(ao_act[:, :, a:b], coeffs_nz)
+    if need_hess:
+      _contract_qtaim_core(ao_c, c_c, occups, True, rho_out[a:b], grad_out[a:b], hess_out[a:b], g_out[a:b])
+    else:
+      _contract_qtaim_core(ao_c, c_c, occups, False, rho_out[a:b], grad_out[a:b], None, None)
+
+
+def _contract_qtaim_core(ao_act, coeffs_nz, occups, need_hess, rho_out, grad_out, hess_out, g_out):
   w = occups[:, np.newaxis]
   w2 = 2.0 * w
   m0 = np.dot(coeffs_nz, ao_act[0])
@@ -5318,6 +5384,20 @@ def eval_qtaim_field(orb, pts, occups, coeffs_sorted, need_hess=False,
   return (rho, grad, hess, g_kin) if need_hess else (rho, grad)
 
 
+def _rho_core(ao_s, c_s, w_vec):
+  mv = np.dot(c_s, ao_s[0])
+  return np.dot(w_vec, mv * mv)
+
+
+def _lapl_core(ao_s, c_s, w_vec):
+  m0 = np.dot(c_s, ao_s[0])
+  mx = np.dot(c_s, ao_s[1])
+  my = np.dot(c_s, ao_s[2])
+  mz = np.dot(c_s, ao_s[3])
+  ml = np.dot(c_s, ao_s[4])
+  return np.dot(w_vec, mx * mx + my * my + mz * mz + m0 * ml)
+
+
 def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
                            lapl=False, callback=None, interrupt=False):
   pts_2d = np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 3), dtype=np.float64)
@@ -5396,12 +5476,7 @@ def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
         break
       if lapl:
         def _lapl_slice(ao_s):
-          m0 = np.dot(coeffs_nz, ao_s[0])
-          mx = np.dot(coeffs_nz, ao_s[1])
-          my = np.dot(coeffs_nz, ao_s[2])
-          mz = np.dot(coeffs_nz, ao_s[3])
-          ml = np.dot(coeffs_nz, ao_s[4])
-          return np.dot(w_vec, mx * mx + my * my + mz * mz + m0 * ml)
+          return _map_subblocks(_lapl_core, ao_s, coeffs_nz, w_vec)
         if ((slen <= single_c_max) or (threads <= 1)):
           with _limit_blas_threads(1):
             out[start:end] = _lapl_slice(ao_sub)
@@ -5411,13 +5486,11 @@ def eval_qtaim_rho_or_lapl(orb, pts, occups, active_bf, active_idx, coeffs_nz,
       else:
         if ((slen <= single_c_max) or (threads <= 1)):
           with _limit_blas_threads(1):
-            mv = np.dot(coeffs_nz, ao_sub[0])
-            out[start:end] = np.dot(w_vec, mv * mv)
+            out[start:end] = _map_subblocks(_rho_core, ao_sub, coeffs_nz, w_vec)
         else:
           c_blk = max(512, (slen + max(1, threads) - 1) // max(1, threads))
           def _rho_fn(s0, s1, _st=start, _ao=ao_sub):
-            mv = np.dot(coeffs_nz, _ao[0, :, s0:s1])
-            out[_st + s0:_st + s1] = np.dot(w_vec, mv * mv)
+            out[_st + s0:_st + s1] = _map_subblocks(_rho_core, _ao[:, :, s0:s1], coeffs_nz, w_vec)
           _run_numpy_slices(slen, threads, _rho_fn, interrupt=interrupt, blk=c_blk)
     return out
 
@@ -5454,6 +5527,10 @@ _UEG_C_POL = 0.3 * ((6.0 * (math.pi ** 2)) ** (2.0 / 3.0))
 
 
 def _contract_spin_channel_slice(ao_act, coeffs_nz, occups, is_complex=False):
+  return _map_subblocks(_contract_spin_channel_slice_core, ao_act, coeffs_nz, occups, is_complex=is_complex)
+
+
+def _contract_spin_channel_slice_core(ao_act, coeffs_nz, occups, is_complex=False):
   slen = ao_act.shape[2]
   if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
     z = np.zeros(slen, dtype=np.float64)
@@ -5989,6 +6066,10 @@ def sign_lambda2_rho_from_hess(rho, hess):
 
 
 def _contract_rho_grad_norm_slice(ao_act, coeffs_nz, occups):
+  return _map_subblocks(_contract_rho_grad_norm_slice_core, ao_act, coeffs_nz, occups)
+
+
+def _contract_rho_grad_norm_slice_core(ao_act, coeffs_nz, occups):
   slen = ao_act.shape[2]
   if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
     z = np.zeros(slen, dtype=np.float64)
@@ -6125,6 +6206,10 @@ def eval_qtaim_rho_and_grad_norm(orb, pts, occups, active_bf, active_idx, coeffs
 
 
 def _contract_sign_lambda2_rho_slice(ao_act, coeffs_nz, occups, _allow_threads=False):
+  return _map_subblocks(_contract_sign_lambda2_rho_slice_core, ao_act, coeffs_nz, occups, _allow_threads=_allow_threads)
+
+
+def _contract_sign_lambda2_rho_slice_core(ao_act, coeffs_nz, occups, _allow_threads=False):
   slen = ao_act.shape[2]
   if (slen <= 0) or (occups.size == 0) or (coeffs_nz.size == 0):
     return np.zeros(slen, dtype=np.float64)
