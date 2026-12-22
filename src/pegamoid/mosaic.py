@@ -23,7 +23,7 @@ from pegamoid.vtk_tools import (
   set_actor_group_visibility, clone_intercell_bond_actors, build_phase_sign_lut,
   sync_aoi_shader,
 )
-from pegamoid.render import IsosurfacePipeline, attach_aoi_shader_mapper, set_molecule_mappers
+from pegamoid.render import IsosurfacePipeline, VolumePipeline, attach_aoi_shader_mapper, set_molecule_mappers
 from pegamoid.widgets import SimpleVTK, LineEditWithButton, MenuTT, ScrollMessageBox, set_tab_order, window_size_for_save
 from pegamoid.dialogs import BaseScreenshotDialog
 from pegamoid.qtaim import make_qtaim_representation_actors
@@ -599,10 +599,12 @@ class MosaicTile(QFrame):
   def update_live_scalars(self, raw_arr, raw_arr2=None):
     if (self.is_live and (self.live_data is not None)):
       self.live_data['raw_arr'] = raw_arr
+      self.live_data['raw_seq'] = self.live_data.get('raw_seq', 0) + 1
       self.live_data['applied_comp'] = None
       self.mosaic._apply_raw_array_to_data(self.live_data)
     if (self.is_live and self.paired and (self.live_data2 is not None) and (raw_arr2 is not None)):
       self.live_data2['raw_arr'] = raw_arr2
+      self.live_data2['raw_seq'] = self.live_data2.get('raw_seq', 0) + 1
       self.live_data2['applied_comp'] = None
       self.mosaic._apply_raw_array_to_data(self.live_data2)
 
@@ -1539,6 +1541,7 @@ class MosaicWindow(QDialog):
     data_out = {
       'points': points,
       'raw_arr': raw_arr,
+      'raw_seq': 0,
       'applied_comp': None,
       'is_complex': False,
       'iso_pipe': pipe,
@@ -1548,6 +1551,8 @@ class MosaicWindow(QDialog):
       'phase_flt': pipe.phase_filter,
       'surf': surf,
       'surf_clones': [],
+      'vol_pipe': None,
+      'vol_cell_sig': None,
       'nodes': nodes,
       'nodes_clones': [],
       'mol': mol,
@@ -1919,6 +1924,7 @@ class MosaicWindow(QDialog):
 
   def _render_mo_array_to_pixmap(self, mo_arr):
     self.cap_data['raw_arr'] = np.ascontiguousarray(mo_arr)
+    self.cap_data['raw_seq'] = self.cap_data.get('raw_seq', 0) + 1
     self.cap_data['applied_comp'] = None
     self._apply_raw_array_to_data(self.cap_data)
     self._sync_renderer_data(self.cap_ren, self.cap_data)
@@ -3004,12 +3010,12 @@ class MosaicWindow(QDialog):
     self.surface_prop.SetSpecular(main.textureDock.specular)
     self.surface_prop.SetSpecularPower(main.textureDock.power)
     self.surface_prop.SetSpecularColor(main.textureDock.specularcolor)
-    self.surface_prop.SetInterpolation(main.textureDock.interpolation)
-    self.surface_prop.SetRepresentation(main.textureDock.representation)
+    rep = main.textureDock.surface_representation
+    interp = main.textureDock.surface_interpolation
+    self.surface_prop.SetInterpolation(interp)
+    self.surface_prop.SetRepresentation(rep)
     self.surface_prop.SetLineWidth(main.textureDock.size)
     self.surface_prop.SetPointSize(main.textureDock.size)
-    rep = main.textureDock.representation
-    interp = main.textureDock.interpolation
     if (self.cap_data is not None) and ('surf' in self.cap_data):
       sync_aoi_shader(self.cap_data['surf'], rep, interp)
     for tile in self.tiles.values():
@@ -3020,7 +3026,7 @@ class MosaicWindow(QDialog):
   def _sync_renderer_data(self, ren, data, force_iso=False):
     main = self.parent()
     if ('surf' in data):
-      sync_aoi_shader(data['surf'], main.textureDock.representation, main.textureDock.interpolation)
+      sync_aoi_shader(data['surf'], main.textureDock.surface_representation, main.textureDock.surface_interpolation)
     self._apply_raw_array_to_data(data)
     comp, pos_on, neg_on = main.get_sign_spec()
     eff_comp = data.get('applied_comp') or comp
@@ -3108,7 +3114,45 @@ class MosaicWindow(QDialog):
       nodes_vis = main.nodesBox.isChecked()
 
     ren.SetUseFXAA(main.antialiasAction.isChecked())
-    set_actor_group_visibility(data['surf'], data['surf_clones'], main.surfaceBox.isChecked())
+    is_vol = main.textureDock.is_volume_mode
+    if is_vol:
+      set_actor_group_visibility(data['surf'], data['surf_clones'], False)
+      vpipe = data.get('vol_pipe')
+      if (vpipe is None):
+        vpipe = VolumePipeline(main.xyz.GetTransform())
+        ren.AddViewProp(vpipe.actor)
+        data['vol_pipe'] = vpipe
+      raw_arr = data.get('raw_arr')
+      vpipe.sync(
+        data['points'],
+        main.xyz.GetTransform(),
+        main.textureDock,
+        main.isovalue,
+        opacity=main.opacity,
+        signed=True,
+        comp=eff_comp,
+        pos_on=val[0],
+        neg_on=val[1],
+        theta=data.get('rot_theta'),
+        raw_arr=raw_arr,
+        complex_arr=(raw_arr if data.get('is_complex') else None),
+        data_token=data.get('raw_seq'),
+      )
+      tr_mat = main.xyz.GetTransform().GetMatrix()
+      mat_t = tuple(round(tr_mat.GetElement(r, c), 6) for r in range(4) for c in range(4))
+      vol_cell_sig = (cell_sig, mat_t) if (cell_sig is not None) else None
+      if (vol_cell_sig != data.get('vol_cell_sig')):
+        if (cell_sig is not None) and (t_vecs is not None):
+          vpipe.sync_clones(ren, t_vecs[1:])
+        else:
+          vpipe.remove_clones(ren)
+        data['vol_cell_sig'] = vol_cell_sig
+      vpipe.set_visibility(main.surfaceBox.isChecked())
+    else:
+      vpipe = data.get('vol_pipe')
+      if (vpipe is not None):
+        vpipe.set_visibility(False)
+      set_actor_group_visibility(data['surf'], data['surf_clones'], main.surfaceBox.isChecked())
     set_actor_group_visibility(data['nodes'], data['nodes_clones'], nodes_vis)
     set_actor_group_visibility(data['box'], data['box_clones'], (main.box is not None) and bool(main.box.GetVisibility()))
     names_pd = main.names.GetMapper().GetInput() if (main.names is not None) else None

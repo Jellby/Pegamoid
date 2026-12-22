@@ -30,7 +30,7 @@ from pegamoid.render import (
   resolve_fonts, light_pos, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
   fill_continuous_lut, update_scalar_bar_labels, make_scalar_bar_actor, set_scalar_bar_title,
   sync_scalar_bar_position, build_molecule_actors, set_molecule_mappers, build_dipole_actor,
-  IsosurfacePipeline, attach_aoi_shader_mapper, make_surface_actor, make_nodes_actor,
+  IsosurfacePipeline, VolumePipeline, attach_aoi_shader_mapper, make_surface_actor, make_nodes_actor,
   set_camera_orthographic, reset_vtk_camera, make_axis_orientation_widget,
 )
 from pegamoid.functions import (
@@ -296,6 +296,9 @@ class MainWindow(QMainWindow):
     self._click_pos = None
     self._box_actor = None
     self._box_clones = []
+    self._volume_pipe = None
+    self._vol_clone_sig = None
+    self._vol_esp_sample_cache = None
     self._dipole_actor = None
     self._current_dipole = None
     self._dipole_pref = 'none'
@@ -1125,7 +1128,12 @@ class MainWindow(QMainWindow):
 
     if self.is_esp_colors_active():
       self._esp_last_probed_mtime = None
+      self._vol_esp_sample_cache = None
       self._sync_vtk_probed_surface()
+
+    if (getattr(self, 'textureDock', None) is not None) and self.textureDock.is_volume_mode:
+      self._vol_clone_sig = None
+      self.sync_volume_representation(render=False)
 
     self.update_names()
 
@@ -1226,6 +1234,11 @@ class MainWindow(QMainWindow):
 
   def _rebuild_periodic_clones(self):
     self._rebuild_surface_clones()
+    self._vol_clone_sig = None
+    if (getattr(self, 'textureDock', None) is not None) and self.textureDock.is_volume_mode:
+      if (self.surface is not None):
+        set_actor_group_visibility(self.surface, self._surface_clones, False)
+      self.sync_volume_representation(render=False)
     self._remove_actor_list('_nodes_clones')
     self._remove_actor_list('_mol_clones')
     self._remove_actor_list('_mol_interbond_actors')
@@ -1813,6 +1826,8 @@ class MainWindow(QMainWindow):
         bar_vmin, bar_vmax = (float(vmin), float(vmax))
       fill_continuous_lut(self.esp_bar_lut, stops, cols, bar_vmin, bar_vmax, ts=bar_ts)
       update_scalar_bar_labels(self.esp_bar_lut, bar_vmin, bar_vmax, n_labels=5)
+    if (getattr(self, 'textureDock', None) is not None) and self.textureDock.is_volume_mode and self.is_esp_colors_active():
+      self.sync_volume_representation(render=False)
 
   def sync_esp_texture_colors(self):
     if (self.esp_lut is not None) and (self.espPaletteButton.currentText() == 'Texture'):
@@ -2126,6 +2141,155 @@ class MainWindow(QMainWindow):
       self.surface.GetProperty().SetColor(self.textureDock.zerocolor)
       self.surface.GetProperty().SetSpecularColor(self.textureDock.specularcolor)
     self._update_esp_bar_visibility()
+    if (getattr(self, 'textureDock', None) is not None) and self.textureDock.is_volume_mode:
+      self.sync_volume_representation(render=False)
+
+  def _sample_vtk_color_source_on_xyz(self, vtk_src):
+    if (vtk_src is None) or (self.xyz is None):
+      return None
+    geom = self._extract_xyz_grid_geometry()
+    if (geom is None):
+      return None
+    ngrid, r0, step_matrix, xyz_mtime = geom
+    cache_key = (id(vtk_src), xyz_mtime, tuple(ngrid))
+    if (self._vol_esp_sample_cache is not None) and (self._vol_esp_sample_cache[0] == cache_key):
+      return self._vol_esp_sample_cache[1]
+
+    # Fast path when vtk_src has the exact same grid geometry as self.xyz
+    src_img = vtk_src.get('img')
+    if (src_img is None):
+      return None
+    src_sc = src_img.GetPointData().GetScalars()
+    if (src_sc is None):
+      return None
+    src_arr = numpy_support.vtk_to_numpy(src_sc)
+    if (vtk_src.get('shape') == tuple(ngrid)) and (src_arr.size == int(np.prod(ngrid))):
+      tr_w = vtk_src.get('tr_to_world')
+      if (tr_w is not None):
+        mat = tr_w.GetMatrix()
+        M_src = np.array([[mat.GetElement(r, c) for c in range(4)] for r in range(4)], dtype=np.float64)
+        M_xyz = np.eye(4, dtype=np.float64)
+        M_xyz[0:3, 0:3] = step_matrix
+        M_xyz[0:3, 3] = r0
+        if np.allclose(M_src, M_xyz, atol=1e-5, rtol=1e-5):
+          out = np.ascontiguousarray(src_arr, dtype=np.float64)
+          self._vol_esp_sample_cache = (cache_key, out)
+          return out
+
+    # General trilinear sampling (supports external grids and periodic wrapping)
+    self.xyz.Update()
+    pts = numpy_support.vtk_to_numpy(self.xyz.GetOutput().GetPoints().GetData())
+    tr_g = vtk_src.get('tr_to_grid')
+    if (tr_g is None):
+      return None
+    mat_g = tr_g.GetMatrix()
+    Mg = np.array([[mat_g.GetElement(r, c) for c in range(4)] for r in range(4)], dtype=np.float64)
+    u = np.dot(pts, Mg[0:3, 0:3].T) + Mg[0:3, 3][np.newaxis, :]
+    pbc = vtk_src.get('pbc') or (False, False, False)
+    u_shape = vtk_src.get('unique_shape') or vtk_src['shape']
+    nx, ny, nz = vtk_src['shape']
+    for d in range(3):
+      if pbc[d] and (u_shape[d] > 0):
+        u[:, d] = np.mod(u[:, d], float(u_shape[d]))
+    valid = (
+      (u[:, 0] >= 0.0) & (u[:, 0] <= float(nx - 1))
+      & (u[:, 1] >= 0.0) & (u[:, 1] <= float(ny - 1))
+      & (u[:, 2] >= 0.0) & (u[:, 2] <= float(nz - 1))
+    )
+    vol_3d = np.reshape(src_arr, (nx, ny, nz), order='F')
+    u_c = np.empty_like(u)
+    u_c[:, 0] = np.clip(u[:, 0], 0.0, float(nx - 1))
+    u_c[:, 1] = np.clip(u[:, 1], 0.0, float(ny - 1))
+    u_c[:, 2] = np.clip(u[:, 2], 0.0, float(nz - 1))
+    i0 = np.floor(u_c).astype(np.int64)
+    f = u_c - i0
+    i1 = np.minimum(i0 + 1, np.array([nx - 1, ny - 1, nz - 1], dtype=np.int64))
+    out = np.zeros(pts.shape[0], dtype=np.float64)
+    for dx in (0, 1):
+      wx = f[:, 0] if dx else (1.0 - f[:, 0])
+      ix = i1[:, 0] if dx else i0[:, 0]
+      for dy in (0, 1):
+        wy = f[:, 1] if dy else (1.0 - f[:, 1])
+        iy = i1[:, 1] if dy else i0[:, 1]
+        wxy = wx * wy
+        for dz in (0, 1):
+          wz = f[:, 2] if dz else (1.0 - f[:, 2])
+          iz = i1[:, 2] if dz else i0[:, 2]
+          out += (wxy * wz) * vol_3d[ix, iy, iz]
+    out[~valid] = np.nan
+    self._vol_esp_sample_cache = (cache_key, out)
+    return out
+
+  def sync_volume_representation(self, render=True):
+    tex = getattr(self, 'textureDock', None)
+    is_vol = (tex is not None) and tex.is_volume_mode
+    if (not is_vol):
+      if (self._volume_pipe is not None):
+        self._volume_pipe.set_visibility(False)
+      if (self.surface is not None):
+        set_actor_group_visibility(self.surface, self._surface_clones, self.surfaceBox.isChecked())
+      if render:
+        self.vtk_update()
+      return
+
+    if (self.surface is not None):
+      set_actor_group_visibility(self.surface, self._surface_clones, False)
+    if (self.xyz is None) or (self.surface is None) or bool(self.interrupt):
+      if (self._volume_pipe is not None):
+        self._volume_pipe.set_visibility(False)
+      if bool(self.interrupt) and (self.surface is not None):
+        set_actor_group_visibility(self.surface, self._surface_clones, self.surfaceBox.isChecked())
+      if render:
+        self.vtk_update()
+      return
+
+    if (self._volume_pipe is None):
+      self._volume_pipe = VolumePipeline(self.xyz.GetTransform())
+      if (self.ren is not None):
+        self.ren.AddViewProp(self._volume_pipe.actor)
+
+    signed = (not self.is_unsigned_density_orbital())
+    comp, pos_on, neg_on = self.get_effective_sign_spec()
+    color_vals = None
+    color_lut = None
+    if self.is_esp_colors_active() and (self.esp_lut is not None):
+      vtk_src = self._resolve_active_vtk_color_source()
+      if (vtk_src is not None):
+        color_vals = self._sample_vtk_color_source_on_xyz(vtk_src)
+        color_lut = self.esp_lut
+
+    self._volume_pipe.sync(
+      self.xyz.GetInput(),
+      self.xyz.GetTransform(),
+      tex,
+      self.isovalue,
+      opacity=self.opacity,
+      signed=signed,
+      comp=comp,
+      pos_on=pos_on,
+      neg_on=neg_on,
+      theta=self._complex_phase,
+      raw_arr=None,
+      complex_arr=self._complex_volume_data,
+      color_vals=color_vals,
+      color_lut=color_lut,
+    )
+
+    tr_mat = self.xyz.GetTransform().GetMatrix()
+    mat_t = tuple(round(tr_mat.GetElement(r, c), 6) for r in range(4) for c in range(4))
+    want_clones = bool(self.isPeriodicGrid and (self._cell_counts != (1, 1, 1)))
+    clone_sig = (self._cell_counts, mat_t) if want_clones else None
+    if (clone_sig != self._vol_clone_sig):
+      if want_clones:
+        _, t_vecs = self.orbitals.cell_translations(self._cell_counts)
+        self._volume_pipe.sync_clones(self.ren, t_vecs[1:])
+      else:
+        self._volume_pipe.remove_clones(self.ren)
+      self._vol_clone_sig = clone_sig
+
+    self._volume_pipe.set_visibility(self.surfaceBox.isChecked())
+    if render:
+      self.vtk_update()
 
   @staticmethod
   def _infer_ext_bar_title(vol_lbl):
@@ -2383,6 +2547,7 @@ class MainWindow(QMainWindow):
     self._grid_esp_vtk_cache.clear()
     self._esp_3d_grid_cache.clear()
     self._esp_3d_grid_mtime = None
+    self._vol_esp_sample_cache = None
     self._esp_actual_sign = 0
     self._set_esp_auto_checked(True)
     if (new is not None) and (self._color_source_mode() == 'ext') and (self._ext_color_data is not None):
@@ -2591,6 +2756,11 @@ class MainWindow(QMainWindow):
     self._surface_actor = value
     if (self._surface_actor is not None):
       self.ren.AddActor(self._surface_actor)
+    elif (self._volume_pipe is not None):
+      self._volume_pipe.set_visibility(False)
+      self._volume_pipe.remove_clones(self.ren)
+      self._vol_clone_sig = None
+      self._vol_esp_sample_cache = None
     self._surface_changed(value)
 
   def _surface_changed(self, new):
@@ -3034,6 +3204,8 @@ class MainWindow(QMainWindow):
         contour.SetValue(i, -new)
       if self.is_esp_colors_active():
         self._sync_vtk_probed_surface()
+      if (getattr(self, 'textureDock', None) is not None) and self.textureDock.is_volume_mode:
+        self.sync_volume_representation(render=False)
       self.vtk_update()
 
   @property
@@ -3058,6 +3230,8 @@ class MainWindow(QMainWindow):
     if (self.surface is None):
       return
     set_opacity_wrapper(self.surface, new)
+    if (getattr(self, 'textureDock', None) is not None) and self.textureDock.is_volume_mode:
+      self.sync_volume_representation(render=False)
     self.vtk_update()
 
   @property
@@ -3157,7 +3331,16 @@ class MainWindow(QMainWindow):
     self.settings.setValue('shift', self.textureDock.shift)
     self.settings.setValue('transparency', self.textureDock.transparency)
     self.settings.setValue('fresnel', self.textureDock.fresnel)
-    self.settings.setValue('interpolation', self.textureDock.interpolationButton.currentText())
+    self.settings.setValue('vol_ambient', self.textureDock.vol_ambient)
+    self.settings.setValue('vol_diffuse', self.textureDock.vol_diffuse)
+    self.settings.setValue('vol_specular', self.textureDock.vol_specular)
+    self.settings.setValue('vol_power', self.textureDock.vol_power)
+    self.settings.setValue('vol_transparency', self.textureDock.vol_transparency)
+    self.settings.setValue('vol_fuzziness', self.textureDock.vol_fuzziness)
+    self.settings.setValue('vol_grad_opacity', self.textureDock.vol_grad_opacity)
+    self.settings.setValue('vol_unit_dist', self.textureDock.vol_unit_dist)
+    self.settings.setValue('interpolation', ('Flat', 'Smooth')[self.textureDock.surface_interpolation])
+    self.settings.setValue('vol_interpolation', ('Linear', 'Cubic', 'None')[self.textureDock.vol_interpolation])
     self.settings.setValue('representation', self.textureDock.representationButton.currentText())
     self.settings.setValue('size', self.textureDock.size)
     self.settings.setValue('negcolor', ' '.join([str(i) for i in self.textureDock.negcolor]))
@@ -3252,11 +3435,22 @@ class MainWindow(QMainWindow):
     self.textureDock.shift = qt_to_py(self.settings.value('shift', '0.0'), float)
     self.textureDock.transparency = qt_to_py(self.settings.value('transparency', '0.0'), float)
     self.textureDock.fresnel = qt_to_py(self.settings.value('fresnel', '0.0'), float)
-    index = self.textureDock.interpolationButton.findText(qt_to_py(self.settings.value('interpolation', ''), str))
-    if (index >=0):
-      self.textureDock.interpolationButton.setCurrentIndex(index)
+    self.textureDock.vol_ambient = qt_to_py(self.settings.value('vol_ambient', '0.3'), float)
+    self.textureDock.vol_diffuse = qt_to_py(self.settings.value('vol_diffuse', '0.75'), float)
+    self.textureDock.vol_specular = qt_to_py(self.settings.value('vol_specular', '0.25'), float)
+    self.textureDock.vol_power = qt_to_py(self.settings.value('vol_power', '25.0'), float)
+    self.textureDock.vol_transparency = qt_to_py(self.settings.value('vol_transparency', '0.25'), float)
+    self.textureDock.vol_fuzziness = qt_to_py(self.settings.value('vol_fuzziness', '0.3'), float)
+    self.textureDock.vol_grad_opacity = qt_to_py(self.settings.value('vol_grad_opacity', '0.15'), float)
+    self.textureDock.vol_unit_dist = qt_to_py(self.settings.value('vol_unit_dist', '0.8'), float)
+    surf_interp_name = qt_to_py(self.settings.value('interpolation', ''), str)
+    if (surf_interp_name in ('Flat', 'Smooth')):
+      self.textureDock.interpolation = ('Flat', 'Smooth').index(surf_interp_name)
+    vol_interp_name = qt_to_py(self.settings.value('vol_interpolation', ''), str)
+    if (vol_interp_name in ('Linear', 'Cubic', 'None')):
+      self.textureDock.vol_interpolation = ('Linear', 'Cubic', 'None').index(vol_interp_name)
     index = self.textureDock.representationButton.findText(qt_to_py(self.settings.value('representation', ''), str))
-    if (index >=0):
+    if (index >= 0):
       self.textureDock.representationButton.setCurrentIndex(index)
     self.textureDock.sizeBox.setValue(qt_to_py(self.settings.value('size', 1), int))
     negcolor = qt_to_py(self.settings.value('negcolor'), str)
@@ -3389,6 +3583,7 @@ class MainWindow(QMainWindow):
     self._grid_esp_vtk_cache.clear()
     self._esp_3d_grid_cache.clear()
     self._esp_3d_grid_mtime = None
+    self._vol_esp_sample_cache = None
     self._ext_color_data = None
     self._prev_color_source = 'none'
     self._refresh_color_source_combo(select_mode='none')
@@ -4903,7 +5098,13 @@ class MainWindow(QMainWindow):
   def toggle_surface(self):
     if (self.surface is None):
       return
-    set_actor_group_visibility(self.surface, self._surface_clones, self.surfaceBox.isChecked())
+    if (getattr(self, 'textureDock', None) is not None) and self.textureDock.is_volume_mode and (not bool(self.interrupt)):
+      set_actor_group_visibility(self.surface, self._surface_clones, False)
+      self.sync_volume_representation(render=False)
+    else:
+      if (self._volume_pipe is not None):
+        self._volume_pipe.set_visibility(False)
+      set_actor_group_visibility(self.surface, self._surface_clones, self.surfaceBox.isChecked())
     self._update_esp_bar_visibility()
     self.vtk_update()
 

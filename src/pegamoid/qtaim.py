@@ -2829,9 +2829,11 @@ class QTAIMWindow(QMainWindow):
       prop.SetSpecular(tex.specular)
       prop.SetSpecularPower(tex.power)
       prop.SetSpecularColor(tex.specularcolor)
-      prop.SetInterpolation(tex.interpolation)
-      prop.SetRepresentation(tex.representation)
-      sync_aoi_shader(self.laplacian_surface, tex.representation, tex.interpolation)
+      surf_rep = tex.surface_representation
+      surf_interp = tex.surface_interpolation
+      prop.SetInterpolation(surf_interp)
+      prop.SetRepresentation(surf_rep)
+      sync_aoi_shader(self.laplacian_surface, surf_rep, surf_interp)
       prop.SetLineWidth(tex.size)
       prop.SetPointSize(tex.size)
       set_opacity_wrapper(self.laplacian_surface, self._lapl_opacity)

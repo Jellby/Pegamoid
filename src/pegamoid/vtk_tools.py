@@ -253,14 +253,30 @@ except AttributeError:
   ShaderClass = vtk.vtkOpenGLPolyDataMapper
 
 
+REP_POINTS = 0
+REP_WIREFRAME = 1
+REP_SURFACE = 2
+REP_VOLUME = 3
+
+VOL_INTERP_LINEAR = 0
+VOL_INTERP_CUBIC = 1
+VOL_INTERP_NONE = 2
+
+
 def aoi_shader_supported(representation, interpolation, vtk_major=None):
   """Return whether AOIShader can shade the given representation/interpolation.
 
+  Volume rendering (REP_VOLUME == 3) does not use polydata shaders.
   Point primitives (VTK_POINTS == 0) have no faces to synthesize flat normals
   under flat shading (VTK_FLAT == 0), and VTK < 9 does not light point
   primitives at all; fall back to VTK's built-in shading in those cases.
   """
-  if (representation is None) or (int(representation) != 0):
+  if (representation is None):
+    return True
+  rep_i = int(representation)
+  if (rep_i == REP_VOLUME):
+    return False
+  if (rep_i != REP_POINTS):
     return True
   if (vtk_major is None):
     vtk_major = vtk.vtkVersion().GetVTKMajorVersion()
@@ -981,14 +997,12 @@ def _interp_oklab_quadrant(lab0, lab1, t_vec):
   return (1.0 - w_polar) * cart + w_polar * polar
 
 
-def build_cyclic_phase_lut(lut, negcolor, negicolor, poscolor, posicolor, n_per_quadrant=64):
-  """Populate a cyclic vtkLookupTable over [-pi, +pi] with exact cardinal colors
-  at -pi (negcolor), -pi/2 (negicolor), 0 (poscolor), +pi/2 (posicolor), +pi (negcolor),
-  using chroma-preserving Oklab interpolation between cardinal phases.
+def _build_cyclic_phase_table(negcolor, negicolor, poscolor, posicolor, n_per_quadrant=64):
+  """Return an ``(4*nq + 1, 3)`` float64 sRGB table spanning ``[-pi, +pi]``
+  with chroma-preserving Oklab interpolation between the 4 cardinal phase colors.
   """
   nq = max(4, int(n_per_quadrant))
   n_tot = 4 * nq + 1
-  half_step = _np.pi / float(4 * nq)
   anchors_rgb = _np.array([
     negcolor[:3],
     negicolor[:3],
@@ -1004,6 +1018,29 @@ def build_cyclic_phase_lut(lut, negcolor, negicolor, poscolor, posicolor, n_per_
     rgb_all[q * nq:(q + 1) * nq] = _oklab_to_srgb(lab_q)
     rgb_all[q * nq] = _np.clip(anchors_rgb[q], 0.0, 1.0)
   rgb_all[-1] = _np.clip(anchors_rgb[4], 0.0, 1.0)
+  return rgb_all
+
+
+def eval_cyclic_phase_rgb(angles, negcolor, negicolor, poscolor, posicolor, n_per_quadrant=64):
+  """Vectorized lookup of phase angles in ``[-pi, +pi]`` to ``(N, 3)`` sRGB in ``[0, 1]``."""
+  rgb_all = _build_cyclic_phase_table(negcolor, negicolor, poscolor, posicolor, n_per_quadrant=n_per_quadrant)
+  n_steps = rgb_all.shape[0] - 1
+  ang = (_np.asarray(angles, dtype=_np.float64).ravel() + _np.pi) % (2.0 * _np.pi)
+  pos = ang * (float(n_steps) / (2.0 * _np.pi))
+  idx0 = _np.floor(pos).astype(_np.int64) % n_steps
+  frac = (pos - _np.floor(pos))[:, _np.newaxis]
+  return (1.0 - frac) * rgb_all[idx0] + frac * rgb_all[idx0 + 1]
+
+
+def build_cyclic_phase_lut(lut, negcolor, negicolor, poscolor, posicolor, n_per_quadrant=64):
+  """Populate a cyclic vtkLookupTable over [-pi, +pi] with exact cardinal colors
+  at -pi (negcolor), -pi/2 (negicolor), 0 (poscolor), +pi/2 (posicolor), +pi (negcolor),
+  using chroma-preserving Oklab interpolation between cardinal phases.
+  """
+  nq = max(4, int(n_per_quadrant))
+  rgb_all = _build_cyclic_phase_table(negcolor, negicolor, poscolor, posicolor, n_per_quadrant=nq)
+  n_tot = rgb_all.shape[0]
+  half_step = _np.pi / float(4 * nq)
 
   lut.SetNumberOfTableValues(n_tot)
   lut.SetTableRange(-_np.pi - half_step, _np.pi + half_step)

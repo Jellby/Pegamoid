@@ -2447,3 +2447,82 @@ def test_points_representation_and_aoi_shader_fallback(tmp_path, can_render):
   assert fn_surf.read_bytes() != fn_pf.read_bytes()
   if (vtk_major >= 9):
     assert fn_ps.read_bytes() != fn_pf.read_bytes()
+
+
+def test_volume_representation_and_sigmoid(tmp_path, uracil, can_render):
+  from pegamoid.vtk_tools import (
+    REP_SURFACE, REP_VOLUME, VOL_INTERP_LINEAR, VOL_INTERP_CUBIC, VOL_INTERP_NONE,
+    aoi_shader_supported,
+  )
+  from pegamoid.render import Appearance, VOLUME_PRESETS, evaluate_sigmoid_opacity
+
+  # 1) Sigmoid opacity curve properties
+  assert aoi_shader_supported(REP_VOLUME, 0) is False
+  assert aoi_shader_supported(REP_VOLUME, 1) is False
+  for fuzz in (0.0, 0.3, 0.6, 1.0):
+    mid = evaluate_sigmoid_opacity(np.array([0.05]), 0.05, fuzz, 0.8)[0]
+    assert np.isclose(mid, 0.4, atol=1e-9)
+    assert np.all(evaluate_sigmoid_opacity(np.array([0.0, 1e-12]), 0.05, fuzz, 0.8) == 0.0)
+    curve = evaluate_sigmoid_opacity(np.geomspace(1e-4, 1.0, 200), 0.05, fuzz, 0.8)
+    assert np.all(np.diff(curve) >= -1e-12)
+  assert (
+    evaluate_sigmoid_opacity(np.array([0.035]), 0.05, 0.8, 1.0)[0]
+    > evaluate_sigmoid_opacity(np.array([0.035]), 0.05, 0.0, 1.0)[0]
+  )
+
+  # 2) Appearance volume helpers & presets
+  app_v = Appearance(representation=REP_VOLUME)
+  assert app_v.is_volume_mode
+  assert app_v.surface_representation == REP_SURFACE
+  for k, v in VOLUME_PRESETS['shaded'].items():
+    assert getattr(app_v, k) == v
+  app_c = app_v.copy()
+  app_c.set_volume_preset('cloud')
+  assert app_c.vol_diffuse == 0.0 and app_c.vol_specular == 0.0
+
+  if not can_render:
+    pytest.skip('No usable OpenGL context available for offscreen rendering')
+
+  g = uracil.grid(points=20)
+  mo = uracil.orbital(29, g)
+  p_surf = tmp_path / 'ur_surf.png'
+  p_vol = tmp_path / 'ur_vol.png'
+  p_fuzzy = tmp_path / 'ur_vol_fuzzy.png'
+  p_cloud = tmp_path / 'ur_vol_cloud.png'
+  p_cubic = tmp_path / 'ur_vol_cubic.png'
+  p_none = tmp_path / 'ur_vol_none.png'
+
+  mo.render_png(str(p_surf), appearance=Appearance(representation=REP_SURFACE), transparent=True, size=(160, 120), use_settings=False)
+  mo.render_png(str(p_vol), appearance=app_v, transparent=True, size=(160, 120), use_settings=False)
+  mo.render_png(str(p_fuzzy), appearance=app_v.copy(vol_fuzziness=0.85, vol_transparency=0.65), transparent=True, size=(160, 120), use_settings=False)
+  mo.render_png(str(p_cloud), appearance=app_c, transparent=True, size=(160, 120), use_settings=False)
+  mo.render_png(str(p_cubic), appearance=app_v.copy(vol_interpolation=VOL_INTERP_CUBIC), transparent=True, size=(160, 120), use_settings=False)
+  mo.render_png(str(p_none), appearance=app_v.copy(vol_interpolation=VOL_INTERP_NONE), transparent=True, size=(160, 120), use_settings=False)
+
+  for p in (p_surf, p_vol, p_fuzzy, p_cloud, p_cubic, p_none):
+    w, h, ch, _ = _read_png_dims_and_channels(p)
+    assert (w, h, ch) == (160, 120, 4)
+  assert p_vol.read_bytes() != p_surf.read_bytes()
+  assert p_vol.read_bytes() != p_fuzzy.read_bytes()
+  assert p_vol.read_bytes() != p_cloud.read_bytes()
+  assert p_vol.read_bytes() != p_none.read_bytes()
+
+  # 3) ESP-colored density volume & offscreen Mosaic volume
+  p_dens = tmp_path / 'ur_vol_dens.png'
+  p_esp = tmp_path / 'ur_vol_esp.png'
+  dens = uracil.density(g)
+  dens.render_png(str(p_dens), isovalue=0.005, appearance=app_v, transparent=True, size=(160, 120), use_settings=False)
+  dens.render_png(str(p_esp), isovalue=0.005, color_by=uracil.esp(g), appearance=app_v, transparent=True, size=(160, 120), use_settings=False)
+  assert p_dens.read_bytes() != p_esp.read_bytes()
+
+  p_mos = tmp_path / 'ur_vol_mosaic.png'
+  uracil.render_mosaic(str(p_mos), orbitals=[28, 29], grid=g, columns=2, tile_size=96,
+                       appearance=app_v, transparent=True, panel=True, use_settings=False)
+  assert _read_png_dims_and_channels(p_mos)[:3] == (2 * 96, 96, 4)
+
+  # 4) Complex SO orbital phase volume
+  s_bio = pg.load(sample('BiO.rassi.h5'), use_settings=False).select('State (SO)', 1)
+  p_bio = tmp_path / 'bio_vol.png'
+  s_bio.orbital(45, s_bio.grid(points=16)).render_png(str(p_bio), appearance=app_v, transparent=True, size=(140, 120), use_settings=False)
+  assert _read_png_dims_and_channels(p_bio)[:3] == (140, 120, 4)
+

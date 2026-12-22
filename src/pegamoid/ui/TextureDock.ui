@@ -18,7 +18,26 @@
      <widget class="QGroupBox" name="textureGroup">
       <layout class="QVBoxLayout">
        <item>
-        <layout class="QGridLayout">
+        <widget class="QStackedWidget" name="shaderStack">
+         <property name="currentIndex">
+          <number>0</number>
+         </property>
+         <widget class="QWidget" name="surfacePage">
+          <layout class="QVBoxLayout" name="surfacePageLayout">
+           <property name="leftMargin">
+            <number>0</number>
+           </property>
+           <property name="topMargin">
+            <number>0</number>
+           </property>
+           <property name="rightMargin">
+            <number>0</number>
+           </property>
+           <property name="bottomMargin">
+            <number>0</number>
+           </property>
+           <item>
+            <layout class="QGridLayout">
          <item row="0" column="0">
           <widget class="QLabel" name="ambientLabel">
            <property name="text">
@@ -518,24 +537,495 @@
            </property>
           </widget>
          </item>
-         <item row="2" column="3">
-          <widget class="QPushButton" name="IBV3Button">
-           <property name="toolTip">
-            <string>IboView's &quot;sooooo shiny&quot; preset</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the IboView3 texture.</string>
-           </property>
-           <property name="text">
-            <string>IboView 3</string>
-           </property>
-          </widget>
+           <item row="2" column="3">
+            <widget class="QPushButton" name="IBV3Button">
+             <property name="toolTip">
+              <string>IboView's &quot;sooooo shiny&quot; preset</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the IboView3 texture.</string>
+             </property>
+             <property name="text">
+              <string>IboView 3</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
          </item>
         </layout>
-       </item>
-      </layout>
-     </widget>
-    </item>
+       </widget>
+       <widget class="QWidget" name="volumePage">
+        <layout class="QVBoxLayout" name="volumePageLayout">
+         <property name="leftMargin">
+          <number>0</number>
+         </property>
+         <property name="topMargin">
+          <number>0</number>
+         </property>
+         <property name="rightMargin">
+          <number>0</number>
+         </property>
+         <property name="bottomMargin">
+          <number>0</number>
+         </property>
+         <item>
+          <layout class="QGridLayout" name="volumeGridLayout">
+           <item row="0" column="0">
+            <widget class="QLabel" name="volAmbientLabel">
+             <property name="text">
+              <string>Ambient:</string>
+             </property>
+             <property name="buddy">
+              <cstring>volAmbientBox</cstring>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="1">
+            <widget class="QSlider" name="volAmbientSlider">
+             <property name="toolTip">
+              <string>Amount of &quot;ambient&quot; illumination, independent of lighting</string>
+             </property>
+             <property name="whatsThis">
+              <string>Amount of ambient illumination for the shaded volume (or overall brightness when diffuse and specular are both zero).</string>
+             </property>
+             <property name="maximum">
+              <number>100</number>
+             </property>
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="2">
+            <widget class="QLineEdit" name="volAmbientBox">
+             <property name="minimumSize">
+              <size>
+               <width>60</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>60</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Amount of &quot;ambient&quot; illumination, independent of lighting</string>
+             </property>
+             <property name="whatsThis">
+              <string>Amount of ambient illumination for the shaded volume (or overall brightness when diffuse and specular are both zero).</string>
+             </property>
+            </widget>
+           </item>
+           <item row="1" column="0">
+            <widget class="QLabel" name="volDiffuseLabel">
+             <property name="text">
+              <string>Diffuse:</string>
+             </property>
+             <property name="buddy">
+              <cstring>volDiffuseBox</cstring>
+             </property>
+            </widget>
+           </item>
+           <item row="1" column="1">
+            <widget class="QSlider" name="volDiffuseSlider">
+             <property name="toolTip">
+              <string>Amount of &quot;diffuse&quot; gradient shading for the volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls the diffuse 3D gradient shading of the volume. Setting both diffuse and specular to 0 disables volume shading.</string>
+             </property>
+             <property name="maximum">
+              <number>100</number>
+             </property>
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+            </widget>
+           </item>
+           <item row="1" column="2">
+            <widget class="QLineEdit" name="volDiffuseBox">
+             <property name="minimumSize">
+              <size>
+               <width>60</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>60</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Amount of &quot;diffuse&quot; gradient shading for the volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls the diffuse 3D gradient shading of the volume. Setting both diffuse and specular to 0 disables volume shading.</string>
+             </property>
+            </widget>
+           </item>
+           <item row="2" column="0">
+            <widget class="QLabel" name="volSpecularLabel">
+             <property name="text">
+              <string>Specular:</string>
+             </property>
+             <property name="buddy">
+              <cstring>volSpecularBox</cstring>
+             </property>
+            </widget>
+           </item>
+           <item row="2" column="1">
+            <widget class="QSlider" name="volSpecularSlider">
+             <property name="toolTip">
+              <string>Amount of &quot;specular&quot; highlights on the volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls the strength of specular highlights on the shaded volume.</string>
+             </property>
+             <property name="maximum">
+              <number>500</number>
+             </property>
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+            </widget>
+           </item>
+           <item row="2" column="2">
+            <widget class="QLineEdit" name="volSpecularBox">
+             <property name="minimumSize">
+              <size>
+               <width>60</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>60</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Amount of &quot;specular&quot; highlights on the volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls the strength of specular highlights on the shaded volume.</string>
+             </property>
+            </widget>
+           </item>
+           <item row="3" column="0">
+            <widget class="QLabel" name="volPowerLabel">
+             <property name="text">
+              <string>Specular power:</string>
+             </property>
+             <property name="buddy">
+              <cstring>volPowerBox</cstring>
+             </property>
+            </widget>
+           </item>
+           <item row="3" column="1">
+            <widget class="QSlider" name="volPowerSlider">
+             <property name="toolTip">
+              <string>Size of the volume highlights: the higher, the smaller</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls the sharpness of specular highlights on the shaded volume: higher values give tighter highlights.</string>
+             </property>
+             <property name="maximum">
+              <number>1000</number>
+             </property>
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+            </widget>
+           </item>
+           <item row="3" column="2">
+            <widget class="QLineEdit" name="volPowerBox">
+             <property name="minimumSize">
+              <size>
+               <width>60</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>60</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Size of the volume highlights: the higher, the smaller</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls the sharpness of specular highlights on the shaded volume: higher values give tighter highlights.</string>
+             </property>
+            </widget>
+           </item>
+           <item row="4" column="0">
+            <widget class="QLabel" name="volTransparencyLabel">
+             <property name="text">
+              <string>Transparency:</string>
+             </property>
+             <property name="buddy">
+              <cstring>volTransparencyBox</cstring>
+             </property>
+            </widget>
+           </item>
+           <item row="4" column="1">
+            <widget class="QSlider" name="volTransparencySlider">
+             <property name="toolTip">
+              <string>Controls the height of the sigmoid opacity curve (0 = opaque, 1 = transparent)</string>
+             </property>
+             <property name="whatsThis">
+              <string>Sets the peak transparency of the volume transfer function (peak opacity is (1 − Transparency) × main Opacity).</string>
+             </property>
+             <property name="maximum">
+              <number>100</number>
+             </property>
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+            </widget>
+           </item>
+           <item row="4" column="2">
+            <widget class="QLineEdit" name="volTransparencyBox">
+             <property name="minimumSize">
+              <size>
+               <width>60</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>60</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Controls the height of the sigmoid opacity curve (0 = opaque, 1 = transparent)</string>
+             </property>
+             <property name="whatsThis">
+              <string>Sets the peak transparency of the volume transfer function (peak opacity is (1 − Transparency) × main Opacity).</string>
+             </property>
+            </widget>
+           </item>
+           <item row="5" column="0">
+            <widget class="QLabel" name="volFuzzinessLabel">
+             <property name="text">
+              <string>Fuzziness:</string>
+             </property>
+             <property name="buddy">
+              <cstring>volFuzzinessBox</cstring>
+             </property>
+            </widget>
+           </item>
+           <item row="5" column="1">
+            <widget class="QSlider" name="volFuzzinessSlider">
+             <property name="toolTip">
+              <string>Width of the sigmoid opacity transition around the isovalue (0 = sharp, 1 = fuzzy)</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls the width of the sigmoid opacity curve centered at the isovalue: 0 gives a sharp isosurface-like boundary and higher values produce a softer, cloudier transition.</string>
+             </property>
+             <property name="maximum">
+              <number>100</number>
+             </property>
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+            </widget>
+           </item>
+           <item row="5" column="2">
+            <widget class="QLineEdit" name="volFuzzinessBox">
+             <property name="minimumSize">
+              <size>
+               <width>60</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>60</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Width of the sigmoid opacity transition around the isovalue (0 = sharp, 1 = fuzzy)</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls the width of the sigmoid opacity curve centered at the isovalue: 0 gives a sharp isosurface-like boundary and higher values produce a softer, cloudier transition.</string>
+             </property>
+            </widget>
+           </item>
+           <item row="6" column="0">
+            <widget class="QLabel" name="volGradLabel">
+             <property name="text">
+              <string>Edge opacity:</string>
+             </property>
+             <property name="buddy">
+              <cstring>volGradBox</cstring>
+             </property>
+            </widget>
+           </item>
+           <item row="6" column="1">
+            <widget class="QSlider" name="volGradSlider">
+             <property name="toolTip">
+              <string>Gradient opacity threshold to emphasize boundaries (0 disables)</string>
+             </property>
+             <property name="whatsThis">
+              <string>Relative gradient magnitude threshold below which uniform interiors become more transparent, accentuating 3D boundaries. Set to 0 to disable gradient opacity.</string>
+             </property>
+             <property name="maximum">
+              <number>100</number>
+             </property>
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+            </widget>
+           </item>
+           <item row="6" column="2">
+            <widget class="QLineEdit" name="volGradBox">
+             <property name="minimumSize">
+              <size>
+               <width>60</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>60</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Gradient opacity threshold to emphasize boundaries (0 disables)</string>
+             </property>
+             <property name="whatsThis">
+              <string>Relative gradient magnitude threshold below which uniform interiors become more transparent, accentuating 3D boundaries. Set to 0 to disable gradient opacity.</string>
+             </property>
+            </widget>
+           </item>
+           <item row="7" column="0">
+            <widget class="QLabel" name="volUnitLabel">
+             <property name="text">
+              <string>Unit distance:</string>
+             </property>
+             <property name="buddy">
+              <cstring>volUnitBox</cstring>
+             </property>
+            </widget>
+           </item>
+           <item row="7" column="1">
+            <widget class="QSlider" name="volUnitSlider">
+             <property name="toolTip">
+              <string>Optical density distance scale in bohr (smaller = optically denser)</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls VTK's ScalarOpacityUnitDistance (in bohr): smaller values make the volume optically denser per unit length, larger values make it more airy.</string>
+             </property>
+             <property name="maximum">
+              <number>1000</number>
+             </property>
+             <property name="orientation">
+              <enum>Qt::Horizontal</enum>
+             </property>
+            </widget>
+           </item>
+           <item row="7" column="2">
+            <widget class="QLineEdit" name="volUnitBox">
+             <property name="minimumSize">
+              <size>
+               <width>60</width>
+               <height>0</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>60</width>
+               <height>16777215</height>
+              </size>
+             </property>
+             <property name="toolTip">
+              <string>Optical density distance scale in bohr (smaller = optically denser)</string>
+             </property>
+             <property name="whatsThis">
+              <string>Controls VTK's ScalarOpacityUnitDistance (in bohr): smaller values make the volume optically denser per unit length, larger values make it more airy.</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </item>
+         <item>
+          <layout class="QGridLayout" name="volPresetsGrid" columnstretch="0,1,1,1,1">
+           <item row="0" column="0">
+            <widget class="QLabel" name="volPresetsLabel">
+             <property name="text">
+              <string>Presets:</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="1">
+            <widget class="QPushButton" name="volShadedButton">
+             <property name="toolTip">
+              <string>Balanced 3D shaded volume with edge enhancement</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the default Shaded volume preset.</string>
+             </property>
+             <property name="text">
+              <string>Shaded</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="2">
+            <widget class="QPushButton" name="volCloudButton">
+             <property name="toolTip">
+              <string>Unshaded soft fuzzy cloud volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the unshaded Cloud volume preset.</string>
+             </property>
+             <property name="text">
+              <string>Cloud</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="3">
+            <widget class="QPushButton" name="volSolidButton">
+             <property name="toolTip">
+              <string>Crisp, nearly opaque shaded volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the Solid volume preset with a tight boundary and glossy highlights.</string>
+             </property>
+             <property name="text">
+              <string>Solid</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="4">
+            <widget class="QPushButton" name="volSoftButton">
+             <property name="toolTip">
+              <string>Gentle semi-transparent shaded volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the Soft volume preset with gentler opacity and wider transition.</string>
+             </property>
+             <property name="text">
+              <string>Soft</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </item>
+        </layout>
+       </widget>
+      </widget>
+     </item>
+    </layout>
+   </widget>
+  </item>
     <item>
      <layout class="QHBoxLayout" name="interpolationLayout">
       <item>
@@ -579,10 +1069,10 @@
       <item>
        <widget class="QComboBox" name="representationButton">
         <property name="toolTip">
-         <string>Choose the type of representation for the isosurface</string>
+         <string>Choose the type of representation for the orbital or density</string>
         </property>
         <property name="whatsThis">
-         <string>Selects between different types of representation: points, wireframe or surface.</string>
+         <string>Selects between different types of representation: points, wireframe, surface, or 3D volume rendering.</string>
         </property>
         <item>
          <property name="text">
@@ -597,6 +1087,11 @@
         <item>
          <property name="text">
           <string>Surface</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>Volume</string>
          </property>
         </item>
        </widget>

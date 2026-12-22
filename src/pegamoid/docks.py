@@ -16,7 +16,12 @@ from pegamoid.importqt import (
 )
 from pegamoid.functions import fix_box
 from pegamoid.gridspec import align_transform
-from pegamoid.vtk_tools import sync_aoi_shader
+from pegamoid.vtk_tools import (
+  aoi_shader_supported, sync_aoi_shader,
+  REP_POINTS, REP_WIREFRAME, REP_SURFACE, REP_VOLUME,
+  VOL_INTERP_LINEAR, VOL_INTERP_CUBIC, VOL_INTERP_NONE,
+)
+from pegamoid.render import VOLUME_PRESETS
 from pegamoid.widgets import set_tab_order
 
 
@@ -513,8 +518,18 @@ class TextureDock(QDockWidget):
     self._transparency = None
     self._fresnel = None
     self._interpolation = None
+    self._vol_interpolation = VOL_INTERP_LINEAR
+    self._interp_combo_mode = 'surf'
     self._representation = None
     self._size = None
+    self._vol_ambient = None
+    self._vol_diffuse = None
+    self._vol_specular = None
+    self._vol_power = None
+    self._vol_transparency = None
+    self._vol_fuzziness = None
+    self._vol_grad_opacity = None
+    self._vol_unit_dist = None
     self._negcolor = (0, 0, 0)
     self._zerocolor = (0, 0, 0)
     self._poscolor = (0, 0, 0)
@@ -573,6 +588,34 @@ class TextureDock(QDockWidget):
     self.IBV1Button.clicked.connect(partial(self.preset, 'IboView1'))
     self.IBV2Button.clicked.connect(partial(self.preset, 'IboView2'))
     self.IBV3Button.clicked.connect(partial(self.preset, 'IboView3'))
+    self.volAmbientSlider.valueChanged.connect(self.volAmbientSlider_changed)
+    self.volAmbientBox.textChanged.connect(partial(self.volAmbientBox_changed, False))
+    self.volAmbientBox.editingFinished.connect(partial(self.volAmbientBox_changed, True))
+    self.volDiffuseSlider.valueChanged.connect(self.volDiffuseSlider_changed)
+    self.volDiffuseBox.textChanged.connect(partial(self.volDiffuseBox_changed, False))
+    self.volDiffuseBox.editingFinished.connect(partial(self.volDiffuseBox_changed, True))
+    self.volSpecularSlider.valueChanged.connect(self.volSpecularSlider_changed)
+    self.volSpecularBox.textChanged.connect(partial(self.volSpecularBox_changed, False))
+    self.volSpecularBox.editingFinished.connect(partial(self.volSpecularBox_changed, True))
+    self.volPowerSlider.valueChanged.connect(self.volPowerSlider_changed)
+    self.volPowerBox.textChanged.connect(partial(self.volPowerBox_changed, False))
+    self.volPowerBox.editingFinished.connect(partial(self.volPowerBox_changed, True))
+    self.volTransparencySlider.valueChanged.connect(self.volTransparencySlider_changed)
+    self.volTransparencyBox.textChanged.connect(partial(self.volTransparencyBox_changed, False))
+    self.volTransparencyBox.editingFinished.connect(partial(self.volTransparencyBox_changed, True))
+    self.volFuzzinessSlider.valueChanged.connect(self.volFuzzinessSlider_changed)
+    self.volFuzzinessBox.textChanged.connect(partial(self.volFuzzinessBox_changed, False))
+    self.volFuzzinessBox.editingFinished.connect(partial(self.volFuzzinessBox_changed, True))
+    self.volGradSlider.valueChanged.connect(self.volGradSlider_changed)
+    self.volGradBox.textChanged.connect(partial(self.volGradBox_changed, False))
+    self.volGradBox.editingFinished.connect(partial(self.volGradBox_changed, True))
+    self.volUnitSlider.valueChanged.connect(self.volUnitSlider_changed)
+    self.volUnitBox.textChanged.connect(partial(self.volUnitBox_changed, False))
+    self.volUnitBox.editingFinished.connect(partial(self.volUnitBox_changed, True))
+    self.volShadedButton.clicked.connect(partial(self.vol_preset, 'shaded'))
+    self.volCloudButton.clicked.connect(partial(self.vol_preset, 'cloud'))
+    self.volSolidButton.clicked.connect(partial(self.vol_preset, 'solid'))
+    self.volSoftButton.clicked.connect(partial(self.vol_preset, 'soft'))
     self.interpolationButton.currentIndexChanged.connect(self.interpolation_changed)
     self.representationButton.currentIndexChanged.connect(self.representation_changed)
     self.sizeBox.valueChanged.connect(self.sizeBox_changed)
@@ -590,28 +633,12 @@ class TextureDock(QDockWidget):
     self.CMYButton.clicked.connect(partial(self.color_preset, 'CMY'))
 
     self.interpolationButton.setCurrentIndex(1) # Smooth
-    self.representationButton.setCurrentIndex(2) # Surface
+    self.representationButton.setCurrentIndex(REP_SURFACE) # Surface
     self.sizeBox.setValue(1)
     self.preset('metal')
+    self.vol_preset('shaded')
     self.color_preset('GBS')
-    set_tab_order([
-      self.ambientSlider, self.ambientBox,
-      self.diffuseSlider, self.diffuseBox,
-      self.dpowerSlider, self.dpowerBox,
-      self.specularSlider, self.specularBox,
-      self.powerSlider, self.powerBox,
-      self.transparencySlider, self.transparencyBox,
-      self.fresnelSlider, self.fresnelBox,
-      self.shiftSlider, self.shiftBox,
-      self.matteButton, self.metalButton, self.cartoonButton,
-      self.plasticButton, self.cloudButton, self.ghostButton,
-      self.IBV1Button, self.IBV2Button, self.IBV3Button,
-      self.interpolationButton, self.representationButton, self.sizeBox,
-      self.negColorButton, self.zeroColorButton, self.posColorButton,
-      self.negiColorButton, self.posiColorButton, self.specColorButton,
-      self.invertButton, self.conjugateButton,
-      self.GBSButton, self.BWButton, self.RGBButton, self.CMYButton,
-    ])
+    self._update_controls_for_mode()
 
   def set_pos(self):
     if (not self.pos):
@@ -709,6 +736,20 @@ class TextureDock(QDockWidget):
     self._interpolation_changed(value, old)
 
   @property
+  def surface_interpolation(self):
+    return 1 if (self._interpolation is None) else int(self._interpolation)
+
+  @property
+  def vol_interpolation(self):
+    return self._vol_interpolation
+
+  @vol_interpolation.setter
+  def vol_interpolation(self, value):
+    old = self._vol_interpolation
+    self._vol_interpolation = int(value)
+    self._vol_interpolation_changed(self._vol_interpolation, old)
+
+  @property
   def representation(self):
     return self._representation
 
@@ -717,6 +758,96 @@ class TextureDock(QDockWidget):
     old = self._representation
     self._representation = value
     self._representation_changed(value, old)
+
+  @property
+  def is_volume_mode(self):
+    return (self._representation == REP_VOLUME)
+
+  @property
+  def surface_representation(self):
+    if (self._representation is None) or (self._representation == REP_VOLUME):
+      return REP_SURFACE
+    return int(self._representation)
+
+  @property
+  def vol_ambient(self):
+    return self._vol_ambient
+
+  @vol_ambient.setter
+  def vol_ambient(self, value):
+    old = self._vol_ambient
+    self._vol_ambient = value
+    self._vol_ambient_changed(value, old)
+
+  @property
+  def vol_diffuse(self):
+    return self._vol_diffuse
+
+  @vol_diffuse.setter
+  def vol_diffuse(self, value):
+    old = self._vol_diffuse
+    self._vol_diffuse = value
+    self._vol_diffuse_changed(value, old)
+
+  @property
+  def vol_specular(self):
+    return self._vol_specular
+
+  @vol_specular.setter
+  def vol_specular(self, value):
+    old = self._vol_specular
+    self._vol_specular = value
+    self._vol_specular_changed(value, old)
+
+  @property
+  def vol_power(self):
+    return self._vol_power
+
+  @vol_power.setter
+  def vol_power(self, value):
+    old = self._vol_power
+    self._vol_power = value
+    self._vol_power_changed(value, old)
+
+  @property
+  def vol_transparency(self):
+    return self._vol_transparency
+
+  @vol_transparency.setter
+  def vol_transparency(self, value):
+    old = self._vol_transparency
+    self._vol_transparency = value
+    self._vol_transparency_changed(value, old)
+
+  @property
+  def vol_fuzziness(self):
+    return self._vol_fuzziness
+
+  @vol_fuzziness.setter
+  def vol_fuzziness(self, value):
+    old = self._vol_fuzziness
+    self._vol_fuzziness = value
+    self._vol_fuzziness_changed(value, old)
+
+  @property
+  def vol_grad_opacity(self):
+    return self._vol_grad_opacity
+
+  @vol_grad_opacity.setter
+  def vol_grad_opacity(self, value):
+    old = self._vol_grad_opacity
+    self._vol_grad_opacity = value
+    self._vol_grad_opacity_changed(value, old)
+
+  @property
+  def vol_unit_dist(self):
+    return self._vol_unit_dist
+
+  @vol_unit_dist.setter
+  def vol_unit_dist(self, value):
+    old = self._vol_unit_dist
+    self._vol_unit_dist = value
+    self._vol_unit_dist_changed(value, old)
 
   @property
   def size(self):
@@ -1050,27 +1181,363 @@ class TextureDock(QDockWidget):
     if (fix):
       fix_box(self.shiftBox, '{0:.2f}'.format(self.shift))
 
+  def _notify_volume_changed(self):
+    p = self.parent()
+    if (p is not None) and hasattr(p, 'sync_volume_representation'):
+      p.sync_volume_representation(render=True)
+
+  def _update_tab_order(self):
+    if self.is_volume_mode:
+      shader_order = [
+        self.volAmbientSlider, self.volAmbientBox,
+        self.volDiffuseSlider, self.volDiffuseBox,
+        self.volSpecularSlider, self.volSpecularBox,
+        self.volPowerSlider, self.volPowerBox,
+        self.volTransparencySlider, self.volTransparencyBox,
+        self.volFuzzinessSlider, self.volFuzzinessBox,
+        self.volGradSlider, self.volGradBox,
+        self.volUnitSlider, self.volUnitBox,
+        self.volShadedButton, self.volCloudButton, self.volSolidButton, self.volSoftButton,
+      ]
+    else:
+      shader_order = [
+        self.ambientSlider, self.ambientBox,
+        self.diffuseSlider, self.diffuseBox,
+        self.dpowerSlider, self.dpowerBox,
+        self.specularSlider, self.specularBox,
+        self.powerSlider, self.powerBox,
+        self.transparencySlider, self.transparencyBox,
+        self.fresnelSlider, self.fresnelBox,
+        self.shiftSlider, self.shiftBox,
+        self.matteButton, self.metalButton, self.cartoonButton,
+        self.plasticButton, self.cloudButton, self.ghostButton,
+        self.IBV1Button, self.IBV2Button, self.IBV3Button,
+      ]
+    set_tab_order(shader_order + [
+      self.interpolationButton, self.representationButton, self.sizeBox,
+      self.negColorButton, self.zeroColorButton, self.posColorButton,
+      self.negiColorButton, self.posiColorButton, self.specColorButton,
+      self.invertButton, self.conjugateButton,
+      self.GBSButton, self.BWButton, self.RGBButton, self.CMYButton,
+    ])
+
+  def _update_controls_for_mode(self):
+    is_vol = self.is_volume_mode
+    self.shaderStack.setCurrentWidget(self.volumePage if is_vol else self.surfacePage)
+
+    want_mode = 'vol' if is_vol else 'surf'
+    if (want_mode != self._interp_combo_mode):
+      self._interp_combo_mode = want_mode
+      self.interpolationButton.blockSignals(True)
+      self.interpolationButton.clear()
+      if is_vol:
+        for txt in ('Linear', 'Cubic', 'None'):
+          self.interpolationButton.addItem(txt)
+        self.interpolationButton.setCurrentIndex(int(self._vol_interpolation))
+        self.interpolationButton.setToolTip('Choose voxel interpolation method for volume rendering')
+        self.interpolationButton.setWhatsThis(
+          'Selects how 3D grid values are interpolated during volume ray casting: '
+          'Linear (trilinear), Cubic (tricubic), or None (nearest neighbor).'
+        )
+      else:
+        for txt in ('Flat', 'Smooth'):
+          self.interpolationButton.addItem(txt)
+        self.interpolationButton.setCurrentIndex(self.surface_interpolation)
+        self.interpolationButton.setToolTip('Choose interpolation method for the surface normals')
+        self.interpolationButton.setWhatsThis(
+          'Selects between different types of interpolation for the surface normal: '
+          'flat (no interpolation), smooth (interpolated normals).'
+        )
+      self.interpolationButton.blockSignals(False)
+
+    has_size = (self._representation in (REP_POINTS, REP_WIREFRAME))
+    self.sizeLabel.setEnabled(has_size)
+    self.sizeBox.setEnabled(has_size)
+
+    aoi_ok = (not is_vol) and aoi_shader_supported(self._representation, self.surface_interpolation)
+    for w in (
+      self.dpowerLabel, self.dpowerSlider, self.dpowerBox,
+      self.specularLabel, self.specularSlider, self.specularBox,
+      self.powerLabel, self.powerSlider, self.powerBox,
+      self.transparencyLabel, self.transparencySlider, self.transparencyBox,
+      self.fresnelLabel, self.fresnelSlider, self.fresnelBox,
+      self.shiftLabel, self.shiftSlider, self.shiftBox,
+    ):
+      w.setEnabled(aoi_ok)
+    self.specColorButton.setEnabled(aoi_ok)
+    self._update_tab_order()
+
+  def _vol_ambient_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.volAmbientSlider.minimum() + new * (self.volAmbientSlider.maximum() - self.volAmbientSlider.minimum()))
+    self.volAmbientSlider.blockSignals(True)
+    self.volAmbientSlider.setValue(slider_value)
+    self.volAmbientSlider.blockSignals(False)
+    if (not self.volAmbientBox.hasFocus()):
+      fix_box(self.volAmbientBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+
+  def volAmbientSlider_changed(self, value):
+    self.vol_ambient = (value - self.volAmbientSlider.minimum()) / (self.volAmbientSlider.maximum() - self.volAmbientSlider.minimum())
+
+  def volAmbientBox_changed(self, fix=False):
+    try:
+      value = float(self.volAmbientBox.text())
+      assert 0.0 <= value <= 1.0
+      if (not fix):
+        self.vol_ambient = value
+    except:
+      pass
+    if fix:
+      fix_box(self.volAmbientBox, '{0:.2f}'.format(self.vol_ambient))
+
+  def _vol_diffuse_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.volDiffuseSlider.minimum() + new * (self.volDiffuseSlider.maximum() - self.volDiffuseSlider.minimum()))
+    self.volDiffuseSlider.blockSignals(True)
+    self.volDiffuseSlider.setValue(slider_value)
+    self.volDiffuseSlider.blockSignals(False)
+    if (not self.volDiffuseBox.hasFocus()):
+      fix_box(self.volDiffuseBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+
+  def volDiffuseSlider_changed(self, value):
+    self.vol_diffuse = (value - self.volDiffuseSlider.minimum()) / (self.volDiffuseSlider.maximum() - self.volDiffuseSlider.minimum())
+
+  def volDiffuseBox_changed(self, fix=False):
+    try:
+      value = float(self.volDiffuseBox.text())
+      assert 0.0 <= value <= 1.0
+      if (not fix):
+        self.vol_diffuse = value
+    except:
+      pass
+    if fix:
+      fix_box(self.volDiffuseBox, '{0:.2f}'.format(self.vol_diffuse))
+
+  def _vol_specular_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.volSpecularSlider.minimum() + new / self._max_spec * (self.volSpecularSlider.maximum() - self.volSpecularSlider.minimum()))
+    self.volSpecularSlider.blockSignals(True)
+    self.volSpecularSlider.setValue(slider_value)
+    self.volSpecularSlider.blockSignals(False)
+    if (not self.volSpecularBox.hasFocus()):
+      fix_box(self.volSpecularBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+
+  def volSpecularSlider_changed(self, value):
+    self.vol_specular = self._max_spec * (value - self.volSpecularSlider.minimum()) / (self.volSpecularSlider.maximum() - self.volSpecularSlider.minimum())
+
+  def volSpecularBox_changed(self, fix=False):
+    try:
+      value = float(self.volSpecularBox.text())
+      assert 0.0 <= value <= self._max_spec * 1.0
+      if (not fix):
+        self.vol_specular = value
+    except:
+      pass
+    if fix:
+      fix_box(self.volSpecularBox, '{0:.2f}'.format(self.vol_specular))
+
+  def _vol_power_changed(self, new, old):
+    if (new == old):
+      return
+    logrange = np.log(300 / 0.03)
+    reldist = np.clip(np.log(max(new, 0.03) / 0.03) / logrange, 0, 1)
+    slider_value = round(self.volPowerSlider.minimum() + reldist * (self.volPowerSlider.maximum() - self.volPowerSlider.minimum()))
+    self.volPowerSlider.blockSignals(True)
+    self.volPowerSlider.setValue(slider_value)
+    self.volPowerSlider.blockSignals(False)
+    if (not self.volPowerBox.hasFocus()):
+      fix_box(self.volPowerBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+
+  def volPowerSlider_changed(self, value):
+    logrange = np.log(300 / 0.03)
+    reldist = (value - self.volPowerSlider.minimum()) / (self.volPowerSlider.maximum() - self.volPowerSlider.minimum())
+    self.vol_power = float(0.03 * np.exp(reldist * logrange))
+
+  def volPowerBox_changed(self, fix=False):
+    try:
+      value = float(self.volPowerBox.text())
+      assert value > 0.0
+      if (not fix):
+        self.vol_power = value
+    except:
+      pass
+    if fix:
+      fix_box(self.volPowerBox, '{0:.2f}'.format(self.vol_power))
+
+  def _vol_transparency_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.volTransparencySlider.minimum() + new * (self.volTransparencySlider.maximum() - self.volTransparencySlider.minimum()))
+    self.volTransparencySlider.blockSignals(True)
+    self.volTransparencySlider.setValue(slider_value)
+    self.volTransparencySlider.blockSignals(False)
+    if (not self.volTransparencyBox.hasFocus()):
+      fix_box(self.volTransparencyBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+
+  def volTransparencySlider_changed(self, value):
+    self.vol_transparency = (value - self.volTransparencySlider.minimum()) / (self.volTransparencySlider.maximum() - self.volTransparencySlider.minimum())
+
+  def volTransparencyBox_changed(self, fix=False):
+    try:
+      value = float(self.volTransparencyBox.text())
+      assert 0.0 <= value <= 1.0
+      if (not fix):
+        self.vol_transparency = value
+    except:
+      pass
+    if fix:
+      fix_box(self.volTransparencyBox, '{0:.2f}'.format(self.vol_transparency))
+
+  def _vol_fuzziness_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.volFuzzinessSlider.minimum() + new * (self.volFuzzinessSlider.maximum() - self.volFuzzinessSlider.minimum()))
+    self.volFuzzinessSlider.blockSignals(True)
+    self.volFuzzinessSlider.setValue(slider_value)
+    self.volFuzzinessSlider.blockSignals(False)
+    if (not self.volFuzzinessBox.hasFocus()):
+      fix_box(self.volFuzzinessBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+
+  def volFuzzinessSlider_changed(self, value):
+    self.vol_fuzziness = (value - self.volFuzzinessSlider.minimum()) / (self.volFuzzinessSlider.maximum() - self.volFuzzinessSlider.minimum())
+
+  def volFuzzinessBox_changed(self, fix=False):
+    try:
+      value = float(self.volFuzzinessBox.text())
+      assert 0.0 <= value <= 1.0
+      if (not fix):
+        self.vol_fuzziness = value
+    except:
+      pass
+    if fix:
+      fix_box(self.volFuzzinessBox, '{0:.2f}'.format(self.vol_fuzziness))
+
+  def _vol_grad_opacity_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.volGradSlider.minimum() + new * (self.volGradSlider.maximum() - self.volGradSlider.minimum()))
+    self.volGradSlider.blockSignals(True)
+    self.volGradSlider.setValue(slider_value)
+    self.volGradSlider.blockSignals(False)
+    if (not self.volGradBox.hasFocus()):
+      fix_box(self.volGradBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+
+  def volGradSlider_changed(self, value):
+    self.vol_grad_opacity = (value - self.volGradSlider.minimum()) / (self.volGradSlider.maximum() - self.volGradSlider.minimum())
+
+  def volGradBox_changed(self, fix=False):
+    try:
+      value = float(self.volGradBox.text())
+      assert 0.0 <= value <= 1.0
+      if (not fix):
+        self.vol_grad_opacity = value
+    except:
+      pass
+    if fix:
+      fix_box(self.volGradBox, '{0:.2f}'.format(self.vol_grad_opacity))
+
+  def _vol_unit_dist_changed(self, new, old):
+    if (new == old):
+      return
+    logrange = np.log(50.0 / 0.01)
+    reldist = np.clip(np.log(max(new, 0.01) / 0.01) / logrange, 0, 1)
+    slider_value = round(self.volUnitSlider.minimum() + reldist * (self.volUnitSlider.maximum() - self.volUnitSlider.minimum()))
+    self.volUnitSlider.blockSignals(True)
+    self.volUnitSlider.setValue(slider_value)
+    self.volUnitSlider.blockSignals(False)
+    if (not self.volUnitBox.hasFocus()):
+      fix_box(self.volUnitBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+
+  def volUnitSlider_changed(self, value):
+    logrange = np.log(50.0 / 0.01)
+    reldist = (value - self.volUnitSlider.minimum()) / (self.volUnitSlider.maximum() - self.volUnitSlider.minimum())
+    self.vol_unit_dist = float(0.01 * np.exp(reldist * logrange))
+
+  def volUnitBox_changed(self, fix=False):
+    try:
+      value = float(self.volUnitBox.text())
+      assert value > 0.0
+      if (not fix):
+        self.vol_unit_dist = value
+    except:
+      pass
+    if fix:
+      fix_box(self.volUnitBox, '{0:.2f}'.format(self.vol_unit_dist))
+
+  def vol_preset(self, name):
+    cfg = VOLUME_PRESETS.get(name)
+    if (cfg is None):
+      return
+    p = self.parent()
+    ready = p.ready if (p is not None) else False
+    if (p is not None):
+      p.ready = False
+    for k, v in cfg.items():
+      setattr(self, k, v)
+    if (p is not None):
+      p.ready = ready
+      if self.is_volume_mode:
+        self._notify_volume_changed()
+
   def _sync_main_surface_shader(self):
-    sync_aoi_shader(self.parent().surface, self.representation, self.interpolation)
+    surf_rep = self.surface_representation
+    surf_interp = self.surface_interpolation
+    sync_aoi_shader(self.parent().surface, surf_rep, surf_interp)
     for act in getattr(self.parent(), '_surface_clones', ()):
-      sync_aoi_shader(act, self.representation, self.interpolation)
+      sync_aoi_shader(act, surf_rep, surf_interp)
 
   def _interpolation_changed(self, new, old):
     if (new == old):
       return
-    self.interpolationButton.blockSignals(True)
-    self.interpolationButton.setCurrentIndex(new)
-    self.interpolationButton.blockSignals(False)
+    if (not self.is_volume_mode):
+      self.interpolationButton.blockSignals(True)
+      self.interpolationButton.setCurrentIndex(new)
+      self.interpolationButton.blockSignals(False)
+    self._update_controls_for_mode()
     self._notify_qtaim_texture()
     if (self.parent().surface is None):
       return
     self.parent().surface.GetProperty().SetInterpolation(new)
     self._sync_main_surface_shader()
-    self.parent().vtk_update()
+    if (not self.is_volume_mode):
+      self.parent().vtk_update()
+
+  def _vol_interpolation_changed(self, new, old):
+    if (new == old):
+      return
+    if self.is_volume_mode:
+      self.interpolationButton.blockSignals(True)
+      self.interpolationButton.setCurrentIndex(new)
+      self.interpolationButton.blockSignals(False)
+      self._notify_volume_changed()
 
   def interpolation_changed(self, new):
+    if (new < 0):
+      return
     try:
-      self.interpolation = new
+      if self.is_volume_mode:
+        self.vol_interpolation = new
+      else:
+        self.interpolation = new
     except:
       pass
 
@@ -1080,12 +1547,21 @@ class TextureDock(QDockWidget):
     self.representationButton.blockSignals(True)
     self.representationButton.setCurrentIndex(new)
     self.representationButton.blockSignals(False)
+    self._update_controls_for_mode()
     self._notify_qtaim_texture()
     if (self.parent().surface is None):
+      if (new == REP_VOLUME) or (old == REP_VOLUME):
+        self._notify_volume_changed()
       return
-    self.parent().surface.GetProperty().SetRepresentation(new)
-    self._sync_main_surface_shader()
-    self.parent().vtk_update()
+    if (new == REP_VOLUME) or (old == REP_VOLUME):
+      if (new != REP_VOLUME):
+        self.parent().surface.GetProperty().SetRepresentation(new)
+        self._sync_main_surface_shader()
+      self._notify_volume_changed()
+    else:
+      self.parent().surface.GetProperty().SetRepresentation(new)
+      self._sync_main_surface_shader()
+      self.parent().vtk_update()
 
   def representation_changed(self, new):
     try:
@@ -1157,6 +1633,8 @@ class TextureDock(QDockWidget):
       self.parent().sync_esp_texture_colors()
     if (which in ('neg', 'pos', 'negi', 'posi', 'zero')) and hasattr(self.parent(), 'sync_phase_texture_colors'):
       self.parent().sync_phase_texture_colors()
+    if self.is_volume_mode and self.parent().ready and hasattr(self.parent(), 'sync_volume_representation'):
+      self.parent().sync_volume_representation(render=False)
     self.parent().vtk_update()
 
   def show_transparency_warning(self):
@@ -1310,6 +1788,8 @@ class TextureDock(QDockWidget):
       self.posicolor =     (  0/255, 205/255, 180/255)
       self.specularcolor = (128/255, 220/255, 128/255)
     self.parent().ready = ready
+    if self.is_volume_mode and hasattr(self.parent(), 'sync_volume_representation'):
+      self.parent().sync_volume_representation(render=False)
     self.parent().vtk_update()
 
   def invert_colors(self):
@@ -1319,6 +1799,8 @@ class TextureDock(QDockWidget):
     self.negcolor = self.poscolor
     self.poscolor = negcolor
     self.parent().ready = ready
+    if self.is_volume_mode and hasattr(self.parent(), 'sync_volume_representation'):
+      self.parent().sync_volume_representation(render=False)
     self.parent().vtk_update()
 
   def conjugate_colors(self):
@@ -1328,6 +1810,8 @@ class TextureDock(QDockWidget):
     self.negicolor = self.posicolor
     self.posicolor = negicolor
     self.parent().ready = ready
+    if self.is_volume_mode and hasattr(self.parent(), 'sync_volume_representation'):
+      self.parent().sync_volume_representation(render=False)
     self.parent().vtk_update()
 
   def showEvent(self, *args):

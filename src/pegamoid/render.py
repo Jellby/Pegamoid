@@ -20,8 +20,11 @@ from pegamoid.functions import def_background_color, qt_to_py, qt_to_bool, commo
 from pegamoid.orbitals import angstrom, OMEGA_PALETTES, omega_palette_rgb, format_ct_summary
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, aoi_shader_supported, sync_aoi_shader,
+  REP_POINTS, REP_WIREFRAME, REP_SURFACE, REP_VOLUME,
+  VOL_INTERP_LINEAR, VOL_INTERP_CUBIC, VOL_INTERP_NONE,
   vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
-  vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter, build_cyclic_phase_lut, build_phase_sign_lut,
+  vtkPeriodicGradientNormalsFilter, vtkComplexPhaseFilter,
+  eval_cyclic_phase_rgb, build_cyclic_phase_lut, build_phase_sign_lut,
   clone_translated_actors, build_periodic_intercell_bond_mappers, clone_intercell_bond_actors,
   check_vtk_opengl, format_opengl_error, gui_opengl_in_use,
 )
@@ -50,6 +53,25 @@ COLOR_PRESETS = {
     'negcolor': (220/255, 0/255, 220/255), 'zerocolor': (0/255, 220/255, 220/255),
     'poscolor': (220/255, 220/255, 0/255), 'negicolor': (230/255, 75/255, 30/255),
     'posicolor': (0/255, 205/255, 180/255), 'specularcolor': (128/255, 220/255, 128/255),
+  },
+}
+
+VOLUME_PRESETS = {
+  'shaded': {
+    'vol_ambient': 0.30, 'vol_diffuse': 0.75, 'vol_specular': 0.25, 'vol_power': 25.0,
+    'vol_transparency': 0.25, 'vol_fuzziness': 0.30, 'vol_grad_opacity': 0.15, 'vol_unit_dist': 0.80,
+  },
+  'cloud': {
+    'vol_ambient': 1.00, 'vol_diffuse': 0.00, 'vol_specular': 0.00, 'vol_power': 10.0,
+    'vol_transparency': 0.55, 'vol_fuzziness': 0.65, 'vol_grad_opacity': 0.00, 'vol_unit_dist': 1.20,
+  },
+  'solid': {
+    'vol_ambient': 0.20, 'vol_diffuse': 0.80, 'vol_specular': 0.50, 'vol_power': 40.0,
+    'vol_transparency': 0.05, 'vol_fuzziness': 0.10, 'vol_grad_opacity': 0.20, 'vol_unit_dist': 0.50,
+  },
+  'soft': {
+    'vol_ambient': 0.40, 'vol_diffuse': 0.65, 'vol_specular': 0.15, 'vol_power': 15.0,
+    'vol_transparency': 0.45, 'vol_fuzziness': 0.50, 'vol_grad_opacity': 0.10, 'vol_unit_dist': 1.00,
   },
 }
 
@@ -569,8 +591,11 @@ class Appearance(object):
     self.transparency = 0.0
     self.fresnel = 0.0
     self.interpolation = 1 # smooth
-    self.representation = 2 # surface
+    self.representation = REP_SURFACE # surface
     self.size = 1
+    self.vol_interpolation = VOL_INTERP_LINEAR
+    for k, v in VOLUME_PRESETS['shaded'].items():
+      setattr(self, k, v)
     self.background_colors = dict(def_background_color)
     self.background_by_type = True
     self.lights = [(list(p), float(i)) for p, i in DEFAULT_LIGHTS]
@@ -605,6 +630,22 @@ class Appearance(object):
   def set_preset(self, name):
     for k, v in COLOR_PRESETS[name].items():
       setattr(self, k, tuple(v))
+
+  def set_volume_preset(self, name):
+    for k, v in VOLUME_PRESETS[name].items():
+      setattr(self, k, v)
+
+  @property
+  def is_volume_mode(self):
+    return (int(self.representation) == REP_VOLUME)
+
+  @property
+  def surface_representation(self):
+    return REP_SURFACE if (int(self.representation) == REP_VOLUME) else int(self.representation)
+
+  @property
+  def surface_interpolation(self):
+    return int(self.interpolation)
 
   def background(self, orb_type='?'):
     key = orb_type if (self.background_by_type and (orb_type in self.background_colors)) else '?'
@@ -652,9 +693,16 @@ class Appearance(object):
       app.threads = qt_to_py(_val('threads', ''), str) or None
       s.beginGroup('Texture')
       for key, dflt in (('ambient', '0.0'), ('diffuse', '0.7'), ('dpower', '1.0'), ('specular', '0.7'),
-                        ('power', '3.0'), ('shift', '0.0'), ('transparency', '0.0'), ('fresnel', '0.0')):
+                        ('power', '3.0'), ('shift', '0.0'), ('transparency', '0.0'), ('fresnel', '0.0'),
+                        ('vol_ambient', '0.3'), ('vol_diffuse', '0.75'), ('vol_specular', '0.25'),
+                        ('vol_power', '25.0'), ('vol_transparency', '0.25'), ('vol_fuzziness', '0.3'),
+                        ('vol_grad_opacity', '0.15'), ('vol_unit_dist', '0.8')):
         setattr(app, key, qt_to_py(_val(key, dflt), float))
-      for key, items in (('interpolation', ('Flat', 'Smooth')), ('representation', ('Points', 'Wireframe', 'Surface'))):
+      for key, items in (
+        ('interpolation', ('Flat', 'Smooth')),
+        ('vol_interpolation', ('Linear', 'Cubic', 'None')),
+        ('representation', ('Points', 'Wireframe', 'Surface', 'Volume')),
+      ):
         v = qt_to_py(_val(key, ''), str)
         if (v in items):
           setattr(app, key, items.index(v))
@@ -1298,10 +1346,9 @@ class IsosurfacePipeline(object):
 
 
 def attach_aoi_shader_mapper(actor, input_port, texture, lut, shader_property=None):
-  enabled = aoi_shader_supported(
-    getattr(texture, 'representation', None),
-    getattr(texture, 'interpolation', None),
-  )
+  rep = getattr(texture, 'surface_representation', getattr(texture, 'representation', None))
+  interp = getattr(texture, 'surface_interpolation', getattr(texture, 'interpolation', None))
+  enabled = aoi_shader_supported(rep, interp)
   if (shader_property is not None) and (not issubclass(AOIShader, vtk.vtkOpenGLPolyDataMapper)):
     sh = shader_property
     m = vtk.vtkOpenGLPolyDataMapper()
@@ -1333,6 +1380,326 @@ def make_surface_actor(input_port, texture, lut, opacity=1.0):
   return actor
 
 
+def evaluate_sigmoid_opacity(abs_vals, isovalue, fuzziness, peak_opacity):
+  """Evaluate a log-space sigmoid opacity curve centered at ``isovalue``.
+
+  Width in log10(|v|) decades scales smoothly with ``fuzziness`` in ``[0, 1]``
+  from a crisp step (0.0) to a broad cloud (1.0), with height ``peak_opacity``.
+  """
+  a = np.asarray(abs_vals, dtype=np.float64)
+  op = float(np.clip(peak_opacity, 0.0, 1.0))
+  if (op <= 0.0):
+    return np.zeros_like(a)
+  iso = max(float(isovalue), 1e-12)
+  f = float(np.clip(fuzziness, 0.0, 1.0))
+  w = 0.005 + 0.45 * (f * f)
+  lc = math.log10(iso)
+  la = np.log10(np.maximum(a, 1e-30))
+  z = np.clip((la - lc) / w, -40.0, 40.0)
+  sig = 1.0 / (1.0 + np.exp(-z))
+  low_cut = lc - 4.5 * w
+  high_cut = lc - 3.0 * w
+  gate = np.clip((la - low_cut) / max(high_cut - low_cut, 1e-9), 0.0, 1.0)
+  out = op * sig * gate
+  return np.where(a <= 0.0, 0.0, np.clip(out, 0.0, 1.0))
+
+
+def map_values_through_lut_rgb(values, lut):
+  """Vectorized mapping of scalar ``values`` through a ``vtkLookupTable`` to ``(N, 3)`` sRGB in ``[0, 1]``."""
+  vals = np.asarray(values, dtype=np.float64).ravel()
+  vmin, vmax = lut.GetTableRange()
+  tbl = numpy_support.vtk_to_numpy(lut.GetTable())
+  n_tbl = tbl.shape[0]
+  if (n_tbl == 0):
+    return np.zeros((vals.size, 3), dtype=np.float64)
+  rgb_tbl = tbl[:, :3].astype(np.float64) / 255.0
+  nan_col = np.asarray(lut.GetNanColor()[:3], dtype=np.float64)
+  span = float(vmax - vmin)
+  if (span <= 0.0):
+    idx = np.zeros(vals.size, dtype=np.int64)
+  else:
+    t = np.clip((vals - vmin) / span, 0.0, 1.0)
+    idx = np.clip(np.rint(t * (n_tbl - 1)).astype(np.int64), 0, n_tbl - 1)
+  bad = ~np.isfinite(vals)
+  if np.any(bad):
+    idx = np.where(bad, 0, idx)
+  out = rgb_tbl[idx]
+  if np.any(bad):
+    out[bad] = nan_col
+  return out
+
+
+class VolumePipeline(object):
+  """Reusable 3D sigmoid volume rendering pipeline (``vtkSmartVolumeMapper`` + ``vtkVolume``).
+
+  Handles real signed/unsigned scalar volumes, complex phase RGBA volumes,
+  ESP / external-grid RGBA volumes, and periodic unit-cell clones.
+  """
+
+  def __init__(self, transform=None):
+    self.image = vtk.vtkImageData()
+    self.mapper = vtk.vtkSmartVolumeMapper()
+    self.mapper.SetInputData(self.image)
+    self.mapper.SetBlendModeToComposite()
+    if hasattr(self.mapper, 'SetUseJittering'):
+      self.mapper.SetUseJittering(1)
+    self.mapper.SetAutoAdjustSampleDistances(1)
+    self.prop = vtk.vtkVolumeProperty()
+    self.prop.SetInterpolationTypeToLinear()
+    self.actor = vtk.vtkVolume()
+    self.actor.SetMapper(self.mapper)
+    self.actor.SetProperty(self.prop)
+    self._base_transform = None
+    if (transform is not None):
+      tr = vtk.vtkTransform()
+      tr.DeepCopy(transform)
+      self._base_transform = tr
+      self.actor.SetUserTransform(tr)
+    self.clones = []
+    self._abs_max = 1.0
+    self._scalar_sig = None
+
+  def set_visibility(self, visible):
+    vis = bool(visible)
+    self.actor.SetVisibility(vis)
+    for cl in self.clones:
+      cl.SetVisibility(vis)
+
+  def remove_clones(self, ren):
+    if (ren is not None):
+      for cl in self.clones:
+        ren.RemoveViewProp(cl)
+    self.clones = []
+
+  def remove_from_renderer(self, ren):
+    self.remove_clones(ren)
+    if (ren is not None):
+      ren.RemoveViewProp(self.actor)
+
+  def sync_clones(self, ren, translations):
+    self.remove_clones(ren)
+    if (not translations):
+      return
+    vis = bool(self.actor.GetVisibility())
+    for vec in translations:
+      tr = vtk.vtkTransform()
+      tr.PostMultiply()
+      if (self._base_transform is not None):
+        tr.SetMatrix(self._base_transform.GetMatrix())
+      tr.Translate(float(vec[0]), float(vec[1]), float(vec[2]))
+      cl = vtk.vtkVolume()
+      cl.SetMapper(self.mapper)
+      cl.SetProperty(self.prop)
+      cl.SetUserTransform(tr)
+      cl.SetVisibility(vis)
+      if (ren is not None):
+        ren.AddViewProp(cl)
+      self.clones.append(cl)
+
+  def sync(self, template_img, transform, texture, isovalue, opacity=1.0,
+           signed=True, comp='real', pos_on=True, neg_on=True, theta=None,
+           raw_arr=None, complex_arr=None, color_vals=None, color_lut=None,
+           data_token=None):
+    if (template_img is None):
+      return
+    ngrid = [0, 0, 0]
+    template_img.GetDimensions(ngrid)
+    origin = tuple(float(o) for o in template_img.GetOrigin())
+    spacing = tuple(float(s) for s in template_img.GetSpacing())
+    if (tuple(self.image.GetDimensions()) != tuple(ngrid)):
+      self.image.SetDimensions(int(ngrid[0]), int(ngrid[1]), int(ngrid[2]))
+    if (tuple(self.image.GetOrigin()) != origin):
+      self.image.SetOrigin(*origin)
+    if (tuple(self.image.GetSpacing()) != spacing):
+      self.image.SetSpacing(*spacing)
+    if (transform is not None):
+      tr = vtk.vtkTransform()
+      tr.DeepCopy(transform)
+      self._base_transform = tr
+      self.actor.SetUserTransform(tr)
+
+    iso = max(float(isovalue), 1e-12)
+    vol_amb = float(getattr(texture, 'vol_ambient', 0.30))
+    vol_dif = float(getattr(texture, 'vol_diffuse', 0.75))
+    vol_spc = float(getattr(texture, 'vol_specular', 0.25))
+    vol_pwr = float(getattr(texture, 'vol_power', 25.0))
+    vol_trans = float(getattr(texture, 'vol_transparency', 0.25))
+    vol_fuzz = float(getattr(texture, 'vol_fuzziness', 0.30))
+    vol_grad = float(getattr(texture, 'vol_grad_opacity', 0.15))
+    vol_unit = max(0.01, float(getattr(texture, 'vol_unit_dist', 0.80)))
+    vol_interp = int(getattr(texture, 'vol_interpolation', VOL_INTERP_LINEAR))
+
+    peak_op = float(np.clip((1.0 - vol_trans) * float(opacity), 0.0, 1.0))
+    use_shade = (vol_dif > 1e-6) or (vol_spc > 1e-6)
+    rgb_scale = 1.0 if use_shade else float(np.clip(vol_amb, 0.0, 1.0))
+
+    # Interpolation mode
+    if (vol_interp == VOL_INTERP_NONE):
+      self.prop.SetInterpolationTypeToNearest()
+      if hasattr(self.mapper, 'SetInterpolationModeToNearestNeighbor'):
+        self.mapper.SetInterpolationModeToNearestNeighbor()
+    elif (vol_interp == VOL_INTERP_CUBIC):
+      self.prop.SetInterpolationTypeToLinear()
+      if hasattr(self.mapper, 'SetInterpolationModeToCubic'):
+        self.mapper.SetInterpolationModeToCubic()
+    else:
+      self.prop.SetInterpolationTypeToLinear()
+      if hasattr(self.mapper, 'SetInterpolationModeToLinear'):
+        self.mapper.SetInterpolationModeToLinear()
+
+    use_esp_rgba = (color_vals is not None) and (color_lut is not None)
+    use_phase_rgba = (not use_esp_rgba) and (complex_arr is not None) and (comp == 'abs_phase')
+
+    if use_esp_rgba or use_phase_rgba:
+      if use_esp_rgba:
+        rgb = map_values_through_lut_rgb(color_vals, color_lut)
+        if (raw_arr is not None):
+          abs_v = np.abs(np.asarray(raw_arr).ravel())
+        else:
+          sc = template_img.GetPointData().GetScalars()
+          abs_v = np.abs(numpy_support.vtk_to_numpy(sc).ravel()) if (sc is not None) else np.zeros(rgb.shape[0])
+      else:
+        z_arr = np.asarray(complex_arr, dtype=np.complex128).ravel()
+        rgb = eval_cyclic_phase_rgb(
+          np.angle(z_arr),
+          texture.negcolor, texture.negicolor, texture.poscolor, texture.posicolor,
+        )
+        abs_v = np.abs(z_arr)
+      if (not use_shade):
+        rgb = np.clip(rgb * rgb_scale, 0.0, 1.0)
+      alpha = evaluate_sigmoid_opacity(abs_v, iso, vol_fuzz, peak_op)
+      rgba = np.empty((abs_v.size, 4), dtype=np.uint8)
+      rgba[:, :3] = np.clip(np.rint(rgb * 255.0), 0, 255).astype(np.uint8)
+      rgba[:, 3] = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
+      vtk_arr = numpy_support.numpy_to_vtk(rgba, deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
+      vtk_arr.SetNumberOfComponents(4)
+      vtk_arr.SetName('RGBA')
+      self.image.GetPointData().SetScalars(vtk_arr)
+      self.image.Modified()
+      self._scalar_sig = None
+
+      self.prop.IndependentComponentsOff()
+      otf = vtk.vtkPiecewiseFunction()
+      otf.AddPoint(0.0, 0.0)
+      otf.AddPoint(255.0, 1.0)
+      self.prop.SetScalarOpacity(0, otf)
+      self.prop.SetScalarOpacityUnitDistance(vol_unit)
+      is_rgba_mode = True
+    else:
+      sc_vtk = template_img.GetPointData().GetScalars()
+      if (raw_arr is not None):
+        r_np = np.asarray(raw_arr).ravel()
+        if np.iscomplexobj(r_np):
+          if (comp == 'rot') and (theta is not None):
+            vals_1d = r_np.real * math.cos(theta) + r_np.imag * math.sin(theta)
+          elif (comp == 'im'):
+            vals_1d = r_np.imag
+          else:
+            vals_1d = r_np.real
+        else:
+          vals_1d = r_np
+        sig_key = ('raw', data_token, id(raw_arr), tuple(ngrid), comp, theta)
+      elif (complex_arr is not None):
+        z_np = np.asarray(complex_arr).ravel()
+        if (comp == 'rot') and (theta is not None):
+          vals_1d = z_np.real * math.cos(theta) + z_np.imag * math.sin(theta)
+        elif (comp == 'im'):
+          vals_1d = z_np.imag
+        else:
+          vals_1d = z_np.real
+        sig_key = ('cplx', data_token, id(complex_arr), tuple(ngrid), comp, theta)
+      else:
+        vals_1d = numpy_support.vtk_to_numpy(sc_vtk).ravel() if (sc_vtk is not None) else np.zeros(int(np.prod(ngrid)), dtype=np.float32)
+        sig_key = ('img', data_token, id(sc_vtk), int(sc_vtk.GetMTime()) if (sc_vtk is not None) else 0, tuple(ngrid))
+
+      if (sig_key != self._scalar_sig):
+        arr_f32 = np.ascontiguousarray(vals_1d, dtype=np.float32)
+        self._abs_max = max(float(np.max(np.abs(arr_f32))) if (arr_f32.size > 0) else 1.0, 1e-6)
+        vtk_arr = numpy_support.numpy_to_vtk(arr_f32, deep=True, array_type=vtk.VTK_FLOAT)
+        vtk_arr.SetName('Values')
+        self.image.GetPointData().SetScalars(vtk_arr)
+        self.image.Modified()
+        self._scalar_sig = sig_key
+
+      if (not signed):
+        c_pos = tuple(texture.zerocolor[:3])
+        c_neg = c_pos
+      elif (comp == 'im'):
+        c_pos = tuple(texture.posicolor[:3])
+        c_neg = tuple(texture.negicolor[:3])
+      elif (comp == 'rot') and (theta is not None):
+        c_pos = tuple(eval_cyclic_phase_rgb(np.array([theta]), texture.negcolor, texture.negicolor, texture.poscolor, texture.posicolor)[0])
+        c_neg = tuple(eval_cyclic_phase_rgb(np.array([theta + math.pi]), texture.negcolor, texture.negicolor, texture.poscolor, texture.posicolor)[0])
+      else:
+        c_pos = tuple(texture.poscolor[:3])
+        c_neg = tuple(texture.negcolor[:3])
+      if (not use_shade):
+        c_pos = tuple(min(1.0, c * rgb_scale) for c in c_pos)
+        c_neg = tuple(min(1.0, c * rgb_scale) for c in c_neg)
+
+      w = 0.005 + 0.45 * (float(np.clip(vol_fuzz, 0.0, 1.0)) ** 2)
+      lc = math.log10(iso)
+      hi_log = max(lc + 4.5 * w, math.log10(max(self._abs_max * 1.05, iso * 2.0)))
+      lo_log = lc - 4.6 * w
+      trans_logs = np.linspace(lo_log, lc + 4.5 * w, 80)
+      if (hi_log > lc + 4.5 * w):
+        tail_logs = np.linspace(lc + 4.5 * w, hi_log, 16)
+        pos_nodes = np.unique(10.0 ** np.concatenate([trans_logs, tail_logs]))
+      else:
+        pos_nodes = np.unique(10.0 ** trans_logs)
+      pos_op = evaluate_sigmoid_opacity(pos_nodes, iso, vol_fuzz, peak_op)
+
+      want_pos = bool(pos_on) if signed else True
+      want_neg = bool(neg_on) if signed else False
+
+      otf = vtk.vtkPiecewiseFunction()
+      ctf = vtk.vtkColorTransferFunction()
+      otf.AddPoint(0.0, 0.0)
+      mid = tuple(0.5 * (a + b) for a, b in zip(c_pos, c_neg))
+      ctf.AddRGBPoint(0.0, *mid)
+      eps_z = min(1e-7, 0.5 * float(pos_nodes[0]))
+      ctf.AddRGBPoint(eps_z, *c_pos)
+      if signed:
+        ctf.AddRGBPoint(-eps_z, *c_neg)
+      for x, a in zip(pos_nodes, pos_op):
+        xf = float(x)
+        af = float(a)
+        otf.AddPoint(xf, af if want_pos else 0.0)
+        ctf.AddRGBPoint(xf, *c_pos)
+        if signed:
+          otf.AddPoint(-xf, af if want_neg else 0.0)
+          ctf.AddRGBPoint(-xf, *c_neg)
+
+      self.prop.IndependentComponentsOn()
+      self.prop.SetColor(ctf)
+      self.prop.SetScalarOpacity(otf)
+      self.prop.SetScalarOpacityUnitDistance(vol_unit)
+      is_rgba_mode = False
+
+    # Shading
+    if use_shade:
+      self.prop.ShadeOn()
+      self.prop.SetAmbient(vol_amb)
+      self.prop.SetDiffuse(vol_dif)
+      self.prop.SetSpecular(vol_spc)
+      self.prop.SetSpecularPower(vol_pwr)
+    else:
+      self.prop.ShadeOff()
+
+    # Gradient opacity
+    if (vol_grad > 1e-6):
+      self.prop.DisableGradientOpacityOff()
+      g_cut = (vol_grad * 128.0) if is_rgba_mode else (vol_grad * max(2.5 * iso, 1e-4))
+      gotf = vtk.vtkPiecewiseFunction()
+      gotf.AddPoint(0.0, 0.0)
+      gotf.AddPoint(0.5 * g_cut, 0.05)
+      gotf.AddPoint(g_cut, 1.0)
+      gotf.AddPoint(10.0 * max(g_cut, 1.0), 1.0)
+      self.prop.SetGradientOpacity(gotf)
+    else:
+      self.prop.DisableGradientOpacityOn()
+
+
 def apply_surface_material(actor, texture, opacity=None):
   prop = actor.GetProperty()
   prop.SetColor(texture.zerocolor)
@@ -1343,9 +1710,11 @@ def apply_surface_material(actor, texture, opacity=None):
   prop.SetSpecular(texture.specular)
   prop.SetSpecularPower(texture.power)
   prop.SetSpecularColor(texture.specularcolor)
-  prop.SetInterpolation(texture.interpolation)
-  prop.SetRepresentation(texture.representation)
-  sync_aoi_shader(actor, texture.representation, texture.interpolation)
+  surf_rep = REP_SURFACE if (int(texture.representation) == REP_VOLUME) else int(texture.representation)
+  surf_interp = int(getattr(texture, 'surface_interpolation', texture.interpolation))
+  prop.SetInterpolation(surf_interp)
+  prop.SetRepresentation(surf_rep)
+  sync_aoi_shader(actor, surf_rep, surf_interp)
   prop.SetLineWidth(texture.size)
   prop.SetPointSize(texture.size)
 
@@ -1813,66 +2182,110 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
   ren.SetBackground(*app.background(orb_type))
   ren.SetUseFXAA(bool(app.antialias))
 
+  op = app.opacity if (opacity is None) else float(opacity)
+  counts, t_vecs = compute_periodic_translations(cells, pbc, lattice)
+  is_vol_rep = (int(app.representation) == REP_VOLUME)
+
   pipe = IsosurfacePipeline(img, tr, invert_normals=bool(invert_normals))
   pipe.configure_periodic(img, pbc, unique_shape)
-  pipe.set_values(_contour_values_for_sign(isovalue, sign, signed, comp))
 
-  if (comp == 'abs_phase'):
-    lut = make_phase_lut(app)
-  elif (comp == 'rot'):
-    lut = build_phase_sign_lut(vtk.vtkLookupTable(), make_phase_lut(app), theta, app.zerocolor)
-  elif (comp == 'im'):
-    lut = make_sign_lut(app.negicolor, app.zerocolor, app.posicolor)
+  if is_vol_rep:
+    s_str = str(sign)
+    pos_on = (not signed) or (comp == 'abs_phase') or (s_str in ('both', '+', 'pos', '+-', '+&-'))
+    neg_on = bool(signed) and (comp != 'abs_phase') and (s_str in ('both', '-', 'neg', '+-', '+&-'))
+    color_vals_v = None
+    color_lut_v = None
+    if (color_by is not None):
+      tf_pts = vtk.vtkTransformFilter()
+      tf_pts.SetTransform(tr)
+      tf_pts.SetInputData(img)
+      tf_pts.Update()
+      pts = numpy_support.vtk_to_numpy(tf_pts.GetOutput().GetPoints().GetData())
+      if callable(color_by):
+        esp = np.asarray(color_by(pts), dtype=np.float64)
+      else:
+        cvals, cgrid, cpbc = color_by
+        esp = interpolate_volume(cvals, cgrid, pts, pbc=cpbc)
+      finite_mask = np.isfinite(esp)
+      if (color_range is None):
+        abs_v = np.abs(flat)
+        shell_mask = finite_mask & (abs_v >= 0.5 * isovalue) & (abs_v <= 2.0 * isovalue)
+        if not np.any(shell_mask):
+          shell_mask = finite_mask & (abs_v >= 0.5 * isovalue)
+        sample_esp = esp[shell_mask] if np.any(shell_mask) else esp[finite_mask]
+        vlim = float(np.max(np.abs(sample_esp))) if sample_esp.size else 0.05
+        vlim = vlim if (vlim > 1e-12) else 1e-6
+        vmin, vmax = (-vlim, vlim)
+      else:
+        vmin, vmax = (float(color_range[0]), float(color_range[1]))
+      stops, cols = esp_palette_stops(palette, app, invert_palette)
+      color_lut_v = fill_continuous_lut(vtk.vtkLookupTable(), stops, cols, vmin, vmax)
+      color_lut_v.SetNanColor(0.5, 0.5, 0.5, 1.0)
+      color_vals_v = esp
+    vpipe = VolumePipeline(tr)
+    vpipe.sync(
+      img, tr, app, isovalue, opacity=op, signed=bool(signed), comp=comp,
+      pos_on=pos_on, neg_on=neg_on, theta=theta,
+      raw_arr=flat, complex_arr=(flat if np.iscomplexobj(flat) else None),
+      color_vals=color_vals_v, color_lut=color_lut_v,
+    )
+    ren.AddViewProp(vpipe.actor)
+    vpipe.sync_clones(ren, t_vecs)
   else:
-    lut = make_sign_lut(app.negcolor, app.zerocolor, app.poscolor)
-  op = app.opacity if (opacity is None) else float(opacity)
-  surf = make_surface_actor(pipe.output_port, app, lut, op)
-  m = surf.GetMapper()
-  m.InterpolateScalarsBeforeMappingOff()
-  if (comp == 'abs_phase'):
-    m.SetScalarModeToUsePointFieldData()
-    m.SelectColorArray('Phase')
-  else:
-    m.SetScalarModeToDefault()
-  m.SetScalarVisibility(bool(signed))
+    pipe.set_values(_contour_values_for_sign(isovalue, sign, signed, comp))
 
-  bar = None
-  if (color_by is not None):
-    pipe.phase_filter.Update()
-    poly = vtk.vtkPolyData()
-    poly.DeepCopy(pipe.phase_filter.GetOutput())
-    pts = numpy_support.vtk_to_numpy(poly.GetPoints().GetData()) if (poly.GetNumberOfPoints() > 0) else np.zeros((0, 3))
-    if callable(color_by):
-      esp = np.asarray(color_by(pts), dtype=np.float64)
+    if (comp == 'abs_phase'):
+      lut = make_phase_lut(app)
+    elif (comp == 'rot'):
+      lut = build_phase_sign_lut(vtk.vtkLookupTable(), make_phase_lut(app), theta, app.zerocolor)
+    elif (comp == 'im'):
+      lut = make_sign_lut(app.negicolor, app.zerocolor, app.posicolor)
     else:
-      cvals, cgrid, cpbc = color_by
-      esp = interpolate_volume(cvals, cgrid, pts, pbc=cpbc)
-    arr = numpy_support.numpy_to_vtk(np.ascontiguousarray(esp), deep=1, array_type=vtk.VTK_DOUBLE)
-    arr.SetName('ESP')
-    poly.GetPointData().AddArray(arr)
-    finite = esp[np.isfinite(esp)]
-    if (color_range is None):
-      vlim = float(np.max(np.abs(finite))) if finite.size else 0.05
-      vlim = vlim if (vlim > 1e-12) else 1e-6
-      vmin, vmax = (-vlim, vlim)
+      lut = make_sign_lut(app.negcolor, app.zerocolor, app.poscolor)
+    surf = make_surface_actor(pipe.output_port, app, lut, op)
+    m = surf.GetMapper()
+    m.InterpolateScalarsBeforeMappingOff()
+    if (comp == 'abs_phase'):
+      m.SetScalarModeToUsePointFieldData()
+      m.SelectColorArray('Phase')
     else:
-      vmin, vmax = (float(color_range[0]), float(color_range[1]))
-    stops, cols = esp_palette_stops(palette, app, invert_palette)
-    elut = fill_continuous_lut(vtk.vtkLookupTable(), stops, cols, vmin, vmax)
-    elut.SetNanColor(0.5, 0.5, 0.5, 1.0)
-    m.SetInputData(poly)
-    m.SetLookupTable(elut)
-    m.UseLookupTableScalarRangeOn()
-    m.SetScalarModeToUsePointFieldData()
-    m.SelectColorArray('ESP')
-    m.InterpolateScalarsBeforeMappingOn()
-    m.SetScalarVisibility(True)
+      m.SetScalarModeToDefault()
+    m.SetScalarVisibility(bool(signed))
 
-  counts, t_vecs = compute_periodic_translations(cells, pbc, lattice)
+    if (color_by is not None):
+      pipe.phase_filter.Update()
+      poly = vtk.vtkPolyData()
+      poly.DeepCopy(pipe.phase_filter.GetOutput())
+      pts = numpy_support.vtk_to_numpy(poly.GetPoints().GetData()) if (poly.GetNumberOfPoints() > 0) else np.zeros((0, 3))
+      if callable(color_by):
+        esp = np.asarray(color_by(pts), dtype=np.float64)
+      else:
+        cvals, cgrid, cpbc = color_by
+        esp = interpolate_volume(cvals, cgrid, pts, pbc=cpbc)
+      arr = numpy_support.numpy_to_vtk(np.ascontiguousarray(esp), deep=1, array_type=vtk.VTK_DOUBLE)
+      arr.SetName('ESP')
+      poly.GetPointData().AddArray(arr)
+      finite = esp[np.isfinite(esp)]
+      if (color_range is None):
+        vlim = float(np.max(np.abs(finite))) if finite.size else 0.05
+        vlim = vlim if (vlim > 1e-12) else 1e-6
+        vmin, vmax = (-vlim, vlim)
+      else:
+        vmin, vmax = (float(color_range[0]), float(color_range[1]))
+      stops, cols = esp_palette_stops(palette, app, invert_palette)
+      elut = fill_continuous_lut(vtk.vtkLookupTable(), stops, cols, vmin, vmax)
+      elut.SetNanColor(0.5, 0.5, 0.5, 1.0)
+      m.SetInputData(poly)
+      m.SetLookupTable(elut)
+      m.UseLookupTableScalarRangeOn()
+      m.SetScalarModeToUsePointFieldData()
+      m.SelectColorArray('ESP')
+      m.InterpolateScalarsBeforeMappingOn()
+      m.SetScalarVisibility(True)
 
-  ren.AddActor(surf)
-  for act in clone_translated_actors(surf, t_vecs):
-    ren.AddActor(act)
+    ren.AddActor(surf)
+    for act in clone_translated_actors(surf, t_vecs):
+      ren.AddActor(act)
   if (nodes if (nodes is not None) else app.nodes) and signed and (comp != 'abs_phase'):
     nd = make_nodes_actor(pipe.nodes_port)
     ren.AddActor(nd)
@@ -2057,23 +2470,31 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
     orthographic=app.orthographic, reset_bounds=scene_bounds,
   )
 
-  # Reusable isosurface pipeline and actors
+  # Reusable isosurface or volume pipeline and actors
   op = app.opacity if (opacity is None) else float(opacity)
   want_nodes = bool(nodes if (nodes is not None) else app.nodes)
   sign_lut = make_sign_lut(app.negcolor, app.zerocolor, app.poscolor)
   imag_lut = make_sign_lut(app.negicolor, app.zerocolor, app.posicolor)
   phase_lut = make_phase_lut(app)
+  is_vol_rep = (int(app.representation) == REP_VOLUME)
 
   pipe = IsosurfacePipeline(img, tr, invert_normals=False)
   pipe.configure_periodic(img, pbc, unique_shape)
-  surf = make_surface_actor(pipe.output_port, app, sign_lut, op)
-  surf.GetProperty().SetLineWidth(max(1.0, float(app.size) * scale))
-  surf.GetProperty().SetPointSize(max(1.0, float(app.size) * scale))
-  m = surf.GetMapper()
-  ren.AddActor(surf)
-  surf_clones = clone_translated_actors(surf, t_vecs)
-  for cl in surf_clones:
-    ren.AddActor(cl)
+  vpipe = None
+  m = None
+  if is_vol_rep:
+    vpipe = VolumePipeline(tr)
+    ren.AddViewProp(vpipe.actor)
+    vpipe.sync_clones(ren, t_vecs)
+  else:
+    surf = make_surface_actor(pipe.output_port, app, sign_lut, op)
+    surf.GetProperty().SetLineWidth(max(1.0, float(app.size) * scale))
+    surf.GetProperty().SetPointSize(max(1.0, float(app.size) * scale))
+    m = surf.GetMapper()
+    ren.AddActor(surf)
+    surf_clones = clone_translated_actors(surf, t_vecs)
+    for cl in surf_clones:
+      ren.AddActor(cl)
 
   nd_act = None
   nd_clones = []
@@ -2103,7 +2524,10 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
     arr = numpy_support.vtk_to_numpy(w2i.GetOutput().GetPointData().GetScalars()).reshape(s, s, 3)
     return arr.copy() if copy else arr
 
+  subtile_seq = [0]
+
   def _render_subtile(arr_vals, t_signed, t_iso, bg_f):
+    subtile_seq[0] += 1
     vol_arr = np.asarray(arr_vals)
     if (vol_arr.shape != tuple(grid.shape)):
       vol_arr = np.reshape(vol_arr, grid.shape, order='F')
@@ -2111,23 +2535,34 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
     comp, theta = _apply_volume_scalars(img, flat, component=component)
 
     eff_iso = float(isovalue if (t_iso is None) else t_iso)
-    pipe.set_values(_contour_values_for_sign(eff_iso, sign, t_signed, comp))
-
-    if (comp == 'abs_phase'):
-      m.SetLookupTable(phase_lut)
-      m.SetScalarModeToUsePointFieldData()
-      m.SelectColorArray('Phase')
-    elif (comp == 'rot'):
-      m.SetLookupTable(build_phase_sign_lut(vtk.vtkLookupTable(), phase_lut, theta, app.zerocolor))
-      m.SetScalarModeToDefault()
-    elif (comp == 'im'):
-      m.SetLookupTable(imag_lut)
-      m.SetScalarModeToDefault()
+    if is_vol_rep:
+      s_str = str(sign)
+      pos_on = (not t_signed) or (comp == 'abs_phase') or (s_str in ('both', '+', 'pos', '+-', '+&-'))
+      neg_on = bool(t_signed) and (comp != 'abs_phase') and (s_str in ('both', '-', 'neg', '+-', '+&-'))
+      vpipe.sync(
+        img, tr, app, eff_iso, opacity=op, signed=bool(t_signed), comp=comp,
+        pos_on=pos_on, neg_on=neg_on, theta=theta,
+        raw_arr=flat, complex_arr=(flat if np.iscomplexobj(flat) else None),
+        data_token=subtile_seq[0],
+      )
     else:
-      m.SetLookupTable(sign_lut)
-      m.SetScalarModeToDefault()
-    m.InterpolateScalarsBeforeMappingOff()
-    m.SetScalarVisibility(bool(t_signed))
+      pipe.set_values(_contour_values_for_sign(eff_iso, sign, t_signed, comp))
+
+      if (comp == 'abs_phase'):
+        m.SetLookupTable(phase_lut)
+        m.SetScalarModeToUsePointFieldData()
+        m.SelectColorArray('Phase')
+      elif (comp == 'rot'):
+        m.SetLookupTable(build_phase_sign_lut(vtk.vtkLookupTable(), phase_lut, theta, app.zerocolor))
+        m.SetScalarModeToDefault()
+      elif (comp == 'im'):
+        m.SetLookupTable(imag_lut)
+        m.SetScalarModeToDefault()
+      else:
+        m.SetLookupTable(sign_lut)
+        m.SetScalarModeToDefault()
+      m.InterpolateScalarsBeforeMappingOff()
+      m.SetScalarVisibility(bool(t_signed))
 
     if (nd_act is not None):
       vis_n = bool(want_nodes and t_signed and (comp != 'abs_phase'))
