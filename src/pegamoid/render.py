@@ -1432,6 +1432,29 @@ def map_values_through_lut_rgb(values, lut):
 
 MAX_TILED_VOLUME_VOXELS = 32000000
 MAX_TILED_VOLUME_AXIS = 1024
+VOL_GRAD_REF_STEP = 0.35
+
+
+def volume_world_scales(spacing, transform=None):
+  """Return ``(k_tr, h_world)`` for a volume image and optional ``UserTransform``.
+
+  ``k_tr`` is the mean linear scale of ``transform`` (world units per dataset
+  unit), and ``h_world`` is the mean physical voxel step size (world units per
+  grid index step).
+  """
+  sp = tuple(max(abs(float(s)), 1e-12) for s in spacing)
+  if (transform is not None):
+    mat = transform.GetMatrix()
+    norms = [
+      math.sqrt(sum(float(mat.GetElement(r, c)) ** 2 for r in range(3)))
+      for c in range(3)
+    ]
+    k_tr = max(sum(norms) / 3.0, 1e-12)
+    h_world = max(sum(sp[c] * norms[c] for c in range(3)) / 3.0, 1e-12)
+  else:
+    k_tr = 1.0
+    h_world = max(sum(sp) / 3.0, 1e-12)
+  return (k_tr, h_world)
 
 
 def tile_periodic_dimensions(dims, cell_counts, pbc, unique_shape=None,
@@ -1586,6 +1609,9 @@ class VolumePipeline(object):
     vol_grad = float(getattr(texture, 'vol_grad_opacity', 0.15))
     vol_unit = max(0.01, float(getattr(texture, 'vol_unit_dist', 0.80)))
     vol_interp = int(getattr(texture, 'vol_interpolation', VOL_INTERP_LINEAR))
+    eff_tr = transform if (transform is not None) else self._base_transform
+    k_tr, h_world = volume_world_scales(spacing, eff_tr)
+    eff_unit = max(1e-4, vol_unit / k_tr)
 
     peak_op = float(np.clip((1.0 - vol_trans) * float(opacity), 0.0, 1.0))
     use_shade = (vol_dif > 1e-6) or (vol_spc > 1e-6)
@@ -1648,7 +1674,7 @@ class VolumePipeline(object):
       otf.AddPoint(0.0, 0.0)
       otf.AddPoint(255.0, 1.0)
       self.prop.SetScalarOpacity(0, otf)
-      self.prop.SetScalarOpacityUnitDistance(vol_unit)
+      self.prop.SetScalarOpacityUnitDistance(eff_unit)
       is_rgba_mode = True
     else:
       sc_vtk = template_img.GetPointData().GetScalars()
@@ -1741,7 +1767,7 @@ class VolumePipeline(object):
       self.prop.IndependentComponentsOn()
       self.prop.SetColor(ctf)
       self.prop.SetScalarOpacity(otf)
-      self.prop.SetScalarOpacityUnitDistance(vol_unit)
+      self.prop.SetScalarOpacityUnitDistance(eff_unit)
       is_rgba_mode = False
 
     # Shading
@@ -1754,10 +1780,11 @@ class VolumePipeline(object):
     else:
       self.prop.ShadeOff()
 
-    # Gradient opacity
+    # Gradient opacity (scaled by h_world so cutoff is invariant to grid resolution)
     if (vol_grad > 1e-6):
       self.prop.DisableGradientOpacityOff()
-      g_cut = (vol_grad * 128.0) if is_rgba_mode else (vol_grad * max(2.5 * iso, 1e-4))
+      grad_scale = h_world / VOL_GRAD_REF_STEP
+      g_cut = (vol_grad * 128.0 * grad_scale) if is_rgba_mode else (vol_grad * max(2.5 * iso, 1e-4) * grad_scale)
       gotf = vtk.vtkPiecewiseFunction()
       gotf.AddPoint(0.0, 0.0)
       gotf.AddPoint(0.5 * g_cut, 0.05)
@@ -2245,6 +2272,8 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
 
   ren = vtk.vtkRenderer()
   ren.UseDepthPeelingOn()
+  if hasattr(ren, 'UseDepthPeelingForVolumesOn'):
+    ren.UseDepthPeelingForVolumesOn()
   ren.SetMaximumNumberOfPeels(20)
   set_renderer_lights(ren, make_lights(app.lights))
   ren.SetBackground(*app.background(orb_type))
@@ -2505,6 +2534,8 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
 
   ren = vtk.vtkRenderer()
   ren.UseDepthPeelingOn()
+  if hasattr(ren, 'UseDepthPeelingForVolumesOn'):
+    ren.UseDepthPeelingForVolumesOn()
   ren.SetMaximumNumberOfPeels(20)
   set_renderer_lights(ren, make_lights(app.lights))
   ren.SetUseFXAA(bool(app.antialias))

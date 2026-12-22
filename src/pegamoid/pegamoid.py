@@ -773,6 +773,8 @@ class MainWindow(QMainWindow):
     rw.SetMultiSamples(0)
     self.ren = vtk.vtkRenderer()
     self.ren.UseDepthPeelingOn()
+    if hasattr(self.ren, 'UseDepthPeelingForVolumesOn'):
+      self.ren.UseDepthPeelingForVolumesOn()
     self.ren.SetMaximumNumberOfPeels(20)
     rw.AddRenderer(self.ren)
     self.iren = self.vtkWidget.GetRenderWindow().GetInteractor()

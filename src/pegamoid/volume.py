@@ -25,6 +25,7 @@ from pegamoid.widgets import SimpleVTK
 from pegamoid.render import (
   build_molecule_actors, set_molecule_mappers,
   tile_periodic_dimensions, tile_periodic_array,
+  volume_world_scales, VOL_GRAD_REF_STEP,
 )
 
 
@@ -640,6 +641,8 @@ class VolumeWindow(QMainWindow):
     rw.SetMultiSamples(0)
     self.ren = vtk.vtkRenderer()
     self.ren.SetUseDepthPeeling(False)
+    if hasattr(self.ren, 'SetUseDepthPeelingForVolumes'):
+      self.ren.SetUseDepthPeelingForVolumes(False)
     self.ren.SetMaximumNumberOfPeels(16)
     rw.AddRenderer(self.ren)
     self.iren = rw.GetInteractor()
@@ -1209,6 +1212,9 @@ class VolumeWindow(QMainWindow):
     peak_op = self.opacitySlider.value() / 100.0
     gamma = self._current_gamma()
     unit_d = self._current_unit_dist()
+    sp = self._img_data.GetSpacing() if (self._img_data is not None) else (1.0, 1.0, 1.0)
+    k_tr, _ = volume_world_scales(sp, self._vol_transform)
+    eff_unit_d = max(1e-4, unit_d / k_tr)
     sign_mode = self.signCombo.currentData()
     pal_name = self.paletteCombo.currentText()
     boost = self.boostSlider.value() / 100.0
@@ -1233,7 +1239,7 @@ class VolumeWindow(QMainWindow):
       otf.AddPoint(0.0, 0.0)
       otf.AddPoint(255.0, 1.0)
       self._volume_prop.SetScalarOpacity(0, otf)
-      self._volume_prop.SetScalarOpacityUnitDistance(unit_d)
+      self._volume_prop.SetScalarOpacityUnitDistance(eff_unit_d)
       # Preview rainbow bar
       main = self.parent()
       td = getattr(main, 'textureDock', None) if (main is not None) else None
@@ -1306,7 +1312,7 @@ class VolumeWindow(QMainWindow):
 
       self._volume_prop.SetColor(ctf)
       self._volume_prop.SetScalarOpacity(otf)
-      self._volume_prop.SetScalarOpacityUnitDistance(unit_d)
+      self._volume_prop.SetScalarOpacityUnitDistance(eff_unit_d)
       self.tfPreview.set_preview_data(self._hist_bins, (self._log_min, self._log_max), v_min, v_max, u_prev, op_prev, prev_stops)
 
     if render:
@@ -1361,8 +1367,10 @@ class VolumeWindow(QMainWindow):
       m.SetUseJittering(1 if self.jitterBox.isChecked() else 0)
     auto_s = self.autoSampleBox.isChecked()
     m.SetAutoAdjustSampleDistances(1 if auto_s else 0)
+    sp = self._img_data.GetSpacing() if (self._img_data is not None) else (1.0, 1.0, 1.0)
+    k_tr, h_world = volume_world_scales(sp, self._vol_transform)
     if (not auto_s):
-      m.SetSampleDistance(self.sampleDistSlider.value() / 100.0)
+      m.SetSampleDistance(max(1e-4, (self.sampleDistSlider.value() / 100.0) / k_tr))
 
     # Shading
     if self.shadeBox.isChecked():
@@ -1374,10 +1382,11 @@ class VolumeWindow(QMainWindow):
     else:
       p.ShadeOff()
 
-    # Gradient opacity
+    # Gradient opacity (scaled by h_world for grid-resolution invariance)
     if self.gradOpBox.isChecked():
       p.DisableGradientOpacityOff()
-      g_cut = (self.gradCutSlider.value() / 100.0) * max(self._current_vmax(), 1e-4)
+      grad_scale = h_world / VOL_GRAD_REF_STEP
+      g_cut = (self.gradCutSlider.value() / 100.0) * max(self._current_vmax(), 1e-4) * grad_scale
       gotf = vtk.vtkPiecewiseFunction()
       gotf.AddPoint(0.0, 0.0)
       gotf.AddPoint(0.5 * g_cut, 0.05)
@@ -1490,7 +1499,10 @@ class VolumeWindow(QMainWindow):
     self._apply_molecule_visibility()
     if (self._box_actor is not None):
       self._box_actor.SetVisibility(self.boxCheck.isChecked())
-    self.ren.SetUseDepthPeeling(bool(self.depthPeelCheck.isChecked()))
+    dp_on = bool(self.depthPeelCheck.isChecked())
+    self.ren.SetUseDepthPeeling(dp_on)
+    if hasattr(self.ren, 'SetUseDepthPeelingForVolumes'):
+      self.ren.SetUseDepthPeelingForVolumes(dp_on)
     main = self.parent()
     if (main is not None) and (getattr(main, 'xyz', None) is not None):
       self._rebuild_iso_overlay(main.xyz.GetInput(), float(getattr(main, 'isovalue', 0.05)))

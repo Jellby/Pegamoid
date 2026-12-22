@@ -355,6 +355,8 @@ class MosaicTile(QFrame):
     rw.SetMultiSamples(0)
     ren = vtk.vtkRenderer()
     ren.UseDepthPeelingOn()
+    if hasattr(ren, 'UseDepthPeelingForVolumesOn'):
+      ren.UseDepthPeelingForVolumesOn()
     ren.SetMaximumNumberOfPeels(20)
     rw.AddRenderer(ren)
     iren = rw.GetInteractor()
@@ -1379,6 +1381,8 @@ class MosaicWindow(QDialog):
       self.cap_rw.SetMultiSamples(0)
       self.cap_ren = vtk.vtkRenderer()
       self.cap_ren.UseDepthPeelingOn()
+      if hasattr(self.cap_ren, 'UseDepthPeelingForVolumesOn'):
+        self.cap_ren.UseDepthPeelingForVolumesOn()
       self.cap_ren.SetMaximumNumberOfPeels(20)
       self.cap_rw.AddRenderer(self.cap_ren)
     self.cap_rw.SetSize(sz, sz)

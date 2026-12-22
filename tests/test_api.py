@@ -2626,3 +2626,61 @@ def test_volume_representation_and_sigmoid(tmp_path, uracil, can_render):
     assert arr_a.max() > 80.0
     rw_a.Finalize()
 
+  # 7) Resolution-invariant volume optical density & gradient opacity across
+  #    spacing-in-image vs spacing-in-UserTransform
+  from pegamoid.render import volume_world_scales
+  tr_half = vtk.vtkTransform()
+  tr_half.Scale(0.25, 0.25, 0.25)
+  k_s, h_s = volume_world_scales((1.0, 1.0, 1.0), tr_half)
+  assert abs(k_s - 0.25) < 1e-9 and abs(h_s - 0.25) < 1e-9
+  k_i, h_i = volume_world_scales((0.25, 0.25, 0.25), None)
+  assert abs(k_i - 1.0) < 1e-9 and abs(h_i - 0.25) < 1e-9
+
+  app_inv = pg.Appearance(
+    representation=REP_VOLUME, vol_ambient=0.2, vol_diffuse=0.8, vol_specular=0.0,
+    vol_transparency=0.2, vol_fuzziness=0.3, vol_grad_opacity=0.25, vol_unit_dist=1.0,
+  )
+  res_means = []
+  for use_tr in (False, True):
+    for n_res in (20, 40):
+      h_res = 6.0 / (n_res - 1)
+      xs_r = np.linspace(-3.0, 3.0, n_res)
+      xr, yr, zr = np.meshgrid(xs_r, xs_r, xs_r, indexing='ij')
+      vr = np.exp(-(xr ** 2 + yr ** 2 + zr ** 2) / 0.8)
+      im_r = vtk.vtkImageData()
+      im_r.SetDimensions(n_res, n_res, n_res)
+      if use_tr:
+        im_r.SetOrigin(0.0, 0.0, 0.0)
+        im_r.SetSpacing(1.0, 1.0, 1.0)
+        tr_r = vtk.vtkTransform()
+        mat_r = np.eye(4)
+        mat_r[0, 0] = mat_r[1, 1] = mat_r[2, 2] = h_res
+        mat_r[0, 3] = mat_r[1, 3] = mat_r[2, 3] = -3.0
+        tr_r.SetMatrix(mat_r.flatten().tolist())
+      else:
+        im_r.SetOrigin(-3.0, -3.0, -3.0)
+        im_r.SetSpacing(h_res, h_res, h_res)
+        tr_r = None
+      im_r.GetPointData().SetScalars(
+        numpy_support.numpy_to_vtk(np.ascontiguousarray(vr.ravel(order='F'), dtype=np.float32), deep=True)
+      )
+      ren_r = vtk.vtkRenderer()
+      ren_r.SetBackground(0.0, 0.0, 0.0)
+      set_renderer_lights(ren_r, make_lights(DEFAULT_LIGHTS))
+      vp_r = VolumePipeline(tr_r)
+      vp_r.sync(im_r, tr_r, app_inv, isovalue=0.2, opacity=1.0, signed=False)
+      ren_r.AddViewProp(vp_r.actor)
+      rw_r = vtk.vtkRenderWindow()
+      rw_r.SetOffScreenRendering(1)
+      rw_r.SetSize(96, 96)
+      rw_r.AddRenderer(ren_r)
+      ren_r.ResetCamera()
+      rw_r.Render()
+      w2i_r = vtk.vtkWindowToImageFilter()
+      w2i_r.SetInput(rw_r)
+      w2i_r.Update()
+      arr_r = numpy_support.vtk_to_numpy(w2i_r.GetOutput().GetPointData().GetScalars()).reshape(96, 96, 3).astype(float)
+      res_means.append(arr_r.mean())
+      rw_r.Finalize()
+  assert max(res_means) - min(res_means) < 0.25
+
