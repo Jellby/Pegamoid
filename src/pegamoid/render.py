@@ -20,7 +20,7 @@ from pegamoid.functions import def_background_color, qt_to_py, qt_to_bool, commo
 from pegamoid.orbitals import angstrom, OMEGA_PALETTES, omega_palette_rgb, format_ct_summary
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, aoi_shader_supported, sync_aoi_shader,
-  attach_volume_lighting_shader,
+  attach_volume_lighting_shader, sync_volume_shader_uniforms,
   REP_POINTS, REP_WIREFRAME, REP_SURFACE, REP_VOLUME,
   VOL_INTERP_LINEAR, VOL_INTERP_CUBIC, VOL_INTERP_NONE,
   vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
@@ -1499,6 +1499,30 @@ def tile_periodic_array(arr_1d, dims, out_dims, u_dims, eff_counts):
   return np.ascontiguousarray(tiled.ravel(order='F'))
 
 
+def filter_safe_tf_nodes(xs, ys, min_dx):
+  """Drop consecutive 1D transfer-function nodes closer than ``min_dx`` so
+  VTK's ``EstimateMinNumberOfSamples()`` cannot overflow 32-bit int.
+  """
+  out_x = []
+  out_y = []
+  last_x = None
+  for x, y in zip(xs, ys):
+    xf = float(x)
+    yf = float(y)
+    if (last_x is None) or ((xf - last_x) >= min_dx):
+      out_x.append(xf)
+      out_y.append(yf)
+      last_x = xf
+  if (len(xs) > 0) and (len(out_x) > 0) and (float(xs[-1]) > out_x[-1]):
+    if ((float(xs[-1]) - out_x[-1]) >= min_dx):
+      out_x.append(float(xs[-1]))
+      out_y.append(float(ys[-1]))
+    else:
+      out_x[-1] = float(xs[-1])
+      out_y[-1] = float(ys[-1])
+  return (out_x, out_y)
+
+
 class VolumePipeline(object):
   """Reusable 3D sigmoid volume rendering pipeline (``vtkSmartVolumeMapper`` + ``vtkVolume``).
 
@@ -1520,7 +1544,8 @@ class VolumePipeline(object):
     self.actor = vtk.vtkVolume()
     self.actor.SetMapper(self.mapper)
     self.actor.SetProperty(self.prop)
-    attach_volume_lighting_shader(self.actor)
+    self._shader_attached = attach_volume_lighting_shader(self.actor)
+    self._shader_uniforms = None
     self._base_transform = None
     if (transform is not None):
       tr = vtk.vtkTransform()
@@ -1564,6 +1589,8 @@ class VolumePipeline(object):
       cl.SetMapper(self.mapper)
       cl.SetProperty(self.prop)
       attach_volume_lighting_shader(cl)
+      if (self._shader_uniforms is not None):
+        sync_volume_shader_uniforms(cl, **self._shader_uniforms)
       cl.SetUserTransform(tr)
       cl.SetVisibility(vis)
       if (ren is not None):
@@ -1748,21 +1775,30 @@ class VolumePipeline(object):
 
       otf = vtk.vtkPiecewiseFunction()
       ctf = vtk.vtkColorTransferFunction()
+      min_dx = max(self._abs_max / 8192.0, 1e-12)
+      safe_x, safe_op = filter_safe_tf_nodes(pos_nodes, pos_op, min_dx)
       otf.AddPoint(0.0, 0.0)
       mid = tuple(0.5 * (a + b) for a, b in zip(c_pos, c_neg))
       ctf.AddRGBPoint(0.0, *mid)
-      eps_z = min(1e-7, 0.5 * float(pos_nodes[0]))
+      eps_z = max(min_dx, min(1e-7, 0.5 * float(pos_nodes[0])))
       ctf.AddRGBPoint(eps_z, *c_pos)
       if signed:
         ctf.AddRGBPoint(-eps_z, *c_neg)
-      for x, a in zip(pos_nodes, pos_op):
-        xf = float(x)
-        af = float(a)
+      for xf, af in zip(safe_x, safe_op):
+        if (xf < min_dx):
+          continue
         otf.AddPoint(xf, af if want_pos else 0.0)
         ctf.AddRGBPoint(xf, *c_pos)
         if signed:
           otf.AddPoint(-xf, af if want_neg else 0.0)
           ctf.AddRGBPoint(-xf, *c_neg)
+      if (len(safe_x) == 0) or (safe_x[-1] < min_dx):
+        hi_x = max(self._abs_max * 1.05, min_dx)
+        otf.AddPoint(hi_x, peak_op if want_pos else 0.0)
+        ctf.AddRGBPoint(hi_x, *c_pos)
+        if signed:
+          otf.AddPoint(-hi_x, peak_op if want_neg else 0.0)
+          ctf.AddRGBPoint(-hi_x, *c_neg)
 
       self.prop.IndependentComponentsOn()
       self.prop.SetColor(ctf)
@@ -1780,19 +1816,42 @@ class VolumePipeline(object):
     else:
       self.prop.ShadeOff()
 
-    # Gradient opacity (scaled by h_world so cutoff is invariant to grid resolution)
-    if (vol_grad > 1e-6):
-      self.prop.DisableGradientOpacityOff()
-      grad_scale = h_world / VOL_GRAD_REF_STEP
-      g_cut = (vol_grad * 128.0 * grad_scale) if is_rgba_mode else (vol_grad * max(2.5 * iso, 1e-4) * grad_scale)
-      gotf = vtk.vtkPiecewiseFunction()
-      gotf.AddPoint(0.0, 0.0)
-      gotf.AddPoint(0.5 * g_cut, 0.05)
-      gotf.AddPoint(g_cut, 1.0)
-      gotf.AddPoint(10.0 * max(g_cut, 1.0), 1.0)
-      self.prop.SetGradientOpacity(gotf)
-    else:
+    # Gradient opacity & analytical GPU shader uniforms
+    grad_scale = h_world / VOL_GRAD_REF_STEP
+    use_analytical_tf = (not is_rgba_mode) and bool(self._shader_attached)
+    if use_analytical_tf:
       self.prop.DisableGradientOpacityOn()
+      pg_grad_cut = (vol_grad * max(2.5 * iso, 1e-12) * grad_scale) if (vol_grad > 1e-6) else 0.0
+      self._shader_uniforms = dict(
+        use_analytical_tf=True,
+        isovalue=iso,
+        fuzziness=vol_fuzz,
+        peak_opacity=peak_op,
+        unit_dist=eff_unit,
+        want_pos=want_pos,
+        want_neg=want_neg,
+        pos_color=c_pos,
+        neg_color=c_neg,
+        grad_cut=pg_grad_cut,
+      )
+    else:
+      self._shader_uniforms = dict(use_analytical_tf=False)
+      if (vol_grad > 1e-6):
+        self.prop.DisableGradientOpacityOff()
+        g_cut = (vol_grad * 128.0 * grad_scale) if is_rgba_mode else (vol_grad * max(2.5 * iso, 1e-12) * grad_scale)
+        gotf = vtk.vtkPiecewiseFunction()
+        gotf.AddPoint(0.0, 0.0)
+        gotf.AddPoint(0.5 * g_cut, 0.05)
+        gotf.AddPoint(g_cut, 1.0)
+        gotf.AddPoint(10.0 * max(g_cut, 1.0), 1.0)
+        self.prop.SetGradientOpacity(gotf)
+      else:
+        self.prop.DisableGradientOpacityOn()
+
+    if self._shader_attached:
+      sync_volume_shader_uniforms(self.actor, **self._shader_uniforms)
+      for cl in self.clones:
+        sync_volume_shader_uniforms(cl, **self._shader_uniforms)
 
 
 def apply_surface_material(actor, texture, opacity=None):

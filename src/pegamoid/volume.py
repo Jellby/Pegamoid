@@ -25,7 +25,7 @@ from pegamoid.widgets import SimpleVTK
 from pegamoid.render import (
   build_molecule_actors, set_molecule_mappers,
   tile_periodic_dimensions, tile_periodic_array,
-  volume_world_scales, VOL_GRAD_REF_STEP,
+  volume_world_scales, VOL_GRAD_REF_STEP, filter_safe_tf_nodes,
 )
 
 
@@ -1255,6 +1255,8 @@ class VolumeWindow(QMainWindow):
       ]))
       pos_op = evaluate_opacity_curve(pos_nodes, tf_mode, v_min, v_max, peak_op, gamma)
       pos_op[0] = 0.0
+      min_dx = max(smax / 8192.0, 1e-12)
+      safe_x, safe_op = filter_safe_tf_nodes(pos_nodes[1:], pos_op[1:], min_dx)
 
       otf = vtk.vtkPiecewiseFunction()
       ctf = vtk.vtkColorTransferFunction()
@@ -1275,33 +1277,32 @@ class VolumeWindow(QMainWindow):
           return tuple(min(1.0, c * boost) for c in rgb)
         otf.AddPoint(0.0, 0.0)
         ctf.AddRGBPoint(0.0, *_col_for_mag(v_min))
-        for x, a in zip(pos_nodes[1:], pos_op[1:]):
-          col = _col_for_mag(float(x))
-          if want_pos:
-            otf.AddPoint(float(x), float(a))
-            ctf.AddRGBPoint(float(x), *col)
-          else:
-            otf.AddPoint(float(x), 0.0)
-            ctf.AddRGBPoint(float(x), *col)
+        for xf, af in zip(safe_x, safe_op):
+          if (xf < min_dx):
+            continue
+          col = _col_for_mag(xf)
+          otf.AddPoint(xf, af if want_pos else 0.0)
+          ctf.AddRGBPoint(xf, *col)
           if self._is_signed:
-            otf.AddPoint(-float(x), float(a) if want_neg else 0.0)
-            ctf.AddRGBPoint(-float(x), *col)
+            otf.AddPoint(-xf, af if want_neg else 0.0)
+            ctf.AddRGBPoint(-xf, *col)
         prev_stops = [(t, tuple(min(1.0, c * boost) for c in rgb)) for t, rgb in stops_u]
       else:
         c_p, c_m = self._get_signed_colors()
         otf.AddPoint(0.0, 0.0)
         mid = tuple(0.5 * (a + b) for a, b in zip(c_p, c_m))
         ctf.AddRGBPoint(0.0, *mid)
-        eps_z = max(1e-7, 0.02 * v_min)
+        eps_z = max(min_dx, 0.02 * v_min)
         ctf.AddRGBPoint(eps_z, *c_p)
         if self._is_signed:
           ctf.AddRGBPoint(-eps_z, *c_m)
-        for x, a in zip(pos_nodes[1:], pos_op[1:]):
-          xf = float(x)
-          otf.AddPoint(xf, float(a) if want_pos else 0.0)
+        for xf, af in zip(safe_x, safe_op):
+          if (xf < min_dx):
+            continue
+          otf.AddPoint(xf, af if want_pos else 0.0)
           ctf.AddRGBPoint(xf, *c_p)
           if self._is_signed:
-            otf.AddPoint(-xf, float(a) if want_neg else 0.0)
+            otf.AddPoint(-xf, af if want_neg else 0.0)
             ctf.AddRGBPoint(-xf, *c_m)
         if self._is_signed and want_pos and want_neg:
           prev_stops = [(0.0, c_m), (0.48, c_m), (0.52, c_p), (1.0, c_p)]

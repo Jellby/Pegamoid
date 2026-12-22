@@ -498,28 +498,114 @@ def sync_aoi_shader(actor, representation=None, interpolation=None):
   sh.set_enabled(aoi_shader_supported(representation, interpolation))
 
 
-# Fragment-shader replacement for vtkVolume (VTK >= 9) that fixes three
-# vtkOpenGLGPUVolumeRayCastMapper multi-light shading issues:
-#  1. Computes the true eye-space normal matrix transpose(eyeToTex) instead of
-#     VTK's in_textureToEye (which misrotates normals on rotated/sheared grids).
-#  2. Flips the gradient sign on negative scalar lobes and uses one-sided
-#     lighting so both + and - lobes match Surface shadow orientation.
-#  3. Applies in_ambient[c] * color.rgb directly instead of multiplying by
-#     light AmbientColor (which defaults to zero in VTK lights).
-_VOLUME_LIGHTING_EXIT_GLSL = '''\
-#ifdef TOTAL_NUMBER_LIGHTS
+# Fragment-shader replacements for vtkVolume (VTK >= 9) that fix:
+#  1. High-dynamic-range transfer functions (e.g., electron densities with huge
+#     nuclear cusps and tiny valence isovalues): evaluates sigmoid opacity,
+#     sign-based color, and gradient opacity analytically from the raw GL_R32F
+#     3D texture without 1D LUT quantization or VTK int32 table overflow.
+#  2. Eye-space normal matrix transpose(eyeToTex) instead of VTK's
+#     in_textureToEye (which misrotates normals on rotated/sheared grids).
+#  3. Sign-oriented one-sided lighting so both + and - lobes match Surface
+#     shadow orientation, plus tinted multi-light ambient fill.
+_VOLUME_OPACITY_TARGET_GLSL = 'return texture2D(in_opacityTransferFunc_0[0], vec2(scalar.w, 0)).r;'
+
+_VOLUME_OPACITY_BODY_GLSL = '''\
+  if (pg_useAnalyticalTF == 0)
   {
+    return texture2D(in_opacityTransferFunc_0[0], vec2(scalar.w, 0)).r;
+  }
+  float pg_rawR = texture3D(in_volume[0], g_dataPos).r;
+  float pg_rng = in_scalarsRange[0][1] - in_scalarsRange[0][0];
+  float pg_sVal = (abs(pg_rng * in_volume_scale[0].r - 1.0) < 1e-3)
+                ? pg_rawR
+                : (in_scalarsRange[0][0] + pg_rng * (pg_rawR * in_volume_scale[0].r + in_volume_bias[0].r));
+  float pg_want = (pg_sVal >= 0.0) ? pg_wantPos : pg_wantNeg;
+  if (pg_want <= 0.5)
+  {
+    return 0.0;
+  }
+  float pg_a = abs(pg_sVal);
+  if (pg_a <= 0.0 || pg_peakOp <= 0.0)
+  {
+    return 0.0;
+  }
+  float pg_w = 0.005 + 0.45 * pg_fuzz * pg_fuzz;
+  float pg_lc = log(max(pg_iso, 1e-30)) * 0.4342944819032518;
+  float pg_la = log(max(pg_a, 1e-30)) * 0.4342944819032518;
+  float pg_z = clamp((pg_la - pg_lc) / pg_w, -40.0, 40.0);
+  float pg_sig = 1.0 / (1.0 + exp(-pg_z));
+  float pg_low = pg_lc - 4.5 * pg_w;
+  float pg_high = pg_lc - 3.0 * pg_w;
+  float pg_gate = clamp((pg_la - pg_low) / max(pg_high - pg_low, 1e-9), 0.0, 1.0);
+  float pg_aUnit = clamp(pg_peakOp * pg_sig * pg_gate, 0.0, 1.0);
+  if (pg_aUnit <= 0.0)
+  {
+    return 0.0;
+  }
+  float pg_ratio = in_sampleDistance / max(pg_unitDist, 1e-6);
+  return 1.0 - pow(max(1.0 - pg_aUnit, 0.0), pg_ratio);
+'''
+
+_VOLUME_LIGHTING_EXIT_GLSL = '''\
+  {
+    vec3 pg_baseRgb = color.rgb;
+    float pg_sVal = 1.0;
+    vec3 pg_dgRaw = vec3(0.0);
+    bool pg_haveRaw = false;
+    if (pg_useAnalyticalTF != 0)
+    {
+      float pg_rawR = texture3D(in_volume[0], g_dataPos).r;
+      float pg_rng = in_scalarsRange[0][1] - in_scalarsRange[0][0];
+      bool pg_isFloatTex = (abs(pg_rng * in_volume_scale[0].r - 1.0) < 1e-3);
+      pg_sVal = pg_isFloatTex
+              ? pg_rawR
+              : (in_scalarsRange[0][0] + pg_rng * (pg_rawR * in_volume_scale[0].r + in_volume_bias[0].r));
+      pg_baseRgb = (pg_sVal >= 0.0) ? pg_posColor : pg_negColor;
+      if (pg_isFloatTex)
+      {
+        vec3 pg_g1 = vec3(
+          texture3D(in_volume[0], g_dataPos + vec3(in_cellStep[0].x, 0.0, 0.0)).r,
+          texture3D(in_volume[0], g_dataPos + vec3(0.0, in_cellStep[0].y, 0.0)).r,
+          texture3D(in_volume[0], g_dataPos + vec3(0.0, 0.0, in_cellStep[0].z)).r
+        );
+        vec3 pg_g2 = vec3(
+          texture3D(in_volume[0], g_dataPos - vec3(in_cellStep[0].x, 0.0, 0.0)).r,
+          texture3D(in_volume[0], g_dataPos - vec3(0.0, in_cellStep[0].y, 0.0)).r,
+          texture3D(in_volume[0], g_dataPos - vec3(0.0, 0.0, in_cellStep[0].z)).r
+        );
+        pg_dgRaw = (pg_g1 - pg_g2) * 0.5;
+        pg_haveRaw = true;
+      }
+      if (pg_gradCut > 0.0)
+      {
+        float pg_avgSp = (in_cellSpacing[0].x + in_cellSpacing[0].y + in_cellSpacing[0].z) / 3.0;
+        vec3 pg_dgNorm = pg_haveRaw
+                       ? (pg_dgRaw * (pg_avgSp / in_cellSpacing[0]))
+                       : vec3(0.0);
+        float pg_gMag = length(pg_dgNorm);
+        float pg_gOp = (pg_gMag <= 0.5 * pg_gradCut)
+                     ? (0.05 * pg_gMag / max(0.5 * pg_gradCut, 1e-30))
+                     : (0.05 + 0.95 * clamp((pg_gMag - 0.5 * pg_gradCut) / max(0.5 * pg_gradCut, 1e-30), 0.0, 1.0));
+        finalColor.a *= pg_gOp;
+      }
+    }
+#ifdef TOTAL_NUMBER_LIGHTS
     mat3 pg_eyeToTex3 = mat3(in_inverseTextureDatasetMatrix[0])
                       * mat3(in_inverseVolumeMatrix[0])
                       * mat3(in_inverseModelViewMatrix);
-    vec3 pg_gradU = shading_gradient.xyz * (in_cellSpacing[0] / in_cellStep[0]);
+    vec3 pg_gradU = pg_haveRaw
+                  ? (pg_dgRaw / in_cellStep[0])
+                  : (shading_gradient.xyz * (in_cellSpacing[0] / in_cellStep[0]));
     vec3 pg_nEye = transpose(pg_eyeToTex3) * pg_gradU;
     float pg_nLen = length(pg_nEye);
-    vec3 pg_normal = (pg_nLen > 1e-12) ? (pg_nEye / pg_nLen) : vec3(0.0);
-    float pg_sNorm = texture3D(in_volume[0], g_dataPos)[component]
-                   * in_volume_scale[0][component] + in_volume_bias[0][component];
-    float pg_sVal = in_scalarsRange[component][0]
-                  + (in_scalarsRange[component][1] - in_scalarsRange[component][0]) * pg_sNorm;
+    vec3 pg_normal = (pg_nLen > 1e-24) ? (pg_nEye / pg_nLen) : vec3(0.0);
+    if (pg_useAnalyticalTF == 0)
+    {
+      float pg_sNorm = texture3D(in_volume[0], g_dataPos)[component]
+                     * in_volume_scale[0][component] + in_volume_bias[0][component];
+      pg_sVal = in_scalarsRange[component][0]
+              + (in_scalarsRange[component][1] - in_scalarsRange[component][0]) * pg_sNorm;
+    }
     if (pg_sVal < 0.0)
     {
       pg_normal = -pg_normal;
@@ -580,26 +666,63 @@ _VOLUME_LIGHTING_EXIT_GLSL = '''\
         }
       }
     }
-    finalColor.xyz = in_ambient[lightingComponent] * color.rgb
-                   + in_diffuse[lightingComponent] * pg_diff * color.rgb
+    finalColor.xyz = in_ambient[lightingComponent] * pg_baseRgb
+                   + in_diffuse[lightingComponent] * pg_diff * pg_baseRgb
                    + in_specular[lightingComponent] * pg_spec;
-  }
+#else
+    if (pg_useAnalyticalTF != 0)
+    {
+      finalColor.xyz = pg_baseRgb;
+    }
 #endif
+  }
 '''
 
 
+def sync_volume_shader_uniforms(volume_actor, use_analytical_tf=False, isovalue=0.05,
+                                fuzziness=0.3, peak_opacity=0.75, unit_dist=0.8,
+                                want_pos=True, want_neg=True,
+                                pos_color=(1.0, 1.0, 1.0), neg_color=(1.0, 1.0, 1.0),
+                                grad_cut=0.0):
+  """Update the custom fragment uniforms used by ``attach_volume_lighting_shader``."""
+  if (volume_actor is None) or (not hasattr(volume_actor, 'GetShaderProperty')):
+    return False
+  sp = volume_actor.GetShaderProperty()
+  if (sp is None) or (not hasattr(sp, 'GetFragmentCustomUniforms')):
+    return False
+  u = sp.GetFragmentCustomUniforms()
+  if (u is None):
+    return False
+  u.SetUniformi('pg_useAnalyticalTF', 1 if use_analytical_tf else 0)
+  u.SetUniformf('pg_iso', max(float(isovalue), 1e-30))
+  u.SetUniformf('pg_fuzz', float(fuzziness))
+  u.SetUniformf('pg_peakOp', float(peak_opacity))
+  u.SetUniformf('pg_unitDist', max(float(unit_dist), 1e-6))
+  u.SetUniformf('pg_wantPos', 1.0 if want_pos else 0.0)
+  u.SetUniformf('pg_wantNeg', 1.0 if want_neg else 0.0)
+  u.SetUniform3f('pg_posColor', [float(pos_color[0]), float(pos_color[1]), float(pos_color[2])])
+  u.SetUniform3f('pg_negColor', [float(neg_color[0]), float(neg_color[1]), float(neg_color[2])])
+  u.SetUniformf('pg_gradCut', max(float(grad_cut), 0.0))
+  return True
+
+
 def attach_volume_lighting_shader(volume_actor):
-  """Attach the one-sided, sign-aware, transform-corrected lighting shader
-  replacement to a ``vtkVolume`` (no-op on VTK < 9 without shader properties).
+  """Attach the one-sided, sign-aware, transform-corrected lighting and
+  analytical sigmoid TF shader replacements to a ``vtkVolume``
+  (no-op on VTK < 9 without shader properties).
   """
   if (volume_actor is None) or (not hasattr(volume_actor, 'GetShaderProperty')):
     return False
   sp = volume_actor.GetShaderProperty()
-  if (sp is None) or (not hasattr(sp, 'AddFragmentShaderReplacement')):
+  if (sp is None) or (not hasattr(sp, 'AddFragmentShaderReplacement')) or (not hasattr(sp, 'GetFragmentCustomUniforms')):
     return False
+  sp.AddFragmentShaderReplacement(
+    _VOLUME_OPACITY_TARGET_GLSL, False, _VOLUME_OPACITY_BODY_GLSL, False
+  )
   sp.AddFragmentShaderReplacement(
     '//VTK::ComputeLighting::Exit', False, _VOLUME_LIGHTING_EXIT_GLSL, False
   )
+  sync_volume_shader_uniforms(volume_actor, use_analytical_tf=False)
   return True
 
 

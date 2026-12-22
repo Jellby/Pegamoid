@@ -2684,3 +2684,24 @@ def test_volume_representation_and_sigmoid(tmp_path, uracil, can_render):
       rw_r.Finalize()
   assert max(res_means) - min(res_means) < 0.25
 
+  # 8) High-dynamic-range electron density down to tiny isovalues (no 1D LUT stall
+  #    or VTK EstimateMinNumberOfSamples int32 overflow/shrinkage)
+  from pegamoid.render import filter_safe_tf_nodes
+  sx, sy = filter_safe_tf_nodes([1e-6, 1.1e-6, 1.2e-6, 0.5, 50.0], [0.0, 0.5, 1.0, 1.0, 1.0], 0.01)
+  assert len(sx) >= 2 and all((sx[k + 1] - sx[k]) >= 0.01 - 1e-12 for k in range(len(sx) - 1))
+
+  if hasattr(vtk.vtkVolume(), 'GetShaderProperty'):
+    app_solid = pg.Appearance(representation=REP_VOLUME)
+    app_solid.set_volume_preset('solid')
+    prev_px = 0
+    for iso_d in (0.01, 0.002, 5e-4, 5e-5, 1e-5):
+      p_d = tmp_path / ('ur_dens_{0:.0e}.png'.format(iso_d))
+      dens.render_png(str(p_d), isovalue=iso_d, appearance=app_solid, transparent=True, size=(140, 120), use_settings=False)
+      rdr = vtk.vtkPNGReader()
+      rdr.SetFileName(str(p_d))
+      rdr.Update()
+      arr_d = numpy_support.vtk_to_numpy(rdr.GetOutput().GetPointData().GetScalars()).reshape(120, 140, 4)
+      cur_px = int((arr_d[:, :, 3] > 20).sum())
+      assert cur_px > prev_px
+      prev_px = cur_px
+
