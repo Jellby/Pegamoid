@@ -537,8 +537,9 @@ class VolumeWindow(QMainWindow):
 
     gl_map.addWidget(QLabel('Interp.:'), 2, 0)
     self.interpCombo = QComboBox()
-    for it in ('Linear', 'Cubic', 'Nearest'):
+    for it in ('Nearest', 'Linear', 'Cubic'):
       self.interpCombo.addItem(it)
+    self.interpCombo.setCurrentText('Linear')
     gl_map.addWidget(self.interpCombo, 2, 1, 1, 2)
 
     self.jitterBox = QCheckBox('Ray jittering (reduce banding)')

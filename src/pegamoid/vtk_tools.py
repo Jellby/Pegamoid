@@ -258,9 +258,9 @@ REP_WIREFRAME = 1
 REP_SURFACE = 2
 REP_VOLUME = 3
 
-VOL_INTERP_LINEAR = 0
-VOL_INTERP_CUBIC = 1
-VOL_INTERP_NONE = 2
+VOL_INTERP_NONE = 0
+VOL_INTERP_LINEAR = 1
+VOL_INTERP_CUBIC = 2
 
 
 def aoi_shader_supported(representation, interpolation, vtk_major=None):

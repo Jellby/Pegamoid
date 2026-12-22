@@ -58,21 +58,21 @@ COLOR_PRESETS = {
 }
 
 VOLUME_PRESETS = {
-  'shaded': {
-    'vol_ambient': 0.30, 'vol_diffuse': 0.75, 'vol_specular': 0.25, 'vol_power': 25.0,
-    'vol_transparency': 0.25, 'vol_fuzziness': 0.30, 'vol_grad_opacity': 0.15, 'vol_unit_dist': 0.80,
-  },
   'cloud': {
     'vol_ambient': 1.00, 'vol_diffuse': 0.00, 'vol_specular': 0.00, 'vol_power': 10.0,
     'vol_transparency': 0.55, 'vol_fuzziness': 0.65, 'vol_grad_opacity': 0.00, 'vol_unit_dist': 1.20,
   },
-  'solid': {
-    'vol_ambient': 0.20, 'vol_diffuse': 0.80, 'vol_specular': 0.50, 'vol_power': 40.0,
-    'vol_transparency': 0.05, 'vol_fuzziness': 0.10, 'vol_grad_opacity': 0.20, 'vol_unit_dist': 0.50,
-  },
   'soft': {
     'vol_ambient': 0.40, 'vol_diffuse': 0.65, 'vol_specular': 0.15, 'vol_power': 15.0,
     'vol_transparency': 0.45, 'vol_fuzziness': 0.50, 'vol_grad_opacity': 0.10, 'vol_unit_dist': 1.00,
+  },
+  'shaded': {
+    'vol_ambient': 0.30, 'vol_diffuse': 0.75, 'vol_specular': 0.25, 'vol_power': 25.0,
+    'vol_transparency': 0.25, 'vol_fuzziness': 0.30, 'vol_grad_opacity': 0.15, 'vol_unit_dist': 0.80,
+  },
+  'solid': {
+    'vol_ambient': 0.20, 'vol_diffuse': 0.80, 'vol_specular': 0.50, 'vol_power': 40.0,
+    'vol_transparency': 0.05, 'vol_fuzziness': 0.10, 'vol_grad_opacity': 0.20, 'vol_unit_dist': 0.50,
   },
 }
 
@@ -701,7 +701,7 @@ class Appearance(object):
         setattr(app, key, qt_to_py(_val(key, dflt), float))
       for key, items in (
         ('interpolation', ('Flat', 'Smooth')),
-        ('vol_interpolation', ('Linear', 'Cubic', 'None')),
+        ('vol_interpolation', ('None', 'Linear', 'Cubic')),
         ('representation', ('Points', 'Wireframe', 'Surface', 'Volume')),
       ):
         v = qt_to_py(_val(key, ''), str)
@@ -1384,15 +1384,15 @@ def make_surface_actor(input_port, texture, lut, opacity=1.0):
 def evaluate_sigmoid_opacity(abs_vals, isovalue, fuzziness, peak_opacity):
   """Evaluate a log-space sigmoid opacity curve centered at ``isovalue``.
 
-  Width in log10(|v|) decades scales smoothly with ``fuzziness`` in ``[0, 1]``
-  from a crisp step (0.0) to a broad cloud (1.0), with height ``peak_opacity``.
+  Width in log10(|v|) decades scales smoothly with ``fuzziness >= 0``
+  from a crisp step (0.0) to a broad cloud, with height ``peak_opacity``.
   """
   a = np.asarray(abs_vals, dtype=np.float64)
   op = float(np.clip(peak_opacity, 0.0, 1.0))
   if (op <= 0.0):
     return np.zeros_like(a)
   iso = max(float(isovalue), 1e-12)
-  f = float(np.clip(fuzziness, 0.0, 1.0))
+  f = max(float(fuzziness), 0.0)
   w = 0.005 + 0.45 * (f * f)
   lc = math.log10(iso)
   la = np.log10(np.maximum(a, 1e-30))
@@ -1758,13 +1758,16 @@ class VolumePipeline(object):
         c_pos = tuple(min(1.0, c * rgb_scale) for c in c_pos)
         c_neg = tuple(min(1.0, c * rgb_scale) for c in c_neg)
 
-      w = 0.005 + 0.45 * (float(np.clip(vol_fuzz, 0.0, 1.0)) ** 2)
+      w = 0.005 + 0.45 * (max(float(vol_fuzz), 0.0) ** 2)
       lc = math.log10(iso)
-      hi_log = max(lc + 4.5 * w, math.log10(max(self._abs_max * 1.05, iso * 2.0)))
-      lo_log = lc - 4.6 * w
-      trans_logs = np.linspace(lo_log, lc + 4.5 * w, 80)
-      if (hi_log > lc + 4.5 * w):
-        tail_logs = np.linspace(lc + 4.5 * w, hi_log, 16)
+      max_log = math.log10(max(self._abs_max * 1.05, iso * 2.0))
+      lo_log = max(lc - 4.6 * w, -12.0)
+      hi_trans = min(lc + 4.5 * w, max_log)
+      if (hi_trans <= lo_log):
+        hi_trans = max_log
+      trans_logs = np.linspace(lo_log, hi_trans, 80)
+      if (max_log > hi_trans):
+        tail_logs = np.linspace(hi_trans, max_log, 16)
         pos_nodes = np.unique(10.0 ** np.concatenate([trans_logs, tail_logs]))
       else:
         pos_nodes = np.unique(10.0 ** trans_logs)

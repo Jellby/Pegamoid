@@ -548,6 +548,7 @@ class TextureDock(QDockWidget):
     self.colorsLayout.setAlignment(Qt.AlignLeft)
     self.presets2Layout.setAlignment(Qt.AlignLeft)
     self._max_spec = 5
+    self._max_fuzz = 5.0
     self.negColorButton.set_color(self._negcolor)
     self.zeroColorButton.set_color(self._zerocolor)
     self.posColorButton.set_color(self._poscolor)
@@ -612,10 +613,10 @@ class TextureDock(QDockWidget):
     self.volUnitSlider.valueChanged.connect(self.volUnitSlider_changed)
     self.volUnitBox.textChanged.connect(partial(self.volUnitBox_changed, False))
     self.volUnitBox.editingFinished.connect(partial(self.volUnitBox_changed, True))
-    self.volShadedButton.clicked.connect(partial(self.vol_preset, 'shaded'))
     self.volCloudButton.clicked.connect(partial(self.vol_preset, 'cloud'))
-    self.volSolidButton.clicked.connect(partial(self.vol_preset, 'solid'))
     self.volSoftButton.clicked.connect(partial(self.vol_preset, 'soft'))
+    self.volShadedButton.clicked.connect(partial(self.vol_preset, 'shaded'))
+    self.volSolidButton.clicked.connect(partial(self.vol_preset, 'solid'))
     self.interpolationButton.currentIndexChanged.connect(self.interpolation_changed)
     self.representationButton.currentIndexChanged.connect(self.representation_changed)
     self.sizeBox.valueChanged.connect(self.sizeBox_changed)
@@ -1197,7 +1198,7 @@ class TextureDock(QDockWidget):
         self.volFuzzinessSlider, self.volFuzzinessBox,
         self.volGradSlider, self.volGradBox,
         self.volUnitSlider, self.volUnitBox,
-        self.volShadedButton, self.volCloudButton, self.volSolidButton, self.volSoftButton,
+        self.volCloudButton, self.volSoftButton, self.volShadedButton, self.volSolidButton,
       ]
     else:
       shader_order = [
@@ -1231,13 +1232,13 @@ class TextureDock(QDockWidget):
       self.interpolationButton.blockSignals(True)
       self.interpolationButton.clear()
       if is_vol:
-        for txt in ('Linear', 'Cubic', 'None'):
+        for txt in ('None', 'Linear', 'Cubic'):
           self.interpolationButton.addItem(txt)
         self.interpolationButton.setCurrentIndex(int(self._vol_interpolation))
         self.interpolationButton.setToolTip('Choose voxel interpolation method for volume rendering')
         self.interpolationButton.setWhatsThis(
           'Selects how 3D grid values are interpolated during volume ray casting: '
-          'Linear (trilinear), Cubic (tricubic), or None (nearest neighbor).'
+          'None (nearest neighbor), Linear (trilinear), or Cubic (tricubic).'
         )
       else:
         for txt in ('Flat', 'Smooth'):
@@ -1404,7 +1405,8 @@ class TextureDock(QDockWidget):
   def _vol_fuzziness_changed(self, new, old):
     if (new == old):
       return
-    slider_value = round(self.volFuzzinessSlider.minimum() + new * (self.volFuzzinessSlider.maximum() - self.volFuzzinessSlider.minimum()))
+    rel = float(np.clip(new / self._max_fuzz, 0.0, 1.0))
+    slider_value = round(self.volFuzzinessSlider.minimum() + rel * (self.volFuzzinessSlider.maximum() - self.volFuzzinessSlider.minimum()))
     self.volFuzzinessSlider.blockSignals(True)
     self.volFuzzinessSlider.setValue(slider_value)
     self.volFuzzinessSlider.blockSignals(False)
@@ -1414,12 +1416,12 @@ class TextureDock(QDockWidget):
       self._notify_volume_changed()
 
   def volFuzzinessSlider_changed(self, value):
-    self.vol_fuzziness = (value - self.volFuzzinessSlider.minimum()) / (self.volFuzzinessSlider.maximum() - self.volFuzzinessSlider.minimum())
+    self.vol_fuzziness = self._max_fuzz * (value - self.volFuzzinessSlider.minimum()) / (self.volFuzzinessSlider.maximum() - self.volFuzzinessSlider.minimum())
 
   def volFuzzinessBox_changed(self, fix=False):
     try:
       value = float(self.volFuzzinessBox.text())
-      assert 0.0 <= value <= 1.0
+      assert 0.0 <= value <= self._max_fuzz
       if (not fix):
         self.vol_fuzziness = value
     except:

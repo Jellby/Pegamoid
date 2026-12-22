@@ -3375,7 +3375,7 @@ class MainWindow(QMainWindow):
     self.settings.setValue('vol_grad_opacity', self.textureDock.vol_grad_opacity)
     self.settings.setValue('vol_unit_dist', self.textureDock.vol_unit_dist)
     self.settings.setValue('interpolation', ('Flat', 'Smooth')[self.textureDock.surface_interpolation])
-    self.settings.setValue('vol_interpolation', ('Linear', 'Cubic', 'None')[self.textureDock.vol_interpolation])
+    self.settings.setValue('vol_interpolation', ('None', 'Linear', 'Cubic')[self.textureDock.vol_interpolation])
     self.settings.setValue('representation', self.textureDock.representationButton.currentText())
     self.settings.setValue('size', self.textureDock.size)
     self.settings.setValue('negcolor', ' '.join([str(i) for i in self.textureDock.negcolor]))
@@ -3482,8 +3482,8 @@ class MainWindow(QMainWindow):
     if (surf_interp_name in ('Flat', 'Smooth')):
       self.textureDock.interpolation = ('Flat', 'Smooth').index(surf_interp_name)
     vol_interp_name = qt_to_py(self.settings.value('vol_interpolation', ''), str)
-    if (vol_interp_name in ('Linear', 'Cubic', 'None')):
-      self.textureDock.vol_interpolation = ('Linear', 'Cubic', 'None').index(vol_interp_name)
+    if (vol_interp_name in ('None', 'Linear', 'Cubic')):
+      self.textureDock.vol_interpolation = ('None', 'Linear', 'Cubic').index(vol_interp_name)
     index = self.textureDock.representationButton.findText(qt_to_py(self.settings.value('representation', ''), str))
     if (index >= 0):
       self.textureDock.representationButton.setCurrentIndex(index)

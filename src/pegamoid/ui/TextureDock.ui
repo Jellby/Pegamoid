@@ -823,13 +823,13 @@
            <item row="5" column="1">
             <widget class="QSlider" name="volFuzzinessSlider">
              <property name="toolTip">
-              <string>Width of the sigmoid opacity transition around the isovalue (0 = sharp, 1 = fuzzy)</string>
+              <string>Width of the sigmoid opacity transition around the isovalue (0 = sharp, higher = fuzzier)</string>
              </property>
              <property name="whatsThis">
               <string>Controls the width of the sigmoid opacity curve centered at the isovalue: 0 gives a sharp isosurface-like boundary and higher values produce a softer, cloudier transition.</string>
              </property>
              <property name="maximum">
-              <number>100</number>
+              <number>500</number>
              </property>
              <property name="orientation">
               <enum>Qt::Horizontal</enum>
@@ -851,7 +851,7 @@
               </size>
              </property>
              <property name="toolTip">
-              <string>Width of the sigmoid opacity transition around the isovalue (0 = sharp, 1 = fuzzy)</string>
+              <string>Width of the sigmoid opacity transition around the isovalue (0 = sharp, higher = fuzzier)</string>
              </property>
              <property name="whatsThis">
               <string>Controls the width of the sigmoid opacity curve centered at the isovalue: 0 gives a sharp isosurface-like boundary and higher values produce a softer, cloudier transition.</string>
@@ -966,19 +966,6 @@
             </widget>
            </item>
            <item row="0" column="1">
-            <widget class="QPushButton" name="volShadedButton">
-             <property name="toolTip">
-              <string>Balanced 3D shaded volume with edge enhancement</string>
-             </property>
-             <property name="whatsThis">
-              <string>Loads the default Shaded volume preset.</string>
-             </property>
-             <property name="text">
-              <string>Shaded</string>
-             </property>
-            </widget>
-           </item>
-           <item row="0" column="2">
             <widget class="QPushButton" name="volCloudButton">
              <property name="toolTip">
               <string>Unshaded soft fuzzy cloud volume</string>
@@ -991,20 +978,7 @@
              </property>
             </widget>
            </item>
-           <item row="0" column="3">
-            <widget class="QPushButton" name="volSolidButton">
-             <property name="toolTip">
-              <string>Crisp, nearly opaque shaded volume</string>
-             </property>
-             <property name="whatsThis">
-              <string>Loads the Solid volume preset with a tight boundary and glossy highlights.</string>
-             </property>
-             <property name="text">
-              <string>Solid</string>
-             </property>
-            </widget>
-           </item>
-           <item row="0" column="4">
+           <item row="0" column="2">
             <widget class="QPushButton" name="volSoftButton">
              <property name="toolTip">
               <string>Gentle semi-transparent shaded volume</string>
@@ -1014,6 +988,32 @@
              </property>
              <property name="text">
               <string>Soft</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="3">
+            <widget class="QPushButton" name="volShadedButton">
+             <property name="toolTip">
+              <string>Balanced 3D shaded volume with edge enhancement</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the default Shaded volume preset.</string>
+             </property>
+             <property name="text">
+              <string>Shaded</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="4">
+            <widget class="QPushButton" name="volSolidButton">
+             <property name="toolTip">
+              <string>Crisp, nearly opaque shaded volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the Solid volume preset with a tight boundary and glossy highlights.</string>
+             </property>
+             <property name="text">
+              <string>Solid</string>
              </property>
             </widget>
            </item>
