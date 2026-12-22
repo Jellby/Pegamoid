@@ -20,6 +20,7 @@ from pegamoid.functions import def_background_color, qt_to_py, qt_to_bool, commo
 from pegamoid.orbitals import angstrom, OMEGA_PALETTES, omega_palette_rgb, format_ct_summary
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, aoi_shader_supported, sync_aoi_shader,
+  attach_volume_lighting_shader,
   REP_POINTS, REP_WIREFRAME, REP_SURFACE, REP_VOLUME,
   VOL_INTERP_LINEAR, VOL_INTERP_CUBIC, VOL_INTERP_NONE,
   vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
@@ -1429,11 +1430,58 @@ def map_values_through_lut_rgb(values, lut):
   return out
 
 
+MAX_TILED_VOLUME_VOXELS = 32000000
+MAX_TILED_VOLUME_AXIS = 1024
+
+
+def tile_periodic_dimensions(dims, cell_counts, pbc, unique_shape=None,
+                             max_voxels=MAX_TILED_VOLUME_VOXELS, max_axis=MAX_TILED_VOLUME_AXIS):
+  """Compute supercell grid dimensions ``(out_dims, u_dims, eff_counts)`` for
+  seamless single-volume periodic tiling, or ``None`` if no tiling is needed
+  or if the tiled volume would exceed texture/memory limits.
+  """
+  if (not cell_counts) or (not pbc) or (not any(pbc)):
+    return None
+  eff_counts = tuple(max(1, int(cell_counts[d])) if pbc[d] else 1 for d in range(3))
+  if (eff_counts == (1, 1, 1)):
+    return None
+  out_dims = []
+  u_dims = []
+  for d in range(3):
+    nd = int(dims[d])
+    if pbc[d] and (eff_counts[d] > 1) and (nd > 1):
+      if (unique_shape is not None) and (1 <= int(unique_shape[d]) <= nd):
+        ud = int(unique_shape[d])
+      else:
+        ud = nd - 1
+      out_dims.append(eff_counts[d] * ud + 1)
+      u_dims.append(ud)
+    else:
+      out_dims.append(nd)
+      u_dims.append(nd)
+  if any((n > int(max_axis)) for n in out_dims):
+    return None
+  if (int(out_dims[0]) * int(out_dims[1]) * int(out_dims[2]) > int(max_voxels)):
+    return None
+  return (tuple(out_dims), tuple(u_dims), eff_counts)
+
+
+def tile_periodic_array(arr_1d, dims, out_dims, u_dims, eff_counts):
+  """Tile a Fortran-ordered 3D scalar/complex array seamlessly across periodic images."""
+  tiled = np.reshape(arr_1d, dims, order='F')
+  for d in range(3):
+    if (eff_counts[d] > 1):
+      idx_d = np.arange(out_dims[d], dtype=np.intp) % u_dims[d]
+      tiled = np.take(tiled, idx_d, axis=d)
+  return np.ascontiguousarray(tiled.ravel(order='F'))
+
+
 class VolumePipeline(object):
   """Reusable 3D sigmoid volume rendering pipeline (``vtkSmartVolumeMapper`` + ``vtkVolume``).
 
   Handles real signed/unsigned scalar volumes, complex phase RGBA volumes,
-  ESP / external-grid RGBA volumes, and periodic unit-cell clones.
+  ESP / external-grid RGBA volumes, and seamless periodic supercell tiling
+  (with clone fallback only for oversized supercells).
   """
 
   def __init__(self, transform=None):
@@ -1449,6 +1497,7 @@ class VolumePipeline(object):
     self.actor = vtk.vtkVolume()
     self.actor.SetMapper(self.mapper)
     self.actor.SetProperty(self.prop)
+    attach_volume_lighting_shader(self.actor)
     self._base_transform = None
     if (transform is not None):
       tr = vtk.vtkTransform()
@@ -1456,6 +1505,7 @@ class VolumePipeline(object):
       self._base_transform = tr
       self.actor.SetUserTransform(tr)
     self.clones = []
+    self.is_tiled = False
     self._abs_max = 1.0
     self._scalar_sig = None
 
@@ -1490,6 +1540,7 @@ class VolumePipeline(object):
       cl = vtk.vtkVolume()
       cl.SetMapper(self.mapper)
       cl.SetProperty(self.prop)
+      attach_volume_lighting_shader(cl)
       cl.SetUserTransform(tr)
       cl.SetVisibility(vis)
       if (ren is not None):
@@ -1499,15 +1550,22 @@ class VolumePipeline(object):
   def sync(self, template_img, transform, texture, isovalue, opacity=1.0,
            signed=True, comp='real', pos_on=True, neg_on=True, theta=None,
            raw_arr=None, complex_arr=None, color_vals=None, color_lut=None,
-           data_token=None):
+           data_token=None, cell_counts=None, pbc=None, unique_shape=None):
     if (template_img is None):
       return
     ngrid = [0, 0, 0]
     template_img.GetDimensions(ngrid)
+    base_dims = (int(ngrid[0]), int(ngrid[1]), int(ngrid[2]))
+    base_size = base_dims[0] * base_dims[1] * base_dims[2]
+    tile_info = tile_periodic_dimensions(base_dims, cell_counts, pbc, unique_shape)
+    use_tiled = (tile_info is not None)
+    self.is_tiled = use_tiled
+    target_dims = tile_info[0] if use_tiled else base_dims
+
     origin = tuple(float(o) for o in template_img.GetOrigin())
     spacing = tuple(float(s) for s in template_img.GetSpacing())
-    if (tuple(self.image.GetDimensions()) != tuple(ngrid)):
-      self.image.SetDimensions(int(ngrid[0]), int(ngrid[1]), int(ngrid[2]))
+    if (tuple(self.image.GetDimensions()) != target_dims):
+      self.image.SetDimensions(*target_dims)
     if (tuple(self.image.GetOrigin()) != origin):
       self.image.SetOrigin(*origin)
     if (tuple(self.image.GetSpacing()) != spacing):
@@ -1552,14 +1610,21 @@ class VolumePipeline(object):
 
     if use_esp_rgba or use_phase_rgba:
       if use_esp_rgba:
-        rgb = map_values_through_lut_rgb(color_vals, color_lut)
+        c_arr = np.asarray(color_vals).ravel()
+        if use_tiled and (c_arr.size == base_size):
+          c_arr = tile_periodic_array(c_arr, base_dims, *tile_info)
+        rgb = map_values_through_lut_rgb(c_arr, color_lut)
         if (raw_arr is not None):
           abs_v = np.abs(np.asarray(raw_arr).ravel())
         else:
           sc = template_img.GetPointData().GetScalars()
-          abs_v = np.abs(numpy_support.vtk_to_numpy(sc).ravel()) if (sc is not None) else np.zeros(rgb.shape[0])
+          abs_v = np.abs(numpy_support.vtk_to_numpy(sc).ravel()) if (sc is not None) else np.zeros(base_size)
+        if use_tiled and (abs_v.size == base_size):
+          abs_v = tile_periodic_array(abs_v, base_dims, *tile_info)
       else:
         z_arr = np.asarray(complex_arr, dtype=np.complex128).ravel()
+        if use_tiled and (z_arr.size == base_size):
+          z_arr = tile_periodic_array(z_arr, base_dims, *tile_info)
         rgb = eval_cyclic_phase_rgb(
           np.angle(z_arr),
           texture.negcolor, texture.negicolor, texture.poscolor, texture.posicolor,
@@ -1587,6 +1652,7 @@ class VolumePipeline(object):
       is_rgba_mode = True
     else:
       sc_vtk = template_img.GetPointData().GetScalars()
+      tile_sig = (tile_info[0], tile_info[1], tile_info[2]) if use_tiled else None
       if (raw_arr is not None):
         r_np = np.asarray(raw_arr).ravel()
         if np.iscomplexobj(r_np):
@@ -1598,7 +1664,7 @@ class VolumePipeline(object):
             vals_1d = r_np.real
         else:
           vals_1d = r_np
-        sig_key = ('raw', data_token, id(raw_arr), tuple(ngrid), comp, theta)
+        sig_key = ('raw', data_token, id(raw_arr), base_dims, tile_sig, comp, theta)
       elif (complex_arr is not None):
         z_np = np.asarray(complex_arr).ravel()
         if (comp == 'rot') and (theta is not None):
@@ -1607,12 +1673,14 @@ class VolumePipeline(object):
           vals_1d = z_np.imag
         else:
           vals_1d = z_np.real
-        sig_key = ('cplx', data_token, id(complex_arr), tuple(ngrid), comp, theta)
+        sig_key = ('cplx', data_token, id(complex_arr), base_dims, tile_sig, comp, theta)
       else:
-        vals_1d = numpy_support.vtk_to_numpy(sc_vtk).ravel() if (sc_vtk is not None) else np.zeros(int(np.prod(ngrid)), dtype=np.float32)
-        sig_key = ('img', data_token, id(sc_vtk), int(sc_vtk.GetMTime()) if (sc_vtk is not None) else 0, tuple(ngrid))
+        vals_1d = numpy_support.vtk_to_numpy(sc_vtk).ravel() if (sc_vtk is not None) else np.zeros(base_size, dtype=np.float32)
+        sig_key = ('img', data_token, id(sc_vtk), int(sc_vtk.GetMTime()) if (sc_vtk is not None) else 0, base_dims, tile_sig)
 
       if (sig_key != self._scalar_sig):
+        if use_tiled and (vals_1d.size == base_size):
+          vals_1d = tile_periodic_array(vals_1d, base_dims, *tile_info)
         arr_f32 = np.ascontiguousarray(vals_1d, dtype=np.float32)
         self._abs_max = max(float(np.max(np.abs(arr_f32))) if (arr_f32.size > 0) else 1.0, 1e-6)
         vtk_arr = numpy_support.numpy_to_vtk(arr_f32, deep=True, array_type=vtk.VTK_FLOAT)
@@ -2196,9 +2264,18 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
     color_vals_v = None
     color_lut_v = None
     if (color_by is not None):
+      tile_info_v = tile_periodic_dimensions(img.GetDimensions(), counts, pbc, unique_shape)
+      pts_img = img
+      abs_v_for_shell = np.abs(flat)
+      if (tile_info_v is not None):
+        pts_img = vtk.vtkImageData()
+        pts_img.SetDimensions(*tile_info_v[0])
+        pts_img.SetOrigin(*img.GetOrigin())
+        pts_img.SetSpacing(*img.GetSpacing())
+        abs_v_for_shell = tile_periodic_array(abs_v_for_shell, tuple(img.GetDimensions()), *tile_info_v)
       tf_pts = vtk.vtkTransformFilter()
       tf_pts.SetTransform(tr)
-      tf_pts.SetInputData(img)
+      tf_pts.SetInputData(pts_img)
       tf_pts.Update()
       pts = numpy_support.vtk_to_numpy(tf_pts.GetOutput().GetPoints().GetData())
       if callable(color_by):
@@ -2208,10 +2285,9 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
         esp = interpolate_volume(cvals, cgrid, pts, pbc=cpbc)
       finite_mask = np.isfinite(esp)
       if (color_range is None):
-        abs_v = np.abs(flat)
-        shell_mask = finite_mask & (abs_v >= 0.5 * isovalue) & (abs_v <= 2.0 * isovalue)
+        shell_mask = finite_mask & (abs_v_for_shell >= 0.5 * isovalue) & (abs_v_for_shell <= 2.0 * isovalue)
         if not np.any(shell_mask):
-          shell_mask = finite_mask & (abs_v >= 0.5 * isovalue)
+          shell_mask = finite_mask & (abs_v_for_shell >= 0.5 * isovalue)
         sample_esp = esp[shell_mask] if np.any(shell_mask) else esp[finite_mask]
         vlim = float(np.max(np.abs(sample_esp))) if sample_esp.size else 0.05
         vlim = vlim if (vlim > 1e-12) else 1e-6
@@ -2228,9 +2304,11 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
       pos_on=pos_on, neg_on=neg_on, theta=theta,
       raw_arr=flat, complex_arr=(flat if np.iscomplexobj(flat) else None),
       color_vals=color_vals_v, color_lut=color_lut_v,
+      cell_counts=counts, pbc=pbc, unique_shape=unique_shape,
     )
     ren.AddViewProp(vpipe.actor)
-    vpipe.sync_clones(ren, t_vecs)
+    if (not vpipe.is_tiled):
+      vpipe.sync_clones(ren, t_vecs)
   else:
     pipe.set_values(_contour_values_for_sign(isovalue, sign, signed, comp))
 
@@ -2485,7 +2563,8 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
   if is_vol_rep:
     vpipe = VolumePipeline(tr)
     ren.AddViewProp(vpipe.actor)
-    vpipe.sync_clones(ren, t_vecs)
+    if (tile_periodic_dimensions(img.GetDimensions(), counts, pbc, unique_shape) is None):
+      vpipe.sync_clones(ren, t_vecs)
   else:
     surf = make_surface_actor(pipe.output_port, app, sign_lut, op)
     surf.GetProperty().SetLineWidth(max(1.0, float(app.size) * scale))
@@ -2544,6 +2623,7 @@ def render_mosaic_scene(tiles, grid, centers, filename, columns=None, tile_size=
         pos_on=pos_on, neg_on=neg_on, theta=theta,
         raw_arr=flat, complex_arr=(flat if np.iscomplexobj(flat) else None),
         data_token=subtile_seq[0],
+        cell_counts=counts, pbc=pbc, unique_shape=unique_shape,
       )
     else:
       pipe.set_values(_contour_values_for_sign(eff_iso, sign, t_signed, comp))

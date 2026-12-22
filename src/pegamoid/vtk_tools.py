@@ -498,6 +498,111 @@ def sync_aoi_shader(actor, representation=None, interpolation=None):
   sh.set_enabled(aoi_shader_supported(representation, interpolation))
 
 
+# Fragment-shader replacement for vtkVolume (VTK >= 9) that fixes three
+# vtkOpenGLGPUVolumeRayCastMapper multi-light shading issues:
+#  1. Computes the true eye-space normal matrix transpose(eyeToTex) instead of
+#     VTK's in_textureToEye (which misrotates normals on rotated/sheared grids).
+#  2. Flips the gradient sign on negative scalar lobes and uses one-sided
+#     lighting so both + and - lobes match Surface shadow orientation.
+#  3. Applies in_ambient[c] * color.rgb directly instead of multiplying by
+#     light AmbientColor (which defaults to zero in VTK lights).
+_VOLUME_LIGHTING_EXIT_GLSL = '''\
+#ifdef TOTAL_NUMBER_LIGHTS
+  {
+    mat3 pg_eyeToTex3 = mat3(in_inverseTextureDatasetMatrix[0])
+                      * mat3(in_inverseVolumeMatrix[0])
+                      * mat3(in_inverseModelViewMatrix);
+    vec3 pg_gradU = shading_gradient.xyz * (in_cellSpacing[0] / in_cellStep[0]);
+    vec3 pg_nEye = transpose(pg_eyeToTex3) * pg_gradU;
+    float pg_nLen = length(pg_nEye);
+    vec3 pg_normal = (pg_nLen > 1e-12) ? (pg_nEye / pg_nLen) : vec3(0.0);
+    float pg_sNorm = texture3D(in_volume[0], g_dataPos)[component]
+                   * in_volume_scale[0][component] + in_volume_bias[0][component];
+    float pg_sVal = in_scalarsRange[component][0]
+                  + (in_scalarsRange[component][1] - in_scalarsRange[component][0]) * pg_sNorm;
+    if (pg_sVal < 0.0)
+    {
+      pg_normal = -pg_normal;
+    }
+    vec3 pg_viewDir = (in_projectionMatrix[3][3] == 1.0)
+                    ? vec3(0.0, 0.0, 1.0)
+                    : normalize(-g_fragWorldPos.xyz);
+    vec3 pg_diff = vec3(0.0);
+    vec3 pg_spec = vec3(0.0);
+#if NUMBER_POS_LIGHTS > 0
+    for (int pg_p = 0; pg_p < NUMBER_POS_LIGHTS; pg_p++)
+    {
+      vec3 pg_lDir = g_fragWorldPos.xyz - in_lightPosition[pg_p];
+      float pg_dist = length(pg_lDir);
+      pg_lDir = (pg_dist > 1e-12) ? (pg_lDir / pg_dist) : vec3(0.0, 0.0, -1.0);
+      float pg_att = 1.0 / (in_lightAttenuation[pg_p].x
+                          + in_lightAttenuation[pg_p].y * pg_dist
+                          + in_lightAttenuation[pg_p].z * pg_dist * pg_dist);
+      if (in_lightConeAngle[pg_p] <= 90.0)
+      {
+        float pg_cone = dot(pg_lDir, in_lightDirection[pg_p]);
+        if (pg_cone >= cos(radians(in_lightConeAngle[pg_p])))
+        {
+          pg_att *= pow(pg_cone, in_lightExponent[pg_p]);
+        }
+        else
+        {
+          pg_att = 0.0;
+        }
+      }
+      float pg_nDotL = dot(pg_normal, pg_lDir);
+      if (pg_nDotL > 0.0)
+      {
+        pg_diff += (pg_att * pg_nDotL) * in_lightDiffuseColor[pg_p];
+        vec3 pg_r = normalize(2.0 * pg_nDotL * pg_normal - pg_lDir);
+        float pg_rDotV = dot(-pg_viewDir, pg_r);
+        if (pg_rDotV > 0.0)
+        {
+          pg_spec += (pg_att * pow(pg_rDotV, in_shininess[lightingComponent]))
+                   * in_lightSpecularColor[pg_p];
+        }
+      }
+    }
+#endif
+    for (int pg_d = NUMBER_POS_LIGHTS; pg_d < TOTAL_NUMBER_LIGHTS; pg_d++)
+    {
+      vec3 pg_lDir = in_lightDirection[pg_d];
+      float pg_nDotL = dot(pg_normal, pg_lDir);
+      if (pg_nDotL > 0.0)
+      {
+        pg_diff += pg_nDotL * in_lightDiffuseColor[pg_d];
+        vec3 pg_r = normalize(2.0 * pg_nDotL * pg_normal - pg_lDir);
+        float pg_rDotV = dot(-pg_viewDir, pg_r);
+        if (pg_rDotV > 0.0)
+        {
+          pg_spec += pow(pg_rDotV, in_shininess[lightingComponent])
+                   * in_lightSpecularColor[pg_d];
+        }
+      }
+    }
+    finalColor.xyz = in_ambient[lightingComponent] * color.rgb
+                   + in_diffuse[lightingComponent] * pg_diff * color.rgb
+                   + in_specular[lightingComponent] * pg_spec;
+  }
+#endif
+'''
+
+
+def attach_volume_lighting_shader(volume_actor):
+  """Attach the one-sided, sign-aware, transform-corrected lighting shader
+  replacement to a ``vtkVolume`` (no-op on VTK < 9 without shader properties).
+  """
+  if (volume_actor is None) or (not hasattr(volume_actor, 'GetShaderProperty')):
+    return False
+  sp = volume_actor.GetShaderProperty()
+  if (sp is None) or (not hasattr(sp, 'AddFragmentShaderReplacement')):
+    return False
+  sp.AddFragmentShaderReplacement(
+    '//VTK::ComputeLighting::Exit', False, _VOLUME_LIGHTING_EXIT_GLSL, False
+  )
+  return True
+
+
 #===============================================================================
 # Periodic referenced actor clones, inter-cell covalent bond mappers, and
 # periodic boundary normal / color-probe VTK filters.

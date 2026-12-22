@@ -3137,16 +3137,22 @@ class MosaicWindow(QDialog):
         raw_arr=raw_arr,
         complex_arr=(raw_arr if data.get('is_complex') else None),
         data_token=data.get('raw_seq'),
+        cell_counts=(counts if is_per else None),
+        pbc=(main.orbitals.pbc if is_per else None),
+        unique_shape=(main.orbitals.unique_shape if is_per else None),
       )
-      tr_mat = main.xyz.GetTransform().GetMatrix()
-      mat_t = tuple(round(tr_mat.GetElement(r, c), 6) for r in range(4) for c in range(4))
-      vol_cell_sig = (cell_sig, mat_t) if (cell_sig is not None) else None
-      if (vol_cell_sig != data.get('vol_cell_sig')):
-        if (cell_sig is not None) and (t_vecs is not None):
-          vpipe.sync_clones(ren, t_vecs[1:])
-        else:
-          vpipe.remove_clones(ren)
-        data['vol_cell_sig'] = vol_cell_sig
+      want_vol_clones = (cell_sig is not None) and (not vpipe.is_tiled)
+      if want_vol_clones:
+        tr_mat = main.xyz.GetTransform().GetMatrix()
+        mat_t = tuple(round(tr_mat.GetElement(r, c), 6) for r in range(4) for c in range(4))
+        vol_cell_sig = (cell_sig, mat_t)
+        if (vol_cell_sig != data.get('vol_cell_sig')):
+          if (t_vecs is not None):
+            vpipe.sync_clones(ren, t_vecs[1:])
+          data['vol_cell_sig'] = vol_cell_sig
+      elif (data.get('vol_cell_sig') is not None) or vpipe.clones:
+        vpipe.remove_clones(ren)
+        data['vol_cell_sig'] = None
       vpipe.set_visibility(main.surfaceBox.isChecked())
     else:
       vpipe = data.get('vol_pipe')

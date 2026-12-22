@@ -2526,3 +2526,103 @@ def test_volume_representation_and_sigmoid(tmp_path, uracil, can_render):
   s_bio.orbital(45, s_bio.grid(points=16)).render_png(str(p_bio), appearance=app_v, transparent=True, size=(140, 120), use_settings=False)
   assert _read_png_dims_and_channels(p_bio)[:3] == (140, 120, 4)
 
+  # 5) Periodic supercell volume tiling (seamless single-volume supercell)
+  from pegamoid.render import tile_periodic_dimensions, tile_periodic_array
+  arr3 = np.arange(5 * 4 * 3, dtype=np.float64).reshape((5, 4, 3), order='F')
+  arr3[4, :, :] = arr3[0, :, :]
+  arr3[:, 3, :] = arr3[:, 0, :]
+  arr3[:, :, 2] = arr3[:, :, 0]
+  ti = tile_periodic_dimensions((5, 4, 3), (2, 2, 1), (True, True, True), (4, 3, 2))
+  assert ti == ((9, 7, 3), (4, 3, 3), (2, 2, 1))
+  tiled3 = tile_periodic_array(arr3.ravel(order='F'), (5, 4, 3), *ti).reshape(ti[0], order='F')
+  assert np.array_equal(tiled3[0:4, 0:3, :], arr3[0:4, 0:3, :])
+  assert np.array_equal(tiled3[4:8, 0:3, :], arr3[0:4, 0:3, :])
+  assert np.array_equal(tiled3[8, 0:3, :], arr3[0, 0:3, :])
+  assert np.array_equal(tiled3[0:4, 3:6, :], arr3[0:4, 0:3, :])
+  assert tile_periodic_dimensions((5, 4, 3), (2, 1, 1), (True, True, True), (4, 3, 2), max_axis=8) is None
+
+  s_urea = pg.load(sample('urea.xsf'), use_settings=False)
+  p_urea = tmp_path / 'urea_211_vol.png'
+  s_urea.orbital(1).render_png(str(p_urea), isovalue=0.05, cells=(2, 1, 1), appearance=app_v, transparent=True, size=(160, 120), use_settings=False)
+  assert _read_png_dims_and_channels(p_urea)[:3] == (160, 120, 4)
+
+  # 6) Volume lighting shader: one-sided + sign-oriented + transform-invariant + ambient
+  import math
+  from pegamoid.vtk_tools import vtk, numpy_support
+  from pegamoid.render import VolumePipeline, make_lights, set_renderer_lights, DEFAULT_LIGHTS
+  if hasattr(vtk.vtkVolume(), 'GetShaderProperty'):
+    n_g = 28
+    sp_g = 6.0 / (n_g - 1)
+    c0 = (n_g - 1) * 0.5
+    ii, jj, kk = np.meshgrid(np.arange(n_g), np.arange(n_g), np.arange(n_g), indexing='ij')
+    app_m = pg.Appearance(
+      representation=REP_VOLUME, vol_ambient=0.0, vol_diffuse=1.0, vol_specular=0.0,
+      vol_grad_opacity=0.0, vol_fuzziness=0.05, vol_transparency=0.0, vol_unit_dist=0.15,
+    )
+    t45 = math.radians(45.0)
+    r45 = np.array([[math.cos(t45), -math.sin(t45), 0.0], [math.sin(t45), math.cos(t45), 0.0], [0.0, 0.0, 1.0]])
+    hex_m = np.array([[-0.5, -0.5, 0.0], [-math.sqrt(3.0) * 0.5, math.sqrt(3.0) * 0.5, 0.0], [0.0, 0.0, -1.0]])
+    for sign_f, mat3 in ((+1.0, np.eye(3)), (-1.0, r45), (-1.0, hex_m)):
+      A = mat3 * sp_g
+      M = np.eye(4)
+      M[:3, :3] = A
+      M[:3, 3] = -A @ np.array([c0, c0, c0])
+      pts = np.einsum('ab,bijk->aijk', A, np.array([ii - c0, jj - c0, kk - c0]))
+      vals = sign_f * np.exp(-(pts[0] ** 2 + pts[1] ** 2 + pts[2] ** 2) / 0.8)
+      im = vtk.vtkImageData()
+      im.SetDimensions(n_g, n_g, n_g)
+      im.SetOrigin(0.0, 0.0, 0.0)
+      im.SetSpacing(1.0, 1.0, 1.0)
+      im.GetPointData().SetScalars(
+        numpy_support.numpy_to_vtk(np.ascontiguousarray(vals.ravel(order='F'), dtype=np.float32), deep=True)
+      )
+      tr = vtk.vtkTransform()
+      tr.SetMatrix(M.flatten().tolist())
+      ren = vtk.vtkRenderer()
+      ren.SetBackground(0.0, 0.0, 0.0)
+      set_renderer_lights(ren, make_lights([([-1.0, 0.0, 0.0], 1.0)]))
+      vp = VolumePipeline(tr)
+      vp.sync(im, tr, app_m, isovalue=0.2, opacity=1.0, signed=True)
+      ren.AddViewProp(vp.actor)
+      rw = vtk.vtkRenderWindow()
+      rw.SetOffScreenRendering(1)
+      rw.SetSize(96, 96)
+      rw.AddRenderer(ren)
+      ren.ResetCamera()
+      rw.Render()
+      w2i = vtk.vtkWindowToImageFilter()
+      w2i.SetInput(rw)
+      w2i.Update()
+      arr = numpy_support.vtk_to_numpy(w2i.GetOutput().GetPointData().GetScalars()).reshape(96, 96, 3).astype(float)
+      assert arr[:, :48].mean() > 0.5
+      assert arr[:, 48:].mean() < 0.05
+      rw.Finalize()
+
+    # Multi-light ambient actually lights shadows
+    vals_p = np.exp(-(((ii - c0) * sp_g) ** 2 + ((jj - c0) * sp_g) ** 2 + ((kk - c0) * sp_g) ** 2) / 0.8)
+    im_a = vtk.vtkImageData()
+    im_a.SetDimensions(n_g, n_g, n_g)
+    im_a.SetOrigin(-3.0, -3.0, -3.0)
+    im_a.SetSpacing(sp_g, sp_g, sp_g)
+    im_a.GetPointData().SetScalars(
+      numpy_support.numpy_to_vtk(np.ascontiguousarray(vals_p.ravel(order='F'), dtype=np.float32), deep=True)
+    )
+    ren_a = vtk.vtkRenderer()
+    ren_a.SetBackground(0.0, 0.0, 0.0)
+    set_renderer_lights(ren_a, make_lights(DEFAULT_LIGHTS))
+    vp_a = VolumePipeline()
+    vp_a.sync(im_a, None, app_m.copy(vol_ambient=0.5, vol_diffuse=0.001), isovalue=0.2, opacity=1.0, signed=True)
+    ren_a.AddViewProp(vp_a.actor)
+    rw_a = vtk.vtkRenderWindow()
+    rw_a.SetOffScreenRendering(1)
+    rw_a.SetSize(80, 80)
+    rw_a.AddRenderer(ren_a)
+    ren_a.ResetCamera()
+    rw_a.Render()
+    w2i_a = vtk.vtkWindowToImageFilter()
+    w2i_a.SetInput(rw_a)
+    w2i_a.Update()
+    arr_a = numpy_support.vtk_to_numpy(w2i_a.GetOutput().GetPointData().GetScalars()).reshape(80, 80, 3).astype(float)
+    assert arr_a.max() > 80.0
+    rw_a.Finalize()
+

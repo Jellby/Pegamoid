@@ -19,9 +19,13 @@ from pegamoid.functions import background_color
 from pegamoid.vtk_tools import (
   vtk, numpy_support, set_opacity_wrapper, clone_translated_actors,
   clone_intercell_bond_actors, make_image_contour_filter,
+  attach_volume_lighting_shader,
 )
 from pegamoid.widgets import SimpleVTK
-from pegamoid.render import build_molecule_actors, set_molecule_mappers
+from pegamoid.render import (
+  build_molecule_actors, set_molecule_mappers,
+  tile_periodic_dimensions, tile_periodic_array,
+)
 
 
 # Curated color palettes: list of (t in [0, 1], (r, g, b))
@@ -356,6 +360,10 @@ class VolumeWindow(QMainWindow):
     self._hist_bins = None
     self._cell_counts = (1, 1, 1)
     self._lattice = None
+    self._pbc = (False, False, False)
+    self._unique_shape = None
+    self._base_ngrid = None
+    self._tile_info = None
     self._data_signature = None
 
     # VTK objects
@@ -647,6 +655,7 @@ class VolumeWindow(QMainWindow):
     self._volume_actor = vtk.vtkVolume()
     self._volume_actor.SetMapper(self._volume_mapper)
     self._volume_actor.SetProperty(self._volume_prop)
+    attach_volume_lighting_shader(self._volume_actor)
     self.ren.AddViewProp(self._volume_actor)
     self._volume_actor.SetVisibility(False)
 
@@ -838,8 +847,12 @@ class VolumeWindow(QMainWindow):
     self._vol_transform = tr
 
     # Periodic info
-    self._cell_counts = tuple(getattr(main, 'cell_counts', (1, 1, 1))) if getattr(main, 'isPeriodicGrid', False) else (1, 1, 1)
-    self._lattice = getattr(main.orbitals, 'lattice', None) if getattr(main, 'isPeriodicGrid', False) else None
+    is_per = bool(getattr(main, 'isPeriodicGrid', False))
+    self._cell_counts = tuple(getattr(main, 'cell_counts', (1, 1, 1))) if is_per else (1, 1, 1)
+    self._lattice = getattr(main.orbitals, 'lattice', None) if is_per else None
+    self._pbc = tuple(getattr(main.orbitals, 'pbc', (False, False, False))) if is_per else (False, False, False)
+    self._unique_shape = tuple(getattr(main.orbitals, 'unique_shape', ngrid)) if is_per else None
+    self._base_ngrid = (int(ngrid[0]), int(ngrid[1]), int(ngrid[2]))
 
     # Update field info label
     orb_txt = main.orbitalButton.currentText() if hasattr(main, 'orbitalButton') else ''
@@ -884,8 +897,13 @@ class VolumeWindow(QMainWindow):
     return self._is_complex and (self.signCombo.currentData() == 'phase') and (self._complex_arr is not None)
 
   def _rebuild_volume_image(self, ngrid, origin, spacing):
+    base_dims = (int(ngrid[0]), int(ngrid[1]), int(ngrid[2]))
+    self._base_ngrid = base_dims
+    tile_info = tile_periodic_dimensions(base_dims, self._cell_counts, self._pbc, self._unique_shape)
+    self._tile_info = tile_info
+    target_dims = tile_info[0] if (tile_info is not None) else base_dims
     img = vtk.vtkImageData()
-    img.SetDimensions(int(ngrid[0]), int(ngrid[1]), int(ngrid[2]))
+    img.SetDimensions(*target_dims)
     img.SetOrigin(*origin)
     img.SetSpacing(*spacing)
     if self._use_phase_rgba():
@@ -895,17 +913,25 @@ class VolumeWindow(QMainWindow):
       vtk_arr.SetName('RGBA')
       img.GetPointData().SetScalars(vtk_arr)
     else:
-      vtk_arr = numpy_support.numpy_to_vtk(self._scalar_arr, deep=True, array_type=vtk.VTK_FLOAT)
+      arr_v = self._scalar_arr
+      if (tile_info is not None):
+        arr_v = np.ascontiguousarray(tile_periodic_array(arr_v, base_dims, *tile_info), dtype=np.float32)
+      vtk_arr = numpy_support.numpy_to_vtk(arr_v, deep=True, array_type=vtk.VTK_FLOAT)
       vtk_arr.SetName('Values')
       img.GetPointData().SetScalars(vtk_arr)
     self._img_data = img
     self._volume_mapper.SetInputData(img)
     self._volume_actor.SetUserTransform(self._vol_transform)
     self._volume_actor.SetVisibility(True)
-    self._rebuild_volume_clones()
+    if (tile_info is not None):
+      self._clear_clones('_volume_clones')
+    else:
+      self._rebuild_volume_clones()
 
   def _build_phase_rgba_array(self):
     z = self._complex_arr
+    if (self._tile_info is not None) and (self._base_ngrid is not None):
+      z = tile_periodic_array(z, self._base_ngrid, *self._tile_info)
     mag = np.abs(z)
     ang = np.angle(z)
     tf_mode = self.tfModeCombo.currentData()
@@ -944,6 +970,7 @@ class VolumeWindow(QMainWindow):
           vol_c = vtk.vtkVolume()
           vol_c.SetMapper(self._volume_mapper)
           vol_c.SetProperty(self._volume_prop)
+          attach_volume_lighting_shader(vol_c)
           vol_c.SetUserTransform(tr)
           self.ren.AddViewProp(vol_c)
           clones.append(vol_c)
@@ -956,7 +983,8 @@ class VolumeWindow(QMainWindow):
       return
     orb = main.orbitals
     centers = getattr(orb, 'centers', None) or []
-    mol_sig = (id(orb), len(centers), self._cell_counts)
+    shift_steps = tuple(getattr(orb, 'cell_shift_steps', (0, 0, 0))) if getattr(main, 'isPeriodicGrid', False) else (0, 0, 0)
+    mol_sig = (id(orb), len(centers), self._cell_counts, shift_steps)
     if (mol_sig != self._last_mol_sig) or (self._mol_actor is None):
       self._clear_mol_actors()
       if centers:

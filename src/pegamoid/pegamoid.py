@@ -30,7 +30,8 @@ from pegamoid.render import (
   resolve_fonts, light_pos, make_lights, set_renderer_lights, make_sign_lut, make_phase_lut, esp_palette_stops,
   fill_continuous_lut, update_scalar_bar_labels, make_scalar_bar_actor, set_scalar_bar_title,
   sync_scalar_bar_position, build_molecule_actors, set_molecule_mappers, build_dipole_actor,
-  IsosurfacePipeline, VolumePipeline, attach_aoi_shader_mapper, make_surface_actor, make_nodes_actor,
+  IsosurfacePipeline, VolumePipeline, tile_periodic_dimensions,
+  attach_aoi_shader_mapper, make_surface_actor, make_nodes_actor,
   set_camera_orthographic, reset_vtk_camera, make_axis_orientation_widget,
 )
 from pegamoid.functions import (
@@ -299,6 +300,7 @@ class MainWindow(QMainWindow):
     self._volume_pipe = None
     self._vol_clone_sig = None
     self._vol_esp_sample_cache = None
+    self._volume_data_seq = 0
     self._dipole_actor = None
     self._current_dipole = None
     self._dipole_pref = 'none'
@@ -1002,6 +1004,8 @@ class MainWindow(QMainWindow):
         self.mosaicWindow.sync()
     if sync_qtaim and (self.qtaimWindow is not None) and hasattr(self.qtaimWindow, 'set_cell_counts'):
       self.qtaimWindow.set_cell_counts(self._cell_counts, fit_view=True, sync_main=False)
+    if (self.volumeWindow is not None) and self.volumeWindow.isVisible():
+      self.volumeWindow.sync_from_main()
 
   @property
   def cell_shift(self):
@@ -1037,6 +1041,8 @@ class MainWindow(QMainWindow):
         self.mosaicWindow.sync()
     if (self.qtaimWindow is not None) and hasattr(self.qtaimWindow, 'finalize_periodic_shift'):
       self.qtaimWindow.finalize_periodic_shift()
+    if (self.volumeWindow is not None) and self.volumeWindow.isVisible():
+      self.volumeWindow.sync_from_main()
 
   def reset_cell_shift(self):
     self.set_cell_shift(steps=(0, 0, 0), is_dragging=False)
@@ -1142,6 +1148,8 @@ class MainWindow(QMainWindow):
 
     if sync_qtaim and (self.qtaimWindow is not None) and hasattr(self.qtaimWindow, 'on_periodic_shift_changed'):
       self.qtaimWindow.on_periodic_shift_changed(old_steps, new_steps, delta_r, is_dragging=is_dragging)
+    if (not is_dragging) and (self.volumeWindow is not None) and self.volumeWindow.isVisible():
+      self.volumeWindow.sync_from_main()
 
   def _is_color_source_cell_periodic(self):
     if (not self.isPeriodicGrid) or (self._cell_counts == (1, 1, 1)):
@@ -2144,18 +2152,19 @@ class MainWindow(QMainWindow):
     if (getattr(self, 'textureDock', None) is not None) and self.textureDock.is_volume_mode:
       self.sync_volume_representation(render=False)
 
-  def _sample_vtk_color_source_on_xyz(self, vtk_src):
+  def _sample_vtk_color_source_on_xyz(self, vtk_src, out_dims=None):
     if (vtk_src is None) or (self.xyz is None):
       return None
     geom = self._extract_xyz_grid_geometry()
     if (geom is None):
       return None
     ngrid, r0, step_matrix, xyz_mtime = geom
-    cache_key = (id(vtk_src), xyz_mtime, tuple(ngrid))
+    target_dims = tuple(int(n) for n in out_dims) if (out_dims is not None) else tuple(ngrid)
+    cache_key = (id(vtk_src), xyz_mtime, target_dims)
     if (self._vol_esp_sample_cache is not None) and (self._vol_esp_sample_cache[0] == cache_key):
       return self._vol_esp_sample_cache[1]
 
-    # Fast path when vtk_src has the exact same grid geometry as self.xyz
+    # Fast path when vtk_src has the exact same grid geometry as target_dims
     src_img = vtk_src.get('img')
     if (src_img is None):
       return None
@@ -2163,7 +2172,7 @@ class MainWindow(QMainWindow):
     if (src_sc is None):
       return None
     src_arr = numpy_support.vtk_to_numpy(src_sc)
-    if (vtk_src.get('shape') == tuple(ngrid)) and (src_arr.size == int(np.prod(ngrid))):
+    if (out_dims is None) and (vtk_src.get('shape') == target_dims) and (src_arr.size == int(np.prod(target_dims))):
       tr_w = vtk_src.get('tr_to_world')
       if (tr_w is not None):
         mat = tr_w.GetMatrix()
@@ -2176,9 +2185,19 @@ class MainWindow(QMainWindow):
           self._vol_esp_sample_cache = (cache_key, out)
           return out
 
-    # General trilinear sampling (supports external grids and periodic wrapping)
-    self.xyz.Update()
-    pts = numpy_support.vtk_to_numpy(self.xyz.GetOutput().GetPoints().GetData())
+    # General trilinear sampling (supports external grids, supercells, and periodic wrapping)
+    if (out_dims is not None):
+      ii, jj, kk = np.meshgrid(
+        np.arange(target_dims[0], dtype=np.float64),
+        np.arange(target_dims[1], dtype=np.float64),
+        np.arange(target_dims[2], dtype=np.float64),
+        indexing='ij',
+      )
+      ijk = np.column_stack([ii.ravel(order='F'), jj.ravel(order='F'), kk.ravel(order='F')])
+      pts = r0[np.newaxis, :] + np.dot(ijk, step_matrix.T)
+    else:
+      self.xyz.Update()
+      pts = numpy_support.vtk_to_numpy(self.xyz.GetOutput().GetPoints().GetData())
     tr_g = vtk_src.get('tr_to_grid')
     if (tr_g is None):
       return None
@@ -2250,12 +2269,21 @@ class MainWindow(QMainWindow):
 
     signed = (not self.is_unsigned_density_orbital())
     comp, pos_on, neg_on = self.get_effective_sign_spec()
+    per_counts = self._cell_counts if self.isPeriodicGrid else None
+    per_pbc = self.orbitals.pbc if (self.isPeriodicGrid and (self.orbitals is not None)) else None
+    per_ushape = self.orbitals.unique_shape if (self.isPeriodicGrid and (self.orbitals is not None)) else None
+
     color_vals = None
     color_lut = None
     if self.is_esp_colors_active() and (self.esp_lut is not None):
       vtk_src = self._resolve_active_vtk_color_source()
       if (vtk_src is not None):
-        color_vals = self._sample_vtk_color_source_on_xyz(vtk_src)
+        sample_dims = None
+        if self.isPeriodicGrid and (self._cell_counts != (1, 1, 1)) and (not self._is_color_source_cell_periodic()):
+          ti = tile_periodic_dimensions(self.xyz.GetInput().GetDimensions(), per_counts, per_pbc, per_ushape)
+          if (ti is not None):
+            sample_dims = ti[0]
+        color_vals = self._sample_vtk_color_source_on_xyz(vtk_src, out_dims=sample_dims)
         color_lut = self.esp_lut
 
     self._volume_pipe.sync(
@@ -2273,19 +2301,24 @@ class MainWindow(QMainWindow):
       complex_arr=self._complex_volume_data,
       color_vals=color_vals,
       color_lut=color_lut,
+      data_token=self._volume_data_seq,
+      cell_counts=per_counts,
+      pbc=per_pbc,
+      unique_shape=per_ushape,
     )
 
-    tr_mat = self.xyz.GetTransform().GetMatrix()
-    mat_t = tuple(round(tr_mat.GetElement(r, c), 6) for r in range(4) for c in range(4))
-    want_clones = bool(self.isPeriodicGrid and (self._cell_counts != (1, 1, 1)))
-    clone_sig = (self._cell_counts, mat_t) if want_clones else None
-    if (clone_sig != self._vol_clone_sig):
-      if want_clones:
+    want_clones = bool(self.isPeriodicGrid and (self._cell_counts != (1, 1, 1)) and (not self._volume_pipe.is_tiled))
+    if want_clones:
+      tr_mat = self.xyz.GetTransform().GetMatrix()
+      mat_t = tuple(round(tr_mat.GetElement(r, c), 6) for r in range(4) for c in range(4))
+      clone_sig = (self._cell_counts, mat_t)
+      if (clone_sig != self._vol_clone_sig):
         _, t_vecs = self.orbitals.cell_translations(self._cell_counts)
         self._volume_pipe.sync_clones(self.ren, t_vecs[1:])
-      else:
-        self._volume_pipe.remove_clones(self.ren)
-      self._vol_clone_sig = clone_sig
+        self._vol_clone_sig = clone_sig
+    elif (self._vol_clone_sig is not None) or self._volume_pipe.clones:
+      self._volume_pipe.remove_clones(self.ren)
+      self._vol_clone_sig = None
 
     self._volume_pipe.set_visibility(self.surfaceBox.isChecked())
     if render:
@@ -4611,6 +4644,7 @@ class MainWindow(QMainWindow):
     self._computeVolumeThread.start()
 
   def _apply_volume_scalars(self, points, flat_raw=None):
+    self._volume_data_seq += 1
     pd = points.GetPointData()
     if (self._complex_volume_data is not None):
       comp, _, _ = self.get_effective_sign_spec()
