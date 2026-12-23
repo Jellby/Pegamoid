@@ -300,6 +300,8 @@ uniform float modelShiftUniform;
 uniform sampler2D pg_bgTex;
 uniform sampler2D pg_bgDepth;
 uniform vec2 pg_invWinSize;
+uniform vec4 pg_projA;
+uniform vec2 pg_projB;
 uniform float pg_refractUniform;
 uniform float pg_blurUniform;
 uniform float pg_useBgRefractUniform;
@@ -308,6 +310,18 @@ float p = clamp(abs(fresnelPowerUniform), 0.0, 2.0);
 
 float pg_hash(vec2 co) {
   return fract(sin(dot(co, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float pg_winToEyeZ(float winZ) {
+  float ndcZ = (2.0 * winZ - gl_DepthRange.near - gl_DepthRange.far) / max(gl_DepthRange.diff, 1e-6);
+  float denom = pg_projA.z - ndcZ * pg_projB.x;
+  return (ndcZ * pg_projB.y - pg_projA.w) / ((abs(denom) > 1e-12) ? denom : 1e-12);
+}
+
+vec2 pg_eyeToUv(vec3 eyeP) {
+  float cw = pg_projB.x * eyeP.z + pg_projB.y;
+  float invW = 1.0 / max(abs(cw), 1e-12);
+  return vec2(pg_projA.x * eyeP.x, pg_projA.y * eyeP.y) * invW * 0.5 + 0.5;
 }
 
 float rgb2luma(in vec3 Color) {
@@ -425,12 +439,48 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
     if (pg_effA < 0.999) {
       float pg_vis = clamp(pg_op * 5.0, 0.0, 1.0);
       vec2 pg_uv = gl_FragCoord.xy * pg_invWinSize;
+      vec2 pg_uvC = clamp(pg_uv, vec2(0.001), vec2(0.999));
       float pg_minDim = min(1.0 / max(pg_invWinSize.x, 1e-6), 1.0 / max(pg_invWinSize.y, 1e-6));
-      vec2 pg_aspectScale = pg_minDim * pg_invWinSize;
+      vec3 pg_P0 = vertexVC.xyz;
+      vec3 pg_vInto = (pg_projB.y > 0.5) ? vec3(0.0, 0.0, -1.0) : normalize(pg_P0);
       vec3 pg_vN = normalize(normalVCVSOutput);
-      float pg_cosI = clamp(dot(pg_vN, vCamera), 0.0, 1.0);
-      vec2 pg_uvOff = pg_uv - pg_vN.xy * pg_refractUniform * pg_vis * 0.065 * (0.4 + 0.6 * (1.0 - pg_cosI)) * pg_aspectScale;
-      float pg_rad = pg_blurUniform * pg_vis * 14.0 * clamp(pg_minDim / 600.0, 0.5, 4.0);
+      float pg_cosI = clamp(dot(pg_vN, -pg_vInto), 0.0, 1.0);
+      float pg_clipW0 = max(abs(pg_projB.x * pg_P0.z + pg_projB.y), 1e-6);
+      float pg_eyeScale = min(2.0 / max(abs(pg_projA.x), 1e-6), 2.0 / max(abs(pg_projA.y), 1e-6)) * pg_clipW0;
+      vec2 pg_bend = -pg_vN.xy * pg_cosI * pg_refractUniform * pg_vis * 0.45;
+      vec2 pg_uvOff = pg_uvC;
+      float pg_cD = texture2D(pg_bgDepth, pg_uvC).r;
+      float pg_cGap = (pg_cD < 0.9999) ? max(pg_P0.z - pg_winToEyeZ(pg_cD), 0.0) : 10.0;
+      float pg_blurGap = smoothstep(0.05, 0.75, pg_cGap);
+      if (dot(pg_bend, pg_bend) > 1e-10) {
+        vec3 pg_rayD = vec3(pg_vInto.xy + pg_bend, pg_vInto.z);
+        float pg_dCap = 0.28 * pg_eyeScale;
+        float pg_dBg = min(1.8, 0.14 * pg_eyeScale);
+        float pg_d0 = (pg_cD < 0.9999) ? (smoothstep(0.05, 0.35, pg_cGap) * min(pg_cGap, pg_dCap)) : pg_dBg;
+        vec2 pg_u1 = (pg_d0 > 1e-4) ? clamp(pg_eyeToUv(pg_P0 + pg_d0 * pg_rayD), vec2(0.001), vec2(0.999)) : pg_uvC;
+        float pg_sD1 = texture2D(pg_bgDepth, pg_u1).r;
+        if (pg_sD1 < 0.9999) {
+          float pg_g1 = pg_P0.z - pg_winToEyeZ(pg_sD1);
+          vec2 pg_dStep = pg_u1 - pg_uvC;
+          float pg_dLen = length(pg_dStep);
+          bool pg_fgRim = false;
+          if (pg_dLen > 1e-6) {
+            vec2 pg_uIn = clamp(pg_u1 + (pg_dStep / pg_dLen) * 2.5 * pg_invWinSize, vec2(0.001), vec2(0.999));
+            float pg_dIn = texture2D(pg_bgDepth, pg_uIn).r;
+            if (pg_dIn < 0.9999 && (pg_P0.z - pg_winToEyeZ(pg_dIn)) <= 0.04) {
+              pg_fgRim = true;
+            }
+          }
+          if (pg_g1 > 0.12 && !pg_fgRim) {
+            pg_uvOff = pg_u1;
+            pg_blurGap = smoothstep(0.05, 0.75, pg_g1);
+          }
+        } else {
+          pg_uvOff = pg_u1;
+          pg_blurGap = 1.0;
+        }
+      }
+      float pg_rad = pg_blurUniform * pg_vis * pg_blurGap * 14.0 * clamp(pg_minDim / 600.0, 0.5, 4.0);
       vec3 pg_bgCol = vec3(0.0);
       if (pg_rad > 0.25) {
         float pg_ang0 = pg_hash(gl_FragCoord.xy) * 6.2831853;
@@ -445,11 +495,18 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
             pg_wSum += 1.0;
           }
         }
-        pg_bgCol = (pg_wSum > 0.0) ? (pg_bgCol / pg_wSum) : texture2D(pg_bgTex, clamp(pg_uv, vec2(0.001), vec2(0.999))).rgb;
+        pg_bgCol = (pg_wSum > 0.0) ? (pg_bgCol / pg_wSum) : texture2D(pg_bgTex, pg_uvOff).rgb;
       } else {
-        vec2 pg_sUv = clamp(pg_uvOff, vec2(0.001), vec2(0.999));
-        float pg_sD = texture2D(pg_bgDepth, pg_sUv).r;
-        pg_bgCol = texture2D(pg_bgTex, (pg_sD >= gl_FragCoord.z - 2e-4) ? pg_sUv : clamp(pg_uv, vec2(0.001), vec2(0.999))).rgb;
+        vec2 pg_ht = 0.5 * pg_invWinSize;
+        float pg_dMin = min(
+          min(texture2D(pg_bgDepth, clamp(pg_uvOff + vec2(-pg_ht.x, -pg_ht.y), vec2(0.001), vec2(0.999))).r,
+              texture2D(pg_bgDepth, clamp(pg_uvOff + vec2( pg_ht.x, -pg_ht.y), vec2(0.001), vec2(0.999))).r),
+          min(texture2D(pg_bgDepth, clamp(pg_uvOff + vec2(-pg_ht.x,  pg_ht.y), vec2(0.001), vec2(0.999))).r,
+              texture2D(pg_bgDepth, clamp(pg_uvOff + vec2( pg_ht.x,  pg_ht.y), vec2(0.001), vec2(0.999))).r)
+        );
+        float pg_dCur = texture2D(pg_bgDepth, pg_uvOff).r;
+        vec2 pg_fUv = (pg_dMin < pg_dCur - 1e-3) ? ((floor(pg_uvOff / pg_invWinSize) + 0.5) * pg_invWinSize) : pg_uvOff;
+        pg_bgCol = texture2D(pg_bgTex, clamp(pg_fUv, vec2(0.001), vec2(0.999))).rgb;
       }
       fragOutput0 = vec4(mix(pg_bgCol, color, pg_effA), 1.0);
     } else {
@@ -476,6 +533,8 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
     self._bg_capture = None
     self._refract_pass = False
     self._refract_opacity = 1.0
+    self._refract_proj_a = (1.0, 1.0, -1.0, -1.0)
+    self._refract_proj_b = (-1.0, 0.0)
     self._aoi_enabled = False
     if enabled:
       self.set_enabled(True)
@@ -487,9 +546,13 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
   def set_bg_capture(self, bg_capture):
     self._bg_capture = bg_capture
 
-  def set_refract_pass(self, active, opacity=1.0):
+  def set_refract_pass(self, active, opacity=1.0, proj_a=None, proj_b=None):
     self._refract_pass = bool(active)
     self._refract_opacity = float(opacity)
+    if (proj_a is not None):
+      self._refract_proj_a = tuple(float(v) for v in proj_a)
+    if (proj_b is not None):
+      self._refract_proj_b = tuple(float(v) for v in proj_b)
 
   def _apply_replacements(self):
     for tag, code in self._SHADER_REPLACEMENTS:
@@ -553,6 +616,8 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
           program.SetUniformi('pg_bgTex', u_col)
           program.SetUniformi('pg_bgDepth', u_dep)
           program.SetUniform2f('pg_invWinSize', [1.0 / max(cap.width, 1), 1.0 / max(cap.height, 1)])
+          program.SetUniform4f('pg_projA', list(self._refract_proj_a))
+          program.SetUniform2f('pg_projB', list(self._refract_proj_b))
           program.SetUniformf('pg_refractUniform', self.Refraction)
           program.SetUniformf('pg_blurUniform', self.Blur)
         else:
@@ -561,6 +626,8 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
         program.SetUniformf('pg_useBgRefractUniform', 0.0)
         program.SetUniformf('pg_refractOpacityUniform', 1.0)
         program.SetUniform2f('pg_invWinSize', [1.0, 1.0])
+        program.SetUniform4f('pg_projA', [1.0, 1.0, -1.0, -1.0])
+        program.SetUniform2f('pg_projB', [-1.0, 0.0])
         program.SetUniformf('pg_refractUniform', 0.0)
         program.SetUniformf('pg_blurUniform', 0.0)
 
@@ -605,11 +672,11 @@ _VOLUME_SYSTEM_DEC_GLSL = '''\
 //VTK::System::Dec
 uniform sampler2D pg_bgTex;
 vec2 pg_refractAccum = vec2(0.0);
-float pg_refractW = 0.0;
 vec3 pg_posSum = vec3(0.0);
 float pg_posW = 0.0;
 vec3 pg_hitPos = vec3(0.0);
 bool pg_haveHit = false;
+bool pg_continuing = false;
 
 float pg_volHash(vec2 co) {
   return fract(sin(dot(co, vec2(127.1, 311.7))) * 43758.5453);
@@ -784,14 +851,15 @@ _VOLUME_LIGHTING_EXIT_GLSL = '''\
       finalColor.xyz = pg_baseRgb;
     }
 #endif
-    if (pg_useBgRefract != 0 && (pg_refractStrength > 0.0 || pg_blurStrength > 0.0) && finalColor.a > 1e-4 && g_currentT <= g_terminatePointMax)
+    if (!pg_continuing && pg_useBgRefract != 0 && (pg_refractStrength > 0.0 || pg_blurStrength > 0.0) && finalColor.a > 1e-4 && g_currentT <= g_terminatePointMax)
     {
       float pg_wStep = (1.0 - g_fragColor.a) * finalColor.a;
-      pg_posSum += g_dataPos * pg_wStep;
-      pg_posW   += pg_wStep;
+      float pg_wFront = pg_wStep * exp(-6.0 * g_fragColor.a);
+      pg_posSum += (g_dataPos - g_rayJitter) * pg_wFront;
+      pg_posW   += pg_wFront;
       if (!pg_haveHit && (g_fragColor.a + pg_wStep) > 0.04)
       {
-        pg_hitPos = g_dataPos;
+        pg_hitPos = g_dataPos - g_rayJitter;
         pg_haveHit = true;
       }
       if (pg_refractStrength > 0.0)
@@ -838,9 +906,8 @@ _VOLUME_LIGHTING_EXIT_GLSL = '''\
           }
         }
 #endif
-        float pg_rw = pg_wStep * (0.25 + 0.75 * pg_frontDot) * step(0.0, pg_frontDot);
+        float pg_rw = pg_wStep * pg_frontDot;
         pg_refractAccum += pg_nOut.xy * pg_rw;
-        pg_refractW += pg_rw;
       }
     }
   }
@@ -849,6 +916,7 @@ _VOLUME_LIGHTING_EXIT_GLSL = '''\
 _VOLUME_FINALIZE_EXIT_GLSL = '''\
   if (pg_useBgRefract != 0 && (pg_refractStrength > 0.0 || pg_blurStrength > 0.0) && g_fragColor.a > 1e-3 && pg_posW > 1e-4)
   {
+    vec4 pg_frontFrag = g_fragColor;
     vec2 pg_uv = (gl_FragCoord.xy - in_windowLowerLeftCorner) * in_inverseWindowSize;
     vec2 pg_uvC = clamp(pg_uv, vec2(0.001), vec2(0.999));
     float pg_centerDepth = texture2D(in_depthSampler, pg_uvC).x;
@@ -861,55 +929,177 @@ _VOLUME_FINALIZE_EXIT_GLSL = '''\
     float pg_hitNdcZ = pg_hitClip.z / max(abs(pg_hitClip.w), 1e-12);
     float pg_hitWinZ = 0.5 * (gl_DepthRange.diff * pg_hitNdcZ + gl_DepthRange.near + gl_DepthRange.far);
 
-    vec4 pg_meanEye = pg_texAdjToEye * vec4(pg_meanPos, 1.0);
-    float pg_volEyeZ = pg_meanEye.z / max(abs(pg_meanEye.w), 1e-12);
+    vec4 pg_meanEye4 = pg_texAdjToEye * vec4(pg_meanPos, 1.0);
+    vec3 pg_P0 = pg_meanEye4.xyz / max(abs(pg_meanEye4.w), 1e-12);
+    vec3 pg_vInto = (in_projectionMatrix[3][3] > 0.5) ? vec3(0.0, 0.0, -1.0) : normalize(pg_P0);
+    vec4 pg_clip0 = in_projectionMatrix * vec4(pg_P0, 1.0);
+    float pg_eyeScale = min(2.0 / max(abs(in_projectionMatrix[0][0]), 1e-6), 2.0 / max(abs(in_projectionMatrix[1][1]), 1e-6)) * max(abs(pg_clip0.w), 1e-6);
 
-    float pg_gapFactor = 1.0;
+    float pg_cGap = 10.0;
     if (pg_centerDepth < 0.9999)
     {
       vec4 pg_cNdc = WindowToNDC(gl_FragCoord.x, gl_FragCoord.y, pg_centerDepth);
       vec4 pg_cEye = in_inverseProjectionMatrix * pg_cNdc;
       float pg_cEyeZ = pg_cEye.z / max(abs(pg_cEye.w), 1e-12);
-      float pg_gap = max(pg_volEyeZ - pg_cEyeZ, 0.0);
-      pg_gapFactor = smoothstep(0.05, 0.75, pg_gap);
+      pg_cGap = max(pg_P0.z - pg_cEyeZ, 0.0);
     }
 
-    float pg_opScale = smoothstep(0.02, 0.22, g_fragColor.a);
-    float pg_mod = pg_opScale * pg_gapFactor;
-    if (pg_mod > 1e-3)
+    vec2 pg_bend = -pg_refractAccum * pg_refractStrength * 0.70;
+    vec2 pg_uvOff = pg_uvC;
+    float pg_dstDepth = pg_centerDepth;
+    float pg_blurGap = smoothstep(0.05, 0.75, pg_cGap);
+    if (dot(pg_bend, pg_bend) > 1e-10)
     {
-      float pg_minDim = min(1.0 / max(in_inverseWindowSize.x, 1e-6), 1.0 / max(in_inverseWindowSize.y, 1e-6));
-      vec2 pg_aspectScale = pg_minDim * in_inverseWindowSize;
-      vec2 pg_avgN = pg_refractAccum / max(pg_refractW, 0.18);
-      float pg_rFade = smoothstep(0.03, 0.35, pg_refractW);
-      vec2 pg_uvOff = clamp(pg_uv - pg_avgN * pg_refractStrength * 0.032 * pg_rFade * pg_mod * pg_aspectScale, vec2(0.001), vec2(0.999));
-      float pg_rad = pg_blurStrength * pg_mod * 11.0 * clamp(pg_minDim / 600.0, 0.5, 4.0);
-      float pg_guardD = min(pg_hitWinZ, pg_centerDepth) - 2e-4;
-      vec3 pg_bgCol = vec3(0.0);
-      if (pg_rad > 0.25)
+      vec3 pg_rayD = vec3(pg_vInto.xy + pg_bend, pg_vInto.z);
+      float pg_dCap = 0.28 * pg_eyeScale;
+      float pg_dBg = min(1.8, 0.14 * pg_eyeScale);
+      float pg_d0 = (pg_centerDepth < 0.9999) ? (smoothstep(0.05, 0.35, pg_cGap) * min(pg_cGap, pg_dCap)) : pg_dBg;
+
+      vec2 pg_u1 = pg_uvC;
+      if (pg_d0 > 1e-4)
       {
-        float pg_ang0 = pg_volHash(gl_FragCoord.xy) * 6.2831853;
-        float pg_wSum = 0.0;
-        for (int pg_k = 0; pg_k < 16; pg_k++)
+        vec4 pg_c1 = in_projectionMatrix * vec4(pg_P0 + pg_d0 * pg_rayD, 1.0);
+        pg_u1 = clamp((pg_c1.xy / max(abs(pg_c1.w), 1e-12)) * 0.5 + 0.5, vec2(0.001), vec2(0.999));
+      }
+      float pg_sD1 = texture2D(in_depthSampler, pg_u1).x;
+      if (pg_sD1 < 0.9999)
+      {
+        float pg_n1 = (2.0 * pg_sD1 - gl_DepthRange.near - gl_DepthRange.far) / max(gl_DepthRange.diff, 1e-6);
+        vec4 pg_e1 = in_inverseProjectionMatrix * vec4(pg_u1 * 2.0 - 1.0, pg_n1, 1.0);
+        float pg_g1 = pg_P0.z - pg_e1.z / max(abs(pg_e1.w), 1e-12);
+        vec2 pg_dStep = pg_u1 - pg_uvC;
+        float pg_dLen = length(pg_dStep);
+        bool pg_fgRim = false;
+        if (pg_dLen > 1e-6)
         {
-          float pg_r = sqrt((float(pg_k) + 0.5) / 16.0) * pg_rad;
-          float pg_a = pg_ang0 + float(pg_k) * 2.3999632;
-          vec2 pg_sUv = clamp(pg_uvOff + vec2(cos(pg_a), sin(pg_a)) * pg_r * in_inverseWindowSize, vec2(0.001), vec2(0.999));
-          float pg_sDepth = texture2D(in_depthSampler, pg_sUv).x;
-          if (pg_sDepth >= pg_guardD)
+          vec2 pg_uIn = clamp(pg_u1 + (pg_dStep / pg_dLen) * 2.5 * in_inverseWindowSize, vec2(0.001), vec2(0.999));
+          float pg_dIn = texture2D(in_depthSampler, pg_uIn).x;
+          if (pg_dIn < 0.9999)
           {
-            pg_bgCol += texture2D(pg_bgTex, pg_sUv).rgb;
-            pg_wSum += 1.0;
+            float pg_nIn = (2.0 * pg_dIn - gl_DepthRange.near - gl_DepthRange.far) / max(gl_DepthRange.diff, 1e-6);
+            vec4 pg_eIn = in_inverseProjectionMatrix * vec4(pg_uIn * 2.0 - 1.0, pg_nIn, 1.0);
+            if ((pg_P0.z - pg_eIn.z / max(abs(pg_eIn.w), 1e-12)) <= 0.04)
+            {
+              pg_fgRim = true;
+            }
           }
         }
-        pg_bgCol = (pg_wSum > 0.0) ? (pg_bgCol / pg_wSum) : texture2D(pg_bgTex, pg_uvC).rgb;
+        if (pg_g1 > 0.12 && !pg_fgRim)
+        {
+          pg_uvOff = pg_u1;
+          pg_dstDepth = pg_sD1;
+          pg_blurGap = smoothstep(0.05, 0.75, pg_g1);
+        }
       }
       else
       {
-        float pg_sDepth = texture2D(in_depthSampler, pg_uvOff).x;
-        pg_bgCol = texture2D(pg_bgTex, (pg_sDepth >= pg_guardD) ? pg_uvOff : pg_uvC).rgb;
+        pg_uvOff = pg_u1;
+        pg_dstDepth = 1.0;
+        pg_blurGap = 1.0;
       }
-      fragOutput0 = vec4(g_fragColor.rgb + (1.0 - g_fragColor.a) * pg_bgCol, 1.0);
+    }
+
+    float pg_opScale = smoothstep(0.02, 0.22, pg_frontFrag.a);
+    float pg_minDim = min(1.0 / max(in_inverseWindowSize.x, 1e-6), 1.0 / max(in_inverseWindowSize.y, 1e-6));
+    float pg_rad = pg_blurStrength * pg_opScale * pg_blurGap * 11.0 * clamp(pg_minDim / 600.0, 0.5, 4.0);
+    bool pg_canContinue = (pg_centerDepth < 0.9999)
+                       && (pg_frontFrag.a < g_opacityThreshold)
+                       && all(greaterThanEqual(g_dataPos, in_texMin[0]))
+                       && all(lessThanEqual(g_dataPos, in_texMax[0]));
+
+    if (pg_rad > 0.25)
+    {
+      float pg_guardD = min(pg_hitWinZ, pg_centerDepth) - 2e-4;
+      float pg_ang0 = pg_volHash(gl_FragCoord.xy) * 6.2831853;
+      vec3 pg_compSum = vec3(0.0);
+      float pg_wSum = 0.0;
+      bool pg_haveFull = false;
+      vec4 pg_fullFrag = pg_frontFrag;
+      for (int pg_k = 0; pg_k < 16; pg_k++)
+      {
+        float pg_r = sqrt((float(pg_k) + 0.5) / 16.0) * pg_rad;
+        float pg_a = pg_ang0 + float(pg_k) * 2.3999632;
+        vec2 pg_sUv = clamp(pg_uvOff + vec2(cos(pg_a), sin(pg_a)) * pg_r * in_inverseWindowSize, vec2(0.001), vec2(0.999));
+        float pg_sDepth = texture2D(in_depthSampler, pg_sUv).x;
+        if (pg_sDepth >= pg_guardD)
+        {
+          vec3 pg_tapBg = texture2D(pg_bgTex, pg_sUv).rgb;
+          if (pg_canContinue && pg_sDepth > pg_centerDepth + 2e-3)
+          {
+            if (!pg_haveFull)
+            {
+              pg_continuing = true;
+              g_exit = false;
+              g_terminatePointMax = 1e9;
+              g_fragColor = vec4(0.0);
+              castRay(-1.0, -1.0);
+              vec4 pg_bF = g_fragColor;
+              pg_bF.rgb = pg_bF.rgb * in_scale + in_bias * pg_bF.a;
+              pg_fullFrag = pg_frontFrag + (1.0 - pg_frontFrag.a) * pg_bF;
+              pg_haveFull = true;
+            }
+            pg_compSum += pg_fullFrag.rgb + (1.0 - pg_fullFrag.a) * pg_tapBg;
+          }
+          else
+          {
+            pg_compSum += pg_frontFrag.rgb + (1.0 - pg_frontFrag.a) * pg_tapBg;
+          }
+          pg_wSum += 1.0;
+        }
+      }
+      vec3 pg_outRgb = (pg_wSum > 0.0)
+                     ? (pg_compSum / pg_wSum)
+                     : (pg_frontFrag.rgb + (1.0 - pg_frontFrag.a) * texture2D(pg_bgTex, pg_uvC).rgb);
+      fragOutput0 = vec4(pg_outRgb, 1.0);
+    }
+    else if (dot(pg_bend, pg_bend) > 1e-10)
+    {
+      vec4 pg_volCol = pg_frontFrag;
+      if (pg_canContinue && pg_dstDepth > pg_centerDepth + 2e-3)
+      {
+        float pg_newMax = 1e9;
+        bool pg_doRun = true;
+        if (pg_dstDepth < 0.9999)
+        {
+          vec4 pg_tNdc = WindowToNDC(gl_FragCoord.x, gl_FragCoord.y, pg_dstDepth);
+          vec4 pg_tTex = ip_inverseTextureDataAdjusted
+                       * in_inverseVolumeMatrix[0]
+                       * in_inverseModelViewMatrix
+                       * in_inverseProjectionMatrix
+                       * pg_tNdc;
+          vec3 pg_tPos = pg_tTex.xyz / max(abs(pg_tTex.w), 1e-12);
+          float pg_rem = dot(pg_tPos - g_dataPos, g_dirStep) / max(dot(g_dirStep, g_dirStep), 1e-12);
+          if (pg_rem > 0.5)
+          {
+            pg_newMax = g_currentT + pg_rem;
+          }
+          else
+          {
+            pg_doRun = false;
+          }
+        }
+        if (pg_doRun)
+        {
+          pg_continuing = true;
+          g_exit = false;
+          g_terminatePointMax = pg_newMax;
+          g_fragColor = vec4(0.0);
+          castRay(-1.0, -1.0);
+          vec4 pg_bF = g_fragColor;
+          pg_bF.rgb = pg_bF.rgb * in_scale + in_bias * pg_bF.a;
+          pg_volCol = pg_frontFrag + (1.0 - pg_frontFrag.a) * pg_bF;
+        }
+      }
+      vec2 pg_ht = 0.5 * in_inverseWindowSize;
+      float pg_dMin = min(
+        min(texture2D(in_depthSampler, clamp(pg_uvOff + vec2(-pg_ht.x, -pg_ht.y), vec2(0.001), vec2(0.999))).x,
+            texture2D(in_depthSampler, clamp(pg_uvOff + vec2( pg_ht.x, -pg_ht.y), vec2(0.001), vec2(0.999))).x),
+        min(texture2D(in_depthSampler, clamp(pg_uvOff + vec2(-pg_ht.x,  pg_ht.y), vec2(0.001), vec2(0.999))).x,
+            texture2D(in_depthSampler, clamp(pg_uvOff + vec2( pg_ht.x,  pg_ht.y), vec2(0.001), vec2(0.999))).x)
+      );
+      vec2 pg_fUv = (pg_dMin < pg_dstDepth - 1e-3) ? ((floor(pg_uvOff / in_inverseWindowSize) + 0.5) * in_inverseWindowSize) : pg_uvOff;
+      vec3 pg_bgCol = texture2D(pg_bgTex, clamp(pg_fUv, vec2(0.001), vec2(0.999))).rgb;
+      fragOutput0 = vec4(pg_volCol.rgb + (1.0 - pg_volCol.a) * pg_bgCol, 1.0);
     }
   }
   //VTK::RenderToImage::Exit
@@ -1193,10 +1383,22 @@ class SceneRefractionController(object):
           self._ren.Render()
           ok = self.capture.capture(rw, capture_depth=True)
           if ok:
+            proj_a = None
+            proj_b = None
+            cam = self._ren.GetActiveCamera()
+            if (cam is not None):
+              aspect = float(self.capture.width) / max(float(self.capture.height), 1.0)
+              if hasattr(self._ren, 'GetTiledAspectRatio'):
+                ta = float(self._ren.GetTiledAspectRatio())
+                if (ta > 0.0):
+                  aspect = ta
+              pm = cam.GetProjectionTransformMatrix(aspect, -1.0, 1.0)
+              proj_a = (pm.GetElement(0, 0), pm.GetElement(1, 1), pm.GetElement(2, 2), pm.GetElement(2, 3))
+              proj_b = (pm.GetElement(3, 2), pm.GetElement(3, 3))
             prop.FrontfaceCullingOff()
             prop.BackfaceCullingOn()
             prop.SetOpacity(1.0)
-            sh.set_refract_pass(True, opacity=saved_op)
+            sh.set_refract_pass(True, opacity=saved_op, proj_a=proj_a, proj_b=proj_b)
             self._active_pass = ('surface', surf, sh, saved_op)
           else:
             prop.FrontfaceCullingOff()

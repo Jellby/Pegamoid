@@ -2724,6 +2724,7 @@ def test_refraction_and_blur(tmp_path, uracil, can_render):
   if (not can_render) or (not SceneBackgroundCapture.supported()):
     pytest.skip('No usable VTK 9 OpenGL context available for refraction/blur rendering')
 
+  uracil.select('State', 0)
   g = uracil.grid(points=24)
   mo = uracil.orbital(29, g)
 
@@ -2805,8 +2806,8 @@ def test_refraction_and_blur(tmp_path, uracil, can_render):
   a_ve = _load_rgba(p_ve, 160, 120, 4)
   diff_vr = np.abs(a_vr.astype(int) - a_v0.astype(int))
   diff_vb = np.abs(a_vb.astype(int) - a_v0.astype(int))
-  assert diff_vr.mean() > 0.1 and diff_vr.max() > 20
-  assert diff_vb.mean() > 0.1 and diff_vb.max() > 20
+  assert diff_vr.mean() > 0.05 and diff_vr.max() > 20
+  assert diff_vb.mean() > 0.05 and diff_vb.max() > 20
   assert _read_png_dims_and_channels(p_vc)[:3] == (160, 120, 3)
   assert a_vt[2, 2, 3] == 0 and a_vt[:, :, 3].max() == 255
   assert int(((a_vt[:, :, 3] > 20) & (a_vt[:, :, 3] < 235)).sum()) > 100
@@ -2822,5 +2823,54 @@ def test_refraction_and_blur(tmp_path, uracil, can_render):
   red_o = (a_e0[:, :, 0] > 170) & (a_e0[:, :, 1] < 90) & (a_e0[:, :, 2] < 60)
   assert red_o.sum() >= 15
   assert float(np.mean(a_eb[red_o, 0] - a_eb[red_o, 1])) > 100.0
+
+  # Side-on active pi orbital with high refraction, no blur, and contrasting background:
+  # Volume ray continuation and physical depth-scaled refraction prevent bright background bleeding onto atoms
+  bg_mag = dict(background_by_type=False, background_colors={'?': (1.0, 0.0, 1.0)})
+  p_mol = tmp_path / 'side_mol.png'
+  p_vs0 = tmp_path / 'side_vsoft_r0.png'
+  p_vs1 = tmp_path / 'side_vsoft_r1.png'
+  p_sg0 = tmp_path / 'side_sghost_r0.png'
+  p_sg1 = tmp_path / 'side_sghost_r1.png'
+  app_sg = Appearance(
+    representation=REP_SURFACE, ambient=1.0, diffuse=0.5, dpower=1.0, specular=0.1,
+    power=1.0, transparency=1.0, fresnel=0.05, shift=0.0, refraction=0.0, blur=0.0, **bg_mag,
+  )
+  mo.render_png(str(p_mol), isovalue=100.0, appearance=app_sg, rotate=(90, 0), zoom=2.0, size=(240, 200), use_settings=False)
+  mo.render_png(str(p_vs0), appearance=app_v_off.copy(**bg_mag), rotate=(90, 0), zoom=2.0, size=(240, 200), use_settings=False)
+  mo.render_png(str(p_vs1), appearance=app_v_off.copy(refraction=1.0, blur=0.0, **bg_mag), rotate=(90, 0), zoom=2.0, size=(240, 200), use_settings=False)
+  mo.render_png(str(p_sg0), appearance=app_sg, rotate=(90, 0), zoom=2.0, size=(240, 200), use_settings=False)
+  mo.render_png(str(p_sg1), appearance=app_sg.copy(refraction=1.0, blur=0.0), rotate=(90, 0), zoom=2.0, size=(240, 200), use_settings=False)
+
+  am = _load_rgba(p_mol, 240, 200, 3)
+  atom_px = ~((am[:, :, 0] > 250) & (am[:, :, 1] < 5) & (am[:, :, 2] > 250))
+  assert atom_px.sum() > 1000
+  a_vs0 = _load_rgba(p_vs0, 240, 200, 3).astype(float)
+  a_vs1 = _load_rgba(p_vs1, 240, 200, 3).astype(float)
+  m_vs0 = 0.5 * (a_vs0[:, :, 0] + a_vs0[:, :, 2]) - a_vs0[:, :, 1]
+  m_vs1 = 0.5 * (a_vs1[:, :, 0] + a_vs1[:, :, 2]) - a_vs1[:, :, 1]
+  neon_vol = ((m_vs1 > 140.0) & (m_vs0 < 80.0))[atom_px].mean()
+  assert neon_vol < 0.01
+
+  a_sg0 = _load_rgba(p_sg0, 240, 200, 3).astype(float)
+  a_sg1 = _load_rgba(p_sg1, 240, 200, 3).astype(float)
+  m_sg0 = 0.5 * (a_sg0[:, :, 0] + a_sg0[:, :, 2]) - a_sg0[:, :, 1]
+  m_sg1 = 0.5 * (a_sg1[:, :, 0] + a_sg1[:, :, 2]) - a_sg1[:, :, 1]
+  # Majority of atoms remain intact rather than being erased into background
+  assert ((m_sg1 - m_sg0)[atom_px] > 40.0).mean() < 0.25
+
+  # Orthographic refraction in both Surface and Volume renders cleanly and differs from plain
+  p_so0 = tmp_path / 'ortho_surf_r0.png'
+  p_so1 = tmp_path / 'ortho_surf_r1.png'
+  p_vo0 = tmp_path / 'ortho_vol_r0.png'
+  p_vo1 = tmp_path / 'ortho_vol_r1.png'
+  mo.render_png(str(p_so0), appearance=app_s0.copy(orthographic=True), rotate=(35, 35), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_so1), appearance=app_s0.copy(orthographic=True, refraction=0.8), rotate=(35, 35), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_vo0), appearance=app_v_off.copy(orthographic=True), rotate=(35, 35), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_vo1), appearance=app_v_off.copy(orthographic=True, refraction=0.8), rotate=(35, 35), size=(160, 120), use_settings=False)
+  assert np.abs(_load_rgba(p_so1, 160, 120, 3).astype(int) - _load_rgba(p_so0, 160, 120, 3).astype(int)).mean() > 0.1
+  d_vo = np.abs(_load_rgba(p_vo1, 160, 120, 3).astype(int) - _load_rgba(p_vo0, 160, 120, 3).astype(int))
+  assert d_vo.mean() > 0.05 and d_vo.max() > 20
+
 
 
