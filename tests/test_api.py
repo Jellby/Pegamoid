@@ -2803,11 +2803,24 @@ def test_refraction_and_blur(tmp_path, uracil, can_render):
   a_vb = _load_rgba(p_vb, 160, 120, 3)
   a_vt = _load_rgba(p_vt, 160, 120, 4)
   a_ve = _load_rgba(p_ve, 160, 120, 4)
-  assert np.abs(a_vr.astype(int) - a_v0.astype(int)).mean() > 0.2
-  assert np.abs(a_vb.astype(int) - a_v0.astype(int)).mean() > 0.2
+  diff_vr = np.abs(a_vr.astype(int) - a_v0.astype(int))
+  diff_vb = np.abs(a_vb.astype(int) - a_v0.astype(int))
+  assert diff_vr.mean() > 0.1 and diff_vr.max() > 20
+  assert diff_vb.mean() > 0.1 and diff_vb.max() > 20
   assert _read_png_dims_and_channels(p_vc)[:3] == (160, 120, 3)
   assert a_vt[2, 2, 3] == 0 and a_vt[:, :, 3].max() == 255
   assert int(((a_vt[:, :, 3] > 20) & (a_vt[:, :, 3] < 235)).sum()) > 100
   assert a_ve[2, 2, 3] == 0 and a_ve[:, :, 3].max() == 255
+
+  # Edge-on view: touching/foreground red oxygen balls must not be ghosted into green background
+  p_e0 = tmp_path / 'vol_edge_plain.png'
+  p_eb = tmp_path / 'vol_edge_blur.png'
+  mo.render_png(str(p_e0), appearance=app_v_off, rotate=(65, 75), size=(240, 180), use_settings=False)
+  mo.render_png(str(p_eb), appearance=app_v_off.copy(refraction=0.8, blur=0.9), rotate=(65, 75), size=(240, 180), use_settings=False)
+  a_e0 = _load_rgba(p_e0, 240, 180, 3).astype(int)
+  a_eb = _load_rgba(p_eb, 240, 180, 3).astype(int)
+  red_o = (a_e0[:, :, 0] > 170) & (a_e0[:, :, 1] < 90) & (a_e0[:, :, 2] < 60)
+  assert red_o.sum() >= 15
+  assert float(np.mean(a_eb[red_o, 0] - a_eb[red_o, 1])) > 100.0
 
 

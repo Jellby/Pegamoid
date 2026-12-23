@@ -424,134 +424,6 @@
          </item>
         </layout>
        </item>
-       <item>
-        <layout class="QGridLayout" columnstretch="0,1,1,1">
-         <item row="0" column="0">
-          <widget class="QLabel" name="presetsLabel">
-           <property name="text">
-            <string>Presets:</string>
-           </property>
-          </widget>
-         </item>
-         <item row="0" column="1">
-          <widget class="QPushButton" name="matteButton">
-           <property name="toolTip">
-            <string>A matte texture with no highlights</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the default matte texture.</string>
-           </property>
-           <property name="text">
-            <string>Matte</string>
-           </property>
-          </widget>
-         </item>
-         <item row="0" column="2">
-          <widget class="QPushButton" name="metalButton">
-           <property name="toolTip">
-            <string>A sort of metallic texture</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the metal texture.</string>
-           </property>
-           <property name="text">
-            <string>Metal</string>
-           </property>
-          </widget>
-         </item>
-         <item row="0" column="3">
-          <widget class="QPushButton" name="cartoonButton">
-           <property name="toolTip">
-            <string>A cartoon-like texture with flat colors</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the cartoon texture.</string>
-           </property>
-           <property name="text">
-            <string>Cartoon</string>
-           </property>
-          </widget>
-         </item>
-         <item row="1" column="1">
-          <widget class="QPushButton" name="plasticButton">
-           <property name="toolTip">
-            <string>A sort of plastic texture with tight highlights and some transparency</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the plastic texture.</string>
-           </property>
-           <property name="text">
-            <string>Plastic</string>
-           </property>
-          </widget>
-         </item>
-         <item row="1" column="2">
-          <widget class="QPushButton" name="cloudButton">
-           <property name="toolTip">
-            <string>A fuzzy cloud- or smoke-like texture</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the cloud texture.</string>
-           </property>
-           <property name="text">
-            <string>Cloud</string>
-           </property>
-          </widget>
-         </item>
-         <item row="1" column="3">
-          <widget class="QPushButton" name="ghostButton">
-           <property name="toolTip">
-            <string>An almost transparent texture, with edges</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the ghost texture.</string>
-           </property>
-           <property name="text">
-            <string>Ghost</string>
-           </property>
-          </widget>
-         </item>
-         <item row="2" column="1">
-          <widget class="QPushButton" name="IBV1Button">
-           <property name="toolTip">
-            <string>IboView's &quot;not very shiny&quot; preset</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the IboView1 texture.</string>
-           </property>
-           <property name="text">
-            <string>IboView 1</string>
-           </property>
-          </widget>
-         </item>
-         <item row="2" column="2">
-          <widget class="QPushButton" name="IBV2Button">
-           <property name="toolTip">
-            <string>IboView's &quot;reasonably shiny&quot; preset</string>
-           </property>
-           <property name="whatsThis">
-            <string>Loads the IboView2 texture.</string>
-           </property>
-           <property name="text">
-            <string>IboView 2</string>
-           </property>
-          </widget>
-         </item>
-           <item row="2" column="3">
-            <widget class="QPushButton" name="IBV3Button">
-             <property name="toolTip">
-              <string>IboView's &quot;sooooo shiny&quot; preset</string>
-             </property>
-             <property name="whatsThis">
-              <string>Loads the IboView3 texture.</string>
-             </property>
-             <property name="text">
-              <string>IboView 3</string>
-             </property>
-            </widget>
-           </item>
-          </layout>
-         </item>
         </layout>
        </widget>
        <widget class="QWidget" name="volumePage">
@@ -956,81 +828,8 @@
            </item>
           </layout>
          </item>
-         <item>
-          <layout class="QGridLayout" name="volPresetsGrid" columnstretch="0,1,1,1,1">
-           <item row="0" column="0">
-            <widget class="QLabel" name="volPresetsLabel">
-             <property name="text">
-              <string>Presets:</string>
-             </property>
-            </widget>
-           </item>
-           <item row="0" column="1">
-            <widget class="QPushButton" name="volCloudButton">
-             <property name="toolTip">
-              <string>Unshaded soft fuzzy cloud volume</string>
-             </property>
-             <property name="whatsThis">
-              <string>Loads the unshaded Cloud volume preset.</string>
-             </property>
-             <property name="text">
-              <string>Cloud</string>
-             </property>
-            </widget>
-           </item>
-           <item row="0" column="2">
-            <widget class="QPushButton" name="volSoftButton">
-             <property name="toolTip">
-              <string>Gentle semi-transparent shaded volume</string>
-             </property>
-             <property name="whatsThis">
-              <string>Loads the Soft volume preset with gentler opacity and wider transition.</string>
-             </property>
-             <property name="text">
-              <string>Soft</string>
-             </property>
-            </widget>
-           </item>
-           <item row="0" column="3">
-            <widget class="QPushButton" name="volShadedButton">
-             <property name="toolTip">
-              <string>Balanced 3D shaded volume with edge enhancement</string>
-             </property>
-             <property name="whatsThis">
-              <string>Loads the default Shaded volume preset.</string>
-             </property>
-             <property name="text">
-              <string>Shaded</string>
-             </property>
-            </widget>
-           </item>
-           <item row="0" column="4">
-            <widget class="QPushButton" name="volSolidButton">
-             <property name="toolTip">
-              <string>Crisp, nearly opaque shaded volume</string>
-             </property>
-             <property name="whatsThis">
-              <string>Loads the Solid volume preset with a tight boundary and glossy highlights.</string>
-             </property>
-             <property name="text">
-              <string>Solid</string>
-             </property>
-            </widget>
-           </item>
-          </layout>
-         </item>
         </layout>
        </widget>
-      </widget>
-     </item>
-     <item>
-      <widget class="QFrame" name="opticalSeparator">
-       <property name="frameShape">
-        <enum>QFrame::HLine</enum>
-       </property>
-       <property name="frameShadow">
-        <enum>QFrame::Sunken</enum>
-       </property>
       </widget>
      </item>
      <item>
@@ -1132,6 +931,236 @@
         </widget>
        </item>
       </layout>
+     </item>
+     <item>
+      <widget class="QStackedWidget" name="presetsStack">
+       <property name="currentIndex">
+        <number>0</number>
+       </property>
+       <widget class="QWidget" name="surfacePresetsPage">
+        <layout class="QVBoxLayout" name="surfacePresetsPageLayout">
+         <property name="leftMargin">
+          <number>0</number>
+         </property>
+         <property name="topMargin">
+          <number>0</number>
+         </property>
+         <property name="rightMargin">
+          <number>0</number>
+         </property>
+         <property name="bottomMargin">
+          <number>0</number>
+         </property>
+         <item>
+          <layout class="QGridLayout" name="surfacePresetsGrid" columnstretch="0,1,1,1">
+           <item row="0" column="0">
+            <widget class="QLabel" name="presetsLabel">
+             <property name="text">
+              <string>Presets:</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="1">
+            <widget class="QPushButton" name="matteButton">
+             <property name="toolTip">
+              <string>A matte texture with no highlights</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the default matte texture.</string>
+             </property>
+             <property name="text">
+              <string>Matte</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="2">
+            <widget class="QPushButton" name="metalButton">
+             <property name="toolTip">
+              <string>A sort of metallic texture</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the metal texture.</string>
+             </property>
+             <property name="text">
+              <string>Metal</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="3">
+            <widget class="QPushButton" name="cartoonButton">
+             <property name="toolTip">
+              <string>A cartoon-like texture with flat colors</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the cartoon texture.</string>
+             </property>
+             <property name="text">
+              <string>Cartoon</string>
+             </property>
+            </widget>
+           </item>
+           <item row="1" column="1">
+            <widget class="QPushButton" name="plasticButton">
+             <property name="toolTip">
+              <string>A sort of plastic texture with tight highlights and some transparency</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the plastic texture.</string>
+             </property>
+             <property name="text">
+              <string>Plastic</string>
+             </property>
+            </widget>
+           </item>
+           <item row="1" column="2">
+            <widget class="QPushButton" name="cloudButton">
+             <property name="toolTip">
+              <string>A fuzzy cloud- or smoke-like texture</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the cloud texture.</string>
+             </property>
+             <property name="text">
+              <string>Cloud</string>
+             </property>
+            </widget>
+           </item>
+           <item row="1" column="3">
+            <widget class="QPushButton" name="ghostButton">
+             <property name="toolTip">
+              <string>An almost transparent texture, with edges</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the ghost texture.</string>
+             </property>
+             <property name="text">
+              <string>Ghost</string>
+             </property>
+            </widget>
+           </item>
+           <item row="2" column="1">
+            <widget class="QPushButton" name="IBV1Button">
+             <property name="toolTip">
+              <string>IboView's &quot;not very shiny&quot; preset</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the IboView1 texture.</string>
+             </property>
+             <property name="text">
+              <string>IboView 1</string>
+             </property>
+            </widget>
+           </item>
+           <item row="2" column="2">
+            <widget class="QPushButton" name="IBV2Button">
+             <property name="toolTip">
+              <string>IboView's &quot;reasonably shiny&quot; preset</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the IboView2 texture.</string>
+             </property>
+             <property name="text">
+              <string>IboView 2</string>
+             </property>
+            </widget>
+           </item>
+           <item row="2" column="3">
+            <widget class="QPushButton" name="IBV3Button">
+             <property name="toolTip">
+              <string>IboView's &quot;sooooo shiny&quot; preset</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the IboView3 texture.</string>
+             </property>
+             <property name="text">
+              <string>IboView 3</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </item>
+        </layout>
+       </widget>
+       <widget class="QWidget" name="volumePresetsPage">
+        <layout class="QVBoxLayout" name="volumePresetsPageLayout">
+         <property name="leftMargin">
+          <number>0</number>
+         </property>
+         <property name="topMargin">
+          <number>0</number>
+         </property>
+         <property name="rightMargin">
+          <number>0</number>
+         </property>
+         <property name="bottomMargin">
+          <number>0</number>
+         </property>
+         <item>
+          <layout class="QGridLayout" name="volPresetsGrid" columnstretch="0,1,1,1,1">
+           <item row="0" column="0">
+            <widget class="QLabel" name="volPresetsLabel">
+             <property name="text">
+              <string>Presets:</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="1">
+            <widget class="QPushButton" name="volCloudButton">
+             <property name="toolTip">
+              <string>Unshaded soft fuzzy cloud volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the unshaded Cloud volume preset.</string>
+             </property>
+             <property name="text">
+              <string>Cloud</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="2">
+            <widget class="QPushButton" name="volSoftButton">
+             <property name="toolTip">
+              <string>Gentle semi-transparent shaded volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the Soft volume preset with gentler opacity and wider transition.</string>
+             </property>
+             <property name="text">
+              <string>Soft</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="3">
+            <widget class="QPushButton" name="volShadedButton">
+             <property name="toolTip">
+              <string>Balanced 3D shaded volume with edge enhancement</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the default Shaded volume preset.</string>
+             </property>
+             <property name="text">
+              <string>Shaded</string>
+             </property>
+            </widget>
+           </item>
+           <item row="0" column="4">
+            <widget class="QPushButton" name="volSolidButton">
+             <property name="toolTip">
+              <string>Crisp, nearly opaque shaded volume</string>
+             </property>
+             <property name="whatsThis">
+              <string>Loads the Solid volume preset with a tight boundary and glossy highlights.</string>
+             </property>
+             <property name="text">
+              <string>Solid</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </item>
+        </layout>
+       </widget>
+      </widget>
      </item>
     </layout>
    </widget>

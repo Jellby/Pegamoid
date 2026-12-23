@@ -549,6 +549,14 @@ class TextureDock(QDockWidget):
     self.representationLayout.setAlignment(Qt.AlignLeft)
     self.colorsLayout.setAlignment(Qt.AlignLeft)
     self.presets2Layout.setAlignment(Qt.AlignLeft)
+    self.surfacePresetsPageLayout.setAlignment(Qt.AlignTop)
+    self.volumePresetsPageLayout.setAlignment(Qt.AlignTop)
+    lbl_w = max(
+      w.sizeHint().width()
+      for w in (self.powerLabel, self.transparencyLabel, self.volPowerLabel, self.volUnitLabel, self.refractionLabel, self.blurLabel)
+    )
+    for w in (self.refractionLabel, self.blurLabel, self.ambientLabel, self.volAmbientLabel):
+      w.setMinimumWidth(lbl_w)
     self._max_spec = 5
     self._max_fuzz = 5.0
     self.negColorButton.set_color(self._negcolor)
@@ -1273,7 +1281,7 @@ class TextureDock(QDockWidget):
 
   def _update_tab_order(self):
     if self.is_volume_mode:
-      shader_order = [
+      slider_order = [
         self.volAmbientSlider, self.volAmbientBox,
         self.volDiffuseSlider, self.volDiffuseBox,
         self.volSpecularSlider, self.volSpecularBox,
@@ -1282,10 +1290,12 @@ class TextureDock(QDockWidget):
         self.volFuzzinessSlider, self.volFuzzinessBox,
         self.volGradSlider, self.volGradBox,
         self.volUnitSlider, self.volUnitBox,
+      ]
+      preset_order = [
         self.volCloudButton, self.volSoftButton, self.volShadedButton, self.volSolidButton,
       ]
     else:
-      shader_order = [
+      slider_order = [
         self.ambientSlider, self.ambientBox,
         self.diffuseSlider, self.diffuseBox,
         self.dpowerSlider, self.dpowerBox,
@@ -1294,13 +1304,16 @@ class TextureDock(QDockWidget):
         self.transparencySlider, self.transparencyBox,
         self.fresnelSlider, self.fresnelBox,
         self.shiftSlider, self.shiftBox,
+      ]
+      preset_order = [
         self.matteButton, self.metalButton, self.cartoonButton,
         self.plasticButton, self.cloudButton, self.ghostButton,
         self.IBV1Button, self.IBV2Button, self.IBV3Button,
       ]
-    set_tab_order(shader_order + [
+    set_tab_order(slider_order + [
       self.refractionSlider, self.refractionBox,
       self.blurSlider, self.blurBox,
+    ] + preset_order + [
       self.interpolationButton, self.representationButton, self.sizeBox,
       self.negColorButton, self.zeroColorButton, self.posColorButton,
       self.negiColorButton, self.posiColorButton, self.specColorButton,
@@ -1311,6 +1324,7 @@ class TextureDock(QDockWidget):
   def _update_controls_for_mode(self):
     is_vol = self.is_volume_mode
     self.shaderStack.setCurrentWidget(self.volumePage if is_vol else self.surfacePage)
+    self.presetsStack.setCurrentWidget(self.volumePresetsPage if is_vol else self.surfacePresetsPage)
 
     want_mode = 'vol' if is_vol else 'surf'
     if (want_mode != self._interp_combo_mode):
