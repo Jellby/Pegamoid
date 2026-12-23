@@ -41,6 +41,7 @@ from pegamoid.functions import (
 )
 from pegamoid.vtk_tools import (
   vtk, numpy_support, IMAGE_CONTOUR_TYPES, set_opacity_wrapper, get_input_type,
+  REP_SURFACE, SceneRefractionController,
   clone_translated_actors, set_actor_group_visibility, clone_intercell_bond_actors,
   vtkPeriodicProbeCoordsFilter, vtkRestoreProbedGeometryFilter, build_phase_sign_lut,
 )
@@ -165,6 +166,10 @@ class MainWindow(QMainWindow):
           thr.wait(10000)
         setattr(self, thr_attr, None)
     self.save_settings()
+    if (getattr(self, '_refract_ctrl', None) is not None):
+      rw = self.vtkWidget.GetRenderWindow() if (getattr(self, 'vtkWidget', None) is not None) else None
+      self._refract_ctrl.release(rw)
+      self._refract_ctrl = None
     for child_win in (self.volumeWindow, self.omegaWindow, self.qtaimWindow, self.mosaicWindow, getattr(self, 'message', None)):
       if (child_win is not None):
         try:
@@ -298,6 +303,7 @@ class MainWindow(QMainWindow):
     self._box_actor = None
     self._box_clones = []
     self._volume_pipe = None
+    self._refract_ctrl = None
     self._vol_clone_sig = None
     self._vol_esp_sample_cache = None
     self._volume_data_seq = 0
@@ -785,6 +791,7 @@ class MainWindow(QMainWindow):
     self.vtkWidget.Initialize()
     rw.AddObserver(vtk.vtkCommand.StartEvent, self._sync_esp_bar_position)
     rw.AddObserver(vtk.vtkCommand.EndEvent, self.sync_mosaic_camera)
+    self._refract_ctrl = SceneRefractionController(self.ren, self._get_refraction_state)
 
     self.axisWidget = make_axis_orientation_widget(self.ren, self.iren)
 
@@ -2241,6 +2248,30 @@ class MainWindow(QMainWindow):
     self._vol_esp_sample_cache = (cache_key, out)
     return out
 
+  def _get_refraction_state(self):
+    if (not self.ready) or (not self.surfaceBox.isChecked()):
+      return None
+    tex = getattr(self, 'textureDock', None)
+    if (tex is None):
+      return None
+    rf = max(0.0, float(tex.refraction or 0.0))
+    bl = max(0.0, float(tex.blur or 0.0))
+    if (rf <= 1e-6) and (bl <= 1e-6):
+      return None
+    op = float(self.opacity) if (self.opacity is not None) else 1.0
+    if (op <= 1e-6):
+      return None
+    if tex.is_volume_mode:
+      vp = self._volume_pipe
+      if (vp is not None) and vp.actor.GetVisibility():
+        return {'mode': 'volume', 'vpipe': vp}
+      return None
+    if (tex.representation == REP_SURFACE) and (self.surface is not None) and self.surface.GetVisibility():
+      trans = float(tex.transparency or 0.0)
+      if (trans > 1e-6) or (op < 1.0 - 1e-6):
+        return {'mode': 'surface', 'actor': self.surface}
+    return None
+
   def sync_volume_representation(self, render=True):
     tex = getattr(self, 'textureDock', None)
     is_vol = (tex is not None) and tex.is_volume_mode
@@ -3366,6 +3397,8 @@ class MainWindow(QMainWindow):
     self.settings.setValue('shift', self.textureDock.shift)
     self.settings.setValue('transparency', self.textureDock.transparency)
     self.settings.setValue('fresnel', self.textureDock.fresnel)
+    self.settings.setValue('refraction', self.textureDock.refraction)
+    self.settings.setValue('blur', self.textureDock.blur)
     self.settings.setValue('vol_ambient', self.textureDock.vol_ambient)
     self.settings.setValue('vol_diffuse', self.textureDock.vol_diffuse)
     self.settings.setValue('vol_specular', self.textureDock.vol_specular)
@@ -3470,6 +3503,8 @@ class MainWindow(QMainWindow):
     self.textureDock.shift = qt_to_py(self.settings.value('shift', '0.0'), float)
     self.textureDock.transparency = qt_to_py(self.settings.value('transparency', '0.0'), float)
     self.textureDock.fresnel = qt_to_py(self.settings.value('fresnel', '0.0'), float)
+    self.textureDock.refraction = qt_to_py(self.settings.value('refraction', '0.0'), float)
+    self.textureDock.blur = qt_to_py(self.settings.value('blur', '0.0'), float)
     self.textureDock.vol_ambient = qt_to_py(self.settings.value('vol_ambient', '0.3'), float)
     self.textureDock.vol_diffuse = qt_to_py(self.settings.value('vol_diffuse', '0.75'), float)
     self.textureDock.vol_specular = qt_to_py(self.settings.value('vol_specular', '0.25'), float)

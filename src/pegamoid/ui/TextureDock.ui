@@ -1023,6 +1023,116 @@
        </widget>
       </widget>
      </item>
+     <item>
+      <widget class="QFrame" name="opticalSeparator">
+       <property name="frameShape">
+        <enum>QFrame::HLine</enum>
+       </property>
+       <property name="frameShadow">
+        <enum>QFrame::Sunken</enum>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <layout class="QGridLayout" name="opticalGridLayout">
+       <item row="0" column="0">
+        <widget class="QLabel" name="refractionLabel">
+         <property name="text">
+          <string>Refraction:</string>
+         </property>
+         <property name="buddy">
+          <cstring>refractionBox</cstring>
+         </property>
+        </widget>
+       </item>
+       <item row="0" column="1">
+        <widget class="QSlider" name="refractionSlider">
+         <property name="toolTip">
+          <string>Amount of simulated glass-like refraction/lensing of objects behind the orbital</string>
+         </property>
+         <property name="whatsThis">
+          <string>Simulates lens-like refractive distortion of atoms, bonds, and rear orbital lobes seen through a translucent surface or volume (0 disables).</string>
+         </property>
+         <property name="maximum">
+          <number>100</number>
+         </property>
+         <property name="orientation">
+          <enum>Qt::Horizontal</enum>
+         </property>
+        </widget>
+       </item>
+       <item row="0" column="2">
+        <widget class="QLineEdit" name="refractionBox">
+         <property name="minimumSize">
+          <size>
+           <width>60</width>
+           <height>0</height>
+          </size>
+         </property>
+         <property name="maximumSize">
+          <size>
+           <width>60</width>
+           <height>16777215</height>
+          </size>
+         </property>
+         <property name="toolTip">
+          <string>Amount of simulated glass-like refraction/lensing of objects behind the orbital</string>
+         </property>
+         <property name="whatsThis">
+          <string>Simulates lens-like refractive distortion of atoms, bonds, and rear orbital lobes seen through a translucent surface or volume (0 disables).</string>
+         </property>
+        </widget>
+       </item>
+       <item row="1" column="0">
+        <widget class="QLabel" name="blurLabel">
+         <property name="text">
+          <string>Blur:</string>
+         </property>
+         <property name="buddy">
+          <cstring>blurBox</cstring>
+         </property>
+        </widget>
+       </item>
+       <item row="1" column="1">
+        <widget class="QSlider" name="blurSlider">
+         <property name="toolTip">
+          <string>Amount of frosted-glass blurring of objects behind the orbital</string>
+         </property>
+         <property name="whatsThis">
+          <string>Simulates frosted-glass diffusion, blurring atoms, bonds, and rear orbital lobes seen through a translucent surface or volume while keeping foreground objects sharp (0 disables).</string>
+         </property>
+         <property name="maximum">
+          <number>100</number>
+         </property>
+         <property name="orientation">
+          <enum>Qt::Horizontal</enum>
+         </property>
+        </widget>
+       </item>
+       <item row="1" column="2">
+        <widget class="QLineEdit" name="blurBox">
+         <property name="minimumSize">
+          <size>
+           <width>60</width>
+           <height>0</height>
+          </size>
+         </property>
+         <property name="maximumSize">
+          <size>
+           <width>60</width>
+           <height>16777215</height>
+          </size>
+         </property>
+         <property name="toolTip">
+          <string>Amount of frosted-glass blurring of objects behind the orbital</string>
+         </property>
+         <property name="whatsThis">
+          <string>Simulates frosted-glass diffusion, blurring atoms, bonds, and rear orbital lobes seen through a translucent surface or volume while keeping foreground objects sharp (0 disables).</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </item>
     </layout>
    </widget>
   </item>

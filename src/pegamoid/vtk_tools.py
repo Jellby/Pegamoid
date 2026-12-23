@@ -297,7 +297,18 @@ uniform float specularMultUniform;
 uniform float fresnelPowerUniform;
 uniform float transparencyUniform;
 uniform float modelShiftUniform;
+uniform sampler2D pg_bgTex;
+uniform sampler2D pg_bgDepth;
+uniform vec2 pg_invWinSize;
+uniform float pg_refractUniform;
+uniform float pg_blurUniform;
+uniform float pg_useBgRefractUniform;
+uniform float pg_refractOpacityUniform;
 float p = clamp(abs(fresnelPowerUniform), 0.0, 2.0);
+
+float pg_hash(vec2 co) {
+  return fract(sin(dot(co, vec2(127.1, 311.7))) * 43758.5453);
+}
 
 float rgb2luma(in vec3 Color) {
   return dot(Color, vec3(0.299, 0.587, 0.114));
@@ -407,7 +418,46 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
     color += (1.0 - modelShiftUniform) * (1.0 - alpha) * specular;
     alpha += (1.0 - modelShiftUniform) * clamp(rgb2luma(specular), 0.0, 1.0);
   }
-  fragOutput0 = vec4(color, alpha * opacityUniform);
+  float effAlpha = clamp(alpha * opacityUniform, 0.0, 1.0);
+  if (pg_useBgRefractUniform > 0.5) {
+    float pg_op = clamp(pg_refractOpacityUniform, 0.0, 1.0);
+    float pg_effA = clamp(alpha * pg_op, 0.0, 1.0);
+    if (pg_effA < 0.999) {
+      float pg_vis = clamp(pg_op * 5.0, 0.0, 1.0);
+      vec2 pg_uv = gl_FragCoord.xy * pg_invWinSize;
+      float pg_minDim = min(1.0 / max(pg_invWinSize.x, 1e-6), 1.0 / max(pg_invWinSize.y, 1e-6));
+      vec2 pg_aspectScale = pg_minDim * pg_invWinSize;
+      vec3 pg_vN = normalize(normalVCVSOutput);
+      float pg_cosI = clamp(dot(pg_vN, vCamera), 0.0, 1.0);
+      vec2 pg_uvOff = pg_uv - pg_vN.xy * pg_refractUniform * pg_vis * 0.065 * (0.4 + 0.6 * (1.0 - pg_cosI)) * pg_aspectScale;
+      float pg_rad = pg_blurUniform * pg_vis * 14.0 * clamp(pg_minDim / 600.0, 0.5, 4.0);
+      vec3 pg_bgCol = vec3(0.0);
+      if (pg_rad > 0.25) {
+        float pg_ang0 = pg_hash(gl_FragCoord.xy) * 6.2831853;
+        float pg_wSum = 0.0;
+        for (int pg_k = 0; pg_k < 16; pg_k++) {
+          float pg_r = sqrt((float(pg_k) + 0.5) / 16.0) * pg_rad;
+          float pg_a = pg_ang0 + float(pg_k) * 2.3999632;
+          vec2 pg_sUv = clamp(pg_uvOff + vec2(cos(pg_a), sin(pg_a)) * pg_r * pg_invWinSize, vec2(0.001), vec2(0.999));
+          float pg_sD = texture2D(pg_bgDepth, pg_sUv).r;
+          if (pg_sD >= gl_FragCoord.z - 2e-4) {
+            pg_bgCol += texture2D(pg_bgTex, pg_sUv).rgb;
+            pg_wSum += 1.0;
+          }
+        }
+        pg_bgCol = (pg_wSum > 0.0) ? (pg_bgCol / pg_wSum) : texture2D(pg_bgTex, clamp(pg_uv, vec2(0.001), vec2(0.999))).rgb;
+      } else {
+        vec2 pg_sUv = clamp(pg_uvOff, vec2(0.001), vec2(0.999));
+        float pg_sD = texture2D(pg_bgDepth, pg_sUv).r;
+        pg_bgCol = texture2D(pg_bgTex, (pg_sD >= gl_FragCoord.z - 2e-4) ? pg_sUv : clamp(pg_uv, vec2(0.001), vec2(0.999))).rgb;
+      }
+      fragOutput0 = vec4(mix(pg_bgCol, color, pg_effA), 1.0);
+    } else {
+      fragOutput0 = vec4(color, 1.0);
+    }
+  } else {
+    fragOutput0 = vec4(color, effAlpha);
+  }
 ''',
     ),
   )
@@ -421,6 +471,11 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
     self.Transparency = 0.0
     self.Fresnel = 0.0
     self.ModelShift = 0.0
+    self.Refraction = 0.0
+    self.Blur = 0.0
+    self._bg_capture = None
+    self._refract_pass = False
+    self._refract_opacity = 1.0
     self._aoi_enabled = False
     if enabled:
       self.set_enabled(True)
@@ -428,6 +483,13 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
   @property
   def enabled(self):
     return self._aoi_enabled
+
+  def set_bg_capture(self, bg_capture):
+    self._bg_capture = bg_capture
+
+  def set_refract_pass(self, active, opacity=1.0):
+    self._refract_pass = bool(active)
+    self._refract_opacity = float(opacity)
 
   def _apply_replacements(self):
     for tag, code in self._SHADER_REPLACEMENTS:
@@ -461,14 +523,46 @@ vec2 light_components(in vec3 vNorm, in vec3 vLight, in vec3 vCam, in vec3 cLigh
       self.Transparency = self.texture.transparency
       self.Fresnel = self.texture.fresnel
       self.ModelShift = self.texture.shift
-    except:
+    except Exception:
       pass
+    try:
+      self.Refraction = max(0.0, float(getattr(self.texture, 'refraction', 0.0) or 0.0))
+      self.Blur = max(0.0, float(getattr(self.texture, 'blur', 0.0) or 0.0))
+    except Exception:
+      self.Refraction = 0.0
+      self.Blur = 0.0
     if (program is not None):
       program.SetUniformf('diffusePowerUniform', self.DiffusePower)
       program.SetUniformf('specularMultUniform', self.SpecularMult)
       program.SetUniformf('transparencyUniform', self.Transparency)
       program.SetUniformf('fresnelPowerUniform', self.Fresnel)
       program.SetUniformf('modelShiftUniform', self.ModelShift)
+      cap = self._bg_capture
+      use_refract = (
+        self._refract_pass
+        and (cap is not None)
+        and cap.valid
+        and ((self.Refraction > 1e-6) or (self.Blur > 1e-6))
+      )
+      if use_refract:
+        u_col = cap.bind_color()
+        u_dep = cap.bind_depth()
+        if (u_col >= 0) and (u_dep >= 0):
+          program.SetUniformf('pg_useBgRefractUniform', 1.0)
+          program.SetUniformf('pg_refractOpacityUniform', self._refract_opacity)
+          program.SetUniformi('pg_bgTex', u_col)
+          program.SetUniformi('pg_bgDepth', u_dep)
+          program.SetUniform2f('pg_invWinSize', [1.0 / max(cap.width, 1), 1.0 / max(cap.height, 1)])
+          program.SetUniformf('pg_refractUniform', self.Refraction)
+          program.SetUniformf('pg_blurUniform', self.Blur)
+        else:
+          use_refract = False
+      if (not use_refract):
+        program.SetUniformf('pg_useBgRefractUniform', 0.0)
+        program.SetUniformf('pg_refractOpacityUniform', 1.0)
+        program.SetUniform2f('pg_invWinSize', [1.0, 1.0])
+        program.SetUniformf('pg_refractUniform', 0.0)
+        program.SetUniformf('pg_blurUniform', 0.0)
 
 
 def get_aoi_shader(actor):
@@ -507,6 +601,19 @@ def sync_aoi_shader(actor, representation=None, interpolation=None):
 #     in_textureToEye (which misrotates normals on rotated/sheared grids).
 #  3. Sign-oriented one-sided lighting so both + and - lobes match Surface
 #     shadow orientation, plus tinted multi-light ambient fill.
+_VOLUME_SYSTEM_DEC_GLSL = '''\
+//VTK::System::Dec
+uniform sampler2D pg_bgTex;
+vec2 pg_refractAccum = vec2(0.0);
+float pg_refractW = 0.0;
+float pg_blurAccum = 0.0;
+float pg_hitDepth = 2.0;
+
+float pg_volHash(vec2 co) {
+  return fract(sin(dot(co, vec2(127.1, 311.7))) * 43758.5453);
+}
+'''
+
 _VOLUME_OPACITY_TARGET_GLSL = 'return texture2D(in_opacityTransferFunc_0[0], vec2(scalar.w, 0)).r;'
 
 _VOLUME_OPACITY_BODY_GLSL = '''\
@@ -675,7 +782,113 @@ _VOLUME_LIGHTING_EXIT_GLSL = '''\
       finalColor.xyz = pg_baseRgb;
     }
 #endif
+    if (pg_useBgRefract != 0 && (pg_refractStrength > 0.0 || pg_blurStrength > 0.0) && finalColor.a > 1e-4)
+    {
+#ifdef TOTAL_NUMBER_LIGHTS
+      vec4 pg_eyeP = g_fragWorldPos;
+#else
+      vec4 pg_eyeP = in_modelViewMatrix * in_volumeMatrix[0] * in_textureDatasetMatrix[0] * vec4(g_dataPos, 1.0);
+#endif
+      if (pg_hitDepth > 1.5)
+      {
+        vec4 pg_clipPos = in_projectionMatrix * pg_eyeP;
+        float pg_ndcZ = pg_clipPos.z / max(abs(pg_clipPos.w), 1e-12);
+        pg_hitDepth = 0.5 * (gl_DepthRange.diff * pg_ndcZ + gl_DepthRange.near + gl_DepthRange.far);
+      }
+      float pg_wStep = (1.0 - g_fragColor.a) * finalColor.a;
+      pg_blurAccum += pg_wStep;
+      if (pg_refractStrength > 0.0)
+      {
+#ifdef TOTAL_NUMBER_LIGHTS
+        vec3 pg_nOut = -pg_normal;
+        float pg_frontDot = max(dot(pg_nOut, pg_viewDir), 0.0);
+#else
+        vec3 pg_nOut = vec3(0.0);
+        float pg_frontDot = 0.0;
+        vec3 pg_dgRef = pg_dgRaw;
+        bool pg_haveRefG = pg_haveRaw;
+        if (!pg_haveRefG)
+        {
+          vec3 pg_a1 = vec3(
+            texture3D(in_volume[0], g_dataPos + vec3(in_cellStep[0].x, 0.0, 0.0)).a,
+            texture3D(in_volume[0], g_dataPos + vec3(0.0, in_cellStep[0].y, 0.0)).a,
+            texture3D(in_volume[0], g_dataPos + vec3(0.0, 0.0, in_cellStep[0].z)).a
+          );
+          vec3 pg_a2 = vec3(
+            texture3D(in_volume[0], g_dataPos - vec3(in_cellStep[0].x, 0.0, 0.0)).a,
+            texture3D(in_volume[0], g_dataPos - vec3(0.0, in_cellStep[0].y, 0.0)).a,
+            texture3D(in_volume[0], g_dataPos - vec3(0.0, 0.0, in_cellStep[0].z)).a
+          );
+          pg_dgRef = (pg_a1 - pg_a2) * 0.5;
+          pg_haveRefG = true;
+        }
+        if (pg_haveRefG)
+        {
+          mat3 pg_e2tR = mat3(in_inverseTextureDatasetMatrix[0])
+                       * mat3(in_inverseVolumeMatrix[0])
+                       * mat3(in_inverseModelViewMatrix);
+          vec3 pg_nER = transpose(pg_e2tR) * (pg_dgRef / in_cellStep[0]);
+          float pg_nlR = length(pg_nER);
+          if (pg_nlR > 1e-24)
+          {
+            pg_nOut = -(pg_nER / pg_nlR);
+            if (pg_useAnalyticalTF != 0 && pg_sVal < 0.0) { pg_nOut = -pg_nOut; }
+            vec3 pg_vDR = (in_projectionMatrix[3][3] == 1.0)
+                        ? vec3(0.0, 0.0, 1.0)
+                        : normalize(-pg_eyeP.xyz);
+            pg_frontDot = max(dot(pg_nOut, pg_vDR), 0.0);
+          }
+        }
+#endif
+        float pg_rw = pg_wStep * (0.25 + 0.75 * pg_frontDot) * step(0.0, pg_frontDot);
+        pg_refractAccum += pg_nOut.xy * pg_rw;
+        pg_refractW += pg_rw;
+      }
+    }
   }
+'''
+
+_VOLUME_FINALIZE_EXIT_GLSL = '''\
+  if (pg_useBgRefract != 0 && (pg_refractStrength > 0.0 || pg_blurStrength > 0.0) && g_fragColor.a > 1e-4 && pg_hitDepth <= 1.0)
+  {
+    vec2 pg_uv = (gl_FragCoord.xy - in_windowLowerLeftCorner) * in_inverseWindowSize;
+    float pg_minDim = min(1.0 / max(in_inverseWindowSize.x, 1e-6), 1.0 / max(in_inverseWindowSize.y, 1e-6));
+    vec2 pg_aspectScale = pg_minDim * in_inverseWindowSize;
+    vec2 pg_avgN = pg_refractAccum / max(pg_refractW, 0.15);
+    float pg_rFade = clamp(pg_refractW * 4.0, 0.0, 1.0);
+    vec2 pg_uvOff = pg_uv - pg_avgN * pg_refractStrength * 0.055 * pg_rFade * pg_aspectScale;
+    float pg_rad = pg_blurStrength * clamp(pg_blurAccum * 1.8, 0.0, 1.0) * 14.0 * clamp(pg_minDim / 600.0, 0.5, 4.0);
+    vec3 pg_bgCol = vec3(0.0);
+    if (pg_rad > 0.25)
+    {
+      float pg_ang0 = pg_volHash(gl_FragCoord.xy) * 6.2831853;
+      float pg_wSum = 0.0;
+      for (int pg_k = 0; pg_k < 16; pg_k++)
+      {
+        float pg_r = sqrt((float(pg_k) + 0.5) / 16.0) * pg_rad;
+        float pg_a = pg_ang0 + float(pg_k) * 2.3999632;
+        vec2 pg_sUv = clamp(pg_uvOff + vec2(cos(pg_a), sin(pg_a)) * pg_r * in_inverseWindowSize, vec2(0.001), vec2(0.999));
+        float pg_sDepth = texture2D(in_depthSampler, pg_sUv).x;
+        if (pg_sDepth >= pg_hitDepth - 2e-4)
+        {
+          pg_bgCol += texture2D(pg_bgTex, pg_sUv).rgb;
+          pg_wSum += 1.0;
+        }
+      }
+      pg_bgCol = (pg_wSum > 0.0) ? (pg_bgCol / pg_wSum) : texture2D(pg_bgTex, clamp(pg_uv, vec2(0.001), vec2(0.999))).rgb;
+    }
+    else
+    {
+      vec2 pg_sUv = clamp(pg_uvOff, vec2(0.001), vec2(0.999));
+      float pg_sDepth = texture2D(in_depthSampler, pg_sUv).x;
+      pg_bgCol = texture2D(pg_bgTex, (pg_sDepth >= pg_hitDepth - 2e-4) ? pg_sUv : clamp(pg_uv, vec2(0.001), vec2(0.999))).rgb;
+    }
+    float pg_eff = clamp(g_fragColor.a * 5.0, 0.0, 1.0);
+    vec3 pg_unrefracted = texture2D(pg_bgTex, clamp(pg_uv, vec2(0.001), vec2(0.999))).rgb;
+    vec3 pg_bgFinal = mix(pg_unrefracted, pg_bgCol, pg_eff);
+    fragOutput0 = vec4(g_fragColor.rgb + (1.0 - g_fragColor.a) * pg_bgFinal, 1.0);
+  }
+  //VTK::RenderToImage::Exit
 '''
 
 
@@ -683,7 +896,7 @@ def sync_volume_shader_uniforms(volume_actor, use_analytical_tf=False, isovalue=
                                 fuzziness=0.3, peak_opacity=0.75, unit_dist=0.8,
                                 want_pos=True, want_neg=True,
                                 pos_color=(1.0, 1.0, 1.0), neg_color=(1.0, 1.0, 1.0),
-                                grad_cut=0.0):
+                                grad_cut=0.0, refraction=0.0, blur=0.0, use_bg_refract=None):
   """Update the custom fragment uniforms used by ``attach_volume_lighting_shader``."""
   if (volume_actor is None) or (not hasattr(volume_actor, 'GetShaderProperty')):
     return False
@@ -703,13 +916,31 @@ def sync_volume_shader_uniforms(volume_actor, use_analytical_tf=False, isovalue=
   u.SetUniform3f('pg_posColor', [float(pos_color[0]), float(pos_color[1]), float(pos_color[2])])
   u.SetUniform3f('pg_negColor', [float(neg_color[0]), float(neg_color[1]), float(neg_color[2])])
   u.SetUniformf('pg_gradCut', max(float(grad_cut), 0.0))
+  u.SetUniformf('pg_refractStrength', max(float(refraction), 0.0))
+  u.SetUniformf('pg_blurStrength', max(float(blur), 0.0))
+  if (use_bg_refract is not None):
+    u.SetUniformi('pg_useBgRefract', 1 if use_bg_refract else 0)
+  return True
+
+
+def set_volume_refract_active(volume_actor, active):
+  """Enable or disable background refraction/blur compositing on a ``vtkVolume``."""
+  if (volume_actor is None) or (not hasattr(volume_actor, 'GetShaderProperty')):
+    return False
+  sp = volume_actor.GetShaderProperty()
+  if (sp is None) or (not hasattr(sp, 'GetFragmentCustomUniforms')):
+    return False
+  u = sp.GetFragmentCustomUniforms()
+  if (u is None):
+    return False
+  u.SetUniformi('pg_useBgRefract', 1 if active else 0)
   return True
 
 
 def attach_volume_lighting_shader(volume_actor):
-  """Attach the one-sided, sign-aware, transform-corrected lighting and
-  analytical sigmoid TF shader replacements to a ``vtkVolume``
-  (no-op on VTK < 9 without shader properties).
+  """Attach the one-sided, sign-aware, transform-corrected lighting,
+  analytical sigmoid TF, and optional refraction/blur shader replacements
+  to a ``vtkVolume`` (no-op on VTK < 9 without shader properties).
   """
   if (volume_actor is None) or (not hasattr(volume_actor, 'GetShaderProperty')):
     return False
@@ -717,13 +948,278 @@ def attach_volume_lighting_shader(volume_actor):
   if (sp is None) or (not hasattr(sp, 'AddFragmentShaderReplacement')) or (not hasattr(sp, 'GetFragmentCustomUniforms')):
     return False
   sp.AddFragmentShaderReplacement(
+    '//VTK::System::Dec', False, _VOLUME_SYSTEM_DEC_GLSL, False
+  )
+  sp.AddFragmentShaderReplacement(
     _VOLUME_OPACITY_TARGET_GLSL, False, _VOLUME_OPACITY_BODY_GLSL, False
   )
   sp.AddFragmentShaderReplacement(
     '//VTK::ComputeLighting::Exit', False, _VOLUME_LIGHTING_EXIT_GLSL, False
   )
-  sync_volume_shader_uniforms(volume_actor, use_analytical_tf=False)
+  sp.AddFragmentShaderReplacement(
+    '//VTK::RenderToImage::Exit', False, _VOLUME_FINALIZE_EXIT_GLSL, False
+  )
+  sync_volume_shader_uniforms(volume_actor, use_analytical_tf=False, use_bg_refract=False)
   return True
+
+
+class SceneBackgroundCapture(object):
+  """Pure-VTK 9 GPU-to-GPU color and depth framebuffer capture for refraction/blur."""
+
+  @staticmethod
+  def supported():
+    return hasattr(vtk, 'vtkTextureObject')
+
+  def __init__(self):
+    self._color_tex = None
+    self._depth_tex = None
+    self._rw = None
+    self.width = 0
+    self.height = 0
+    self.valid = False
+
+  def _ensure_textures(self, rw, w, h, need_depth):
+    if (self._rw is not None) and (self._rw is not rw):
+      self.release(self._rw)
+    self._rw = rw
+    if (self._color_tex is None):
+      tex = vtk.vtkTextureObject()
+      tex.SetContext(rw)
+      tex.SetMinificationFilter(vtk.vtkTextureObject.Linear)
+      tex.SetMagnificationFilter(vtk.vtkTextureObject.Linear)
+      tex.SetWrapS(vtk.vtkTextureObject.ClampToEdge)
+      tex.SetWrapT(vtk.vtkTextureObject.ClampToEdge)
+      self._color_tex = tex
+    if (self._color_tex.GetWidth() != w) or (self._color_tex.GetHeight() != h):
+      self._color_tex.Allocate2D(w, h, 4, vtk.VTK_UNSIGNED_CHAR)
+    if need_depth:
+      if (self._depth_tex is None):
+        dtex = vtk.vtkTextureObject()
+        dtex.SetContext(rw)
+        dtex.SetMinificationFilter(vtk.vtkTextureObject.Nearest)
+        dtex.SetMagnificationFilter(vtk.vtkTextureObject.Nearest)
+        dtex.SetWrapS(vtk.vtkTextureObject.ClampToEdge)
+        dtex.SetWrapT(vtk.vtkTextureObject.ClampToEdge)
+        self._depth_tex = dtex
+      if (self._depth_tex.GetWidth() != w) or (self._depth_tex.GetHeight() != h):
+        self._depth_tex.AllocateDepth(w, h, vtk.vtkTextureObject.Float32)
+
+  def capture(self, rw, capture_depth=True):
+    self.valid = False
+    if (not self.supported()) or (rw is None) or (not hasattr(rw, 'GetRenderFramebuffer')):
+      return False
+    fbo = rw.GetRenderFramebuffer()
+    if (fbo is None):
+      return False
+    w, h = rw.GetSize()
+    if hasattr(fbo, 'GetColorAttachmentAsTextureObject'):
+      ctex = fbo.GetColorAttachmentAsTextureObject(0)
+      if (ctex is not None) and (ctex.GetWidth() > 0) and (ctex.GetHeight() > 0):
+        w, h = int(ctex.GetWidth()), int(ctex.GetHeight())
+    if (w <= 0) or (h <= 0):
+      return False
+    self._ensure_textures(rw, w, h, bool(capture_depth))
+    st = rw.GetState() if hasattr(rw, 'GetState') else None
+    pushed = False
+    if (st is not None) and hasattr(st, 'PushReadFramebufferBinding'):
+      st.PushReadFramebufferBinding()
+      pushed = True
+    try:
+      fbo.Bind(fbo.GetReadMode())
+      self._color_tex.CopyFromFrameBuffer(0, 0, 0, 0, w, h)
+      if capture_depth and (self._depth_tex is not None):
+        self._depth_tex.CopyFromFrameBuffer(0, 0, 0, 0, w, h)
+    finally:
+      if pushed:
+        st.PopReadFramebufferBinding()
+      else:
+        fbo.UnBind(fbo.GetReadMode())
+    self.width = int(w)
+    self.height = int(h)
+    self.valid = True
+    return True
+
+  def bind_color(self):
+    if (not self.valid) or (self._color_tex is None):
+      return -1
+    if (self._color_tex.GetTextureUnit() < 0):
+      self._color_tex.Activate()
+    else:
+      self._color_tex.Bind()
+    return int(self._color_tex.GetTextureUnit())
+
+  def bind_depth(self):
+    if (not self.valid) or (self._depth_tex is None):
+      return -1
+    if (self._depth_tex.GetTextureUnit() < 0):
+      self._depth_tex.Activate()
+    else:
+      self._depth_tex.Bind()
+    return int(self._depth_tex.GetTextureUnit())
+
+  def deactivate(self):
+    if (self._color_tex is not None) and (self._color_tex.GetTextureUnit() >= 0):
+      self._color_tex.Deactivate()
+    if (self._depth_tex is not None) and (self._depth_tex.GetTextureUnit() >= 0):
+      self._depth_tex.Deactivate()
+
+  def invalidate(self):
+    self.valid = False
+
+  def release(self, rw=None):
+    target_rw = rw if (rw is not None) else self._rw
+    try:
+      self.deactivate()
+    except Exception:
+      pass
+    for attr in ('_color_tex', '_depth_tex'):
+      tex = getattr(self, attr)
+      if (tex is not None):
+        if (target_rw is not None):
+          try:
+            tex.ReleaseGraphicsResources(target_rw)
+          except Exception:
+            pass
+        setattr(self, attr, None)
+    self._rw = None
+    self.width = 0
+    self.height = 0
+    self.valid = False
+
+
+class SceneRefractionController(object):
+  """Two-pass ``StartEvent``/``EndEvent`` controller on a ``vtkRenderer`` that
+  captures the scene behind a translucent Surface or Volume before Pass 2.
+
+  ``get_state_fn()`` returns either ``None`` (no-op, zero overhead) or a dict:
+  - ``{'mode': 'surface', 'actor': surf_actor}``
+  - ``{'mode': 'volume', 'vpipe': volume_pipeline}``
+  """
+
+  def __init__(self, ren, get_state_fn):
+    self._ren = ren
+    self._get_state_fn = get_state_fn
+    self.capture = SceneBackgroundCapture()
+    self._capturing = False
+    self._active_pass = None
+    self._start_tag = None
+    self._end_tag = None
+    if (ren is not None) and SceneBackgroundCapture.supported():
+      self._start_tag = ren.AddObserver(vtk.vtkCommand.StartEvent, self._on_start)
+      self._end_tag = ren.AddObserver(vtk.vtkCommand.EndEvent, self._on_end)
+
+  def _cleanup_active_pass(self):
+    self.capture.deactivate()
+    ap = self._active_pass
+    self._active_pass = None
+    if (ap is None):
+      return
+    kind = ap[0]
+    if (kind == 'surface'):
+      _, surf, sh, saved_op = ap
+      if (surf is not None):
+        prop = surf.GetProperty()
+        if (prop is not None):
+          prop.FrontfaceCullingOff()
+          prop.BackfaceCullingOff()
+          prop.SetOpacity(saved_op)
+      if (sh is not None):
+        sh.set_refract_pass(False)
+    elif (kind == 'volume'):
+      _, vpipe, was_dp_vol = ap
+      if (vpipe is not None):
+        vpipe.set_refract_active(False)
+      if (was_dp_vol is not None) and (self._ren is not None) and hasattr(self._ren, 'SetUseDepthPeelingForVolumes'):
+        self._ren.SetUseDepthPeelingForVolumes(was_dp_vol)
+
+  def _on_start(self, caller, event):
+    if self._capturing:
+      return
+    self._cleanup_active_pass()
+    if (self._ren is None) or (self._get_state_fn is None):
+      return
+    st = self._get_state_fn()
+    if (not st):
+      return
+    rw = self._ren.GetRenderWindow()
+    if (rw is None):
+      return
+    mode = st.get('mode')
+    self._capturing = True
+    hidden_2d = []
+    try:
+      col2d = self._ren.GetActors2D()
+      if (col2d is not None):
+        col2d.InitTraversal()
+        for _ in range(col2d.GetNumberOfItems()):
+          a2 = col2d.GetNextActor2D()
+          if (a2 is not None) and a2.GetVisibility():
+            a2.VisibilityOff()
+            hidden_2d.append(a2)
+      if (mode == 'surface'):
+        surf = st.get('actor')
+        sh = get_aoi_shader(surf)
+        prop = surf.GetProperty() if (surf is not None) else None
+        if (sh is not None) and sh.enabled and (prop is not None):
+          saved_op = float(prop.GetOpacity())
+          sh.set_bg_capture(self.capture)
+          sh.set_refract_pass(False)
+          prop.FrontfaceCullingOn()
+          prop.BackfaceCullingOff()
+          self._ren.Render()
+          ok = self.capture.capture(rw, capture_depth=True)
+          if ok:
+            prop.FrontfaceCullingOff()
+            prop.BackfaceCullingOn()
+            prop.SetOpacity(1.0)
+            sh.set_refract_pass(True, opacity=saved_op)
+            self._active_pass = ('surface', surf, sh, saved_op)
+          else:
+            prop.FrontfaceCullingOff()
+            prop.BackfaceCullingOff()
+            sh.set_refract_pass(False)
+      elif (mode == 'volume'):
+        vpipe = st.get('vpipe')
+        if (vpipe is not None):
+          vpipe.set_bg_capture(self.capture)
+          vpipe.set_refract_active(False)
+          vpipe.set_visibility(False)
+          self._ren.Render()
+          ok = self.capture.capture(rw, capture_depth=False)
+          vpipe.set_visibility(True)
+          if ok:
+            was_dp_vol = None
+            if hasattr(self._ren, 'GetUseDepthPeelingForVolumes'):
+              was_dp_vol = bool(self._ren.GetUseDepthPeelingForVolumes())
+              self._ren.UseDepthPeelingForVolumesOff()
+            vpipe.set_refract_active(True)
+            self._active_pass = ('volume', vpipe, was_dp_vol)
+    finally:
+      for a2 in hidden_2d:
+        a2.VisibilityOn()
+      self._capturing = False
+
+  def _on_end(self, caller, event):
+    if self._capturing:
+      return
+    self._cleanup_active_pass()
+
+  def release(self, rw=None):
+    self._cleanup_active_pass()
+    if (self._ren is not None):
+      if (self._start_tag is not None):
+        try:
+          self._ren.RemoveObserver(self._start_tag)
+        except Exception:
+          pass
+        self._start_tag = None
+      if (self._end_tag is not None):
+        try:
+          self._ren.RemoveObserver(self._end_tag)
+        except Exception:
+          pass
+        self._end_tag = None
+    self.capture.release(rw)
 
 
 #===============================================================================

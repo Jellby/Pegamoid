@@ -17,7 +17,7 @@ from pegamoid.importqt import (
 from pegamoid.functions import fix_box
 from pegamoid.gridspec import align_transform
 from pegamoid.vtk_tools import (
-  aoi_shader_supported, sync_aoi_shader,
+  aoi_shader_supported, sync_aoi_shader, SceneBackgroundCapture,
   REP_POINTS, REP_WIREFRAME, REP_SURFACE, REP_VOLUME,
   VOL_INTERP_LINEAR, VOL_INTERP_CUBIC, VOL_INTERP_NONE,
 )
@@ -517,6 +517,8 @@ class TextureDock(QDockWidget):
     self._shift = None
     self._transparency = None
     self._fresnel = None
+    self._refraction = None
+    self._blur = None
     self._interpolation = None
     self._vol_interpolation = VOL_INTERP_LINEAR
     self._interp_combo_mode = 'surf'
@@ -617,6 +619,12 @@ class TextureDock(QDockWidget):
     self.volSoftButton.clicked.connect(partial(self.vol_preset, 'soft'))
     self.volShadedButton.clicked.connect(partial(self.vol_preset, 'shaded'))
     self.volSolidButton.clicked.connect(partial(self.vol_preset, 'solid'))
+    self.refractionSlider.valueChanged.connect(self.refractionSlider_changed)
+    self.refractionBox.textChanged.connect(partial(self.refractionBox_changed, False))
+    self.refractionBox.editingFinished.connect(partial(self.refractionBox_changed, True))
+    self.blurSlider.valueChanged.connect(self.blurSlider_changed)
+    self.blurBox.textChanged.connect(partial(self.blurBox_changed, False))
+    self.blurBox.editingFinished.connect(partial(self.blurBox_changed, True))
     self.interpolationButton.currentIndexChanged.connect(self.interpolation_changed)
     self.representationButton.currentIndexChanged.connect(self.representation_changed)
     self.sizeBox.valueChanged.connect(self.sizeBox_changed)
@@ -636,8 +644,8 @@ class TextureDock(QDockWidget):
     self.interpolationButton.setCurrentIndex(1) # Smooth
     self.representationButton.setCurrentIndex(REP_SURFACE) # Surface
     self.sizeBox.setValue(1)
-    self.preset('metal')
     self.vol_preset('shaded')
+    self.preset('metal')
     self.color_preset('GBS')
     self._update_controls_for_mode()
 
@@ -725,6 +733,26 @@ class TextureDock(QDockWidget):
     old = self._shift
     self._shift = value
     self._shift_changed(value, old)
+
+  @property
+  def refraction(self):
+    return self._refraction
+
+  @refraction.setter
+  def refraction(self, value):
+    old = self._refraction
+    self._refraction = value
+    self._refraction_changed(value, old)
+
+  @property
+  def blur(self):
+    return self._blur
+
+  @blur.setter
+  def blur(self, value):
+    old = self._blur
+    self._blur = value
+    self._blur_changed(value, old)
 
   @property
   def interpolation(self):
@@ -1182,6 +1210,62 @@ class TextureDock(QDockWidget):
     if (fix):
       fix_box(self.shiftBox, '{0:.2f}'.format(self.shift))
 
+  def _refraction_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.refractionSlider.minimum() + new * (self.refractionSlider.maximum() - self.refractionSlider.minimum()))
+    self.refractionSlider.blockSignals(True)
+    self.refractionSlider.setValue(slider_value)
+    self.refractionSlider.blockSignals(False)
+    if (not self.refractionBox.hasFocus()):
+      fix_box(self.refractionBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+    elif (self.parent().surface is not None):
+      self.parent().vtk_update()
+
+  def refractionSlider_changed(self, value):
+    self.refraction = (value - self.refractionSlider.minimum()) / (self.refractionSlider.maximum() - self.refractionSlider.minimum())
+
+  def refractionBox_changed(self, fix=False):
+    try:
+      value = float(self.refractionBox.text())
+      assert 0.0 <= value <= 1.0
+      if (not fix):
+        self.refraction = value
+    except:
+      pass
+    if fix:
+      fix_box(self.refractionBox, '{0:.2f}'.format(self.refraction))
+
+  def _blur_changed(self, new, old):
+    if (new == old):
+      return
+    slider_value = round(self.blurSlider.minimum() + new * (self.blurSlider.maximum() - self.blurSlider.minimum()))
+    self.blurSlider.blockSignals(True)
+    self.blurSlider.setValue(slider_value)
+    self.blurSlider.blockSignals(False)
+    if (not self.blurBox.hasFocus()):
+      fix_box(self.blurBox, '{0:.2f}'.format(new))
+    if self.is_volume_mode:
+      self._notify_volume_changed()
+    elif (self.parent().surface is not None):
+      self.parent().vtk_update()
+
+  def blurSlider_changed(self, value):
+    self.blur = (value - self.blurSlider.minimum()) / (self.blurSlider.maximum() - self.blurSlider.minimum())
+
+  def blurBox_changed(self, fix=False):
+    try:
+      value = float(self.blurBox.text())
+      assert 0.0 <= value <= 1.0
+      if (not fix):
+        self.blur = value
+    except:
+      pass
+    if fix:
+      fix_box(self.blurBox, '{0:.2f}'.format(self.blur))
+
   def _notify_volume_changed(self):
     p = self.parent()
     if (p is not None) and hasattr(p, 'sync_volume_representation'):
@@ -1215,6 +1299,8 @@ class TextureDock(QDockWidget):
         self.IBV1Button, self.IBV2Button, self.IBV3Button,
       ]
     set_tab_order(shader_order + [
+      self.refractionSlider, self.refractionBox,
+      self.blurSlider, self.blurBox,
       self.interpolationButton, self.representationButton, self.sizeBox,
       self.negColorButton, self.zeroColorButton, self.posColorButton,
       self.negiColorButton, self.posiColorButton, self.specColorButton,
@@ -1266,6 +1352,12 @@ class TextureDock(QDockWidget):
     ):
       w.setEnabled(aoi_ok)
     self.specColorButton.setEnabled(aoi_ok)
+    optical_ok = (self._representation in (REP_SURFACE, REP_VOLUME)) and SceneBackgroundCapture.supported()
+    for w in (
+      self.refractionLabel, self.refractionSlider, self.refractionBox,
+      self.blurLabel, self.blurSlider, self.blurBox,
+    ):
+      w.setEnabled(optical_ok)
     self._update_tab_order()
 
   def _vol_ambient_changed(self, new, old):
@@ -1666,6 +1758,8 @@ class TextureDock(QDockWidget):
       self.transparency = 0.0
       self.fresnel      = 0.0
       self.shift        = 0.0
+      self.refraction   = 0.0
+      self.blur         = 0.0
     elif (preset == 'metal'):
       self.ambient      = 0.0
       self.diffuse      = 0.7
@@ -1675,6 +1769,8 @@ class TextureDock(QDockWidget):
       self.transparency = 0.0
       self.fresnel      = 0.0
       self.shift        = 0.0
+      self.refraction   = 0.0
+      self.blur         = 0.0
     elif (preset == 'cartoon'):
       self.ambient      = 0.7
       self.diffuse      = 0.0
@@ -1684,6 +1780,8 @@ class TextureDock(QDockWidget):
       self.transparency = 0.0
       self.fresnel      = 0.0
       self.shift        = 0.0
+      self.refraction   = 0.0
+      self.blur         = 0.0
     elif (preset == 'plastic'):
       self.ambient      = 0.1
       self.diffuse      = 0.9
@@ -1693,6 +1791,8 @@ class TextureDock(QDockWidget):
       self.transparency = 0.6
       self.fresnel      = 1.7
       self.shift        = 0.0
+      self.refraction   = 0.3
+      self.blur         = 0.0
     elif (preset == 'cloud'):
       self.ambient      = 0.6
       self.diffuse      = 0.0
@@ -1702,6 +1802,8 @@ class TextureDock(QDockWidget):
       self.transparency = 1.0
       self.fresnel      = -0.3
       self.shift        = 0.0
+      self.refraction   = 0.0
+      self.blur         = 0.35
     elif (preset == 'ghost'):
       self.ambient      = 1.0
       self.diffuse      = 0.5
@@ -1711,6 +1813,8 @@ class TextureDock(QDockWidget):
       self.transparency = 1.0
       self.fresnel      = 0.05
       self.shift        = 0.0
+      self.refraction   = 0.25
+      self.blur         = 0.15
     elif (preset == 'IboView1'):
       self.ambient      = 0.0
       self.diffuse      = 0.54
@@ -1720,6 +1824,8 @@ class TextureDock(QDockWidget):
       self.transparency = 1.0
       self.fresnel      = 1.5
       self.shift        = 1.0
+      self.refraction   = 0.0
+      self.blur         = 0.0
     elif (preset == 'IboView2'):
       self.ambient      = 0.0
       self.diffuse      = 0.7
@@ -1729,6 +1835,8 @@ class TextureDock(QDockWidget):
       self.transparency = 1.0
       self.fresnel      = 1.5
       self.shift        = 1.0
+      self.refraction   = 0.0
+      self.blur         = 0.0
     elif (preset == 'IboView3'):
       self.ambient      = 0.0
       self.diffuse      = 0.42
@@ -1738,6 +1846,8 @@ class TextureDock(QDockWidget):
       self.transparency = 1.0
       self.fresnel      = 1.5
       self.shift        = 1.0
+      self.refraction   = 0.0
+      self.blur         = 0.0
     # Show warning also if transparency did not change
     if (old > 0) and (self.transparency == old):
       self.show_transparency_warning()

@@ -2705,3 +2705,109 @@ def test_volume_representation_and_sigmoid(tmp_path, uracil, can_render):
       assert cur_px > prev_px
       prev_px = cur_px
 
+
+def test_refraction_and_blur(tmp_path, uracil, can_render):
+  from pegamoid.vtk_tools import (
+    vtk, numpy_support, REP_POINTS, REP_WIREFRAME, REP_SURFACE, REP_VOLUME,
+    SceneBackgroundCapture,
+  )
+  from pegamoid.render import Appearance, VOLUME_PRESETS
+
+  # 1) Appearance defaults and preset values
+  app0 = Appearance()
+  assert app0.refraction == 0.0 and app0.blur == 0.0
+  assert VOLUME_PRESETS['shaded']['refraction'] == 0.0 and VOLUME_PRESETS['shaded']['blur'] == 0.0
+  assert VOLUME_PRESETS['solid']['refraction'] == 0.0 and VOLUME_PRESETS['solid']['blur'] == 0.0
+  assert VOLUME_PRESETS['soft']['refraction'] > 0.0 and VOLUME_PRESETS['soft']['blur'] > 0.0
+  assert VOLUME_PRESETS['cloud']['blur'] > 0.0
+
+  if (not can_render) or (not SceneBackgroundCapture.supported()):
+    pytest.skip('No usable VTK 9 OpenGL context available for refraction/blur rendering')
+
+  g = uracil.grid(points=24)
+  mo = uracil.orbital(29, g)
+
+  def _load_rgba(path, w, h, ch):
+    rdr = vtk.vtkPNGReader()
+    rdr.SetFileName(str(path))
+    rdr.Update()
+    return numpy_support.vtk_to_numpy(rdr.GetOutput().GetPointData().GetScalars()).reshape(h, w, ch)
+
+  # 2) Surface: translucent refraction & blur (opaque + transparent PNG), semi-opaque, opaque no-op, wireframe/points no-op
+  app_s0 = Appearance(
+    representation=REP_SURFACE, ambient=0.1, diffuse=0.9, specular=0.7, power=50.0,
+    transparency=0.75, fresnel=1.5, refraction=0.0, blur=0.0,
+  )
+  p_s0 = tmp_path / 'surf_plain.png'
+  p_sr = tmp_path / 'surf_refract.png'
+  p_sb = tmp_path / 'surf_blur.png'
+  p_st = tmp_path / 'surf_trans.png'
+  mo.render_png(str(p_s0), appearance=app_s0, rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_sr), appearance=app_s0.copy(refraction=0.8), rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_sb), appearance=app_s0.copy(blur=0.8), rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_st), appearance=app_s0.copy(refraction=0.7, blur=0.6), rotate=(20, 25), transparent=True, size=(160, 120), use_settings=False)
+
+  a_s0 = _load_rgba(p_s0, 160, 120, 3)
+  a_sr = _load_rgba(p_sr, 160, 120, 3)
+  a_sb = _load_rgba(p_sb, 160, 120, 3)
+  a_st = _load_rgba(p_st, 160, 120, 4)
+  assert np.abs(a_sr.astype(int) - a_s0.astype(int)).mean() > 0.2
+  assert np.abs(a_sb.astype(int) - a_s0.astype(int)).mean() > 0.2
+  assert a_st[2, 2, 3] == 0 and a_st[:, :, 3].max() == 255
+  assert int(((a_st[:, :, 3] > 20) & (a_st[:, :, 3] < 235)).sum()) > 100
+
+  # Semi-opaque surface (transparency=0, opacity=0.5) refracts; fully opaque does not change
+  p_mo0 = tmp_path / 'surf_op50_0.png'
+  p_mor = tmp_path / 'surf_op50_r.png'
+  mo.render_png(str(p_mo0), opacity=0.5, appearance=Appearance(representation=REP_SURFACE, transparency=0.0), rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_mor), opacity=0.5, appearance=Appearance(representation=REP_SURFACE, transparency=0.0, refraction=0.8), rotate=(20, 25), size=(160, 120), use_settings=False)
+  assert p_mo0.read_bytes() != p_mor.read_bytes()
+
+  p_op0 = tmp_path / 'surf_op100_0.png'
+  p_opr = tmp_path / 'surf_op100_r.png'
+  mo.render_png(str(p_op0), opacity=1.0, appearance=Appearance(representation=REP_SURFACE, transparency=0.0), rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_opr), opacity=1.0, appearance=Appearance(representation=REP_SURFACE, transparency=0.0, refraction=0.8, blur=0.8), rotate=(20, 25), size=(160, 120), use_settings=False)
+  assert p_op0.read_bytes() == p_opr.read_bytes()
+
+  for rep_skip in (REP_WIREFRAME, REP_POINTS):
+    p_sk = tmp_path / ('rep_{0}.png'.format(rep_skip))
+    mo.render_png(str(p_sk), appearance=Appearance(representation=rep_skip, refraction=0.8, blur=0.8), size=(120, 100), use_settings=False)
+    assert _read_png_dims_and_channels(p_sk)[:3] == (120, 100, 3)
+
+  # 3) Volume: shaded, unshaded cloud, ESP RGBA, and transparent PNG
+  app_v0 = Appearance(representation=REP_VOLUME)
+  app_v0.set_volume_preset('soft')
+  app_v_off = app_v0.copy(refraction=0.0, blur=0.0)
+  app_v_cloud = Appearance(representation=REP_VOLUME)
+  app_v_cloud.set_volume_preset('cloud')
+
+  p_v0 = tmp_path / 'vol_plain.png'
+  p_vr = tmp_path / 'vol_refract.png'
+  p_vb = tmp_path / 'vol_blur.png'
+  p_vc = tmp_path / 'vol_cloud.png'
+  p_vt = tmp_path / 'vol_trans.png'
+  p_ve = tmp_path / 'vol_esp.png'
+  mo.render_png(str(p_v0), appearance=app_v_off, rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_vr), appearance=app_v_off.copy(refraction=0.8), rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_vb), appearance=app_v_off.copy(blur=0.8), rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_vc), appearance=app_v_cloud, rotate=(20, 25), size=(160, 120), use_settings=False)
+  mo.render_png(str(p_vt), appearance=app_v_off.copy(refraction=0.7, blur=0.6), rotate=(20, 25), transparent=True, size=(160, 120), use_settings=False)
+  uracil.density(g).render_png(
+    str(p_ve), isovalue=0.005, color_by=uracil.esp(g),
+    appearance=app_v_off.copy(vol_transparency=0.55, refraction=0.6, blur=0.5),
+    rotate=(20, 25), transparent=True, size=(160, 120), use_settings=False,
+  )
+
+  a_v0 = _load_rgba(p_v0, 160, 120, 3)
+  a_vr = _load_rgba(p_vr, 160, 120, 3)
+  a_vb = _load_rgba(p_vb, 160, 120, 3)
+  a_vt = _load_rgba(p_vt, 160, 120, 4)
+  a_ve = _load_rgba(p_ve, 160, 120, 4)
+  assert np.abs(a_vr.astype(int) - a_v0.astype(int)).mean() > 0.2
+  assert np.abs(a_vb.astype(int) - a_v0.astype(int)).mean() > 0.2
+  assert _read_png_dims_and_channels(p_vc)[:3] == (160, 120, 3)
+  assert a_vt[2, 2, 3] == 0 and a_vt[:, :, 3].max() == 255
+  assert int(((a_vt[:, :, 3] > 20) & (a_vt[:, :, 3] < 235)).sum()) > 100
+  assert a_ve[2, 2, 3] == 0 and a_ve[:, :, 3].max() == 255
+
+

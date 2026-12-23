@@ -20,7 +20,8 @@ from pegamoid.functions import def_background_color, qt_to_py, qt_to_bool, commo
 from pegamoid.orbitals import angstrom, OMEGA_PALETTES, omega_palette_rgb, format_ct_summary
 from pegamoid.vtk_tools import (
   vtk, numpy_support, AOIShader, aoi_shader_supported, sync_aoi_shader,
-  attach_volume_lighting_shader, sync_volume_shader_uniforms,
+  attach_volume_lighting_shader, sync_volume_shader_uniforms, set_volume_refract_active,
+  SceneBackgroundCapture, SceneRefractionController,
   REP_POINTS, REP_WIREFRAME, REP_SURFACE, REP_VOLUME,
   VOL_INTERP_LINEAR, VOL_INTERP_CUBIC, VOL_INTERP_NONE,
   vtkRenameArrayFilter, set_opacity_wrapper, make_image_contour_filter,
@@ -61,18 +62,22 @@ VOLUME_PRESETS = {
   'cloud': {
     'vol_ambient': 1.00, 'vol_diffuse': 0.00, 'vol_specular': 0.00, 'vol_power': 10.0,
     'vol_transparency': 0.55, 'vol_fuzziness': 0.65, 'vol_grad_opacity': 0.00, 'vol_unit_dist': 1.20,
+    'refraction': 0.00, 'blur': 0.35,
   },
   'soft': {
     'vol_ambient': 0.40, 'vol_diffuse': 0.65, 'vol_specular': 0.15, 'vol_power': 15.0,
     'vol_transparency': 0.45, 'vol_fuzziness': 0.50, 'vol_grad_opacity': 0.10, 'vol_unit_dist': 1.00,
+    'refraction': 0.25, 'blur': 0.20,
   },
   'shaded': {
     'vol_ambient': 0.30, 'vol_diffuse': 0.75, 'vol_specular': 0.25, 'vol_power': 25.0,
     'vol_transparency': 0.25, 'vol_fuzziness': 0.30, 'vol_grad_opacity': 0.15, 'vol_unit_dist': 0.80,
+    'refraction': 0.00, 'blur': 0.00,
   },
   'solid': {
     'vol_ambient': 0.20, 'vol_diffuse': 0.80, 'vol_specular': 0.50, 'vol_power': 40.0,
     'vol_transparency': 0.05, 'vol_fuzziness': 0.10, 'vol_grad_opacity': 0.20, 'vol_unit_dist': 0.50,
+    'refraction': 0.00, 'blur': 0.00,
   },
 }
 
@@ -591,6 +596,8 @@ class Appearance(object):
     self.shift = 0.0
     self.transparency = 0.0
     self.fresnel = 0.0
+    self.refraction = 0.0
+    self.blur = 0.0
     self.interpolation = 1 # smooth
     self.representation = REP_SURFACE # surface
     self.size = 1
@@ -695,6 +702,7 @@ class Appearance(object):
       s.beginGroup('Texture')
       for key, dflt in (('ambient', '0.0'), ('diffuse', '0.7'), ('dpower', '1.0'), ('specular', '0.7'),
                         ('power', '3.0'), ('shift', '0.0'), ('transparency', '0.0'), ('fresnel', '0.0'),
+                        ('refraction', '0.0'), ('blur', '0.0'),
                         ('vol_ambient', '0.3'), ('vol_diffuse', '0.75'), ('vol_specular', '0.25'),
                         ('vol_power', '25.0'), ('vol_transparency', '0.25'), ('vol_fuzziness', '0.3'),
                         ('vol_grad_opacity', '0.15'), ('vol_unit_dist', '0.8')):
@@ -1524,16 +1532,21 @@ def filter_safe_tf_nodes(xs, ys, min_dx):
 
 
 class VolumePipeline(object):
-  """Reusable 3D sigmoid volume rendering pipeline (``vtkSmartVolumeMapper`` + ``vtkVolume``).
+  """Reusable 3D sigmoid volume rendering pipeline (``vtkOpenGLGPUVolumeRayCastMapper``
+  with ``vtkSmartVolumeMapper`` fallback + ``vtkVolume``).
 
   Handles real signed/unsigned scalar volumes, complex phase RGBA volumes,
-  ESP / external-grid RGBA volumes, and seamless periodic supercell tiling
-  (with clone fallback only for oversized supercells).
+  ESP / external-grid RGBA volumes, seamless periodic supercell tiling
+  (with clone fallback only for oversized supercells), and optional
+  background refraction/blur.
   """
 
   def __init__(self, transform=None):
     self.image = vtk.vtkImageData()
-    self.mapper = vtk.vtkSmartVolumeMapper()
+    if hasattr(vtk, 'vtkOpenGLGPUVolumeRayCastMapper'):
+      self.mapper = vtk.vtkOpenGLGPUVolumeRayCastMapper()
+    else:
+      self.mapper = vtk.vtkSmartVolumeMapper()
     self.mapper.SetInputData(self.image)
     self.mapper.SetBlendModeToComposite()
     if hasattr(self.mapper, 'SetUseJittering'):
@@ -1546,6 +1559,9 @@ class VolumePipeline(object):
     self.actor.SetProperty(self.prop)
     self._shader_attached = attach_volume_lighting_shader(self.actor)
     self._shader_uniforms = None
+    self._bg_capture = None
+    self._refract_active = False
+    self._bg_obs_tags = []
     self._base_transform = None
     if (transform is not None):
       tr = vtk.vtkTransform()
@@ -1556,6 +1572,41 @@ class VolumePipeline(object):
     self.is_tiled = False
     self._abs_max = 1.0
     self._scalar_sig = None
+
+  def set_bg_capture(self, bg_capture):
+    self._bg_capture = bg_capture
+    if (bg_capture is None) or self._bg_obs_tags:
+      return
+    def _on_start(caller, event):
+      cap = self._bg_capture
+      if self._refract_active and (cap is not None) and cap.valid:
+        cap.bind_color()
+
+    @vtk.calldata_type(vtk.VTK_OBJECT)
+    def _on_update(caller, event, prog=None):
+      cap = self._bg_capture
+      if self._refract_active and (cap is not None) and cap.valid and (prog is not None):
+        u = cap.bind_color()
+        if (u >= 0):
+          prog.SetUniformi('pg_bgTex', u)
+
+    def _on_end(caller, event):
+      cap = self._bg_capture
+      if (cap is not None):
+        cap.deactivate()
+
+    self._bg_obs_tags = [
+      self.mapper.AddObserver(vtk.vtkCommand.VolumeMapperRenderStartEvent, _on_start),
+      self.mapper.AddObserver(vtk.vtkCommand.UpdateShaderEvent, _on_update),
+      self.mapper.AddObserver(vtk.vtkCommand.VolumeMapperRenderEndEvent, _on_end),
+    ]
+
+  def set_refract_active(self, active):
+    self._refract_active = bool(active)
+    if self._shader_attached:
+      set_volume_refract_active(self.actor, self._refract_active)
+      for cl in self.clones:
+        set_volume_refract_active(cl, self._refract_active)
 
   def set_visibility(self, visible):
     vis = bool(visible)
@@ -1636,6 +1687,8 @@ class VolumePipeline(object):
     vol_grad = float(getattr(texture, 'vol_grad_opacity', 0.15))
     vol_unit = max(0.01, float(getattr(texture, 'vol_unit_dist', 0.80)))
     vol_interp = int(getattr(texture, 'vol_interpolation', VOL_INTERP_LINEAR))
+    vol_refr = max(0.0, float(getattr(texture, 'refraction', 0.0) or 0.0))
+    vol_blur = max(0.0, float(getattr(texture, 'blur', 0.0) or 0.0))
     eff_tr = transform if (transform is not None) else self._base_transform
     k_tr, h_world = volume_world_scales(spacing, eff_tr)
     eff_unit = max(1e-4, vol_unit / k_tr)
@@ -1836,9 +1889,15 @@ class VolumePipeline(object):
         pos_color=c_pos,
         neg_color=c_neg,
         grad_cut=pg_grad_cut,
+        refraction=vol_refr,
+        blur=vol_blur,
       )
     else:
-      self._shader_uniforms = dict(use_analytical_tf=False)
+      self._shader_uniforms = dict(
+        use_analytical_tf=False,
+        refraction=vol_refr,
+        blur=vol_blur,
+      )
       if (vol_grad > 1e-6):
         self.prop.DisableGradientOpacityOff()
         g_cut = (vol_grad * 128.0 * grad_scale) if is_rgba_mode else (vol_grad * max(2.5 * iso, 1e-12) * grad_scale)
@@ -2268,7 +2327,7 @@ def configure_offscreen_camera(ren, camera=None, view='z', rotate=None, zoom=1.0
       cam.Zoom(float(zoom))
 
 
-def capture_renderer_to_png(ren, filename, size, transparent=False):
+def capture_renderer_to_png(ren, filename, size, transparent=False, on_finalize=None):
   """Render ``ren`` offscreen at ``size=(width, height)`` and write a PNG file."""
   width, height = int(size[0]), int(size[1])
   rw = _offscreen_render_window()
@@ -2292,22 +2351,29 @@ def capture_renderer_to_png(ren, filename, size, transparent=False):
     out.DeepCopy(w2i.GetOutput())
     return out
 
-  if transparent:
-    c = ren.GetBackground()
-    ren.SetBackground(0, 0, 0)
-    black = _grab()
-    ren.SetBackground(1, 1, 1)
-    white = _grab()
-    ren.SetBackground(c)
-    image = transparent_image(white, black)
-  else:
-    image = _grab()
-  writer = vtk.vtkPNGWriter()
-  writer.SetFileName(str(filename))
-  writer.SetCompressionLevel(5)
-  writer.SetInputData(image)
-  writer.Write()
-  rw.Finalize()
+  try:
+    if transparent:
+      c = ren.GetBackground()
+      ren.SetBackground(0, 0, 0)
+      black = _grab()
+      ren.SetBackground(1, 1, 1)
+      white = _grab()
+      ren.SetBackground(c)
+      image = transparent_image(white, black)
+    else:
+      image = _grab()
+    writer = vtk.vtkPNGWriter()
+    writer.SetFileName(str(filename))
+    writer.SetCompressionLevel(5)
+    writer.SetInputData(image)
+    writer.Write()
+  finally:
+    if (on_finalize is not None):
+      try:
+        on_finalize(rw)
+      except Exception:
+        pass
+    rw.Finalize()
   return filename
 
 
@@ -2486,7 +2552,18 @@ def render_scene(values, grid, centers, filename, isovalue=0.05, sign='both', si
   configure_offscreen_camera(
     ren, camera=camera, view=view, rotate=rotate, zoom=zoom, orthographic=app.orthographic,
   )
-  return capture_renderer_to_png(ren, filename, (width, height), transparent=transparent)
+  refract_ctrl = None
+  rf_val = max(0.0, float(getattr(app, 'refraction', 0.0) or 0.0))
+  bl_val = max(0.0, float(getattr(app, 'blur', 0.0) or 0.0))
+  if ((rf_val > 1e-6) or (bl_val > 1e-6)) and (op > 1e-6) and SceneBackgroundCapture.supported():
+    if is_vol_rep:
+      refract_ctrl = SceneRefractionController(ren, lambda _vp=vpipe: {'mode': 'volume', 'vpipe': _vp})
+    elif (int(app.representation) == REP_SURFACE) and ((float(app.transparency) > 1e-6) or (op < 1.0 - 1e-6)):
+      refract_ctrl = SceneRefractionController(ren, lambda _s=surf: {'mode': 'surface', 'actor': _s})
+  return capture_renderer_to_png(
+    ren, filename, (width, height), transparent=transparent,
+    on_finalize=(refract_ctrl.release if (refract_ctrl is not None) else None),
+  )
 
 
 def _rasterize_vtk_string_rgba(text, font_file, font_size, rgb_u8=(0, 0, 0), bold=False):
